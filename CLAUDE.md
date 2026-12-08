@@ -85,8 +85,15 @@ cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
   markers, screenshot baselines, real-ROM boots) is the standard for
   "done", and oracles (Copperline — GPL, run but never copy; devsoak/
   devtest; differential tests) are reached for early.
-- **Licensing firewall.** GPL/APL/LGPL sources (Copperline, WinUAE,
-  AROS, openpci) are read-never-copy oracles. The owner's own BSD-2
+- **Licensing firewall.** GPL/APL/LGPL/MPL-2.0 sources (Copperline,
+  WinUAE, AROS, openpci, Emu68 and Emu68-tools incl. pcie.library) are
+  read-never-copy oracles. MPL-2.0 is file-level copyleft: a copied or
+  closely paraphrased MPL file would have to stay MPL inside our MIT
+  `m68k/` tree. Record the ABI facts needed (LVOs, registers, tags,
+  error codes, semantics) in our own docs first, then implement from
+  those docs, never from the source; write our own headers rather than
+  copying theirs. Their built driver binaries are separate works and
+  may be run as-is. The owner's own BSD-2
   projects are freely copyable and are the preferred references:
   `~/src/amirfb` (working P96 card driver), `~/src/sana2loop` (SANA-II
   device + `docs/sana2-notes.md` + SanaConform), `~/src/amipilot`
