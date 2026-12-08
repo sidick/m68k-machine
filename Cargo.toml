@@ -49,7 +49,7 @@ license = "MIT OR Apache-2.0"
 # `default-features = false`: the fork's default features pull in std-only
 # pieces (see the fork's Cargo.toml); this project only wants the core
 # interpreter, which works no_std + libm.
-m68k = { git = "https://github.com/sidick/m68k-rs", rev = "db9cde9136bd46722173507e944345547bcfaaf5", default-features = false }
+m68k = { git = "https://github.com/sidick/m68k-rs", rev = "240c0b613d8f03026a25b40d10c6278795c9e2a1", default-features = false }
 
 # The project owner's own crate. Was pinned by `rev` (like `m68k` above,
 # same author, same posture, different cause: there no release exists at
