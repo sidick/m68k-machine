@@ -1031,8 +1031,8 @@ mod tests {
         for i in 0..32u16 {
             c.write(reg::COLOR00 + i * 2, 0x0F00 | i);
         }
-        for i in 0..32usize {
-            assert_eq!(c.color[i], 0x0F00 | i as u16);
+        for (i, entry) in c.color.iter().enumerate().take(32) {
+            assert_eq!(*entry, 0x0F00 | i as u16);
         }
     }
 
