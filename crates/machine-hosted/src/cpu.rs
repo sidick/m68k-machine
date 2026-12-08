@@ -368,6 +368,7 @@ fn map_batch_exit(exit: m68k::BatchExit) -> GuestExit {
     use m68k::BatchExit as E;
     match exit {
         E::BudgetExhausted => GuestExit::BudgetExhausted,
+        E::BoundaryRequested => GuestExit::BoundaryRequested,
         E::Stopped => GuestExit::Stopped,
         E::AlineTrap { opcode } => GuestExit::AlineTrap { opcode },
         E::FlineTrap { opcode } => GuestExit::FlineTrap { opcode },
