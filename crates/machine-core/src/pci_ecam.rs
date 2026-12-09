@@ -43,15 +43,18 @@
 //!
 //! # What a guest may write
 //!
-//! Config *writes* to bridges (base class `0x06`, found at enumeration) are
-//! refused and counted ([`EcamBackend::refused_bridge_writes`]): a guest
-//! that can rewrite the host bridge or the LPC/ISA bridge can move the ECAM
-//! window, change memory decode or poke the chipset, all of which walk round
-//! the aperture allow-list above. This also covers PCI-PCI bridges and root
-//! ports: programming those is firmware's job here (the guest library is
-//! flat-bus and never walks bridges), and a topology that needs the guest to
-//! do it would need a narrower rule, which is why a refusal is counted and
-//! reported instead of staying silent. Every other function is writable,
+//! Config *writes* to a bridge (base class `0x06`), or to a function whose
+//! class cannot be read (all-ones), are refused and counted
+//! ([`EcamBackend::refused_bridge_writes`]): a guest that can rewrite the
+//! host bridge or the LPC/ISA bridge can move the ECAM window, change memory
+//! decode or poke the chipset, all of which walk round the aperture
+//! allow-list above. The class is read live on every write and fails
+//! closed. This also covers PCI-PCI bridges and root ports: programming
+//! those is firmware's job here (the guest library is flat-bus and never
+//! walks bridges), and a topology that needs the guest to do it would need
+//! a narrower rule, which is why a refusal is counted and the board check
+//! fails on any rather than letting it stay silent. Every other function is
+//! writable,
 //! including its BARs and COMMAND, because that is how a driver (and the
 //! BAR assigner) works. **What this does not stop:** a bus-master-enabled
 //! device DMAs wherever its guest-programmed descriptors say, and a real
@@ -102,8 +105,6 @@ pub struct MemWindow {
 pub const MAX_WINDOWS: usize = 8;
 /// Capacity of the INTx-polling table.
 pub const MAX_FUNCTIONS: usize = 64;
-/// Capacity of the bridge table (config writes to these are refused).
-pub const MAX_BRIDGES: usize = 32;
 /// `intx_levels` calls between hardware refreshes (see the module docs).
 pub const INTX_REFRESH_CALLS: u32 = 32;
 
@@ -144,9 +145,6 @@ pub struct EcamBackend<M: Mmio> {
     calls_until_refresh: u32,
     windows_truncated: bool,
     functions_truncated: bool,
-    bridges: [Bdf; MAX_BRIDGES],
-    bridge_count: usize,
-    bridges_truncated: bool,
     refused_bridge_writes: u32,
 }
 
@@ -175,9 +173,6 @@ impl<M: Mmio> EcamBackend<M> {
             calls_until_refresh: 0,
             windows_truncated: false,
             functions_truncated: false,
-            bridges: [NO_FUNCTION.bdf; MAX_BRIDGES],
-            bridge_count: 0,
-            bridges_truncated: false,
             refused_bridge_writes: 0,
         };
         for w in windows {
@@ -258,21 +253,24 @@ impl<M: Mmio> EcamBackend<M> {
         }
     }
 
-    /// Whether the function at `bdf` is a bridge (base class `0x06`: host
-    /// bridge, PCI-PCI bridge, ISA/LPC bridge). A guest that can rewrite a
-    /// bridge's registers can remap the ECAM window itself, the memory
-    /// decode ranges or the platform's own chipset control, which would
-    /// walk straight round the aperture allow-list.
+    /// Whether a config *write* to `bdf` must be refused: it is a bridge
+    /// (base class `0x06`: host bridge, PCI-PCI bridge, ISA/LPC bridge), or
+    /// its class cannot be read as a real class at all (all-ones: absent,
+    /// gone, or a transient error).
     ///
-    /// Decided from the table built at enumeration, not a live class read
-    /// per write: a transient all-ones read must not turn a bridge writable.
-    /// Only if more bridges existed than the table holds does it fall back
-    /// to the live read.
-    fn is_bridge(&mut self, bdf: Bdf) -> bool {
-        if self.bridges[..self.bridge_count].contains(&bdf) {
-            return true;
-        }
-        self.bridges_truncated && self.cfg_read(bdf, OFF_BASE_CLASS, AccessWidth::W8) == 0x06
+    /// A guest that can rewrite a bridge can move the ECAM window, the
+    /// memory decode ranges or the chipset controls, which would walk
+    /// straight round the aperture allow-list. The class is read **live on
+    /// every write** and the answer fails closed: an unreadable class
+    /// refuses the write rather than permitting it, so no scan-time miss or
+    /// transient all-ones read can leave a bridge writable. Config writes
+    /// are rare (enumeration, BAR assignment, enabling a function), so the
+    /// extra read costs nothing that matters.
+    fn must_refuse_write(&mut self, bdf: Bdf) -> bool {
+        matches!(
+            self.cfg_read(bdf, OFF_BASE_CLASS, AccessWidth::W8),
+            0x06 | 0xFF
+        )
     }
 
     /// A write can acknowledge or mask a device's interrupt. If the cache
@@ -280,11 +278,17 @@ impl<M: Mmio> EcamBackend<M> {
     /// that just cleared its source would be re-entered on a stale level
     /// (a storm). If it says "idle", a write can only make it *late* (the
     /// next refresh sees a new assertion), never wrong in a way that
-    /// re-enters an ISR, so the cheap cache is kept: doorbell-heavy drivers
-    /// would otherwise force a full poll per write.
+    /// re-enters an ISR, so the refresh is merely brought forward to within
+    /// a few calls: doorbell-heavy drivers would otherwise force a full poll
+    /// per write.
     fn note_write(&mut self) {
         if self.cached_levels != 0 {
             self.calls_until_refresh = 0;
+        } else {
+            // A write may have *raised* an interrupt. Bound how long that
+            // can go unseen to a few polls, while still costing at most one
+            // full poll per few calls however fast the writes come.
+            self.calls_until_refresh = self.calls_until_refresh.min(4);
         }
     }
 
@@ -294,7 +298,7 @@ impl<M: Mmio> EcamBackend<M> {
         };
         // Config *reads* of a bridge are fine (enumeration needs them);
         // *writes* are refused. See the module docs.
-        if self.is_bridge(bdf) {
+        if self.must_refuse_write(bdf) {
             self.refused_bridge_writes = self.refused_bridge_writes.saturating_add(1);
             return;
         }
@@ -342,14 +346,6 @@ impl<M: Mmio> EcamBackend<M> {
                     };
                     if self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16) == 0xFFFF {
                         continue;
-                    }
-                    if self.cfg_read(bdf, OFF_BASE_CLASS, AccessWidth::W8) == 0x06 {
-                        if self.bridge_count < MAX_BRIDGES {
-                            self.bridges[self.bridge_count] = bdf;
-                            self.bridge_count += 1;
-                        } else {
-                            self.bridges_truncated = true;
-                        }
                     }
                     let pin = self.cfg_read(bdf, OFF_INT_PIN, AccessWidth::W8);
                     if (1..=4).contains(&pin) {
@@ -773,51 +769,71 @@ mod tests {
     }
 
     #[test]
-    fn a_bridge_stays_a_bridge_even_if_its_class_later_reads_all_ones() {
+    fn a_function_whose_class_cannot_be_read_is_not_writable() {
         let mut host = Host::default();
-        host.function(0, 0, 0, 0x8086, 0, false);
-        host.config.get_mut(&(0, 0, 0)).unwrap()[0x0B] = 0x06;
+        host.function(0, 3, 0, 0x8086, 1, false);
+        host.config.get_mut(&(0, 3, 0)).unwrap()[0x0B] = 0x01;
         let (mut b, h) = backend(host);
-        h.borrow_mut().config.clear(); // transient: now reads all-ones
+        b.config_write(bdf(0, 3, 0), 0x60, AccessWidth::W32, 7);
+        assert_eq!(
+            h.borrow().config[&(0, 3, 0)][0x60],
+            7,
+            "readable class: writable"
+        );
+        // the function vanishes (or the class read transiently fails): the
+        // write is refused and counted, not waved through
+        h.borrow_mut().config.clear();
         h.borrow_mut().log.clear();
-        b.config_write(bdf(0, 0, 0), 0x60, AccessWidth::W32, 1);
+        b.config_write(bdf(0, 3, 0), 0x60, AccessWidth::W32, 9);
         assert!(h.borrow().log.iter().all(|&(w, _, _)| !w));
         assert_eq!(b.refused_bridge_writes(), 1);
+        // and a bridge that was never seen at enumeration is still refused
+        h.borrow_mut().function(0, 9, 0, 0x8086, 0, false);
+        h.borrow_mut().config.get_mut(&(0, 9, 0)).unwrap()[0x0B] = 0x06;
+        b.config_write(bdf(0, 9, 0), 0x60, AccessWidth::W32, 9);
+        assert_eq!(b.refused_bridge_writes(), 2);
     }
 
     #[test]
-    fn with_more_bridges_than_the_table_holds_the_live_class_is_used() {
+    fn a_write_that_raises_an_interrupt_is_seen_within_a_few_polls() {
         let mut host = Host::default();
-        for dev in 0..32u8 {
-            for bus in 0..2u8 {
-                host.function(bus, dev, 0, 0x8086, 0, false);
-                host.config.get_mut(&(bus, dev, 0)).unwrap()[0x0B] = 0x06;
+        host.function(0, 1, 0, 0x1AF4, 1, false);
+        let (mut b, h) = backend(host);
+        assert_eq!(b.intx_levels(), 0); // cache idle, next refresh far off
+        h.borrow_mut().config.get_mut(&(0, 1, 0)).unwrap()[6] = 0x08; // a doorbell raises it
+        b.mem_write(0x8000_0000, AccessWidth::W32, 1);
+        let mut seen_after = None;
+        for i in 0..=INTX_REFRESH_CALLS {
+            if b.intx_levels() == 1 {
+                seen_after = Some(i);
+                break;
             }
         }
-        let (mut b, h) = backend(host);
-        assert!(b.bridges_truncated);
-        h.borrow_mut().log.clear();
-        // a bridge that did not fit the table is still refused, via the
-        // live class read
-        b.config_write(bdf(1, 31, 0), 0x60, AccessWidth::W32, 1);
-        assert!(h.borrow().log.iter().all(|&(w, _, _)| !w));
-        assert_eq!(b.refused_bridge_writes(), 1);
+        assert!(matches!(seen_after, Some(n) if n <= 5), "{seen_after:?}");
     }
 
     #[test]
-    fn an_idle_cache_is_kept_across_writes_so_doorbell_traffic_stays_cheap() {
+    fn doorbell_traffic_does_not_force_a_poll_per_write() {
         let mut host = Host::default();
         host.function(0, 1, 0, 0x1AF4, 1, false);
         let (mut b, h) = backend(host);
         assert_eq!(b.intx_levels(), 0);
         h.borrow_mut().log.clear();
-        for _ in 0..10 {
+        for _ in 0..100 {
             b.mem_write(0x8000_0000, AccessWidth::W32, 1);
             b.intx_levels();
         }
-        // ten writes, ten cached reads: only the writes touched hardware
-        let log = h.borrow().log.clone();
-        assert_eq!(log.iter().filter(|&&(w, _, _)| !w).count(), 0);
+        // 100 write+read pairs. A poll costs 2 hardware config reads (one
+        // function); bounded to one poll per few calls, so far fewer than
+        // the 200 a poll-per-write design would issue.
+        let config_reads = h
+            .borrow()
+            .log
+            .iter()
+            .filter(|&&(w, a, _)| !w && (BASE..BASE + (256 << 20)).contains(&a))
+            .count();
+        assert!(config_reads <= 2 * 100 / 4, "{config_reads} config reads");
+        assert!(config_reads > 0, "the refresh must still happen");
     }
 
     #[test]

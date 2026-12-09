@@ -237,10 +237,6 @@ pub fn run_check(all_passed: &mut bool) {
         backend.polled_functions()
     ));
 
-    print_line(&format!(
-        "PCI: {} config write(s) to bridges refused so far",
-        backend.refused_bridge_writes()
-    ));
     report_check(
         "PCI: no MMIO window or INTx function was dropped for lack of table space",
         !backend.windows_truncated() && !backend.functions_truncated(),
@@ -248,6 +244,15 @@ pub fn run_check(all_passed: &mut bool) {
     );
 
     check_through_bridge(&mut backend, region, &windows, all_passed);
+
+    // After the whole check (the bus, and its borrow of the backend, is
+    // gone): nothing the check did may have been refused. A refusal means
+    // a guest tried to program a bridge, or a function vanished mid-write.
+    let refused = backend.refused_bridge_writes();
+    print_line(&format!(
+        "PCI: {refused} config write(s) refused (bridge or unreadable class)"
+    ));
+    report_check("PCI: no config write was refused", refused == 0, all_passed);
 }
 
 fn check_through_bridge(
