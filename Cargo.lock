@@ -22,9 +22,9 @@ checksum = "ea4e51732fd5540d4ec94139f6e717461f76ec700f582ba091e5c2a4bc749252"
 
 [[package]]
 name = "amiga-rdb"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "362f43b2e4bb6094407669798235df5a9747d182eb74ce5aba2d65605b5ba6b3"
+checksum = "d9d964ab16686052675527724260c536aa4094fc57d0beb78650d4795afd5dab"
 
 [[package]]
 name = "amiga-rom"
