@@ -387,6 +387,57 @@ pub mod reg {
     /// as the mechanism. Only bits 0-3 are writable; bits 4-31 always
     /// read `0` and discard writes.
     pub const INTX_TEST: u32 = 0x24;
+    /// What the host has decided about PCI memory and DMA ([`super::features`]
+    /// bits). Read-only. **Reads `0` on every card that predates it** (an
+    /// unimplemented register in the gap reads zero), which is exactly the
+    /// legacy contract: the guest library owns BAR assignment from its own
+    /// fixed region, and bus address == guest physical address. That is why
+    /// adding these registers needs no `VERSION` bump and leaves
+    /// `prometheus.library` (which never reads them) untouched.
+    pub const FEATURES: u32 = 0x28;
+    /// Base of the PCI memory window the guest may use, clipped to 32 bits.
+    /// Valid when [`super::features::HOST_WINDOW`] is set. Read-only.
+    pub const WINDOW_BASE: u32 = 0x2C;
+    /// Length of that window in bytes (clipped so `base + len <= 2^32`).
+    /// Read-only.
+    pub const WINDOW_LEN: u32 = 0x30;
+    /// Number of valid [`DMA_TABLE`] entries. Read-only; `0` unless
+    /// [`super::features::DMA_MAP`] is set.
+    pub const DMA_COUNT: u32 = 0x34;
+    /// First of up to [`super::MAX_DMA_REGIONS`] sixteen-byte entries, each
+    /// four big-endian-lane `u32`s: `guest_base`, `len`, `bus_base_hi`,
+    /// `bus_base_lo`. A RAM address `a` with `guest_base <= a <
+    /// guest_base + len` is at bus address `bus_base + (a - guest_base)`.
+    /// Read-only.
+    pub const DMA_TABLE: u32 = 0x40;
+}
+
+/// [`reg::FEATURES`] bits.
+pub mod features {
+    /// [`super::reg::WINDOW_BASE`]/[`super::reg::WINDOW_LEN`] describe the
+    /// PCI memory window to use for BARs.
+    pub const HOST_WINDOW: u32 = 1 << 0;
+    /// Every BAR is already assigned inside that window and decoding is
+    /// enabled: keep the addresses, do not reassign.
+    pub const BARS_PREASSIGNED: u32 = 1 << 1;
+    /// Bus addresses differ from guest physical addresses; translate RAM
+    /// through [`super::reg::DMA_TABLE`] before giving it to a device.
+    pub const DMA_MAP: u32 = 1 << 2;
+}
+
+/// RAM regions the [`reg::DMA_TABLE`] can describe (chip RAM and fast RAM
+/// today, with room for the machine to grow).
+pub const MAX_DMA_REGIONS: usize = 4;
+
+/// One guest RAM region as `MachineBus` knows it: where the guest sees it
+/// and where the host actually keeps its backing store. The bridge hands
+/// `host_addr` to the backend, which alone knows whether a device reaches
+/// that memory at the same address (a real bus) or somewhere else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RamRegion {
+    pub guest_base: u32,
+    pub len: u32,
+    pub host_addr: u64,
 }
 
 /// [`reg::CFG_STATUS`] bit values.
@@ -421,6 +472,8 @@ pub struct PciBridge<'a> {
     /// [`reg::INTX_TEST`]'s low nibble, same storage shape as
     /// [`Self::intx_enable`].
     intx_test: u8,
+    ram_regions: [RamRegion; MAX_DMA_REGIONS],
+    ram_region_count: usize,
 }
 
 impl<'a> PciBridge<'a> {
@@ -443,6 +496,8 @@ impl<'a> PciBridge<'a> {
             aperture_base: 0,
             intx_enable: 0,
             intx_test: 0,
+            ram_regions: [RamRegion::default(); MAX_DMA_REGIONS],
+            ram_region_count: 0,
         }
     }
 
@@ -472,6 +527,68 @@ impl<'a> PciBridge<'a> {
             serial: 0,
             init_diag_vec: if rom { ROM_BASE as u16 } else { 0 },
             size_bytes: WINDOW_BYTES,
+        }
+    }
+
+    /// Tell the bridge which RAM it fronts (`MachineBus` calls this whenever
+    /// a placement changes). Extra regions beyond [`MAX_DMA_REGIONS`] are
+    /// dropped; empty ones are skipped.
+    pub fn set_ram_regions(&mut self, regions: &[RamRegion]) {
+        self.ram_region_count = 0;
+        for r in regions.iter().filter(|r| r.len != 0) {
+            if self.ram_region_count < MAX_DMA_REGIONS {
+                self.ram_regions[self.ram_region_count] = *r;
+                self.ram_region_count += 1;
+            }
+        }
+    }
+
+    /// The host's PCI memory window, clipped to what a 32-bit BAR can
+    /// name: `(base, len)` with `base + len <= 2^32`, or `None` if the
+    /// backend reports none (or only space above 4 GiB).
+    fn window32(&mut self) -> Option<(u32, u32)> {
+        let layout = self.backend.host_layout()?;
+        let base = u32::try_from(layout.window_base).ok()?;
+        let room = (u32::MAX as u64 + 1) - base as u64;
+        let len = layout.window_len.min(room);
+        (len != 0).then_some((base, len as u32))
+    }
+
+    /// [`reg::FEATURES`], recomputed on every read from the backend.
+    fn features_word(&mut self) -> u32 {
+        let mut word = 0;
+        if self.window32().is_some() {
+            word |= features::HOST_WINDOW;
+            if self
+                .backend
+                .host_layout()
+                .is_some_and(|l| l.bars_preassigned)
+            {
+                word |= features::BARS_PREASSIGNED;
+            }
+        }
+        if self.backend.dma_mapped() {
+            word |= features::DMA_MAP;
+        }
+        word
+    }
+
+    /// One `u32` field of a [`reg::DMA_TABLE`] entry (`field` 0..4:
+    /// guest base, length, bus base high, bus base low). Zero for an
+    /// unmapped or out-of-range entry.
+    fn dma_field(&mut self, index: usize, field: usize) -> u32 {
+        if !self.backend.dma_mapped() || index >= self.ram_region_count {
+            return 0;
+        }
+        let r = self.ram_regions[index];
+        let Some(bus) = self.backend.dma_bus_base(r.guest_base, r.len, r.host_addr) else {
+            return 0;
+        };
+        match field {
+            0 => r.guest_base,
+            1 => r.len,
+            2 => (bus >> 32) as u32,
+            _ => bus as u32,
         }
     }
 
@@ -644,6 +761,28 @@ impl<'a> PciBridge<'a> {
             o if in_slot(o, reg::INTX_STATUS) => low_byte(o, reg::INTX_STATUS, self.intx_status()),
             o if in_slot(o, reg::INTX_ENABLE) => low_byte(o, reg::INTX_ENABLE, self.intx_enable),
             o if in_slot(o, reg::INTX_TEST) => low_byte(o, reg::INTX_TEST, self.intx_test),
+            o if in_slot(o, reg::FEATURES) => byte_of(self.features_word(), o - reg::FEATURES),
+            o if in_slot(o, reg::WINDOW_BASE) => {
+                let v = self.window32().map_or(0, |w| w.0);
+                byte_of(v, o - reg::WINDOW_BASE)
+            }
+            o if in_slot(o, reg::WINDOW_LEN) => {
+                let v = self.window32().map_or(0, |w| w.1);
+                byte_of(v, o - reg::WINDOW_LEN)
+            }
+            o if in_slot(o, reg::DMA_COUNT) => {
+                let v = if self.backend.dma_mapped() {
+                    self.ram_region_count as u32
+                } else {
+                    0
+                };
+                byte_of(v, o - reg::DMA_COUNT)
+            }
+            o if (reg::DMA_TABLE..reg::DMA_TABLE + 16 * MAX_DMA_REGIONS as u32).contains(&o) => {
+                let rel = o - reg::DMA_TABLE;
+                let v = self.dma_field((rel / 16) as usize, ((rel % 16) / 4) as usize);
+                byte_of(v, rel % 4)
+            }
             o if self.personality.has_rom()
                 && (ROM_BASE..ROM_BASE + DIAG_ROM.len() as u32).contains(&o) =>
             {

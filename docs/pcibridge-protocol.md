@@ -177,7 +177,41 @@ Anything not listed reads `0` and discards writes.
 | `0x1C` | `INTX_STATUS` | u32 | R | live `INTA`–`INTD` line levels (bits 0–3) ORed with `INTX_TEST`'s own bits, recomputed on every read — never stored, never latched (§8). Writes discarded |
 | `0x20` | `INTX_ENABLE` | u32 | RW | mask of which `INTX_STATUS` bits assert `INT2`; only bits 0–3 are writable, the rest always read `0` and discard writes (§8) |
 | `0x24` | `INTX_TEST` | u32 | RW | diagnostic line assertion ORed straight into `INTX_STATUS`, so the `INTx`-to-`INT2` routing is provable before any device has real function logic; only bits 0–3 are writable (§8) |
+| `0x28` | `FEATURES` | u32 | R | what the host has decided about PCI memory and DMA — bit 0 `HOST_WINDOW`, bit 1 `BARS_PREASSIGNED`, bit 2 `DMA_MAP` (§4a). **Reads `0` on a card or host that does not implement it**, which is the legacy contract |
+| `0x2C` | `WINDOW_BASE` | u32 | R | base of the PCI memory window the guest may use (valid with `HOST_WINDOW`) |
+| `0x30` | `WINDOW_LEN` | u32 | R | its length, clipped so `base + len <= 2^32` |
+| `0x34` | `DMA_COUNT` | u32 | R | number of valid `DMA_TABLE` entries (`0` unless `DMA_MAP`) |
+| `0x40`–`0x7F` | `DMA_TABLE` | 4 × 16 B | R | per RAM region: `guest_base`, `len`, `bus_base_hi`, `bus_base_lo` (u32 each, big-endian lanes) |
 | `0x800000`–`0xFFFFFF` | BAR aperture | — | RW (byte, word, long — §5) | 8 MB banked window into PCI memory space (§5) |
+
+### 4a. Host layout and DMA map (M2)
+
+Three questions a guest library cannot answer for itself on a *real* bus,
+answered read-only by the host (`docs/pcie-library.md` §14). All of it
+reads `0` on a host that says nothing, and `VERSION` stays `2`, so a library
+that never looks (`prometheus.library`) is unaffected.
+
+- **`HOST_WINDOW`** — `WINDOW_BASE`/`WINDOW_LEN` name the PCI memory window
+  BARs must live in. Without it the guest uses its own fixed region
+  (`0x20000000`, 8 MB), which is only valid on a bus the host fully
+  simulates: on q35 that address is RAM.
+- **`BARS_PREASSIGNED`** — firmware has already placed every BAR inside the
+  window and enabled decoding; the guest must keep those addresses (it may
+  still size a BAR to learn its length, restoring it afterwards).
+- **`DMA_MAP`** — a device's bus address for RAM is *not* the guest address.
+  `DMA_TABLE` lists, per RAM region (chip RAM; fast RAM at wherever
+  AUTOCONFIG placed it), `guest_base`, `len` and the 64-bit `bus_base`:
+  address `a` in the region is at `bus_base + (a - guest_base)`. The guest
+  translates through it before giving any RAM address to a bus master, and
+  must refuse (not truncate) a bus address a device cannot express. The
+  table is derived from the RAM the machine really has; which `bus_base` is
+  right is the **backend's** knowledge (`PciBackend::dma_bus_base`): a
+  real ECAM bus returns the buffer's host physical address, a virtual one
+  whatever it simulates (`VirtualPciBus::with_dma_offset`).
+
+The aperture is still one 8 MB bank (`APERTURE_BASE`): BARs outside the
+bank, or bigger than it (a 16 MB VGA BAR), cannot be mapped and the guest
+leaves them unassigned.
 
 Driver-side (stage 2) config-cycle shape:
 

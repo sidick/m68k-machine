@@ -225,6 +225,49 @@ pub trait PciBackend {
     fn tick(&mut self, mem: &mut dyn crate::GuestMemory) {
         let _ = mem;
     }
+
+    /// What the host has already decided about PCI memory space, for the
+    /// guest's BAR policy (`docs/pcie-library.md` §14): the window the
+    /// bridge decodes, and whether firmware has already assigned every BAR
+    /// in it. `None` (the default) is the legacy contract: the guest
+    /// library owns BAR assignment and uses its own fixed region.
+    fn host_layout(&mut self) -> Option<HostLayout> {
+        None
+    }
+
+    /// Whether the guest must translate RAM addresses before giving them to
+    /// a bus-mastering device. `false` (the default) is the legacy contract
+    /// "bus address == guest physical address". See [`Self::dma_bus_base`].
+    fn dma_mapped(&self) -> bool {
+        false
+    }
+
+    /// The bus address at which this backend's devices see the RAM region
+    /// whose guest address is `guest_base`, `len` bytes long, backed by host
+    /// memory at `host_addr`; `None` if the region is not visible to
+    /// devices. Only consulted when [`Self::dma_mapped`] is true. Which
+    /// answer is right is the backend's knowledge: a real bus returns the
+    /// host physical address (a device DMAs what the host sees), a virtual
+    /// one whatever it simulates.
+    fn dma_bus_base(&mut self, guest_base: u32, len: u32, host_addr: u64) -> Option<u64> {
+        let _ = (guest_base, len, host_addr);
+        None
+    }
+}
+
+/// A host's PCI memory-space layout, as [`PciBackend::host_layout`] reports
+/// it. `pcibridge` publishes this (clipped to 32 bits) in its `FEATURES`/
+/// `WINDOW_*` registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostLayout {
+    /// Start of the PCI memory window the guest may use.
+    pub window_base: u64,
+    /// Its length in bytes.
+    pub window_len: u64,
+    /// Firmware (or [`VirtualPciBus::firmware_assign`]) has already put
+    /// every BAR somewhere inside the window and enabled decoding: the
+    /// guest must keep those addresses, not reassign them.
+    pub bars_preassigned: bool,
 }
 
 /// One virtual device's config space and BAR-mapped function, as seen by
@@ -308,12 +351,95 @@ pub struct VirtualSlot<'a> {
 /// real firmware) has enumerated it.
 pub struct VirtualPciBus<'a> {
     devices: &'a mut [VirtualSlot<'a>],
+    layout: Option<HostLayout>,
+    dma_offset: Option<u32>,
+}
+
+/// Bus-address view of guest RAM for a [`VirtualPciBus`] with a DMA offset:
+/// a device that DMAs to bus address `b` reaches guest address `b - offset`.
+/// Everything outside the shifted RAM is simply unmapped, which is what a
+/// real bus does with an address nothing claims.
+struct OffsetMemory<'m> {
+    inner: &'m mut dyn crate::GuestMemory,
+    offset: u32,
+}
+
+impl crate::GuestMemory for OffsetMemory<'_> {
+    fn ram_slice(&self, addr: u32, len: u32) -> Option<&[u8]> {
+        self.inner.ram_slice(addr.checked_sub(self.offset)?, len)
+    }
+
+    fn ram_slice_mut(&mut self, addr: u32, len: u32) -> Option<&mut [u8]> {
+        self.inner
+            .ram_slice_mut(addr.checked_sub(self.offset)?, len)
+    }
 }
 
 impl<'a> VirtualPciBus<'a> {
-    /// Build a bus over a caller-owned slot list.
+    /// Build a bus over a caller-owned slot list: the legacy contract (the
+    /// guest assigns BARs from its own region; bus addresses are guest
+    /// addresses).
     pub fn new(devices: &'a mut [VirtualSlot<'a>]) -> Self {
-        Self { devices }
+        Self {
+            devices,
+            layout: None,
+            dma_offset: None,
+        }
+    }
+
+    /// Make devices see guest RAM at `guest address + offset` instead of at
+    /// the guest address itself -- how a real host with a non-identity bus
+    /// looks to the guest, so the library's DMA translation can be proven
+    /// against something other than the identity. A device's DMA addresses
+    /// are shifted back by [`OffsetMemory`] before they touch guest RAM.
+    pub fn with_dma_offset(mut self, offset: u32) -> Self {
+        self.dma_offset = Some(offset);
+        self
+    }
+
+    /// Act as platform firmware: size every 32-bit memory BAR of every
+    /// device and assign it, ascending and size-aligned, inside
+    /// `[window_base, window_base + window_len)`, then enable memory decode
+    /// and bus mastering -- and from then on report that window and "BARs
+    /// preassigned" through [`PciBackend::host_layout`]. Returns `false`
+    /// (leaving the bus on the legacy contract) if any BAR cannot be placed.
+    pub fn firmware_assign(&mut self, window_base: u64, window_len: u64) -> bool {
+        let Some(window_end) = window_base.checked_add(window_len) else {
+            return false;
+        };
+        let mut next = window_base;
+        for slot in self.devices.iter_mut() {
+            for bar in 0u16..6 {
+                let reg = off::BAR0 + 4 * bar;
+                slot.device.config_write(reg, AccessWidth::W32, 0xFFFF_FFFF);
+                let mask = slot.device.config_read(reg, AccessWidth::W32) & !0xF;
+                if mask == 0 {
+                    continue; // not implemented
+                }
+                let size = (!mask).wrapping_add(1) as u64;
+                let Some(aligned) = next.checked_add(size - 1).map(|v| v & !(size - 1)) else {
+                    return false;
+                };
+                if aligned + size > window_end || aligned > u32::MAX as u64 {
+                    return false;
+                }
+                slot.device
+                    .config_write(reg, AccessWidth::W32, aligned as u32);
+                next = aligned + size;
+            }
+            let command = slot.device.config_read(off::COMMAND, AccessWidth::W16);
+            slot.device.config_write(
+                off::COMMAND,
+                AccessWidth::W16,
+                command | (command_bits::MEMORY_ENABLE | command_bits::BUS_MASTER) as u32,
+            );
+        }
+        self.layout = Some(HostLayout {
+            window_base,
+            window_len,
+            bars_preassigned: true,
+        });
+        true
     }
 
     /// The slot whose `Bdf` exactly matches `bdf`, if any — config-space
@@ -405,9 +531,33 @@ impl PciBackend for VirtualPciBus<'_> {
     /// (the default) simply ignore `mem`; only [`VirtioNetStub`] acts on
     /// it.
     fn tick(&mut self, mem: &mut dyn crate::GuestMemory) {
-        for slot in self.devices.iter_mut() {
-            slot.device.tick(mem);
+        match self.dma_offset {
+            Some(offset) => {
+                let mut shifted = OffsetMemory { inner: mem, offset };
+                for slot in self.devices.iter_mut() {
+                    slot.device.tick(&mut shifted);
+                }
+            }
+            None => {
+                for slot in self.devices.iter_mut() {
+                    slot.device.tick(mem);
+                }
+            }
         }
+    }
+
+    fn host_layout(&mut self) -> Option<HostLayout> {
+        self.layout
+    }
+
+    fn dma_mapped(&self) -> bool {
+        self.dma_offset.is_some()
+    }
+
+    fn dma_bus_base(&mut self, guest_base: u32, len: u32, host_addr: u64) -> Option<u64> {
+        let _ = (len, host_addr);
+        self.dma_offset
+            .map(|offset| guest_base as u64 + offset as u64)
     }
 }
 
@@ -3592,5 +3742,143 @@ mod tests {
             let mut bus = VirtualPciBus::new(&mut slots);
             assert_eq!(bus.intx_levels(), 0, "no bit is stuck once deasserted");
         }
+    }
+
+    // ---- M2: host layout, firmware assignment, DMA offset --------------------
+
+    #[test]
+    fn a_virtual_bus_is_legacy_until_told_otherwise() {
+        let mut host = HostBridge::new();
+        let mut slots = [VirtualSlot {
+            bdf: Bdf {
+                bus: 0,
+                device: 0,
+                function: 0,
+            },
+            device: &mut host,
+        }];
+        let mut bus = VirtualPciBus::new(&mut slots);
+        assert_eq!(bus.host_layout(), None);
+        assert!(!bus.dma_mapped());
+        assert_eq!(bus.dma_bus_base(0, 0x1000, 0xDEAD), None);
+    }
+
+    #[test]
+    fn firmware_assign_places_every_bar_inside_the_window_and_enables_decode() {
+        let mut backend = NullNetBackend;
+        let mut net = VirtioNetStub::new(&mut backend);
+        let mut tmem = TestMemDevice::new();
+        let mut slots = [
+            VirtualSlot {
+                bdf: Bdf {
+                    bus: 0,
+                    device: 1,
+                    function: 0,
+                },
+                device: &mut net,
+            },
+            VirtualSlot {
+                bdf: Bdf {
+                    bus: 0,
+                    device: 2,
+                    function: 0,
+                },
+                device: &mut tmem,
+            },
+        ];
+        let mut bus = VirtualPciBus::new(&mut slots);
+        assert!(bus.firmware_assign(0x8000_0000, 0x0100_0000));
+        let l = bus.host_layout().unwrap();
+        assert_eq!(
+            (l.window_base, l.window_len, l.bars_preassigned),
+            (0x8000_0000, 0x0100_0000, true)
+        );
+
+        let mut seen = std::vec::Vec::new();
+        for dev in [1u8, 2] {
+            let bdf = Bdf {
+                bus: 0,
+                device: dev,
+                function: 0,
+            };
+            let command = bus.config_read(bdf, 4, AccessWidth::W16);
+            assert_eq!(command & 6, 6, "memory decode + bus master enabled");
+            for bar in 0..6u16 {
+                let v = bus.config_read(bdf, 0x10 + 4 * bar, AccessWidth::W32);
+                if v == 0 {
+                    continue;
+                }
+                assert!((0x8000_0000..0x8100_0000).contains(&v), "{v:#x}");
+                seen.push(v);
+            }
+        }
+        assert!(seen.len() >= 2);
+        let mut sorted = seen.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), seen.len(), "no two BARs share an address");
+    }
+
+    #[test]
+    fn firmware_assign_that_does_not_fit_leaves_the_legacy_contract() {
+        let mut backend = NullNetBackend;
+        let mut net = VirtioNetStub::new(&mut backend);
+        let mut slots = [VirtualSlot {
+            bdf: Bdf {
+                bus: 0,
+                device: 1,
+                function: 0,
+            },
+            device: &mut net,
+        }];
+        let mut bus = VirtualPciBus::new(&mut slots);
+        assert!(!bus.firmware_assign(0x8000_0000, 0x1000), "BAR0 is 16 KiB");
+        assert_eq!(bus.host_layout(), None);
+        assert!(!bus.firmware_assign(u64::MAX - 10, 100), "wrapping window");
+    }
+
+    #[test]
+    fn a_dma_offset_reports_shifted_bus_addresses_and_shifts_device_dma_back() {
+        let mut host = HostBridge::new();
+        let mut slots = [VirtualSlot {
+            bdf: Bdf {
+                bus: 0,
+                device: 0,
+                function: 0,
+            },
+            device: &mut host,
+        }];
+        let mut bus = VirtualPciBus::new(&mut slots).with_dma_offset(0x1000_0000);
+        assert!(bus.dma_mapped());
+        assert_eq!(
+            bus.dma_bus_base(0x0000_0000, 0x20_0000, 0),
+            Some(0x1000_0000)
+        );
+        assert_eq!(
+            bus.dma_bus_base(0x5000_0000, 0x10_0000, 0),
+            Some(0x6000_0000)
+        );
+
+        // the view devices get: bus address b reaches guest address b - offset
+        let mut ram = FakeRam(std::vec![0u8; 0x1000]);
+        ram.0[0x10] = 0xAB;
+        let mut shifted = OffsetMemory {
+            inner: &mut ram,
+            offset: 0x1000_0000,
+        };
+        use crate::GuestMemory;
+        assert_eq!(shifted.ram_slice(0x1000_0010, 1), Some(&[0xAB][..]));
+        assert_eq!(
+            shifted.ram_slice(0x10, 1),
+            None,
+            "the guest address is not a bus address"
+        );
+        assert_eq!(
+            shifted.ram_slice(0x0FFF_FFFF, 1),
+            None,
+            "below the offset: unmapped"
+        );
+        shifted.ram_slice_mut(0x1000_0020, 1).unwrap()[0] = 0xCD;
+        assert_eq!(ram.0[0x20], 0xCD);
     }
 }

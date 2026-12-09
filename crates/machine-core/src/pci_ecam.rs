@@ -84,7 +84,7 @@
 //! ([`EcamBackend::functions_truncated`], [`EcamBackend::windows_truncated`]).
 
 use crate::acpi::EcamRegion;
-use crate::pci::{AccessWidth, Bdf, PciBackend};
+use crate::pci::{AccessWidth, Bdf, HostLayout, PciBackend};
 
 /// Volatile access to physical memory, implemented by the board layer.
 /// Reads return the value zero-extended; both must tolerate any address
@@ -148,6 +148,7 @@ pub struct EcamBackend<M: Mmio> {
     functions_truncated: bool,
     refused_bridge_writes: u32,
     refused_absent_writes: u32,
+    layout: Option<HostLayout>,
 }
 
 fn all_ones(width: AccessWidth) -> u32 {
@@ -177,6 +178,7 @@ impl<M: Mmio> EcamBackend<M> {
             functions_truncated: false,
             refused_bridge_writes: 0,
             refused_absent_writes: 0,
+            layout: None,
         };
         for w in windows {
             if w.len == 0 || w.base.checked_add(w.len).is_none() {
@@ -189,6 +191,19 @@ impl<M: Mmio> EcamBackend<M> {
                 backend.windows_truncated = true;
             }
         }
+        // The firmware has already assigned every BAR inside the root
+        // bridge's windows; the guest's BAR window is the lowest one a
+        // 32-bit BAR can name, and it must keep what firmware chose.
+        backend.layout = backend
+            .windows()
+            .iter()
+            .filter(|w| w.base <= u32::MAX as u64)
+            .min_by_key(|w| w.base)
+            .map(|w| HostLayout {
+                window_base: w.base,
+                window_len: w.len,
+                bars_preassigned: true,
+            });
         backend.enumerate();
         backend
     }
@@ -437,6 +452,24 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
             self.mmio.write(addr, width, value);
             self.note_write();
         }
+    }
+
+    fn host_layout(&mut self) -> Option<HostLayout> {
+        self.layout
+    }
+
+    /// A real bus: a device DMAs the host's own physical addresses, which
+    /// are not the 68k's guest addresses (the guest's RAM is a host buffer
+    /// somewhere), so the guest must translate. Assumes physical memory is
+    /// identity-mapped and no IOMMU intervenes -- true under UEFI on q35 and
+    /// on bare metal; a VFIO/IOMMU host would return the IOVA instead.
+    fn dma_mapped(&self) -> bool {
+        true
+    }
+
+    fn dma_bus_base(&mut self, guest_base: u32, len: u32, host_addr: u64) -> Option<u64> {
+        let _ = (guest_base, len);
+        Some(host_addr)
     }
 
     fn intx_levels(&mut self) -> u32 {
@@ -932,6 +965,39 @@ mod tests {
         }
         let (b, _) = backend(hosts);
         assert!(b.functions_truncated());
+    }
+
+    #[test]
+    fn the_host_layout_is_the_lowest_32_bit_window_and_dma_is_host_physical() {
+        let host = std::rc::Rc::new(std::cell::RefCell::new(Host::default()));
+        let wins = [
+            MemWindow {
+                base: 0x1_0000_0000, // above 4 GiB: not nameable by a 32-bit BAR
+                len: 0x1000_0000,
+            },
+            MemWindow {
+                base: 0xC000_0000,
+                len: 0x0100_0000,
+            },
+            MemWindow {
+                base: 0x8000_0000,
+                len: 0x0110_0000,
+            },
+        ];
+        let mut b = EcamBackend::new(Fake(host), region(), &wins);
+        let l = b.host_layout().unwrap();
+        assert_eq!((l.window_base, l.window_len), (0x8000_0000, 0x0110_0000));
+        assert!(l.bars_preassigned);
+        assert!(b.dma_mapped());
+        // the device sees the host's own address, whatever the guest's is
+        assert_eq!(
+            b.dma_bus_base(0x5000_0000, 0x100000, 0x1234_0000),
+            Some(0x1234_0000)
+        );
+        // no usable window => no layout, never a guess
+        let host = std::rc::Rc::new(std::cell::RefCell::new(Host::default()));
+        let mut none = EcamBackend::new(Fake(host), region(), &[]);
+        assert_eq!(none.host_layout(), None);
     }
 
     #[test]

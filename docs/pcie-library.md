@@ -826,6 +826,15 @@ wherever its guest-written descriptors say; on real hardware that is the
 IOMMU's job (VFIO), and there is none under UEFI on q35 — the board check's
 aperture test is named for CPU accesses only.
 
+**Milestone 2 (in progress).** The three gaps below are closed in the
+protocol first (`docs/pcibridge-protocol.md` §4a: `FEATURES`, `WINDOW_*`,
+`DMA_TABLE`; version unchanged, all zero on a host that says nothing),
+then in the library, then proven on the q35 board. Part (a), the host side
+and core, is in `machine-core`: `PciBackend::{host_layout, dma_mapped,
+dma_bus_base}`, `VirtualPciBus::{firmware_assign, with_dma_offset}`,
+`EcamBackend` reporting its lowest 32-bit window as the layout with
+firmware-assigned BARs and host-physical DMA.
+
 What milestone 1 deliberately does **not** do, and what it showed M2 must
 solve (none of it is a surprise; the real bus just makes it concrete):
 

@@ -290,6 +290,27 @@ impl<'a> GuestRam<'a> {
         }
     }
 
+    /// This machine's RAM as the pcibridge's DMA table describes it: chip
+    /// RAM, and fast RAM if attached and placed (clipped to the buffer the
+    /// board layer really supplied, like [`Self::fast_ram_span`]). Unused
+    /// slots are empty (`len == 0`).
+    fn dma_regions(&self) -> [pcibridge::RamRegion; 2] {
+        let chip = pcibridge::RamRegion {
+            guest_base: CHIP_RAM_BASE,
+            len: CHIP_RAM_SIZE as u32,
+            host_addr: self.chip_ram.as_ptr() as usize as u64,
+        };
+        let fast = match (self.fast_window, self.fast_ram.as_ref()) {
+            (Some((base, window_len)), Some(mem)) => pcibridge::RamRegion {
+                guest_base: base,
+                len: window_len.min(mem.len().min(u32::MAX as usize) as u32),
+                host_addr: mem.as_ptr() as usize as u64,
+            },
+            _ => pcibridge::RamRegion::default(),
+        };
+        [chip, fast]
+    }
+
     /// `[addr, addr + len)`'s position within chip RAM, if it lies
     /// entirely inside it. Shared by both [`GuestMemory`] methods below.
     fn chip_ram_span(&self, addr: u32, len: u32) -> Option<core::ops::Range<usize>> {
@@ -662,6 +683,18 @@ impl<'a> MachineBus<'a> {
             .pcibridge_board
             .and_then(|idx| self.autoconfig.placement(idx))
             .map(|p| (p.base, p.size_bytes));
+
+        // The RAM the pcibridge fronts, for its DMA table: derived from the
+        // real backing stores and the placement AUTOCONFIG gave fast RAM,
+        // never from constants (`docs/device-ledger.md`'s rule). The host
+        // address is the buffer's own address, which on a real bus
+        // (`board-qemu-q35`: UEFI, identity mapped) is what a device DMAs.
+        if self.pcibridge.is_some() {
+            let regions = self.ram.dma_regions();
+            if let Some(bridge) = self.pcibridge.as_mut() {
+                bridge.set_ram_regions(&regions);
+            }
+        }
 
         debug_assert!(
             !self
@@ -3987,6 +4020,110 @@ mod tests {
         let _ = new_bus(&mut ram, &rom)
             .with_pcibridge_personality(&mut vpci_a, pcibridge::Personality::Prometheus)
             .with_pcibridge_personality(&mut vpci_b, pcibridge::Personality::Pcie);
+    }
+
+    /// `docs/pcie-library.md` §14 / `docs/pcibridge-protocol.md`: the
+    /// host-layout registers, read the way the guest does (byte lanes
+    /// through the real bus), with the DMA table derived from the RAM the
+    /// machine actually has and where AUTOCONFIG actually put fast RAM.
+    #[test]
+    fn pcibridge_publishes_the_host_layout_and_a_dma_table_from_real_ram() {
+        let mut ram = boxed_chip_ram();
+        let rom = [0u8; ROM_WINDOW_SIZE];
+        let mut fast = std::vec![0u8; fastram::MIN_SIZE_BYTES as usize];
+        let fast_len = fast.len() as u32;
+        let mut host = pci::HostBridge::new();
+        let mut net_backend = pci::NullNetBackend;
+        let mut net = pci::VirtioNetStub::new(&mut net_backend);
+        let mut slots = [
+            pci::VirtualSlot {
+                bdf: pci::Bdf {
+                    bus: 0,
+                    device: 0,
+                    function: 0,
+                },
+                device: &mut host,
+            },
+            pci::VirtualSlot {
+                bdf: pci::Bdf {
+                    bus: 0,
+                    device: 1,
+                    function: 0,
+                },
+                device: &mut net,
+            },
+        ];
+        let mut vpci = pci::VirtualPciBus::new(&mut slots).with_dma_offset(0x1000_0000);
+        assert!(vpci.firmware_assign(0x8000_0000, 0x0100_0000));
+        let mut bus = new_bus(&mut ram, &rom)
+            .with_fast_ram(&mut fast)
+            .with_pcibridge_personality(&mut vpci, pcibridge::Personality::PcieDisk);
+        configure_zorro_iii(&mut bus, 0x5000_0000); // fast RAM
+        configure_zorro_iii(&mut bus, 0x9000_0000); // pcibridge
+        let base = bus.pcibridge_board_base().expect("pcibridge placed");
+        let fast_base = bus
+            .autoconfig
+            .placement(bus.ram.fast_ram_board.unwrap())
+            .unwrap()
+            .base;
+
+        let r = |bus: &mut MachineBus, off: u32| pcibridge_read_u32(bus, base + off);
+        assert_eq!(
+            r(&mut bus, pcibridge::reg::FEATURES),
+            pcibridge::features::HOST_WINDOW
+                | pcibridge::features::BARS_PREASSIGNED
+                | pcibridge::features::DMA_MAP
+        );
+        assert_eq!(r(&mut bus, pcibridge::reg::WINDOW_BASE), 0x8000_0000);
+        assert_eq!(r(&mut bus, pcibridge::reg::WINDOW_LEN), 0x0100_0000);
+        assert_eq!(r(&mut bus, pcibridge::reg::DMA_COUNT), 2);
+        let entry = |bus: &mut MachineBus, i: u32| {
+            let at = pcibridge::reg::DMA_TABLE + 16 * i;
+            [r(bus, at), r(bus, at + 4), r(bus, at + 8), r(bus, at + 12)]
+        };
+        // chip RAM: guest 0, its full size, bus = guest + offset
+        assert_eq!(
+            entry(&mut bus, 0),
+            [0, CHIP_RAM_SIZE as u32, 0, 0x1000_0000]
+        );
+        // fast RAM: where AUTOCONFIG really put it, the buffer's real length
+        assert_eq!(
+            entry(&mut bus, 1),
+            [fast_base, fast_len, 0, fast_base + 0x1000_0000]
+        );
+        // unused entries and read-only-ness
+        assert_eq!(entry(&mut bus, 2), [0, 0, 0, 0]);
+        pcibridge_write_u32(&mut bus, base + pcibridge::reg::FEATURES, 0xFFFF_FFFF);
+        pcibridge_write_u32(&mut bus, base + pcibridge::reg::DMA_TABLE, 0xFFFF_FFFF);
+        assert_eq!(r(&mut bus, pcibridge::reg::DMA_TABLE), 0);
+    }
+
+    /// The legacy contract is what an old card (and `Prometheus`) shows:
+    /// every new register reads zero.
+    #[test]
+    fn pcibridge_without_a_host_layout_reads_zero_in_every_new_register() {
+        let mut ram = boxed_chip_ram();
+        let rom = [0u8; ROM_WINDOW_SIZE];
+        let mut host = pci::HostBridge::new();
+        let mut slots = [pci::VirtualSlot {
+            bdf: pci::Bdf {
+                bus: 0,
+                device: 0,
+                function: 0,
+            },
+            device: &mut host,
+        }];
+        let mut vpci = pci::VirtualPciBus::new(&mut slots);
+        let mut bus = new_bus(&mut ram, &rom).with_pcibridge(&mut vpci);
+        configure_zorro_iii(&mut bus, 0x9000_0000);
+        let base = bus.pcibridge_board_base().unwrap();
+        for off in (pcibridge::reg::FEATURES..pcibridge::reg::DMA_TABLE + 64).step_by(4) {
+            assert_eq!(
+                pcibridge_read_u32(&mut bus, base + off),
+                0,
+                "register {off:#x}"
+            );
+        }
     }
 
     /// Attach `pcibridge` after the whole existing native chain and prove
