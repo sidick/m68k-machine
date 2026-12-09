@@ -402,6 +402,51 @@ fn kickstart_3_2_2_a1200_configures_the_pcibridge_board() {
     );
 }
 
+/// `docs/pcie-library.md` §9: `--pcibridge=pcie` presents the same card
+/// as AUTOCONFIG product 7. The ConfigDev `expansion.library` itself
+/// built must carry product 7 -- positive evidence real Kickstart
+/// adopted the pcie personality, not just that our bus answers for it.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_configures_the_pcie_personality_as_product_7() {
+    let rom = kickstart_a1200();
+    if !have_fixtures(&[&rom]) {
+        return;
+    }
+    let (status, stdout) = run(&[
+        "--rom",
+        &rom,
+        "--max-frames",
+        "200",
+        "--max-instructions",
+        "50000000",
+        "--inspect",
+        "--pcibridge=pcie",
+    ])
+    .unwrap();
+    eprintln!("exit: {status:?}");
+    eprintln!("{stdout}");
+
+    assert!(
+        stdout.contains("introspect: ExecBase at"),
+        "expected a well-formed ExecBase to be found on a real Kickstart boot"
+    );
+    let cd_line = stdout
+        .lines()
+        .find(|line| line.contains("ConfigDev found at"))
+        .unwrap_or_else(|| {
+            panic!("expected Kickstart to adopt the product-7 board; full output:\n{stdout}")
+        });
+    assert!(
+        cd_line.contains("er_Product 7 "),
+        "ConfigDev must carry product 7, got: {cd_line}"
+    );
+    assert!(
+        !stdout.contains("no ConfigDev matched this board's manufacturer/product/address"),
+        "Kickstart did not adopt the board; full output:\n{stdout}"
+    );
+}
+
 /// The ROMWack break-in this test documents (`docs/serial-debugging.md`):
 /// forcing an illegal-instruction exception opens Kickstart's alert/LED-
 /// blink loop, and flooding DEL across its six-poll break-in window

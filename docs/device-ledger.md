@@ -403,6 +403,16 @@ stage 3's. See `docs/pcibridge-protocol.md` for the register contract
 (now at protocol VERSION 2), and §2 there for the backing decision in
 full.
 
+**Second personality (2026-12-09, host half of `docs/pcie-library.md`
+step 2).** The same card can present as AUTOCONFIG product `7`
+(`--pcibridge=pcie`) for the planned `pcie.library`; product `6`
+(`prometheus.library`) stays the default and is unchanged. One
+personality per machine. PCIe extended config space (`0x100..0x1000`) now
+reads as present-but-empty. The guest library itself is not built yet
+(`pcie.library`: issue #18, steps 3+). Proven so far: unit tests plus
+`kickstart_3_2_2_a1200_configures_the_pcie_personality_as_product_7`
+(Kickstart's own `expansion.library` adopts the product-7 board).
+
 **Stage 2 landed (2026-09-15), both halves.** Host side: the INTx→INT2
 routing (`INTX_STATUS`/`INTX_ENABLE`/`INTX_TEST`, level-triggered,
 shared, live rather than latched) and sized aperture accesses (a

@@ -1225,6 +1225,7 @@ struct PcibridgeConfigDev {
 fn find_pcibridge_config_dev(
     bus: &mut MachineBus,
     expected_base: u32,
+    expected_product: u8,
 ) -> Option<PcibridgeConfigDev> {
     use machine_core::pcibridge;
     let mut addr = 0u32;
@@ -1233,7 +1234,7 @@ fn find_pcibridge_config_dev(
             && bus.read_word(addr + configdev::CD_ROM + expansionrom::ER_MANUFACTURER)
                 == pcibridge::MANUFACTURER
             && bus.read_byte(addr + configdev::CD_ROM + expansionrom::ER_PRODUCT)
-                == pcibridge::PRODUCT
+                == expected_product
         {
             return Some(PcibridgeConfigDev {
                 address: addr,
@@ -1260,12 +1261,17 @@ pub fn format_pcibridge_state(bus: &mut MachineBus) -> String {
     };
     let mut out = format!("pcibridge state: AUTOCONFIG placed the board at {base:#010x}\n");
 
-    match find_pcibridge_config_dev(bus, base) {
+    let product = bus
+        .pcibridge()
+        .map_or(machine_core::pcibridge::PRODUCT, |b| {
+            b.personality().product()
+        });
+    match find_pcibridge_config_dev(bus, base, product) {
         Some(cd) => {
             out.push_str(&format!(
-                "  ConfigDev found at {:#010x}: er_Type {:#04x}  cd_BoardAddr {:#010x}  \
-                 cd_BoardSize {:#010x}\n",
-                cd.address, cd.er_type, cd.board_addr, cd.board_size,
+                "  ConfigDev found at {:#010x}: er_Type {:#04x}  er_Product {}  \
+                 cd_BoardAddr {:#010x}  cd_BoardSize {:#010x}\n",
+                cd.address, cd.er_type, product, cd.board_addr, cd.board_size,
             ));
         }
         None => out.push_str(

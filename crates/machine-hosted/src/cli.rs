@@ -439,8 +439,20 @@ pub struct Args {
     /// (`Devs:virtionet.device`) to drive it; attaching this flag with no
     /// guest driver installed is still inert but harmless, the same
     /// posture every card's first increment took.
-    #[arg(long, default_value_t = false)]
-    pub pcibridge: bool,
+    ///
+    /// `--pcibridge` alone (or `=prometheus`) presents the card to
+    /// `prometheus.library` (AUTOCONFIG product 6, the default and
+    /// frozen); `--pcibridge=pcie` presents the same card as product 7
+    /// for `pcie.library` (`docs/pcie-library.md` §9). Only one
+    /// personality exists per run.
+    #[arg(
+        long,
+        value_enum,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "prometheus"
+    )]
+    pub pcibridge: Option<PcibridgeArg>,
 
     /// Record a `docs/cpu-core-proposal.md` §5.3 replay log of this run to
     /// `PATH` (`docs/replay-log.md`). Requires `--cpu-speed fixed` (the
@@ -477,6 +489,23 @@ pub struct Args {
     /// (ordinal, kind, expected/actual, PC).
     #[arg(long)]
     pub replay: Option<PathBuf>,
+}
+
+/// CLI surface for [`machine_core::pcibridge::Personality`] (same shape
+/// as [`RtgFormatArg`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum PcibridgeArg {
+    Prometheus,
+    Pcie,
+}
+
+impl PcibridgeArg {
+    pub fn to_personality(self) -> machine_core::pcibridge::Personality {
+        match self {
+            PcibridgeArg::Prometheus => machine_core::pcibridge::Personality::Prometheus,
+            PcibridgeArg::Pcie => machine_core::pcibridge::Personality::Pcie,
+        }
+    }
 }
 
 /// CLI surface for [`machine_core::rtgboard::format`] -- kept as a
@@ -623,4 +652,47 @@ pub enum DirectMapMode {
     /// Forced off: every access through `MachineBus`, the pre-direct-map
     /// path.
     Off,
+}
+
+#[cfg(test)]
+mod pcibridge_cli_tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Result<Args, clap::Error> {
+        let mut argv = vec!["machine-hosted", "--rom", "k.rom"];
+        argv.extend_from_slice(extra);
+        Args::try_parse_from(argv)
+    }
+
+    #[test]
+    fn pcibridge_is_off_by_default_and_bare_means_prometheus() {
+        assert_eq!(parse(&[]).unwrap().pcibridge, None);
+        assert_eq!(
+            parse(&["--pcibridge"]).unwrap().pcibridge,
+            Some(PcibridgeArg::Prometheus)
+        );
+    }
+
+    #[test]
+    fn pcibridge_personality_is_chosen_with_equals() {
+        assert_eq!(
+            parse(&["--pcibridge=pcie"]).unwrap().pcibridge,
+            Some(PcibridgeArg::Pcie)
+        );
+        assert_eq!(
+            parse(&["--pcibridge=prometheus"]).unwrap().pcibridge,
+            Some(PcibridgeArg::Prometheus)
+        );
+        assert!(parse(&["--pcibridge=bogus"]).is_err());
+    }
+
+    #[test]
+    fn pcibridge_maps_to_the_core_personality() {
+        use machine_core::pcibridge::Personality;
+        assert_eq!(PcibridgeArg::Pcie.to_personality(), Personality::Pcie);
+        assert_eq!(
+            PcibridgeArg::Prometheus.to_personality(),
+            Personality::Prometheus
+        );
+    }
 }

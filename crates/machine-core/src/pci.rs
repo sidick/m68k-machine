@@ -483,10 +483,14 @@ mod off {
     pub const INTERRUPT_PIN: u16 = 0x3D;
 }
 
-/// Conventional config space is 256 bytes. [`ConfigSpace`] never
-/// implements extended (4 KB PCIe) config space — see [`ConfigSpace`]'s
-/// doc comment, "Extended config space".
+/// Conventional config space is 256 bytes. [`ConfigSpace`] stores only
+/// these; the rest of the 4 KB PCIe space is answered without storage —
+/// see [`ConfigSpace`]'s doc comment, "Extended config space".
 const CONFIG_SPACE_LEN: usize = 256;
+
+/// PCIe extended config space ends here (4 KB per function), the same
+/// bound `pcibridge`'s 12-bit `CFG_ADDR` offset already carries.
+const EXT_CONFIG_SPACE_LEN: usize = 4096;
 
 /// A reusable config-space model: 256 bytes of PCI type-0 header a
 /// concrete device embeds, plus up to six BARs and one raw capability
@@ -494,13 +498,18 @@ const CONFIG_SPACE_LEN: usize = 256;
 ///
 /// # Extended config space
 ///
-/// Offsets `>= 0x100` always read all-ones and discard writes. This
-/// machine's first real PCI device arrives behind a conventional
-/// (non-PCIe-native) shape — a pcie-to-pci-bridge-style presentation, per
-/// ADR 0005 §10.1's AmigaPCI alignment and the Zorro III shim this file
-/// backs — so PCIe's extended 4 KB config space simply is not there to
-/// answer from; a driver that probes past `0x100` should see exactly what
-/// it would see behind a real conventional bridge.
+/// Offsets `0x100..0x1000` are present but empty: they read `0` and
+/// discard writes. A zero at `0x100` is exactly how a PCIe function says
+/// "no extended capabilities", which is what `pcie.library`'s
+/// `FindExtCapability`/`ReadExtConfig*` (`docs/pcie-library.md` §6.3)
+/// need to see; nothing needs storage for that. An access that
+/// straddles `0x100`, or reaches past `0x1000`, fails closed to all-ones
+/// and discards writes (the bridge already rejects misaligned accesses,
+/// so this is defence in depth). A device with real extended capabilities
+/// would need to grow storage here — none exists yet.
+///
+/// Before this, offsets `>= 0x100` read all-ones; that is still what
+/// `prometheus.library` would see if it ever probed there (it does not).
 ///
 /// # BAR sizing, exactly
 ///
@@ -621,10 +630,15 @@ impl ConfigSpace {
     /// Read `width` bytes at `offset`. See [`Self`]'s doc comment.
     pub fn read(&self, offset: u16, width: AccessWidth) -> u32 {
         let n = width.bytes();
-        if offset as usize + n as usize > CONFIG_SPACE_LEN {
-            // Covers both "past the 256-byte conventional space" and any
-            // hostile, non-width-aligned offset that would straddle its
-            // end — fail closed either way, never index out of bounds.
+        let end = offset as usize + n as usize;
+        if end > CONFIG_SPACE_LEN {
+            // Wholly inside the extended range: present, empty, reads 0.
+            if offset as usize >= CONFIG_SPACE_LEN && end <= EXT_CONFIG_SPACE_LEN {
+                return 0;
+            }
+            // Past the 4 KB space, or a hostile non-width-aligned offset
+            // straddling a boundary — fail closed, never index out of
+            // bounds.
             return all_ones(width);
         }
         let mut value = 0u32;
@@ -3410,13 +3424,26 @@ mod tests {
     // ---- extended config space / hostile offsets ----------------------------
 
     #[test]
-    fn offsets_at_or_past_0x100_read_all_ones_and_discard_writes() {
+    fn extended_config_space_is_present_but_empty_and_read_only() {
         let mut net_backend = NullNetBackend;
         let mut net = VirtioNetStub::new(&mut net_backend);
-        assert_eq!(net.config_read(0x100, AccessWidth::W32), 0xFFFF_FFFF);
-        assert_eq!(net.config_read(0xFFF0, AccessWidth::W16), 0xFFFF);
+        // 0 at 0x100 is "no extended capabilities" for a PCIe function.
+        assert_eq!(net.config_read(0x100, AccessWidth::W32), 0);
+        assert_eq!(net.config_read(0xFFC, AccessWidth::W32), 0);
+        assert_eq!(net.config_read(0x800, AccessWidth::W8), 0);
         net.config_write(0x100, AccessWidth::W32, 0x1234_5678);
-        assert_eq!(net.config_read(0x100, AccessWidth::W32), 0xFFFF_FFFF);
+        assert_eq!(net.config_read(0x100, AccessWidth::W32), 0);
+    }
+
+    #[test]
+    fn config_offsets_past_4k_fail_closed() {
+        let mut net_backend = NullNetBackend;
+        let mut net = VirtioNetStub::new(&mut net_backend);
+        assert_eq!(net.config_read(0xFFF0, AccessWidth::W16), 0xFFFF);
+        // 0xFFE + W32 would straddle the end of the 4 KB space.
+        assert_eq!(net.config_read(0xFFE, AccessWidth::W32), 0xFFFF_FFFF);
+        net.config_write(0x1000, AccessWidth::W32, 0x1234_5678);
+        assert_eq!(net.config_read(0x1000, AccessWidth::W32), 0xFFFF_FFFF);
     }
 
     #[test]

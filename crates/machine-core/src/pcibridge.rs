@@ -255,6 +255,36 @@ pub const MANUFACTURER: u16 = crate::hostblk::MANUFACTURER;
 /// `rtgboard` (`4`) and `pktport` (`5`).
 pub const PRODUCT: u8 = 6;
 
+/// The product number of the same card's `pcie.library` personality
+/// (`docs/pcie-library.md` §9): identical register file and backend,
+/// different AUTOCONFIG identity, so each guest library finds only the
+/// card it was written for and a mismatch fails closed.
+pub const PRODUCT_PCIE: u8 = 7;
+
+/// Which guest library the card presents itself to. One implementation,
+/// two AUTOCONFIG identities; a machine attaches at most one
+/// (`docs/pcie-library.md` §9 — both would share `INTX_ENABLE`, BAR
+/// assignment and ownership, and two libraries read-modify-writing the
+/// one `INTX_ENABLE` can silently deafen each other).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Personality {
+    /// `prometheus.library` ([`PRODUCT`] `6`) — the frozen original.
+    #[default]
+    Prometheus,
+    /// `pcie.library` ([`PRODUCT_PCIE`] `7`).
+    Pcie,
+}
+
+impl Personality {
+    /// The `er_Product` this personality registers under [`MANUFACTURER`].
+    pub const fn product(self) -> u8 {
+        match self {
+            Personality::Prometheus => PRODUCT,
+            Personality::Pcie => PRODUCT_PCIE,
+        }
+    }
+}
+
 /// The Zorro III AUTOCONFIG window: 16 MB, extended-table code 0 — see
 /// `hostblk.rs`/`rtgboard.rs`'s module docs for why a 16 MB Zorro III
 /// board's `er_Type` carries no size bits of its own.
@@ -349,6 +379,7 @@ pub mod status {
 /// [`PciBackend`]. See the module docs for the protocol this implements.
 pub struct PciBridge<'a> {
     backend: &'a mut dyn PciBackend,
+    personality: Personality,
 
     cfg_addr: u32,
     cfg_width: u8,
@@ -371,8 +402,14 @@ impl<'a> PciBridge<'a> {
     /// other card's backing store on this bus — this crate has no
     /// allocator).
     pub fn new(backend: &'a mut dyn PciBackend) -> Self {
+        Self::with_personality(backend, Personality::Prometheus)
+    }
+
+    /// [`Self::new`], presenting the given [`Personality`].
+    pub fn with_personality(backend: &'a mut dyn PciBackend, personality: Personality) -> Self {
         Self {
             backend,
+            personality,
             cfg_addr: 0,
             cfg_width: 0,
             cfg_data: 0,
@@ -388,15 +425,26 @@ impl<'a> PciBridge<'a> {
     /// increment carries no boot ROM and no driver (module docs, "No
     /// `DiagArea`, host side only, this increment").
     pub fn board_spec() -> BoardSpec {
+        Self::board_spec_for(Personality::Prometheus)
+    }
+
+    /// [`Self::board_spec`] for a given [`Personality`]: only
+    /// `er_Product` differs.
+    pub fn board_spec_for(personality: Personality) -> BoardSpec {
         BoardSpec {
             board_type: ERT_ZORROIII, // extended-table code 0 == 16 MB
-            product: PRODUCT,
+            product: personality.product(),
             flags: ERFF_ZORRO_III | ERFF_EXTENDED,
             manufacturer: MANUFACTURER,
             serial: 0,
             init_diag_vec: 0,
             size_bytes: WINDOW_BYTES,
         }
+    }
+
+    /// The personality this card was built with.
+    pub fn personality(&self) -> Personality {
+        self.personality
     }
 
     /// Validate and perform the config access [`reg::CFG_ADDR`]/
@@ -1425,5 +1473,34 @@ mod tests {
         // fields) -- reading the aperture at a low offset must not
         // somehow echo CFG_ADDR back.
         assert_ne!(dev.read(APERTURE_BASE_OFFSET), 0x11);
+    }
+
+    #[test]
+    fn pcie_personality_differs_from_prometheus_only_in_product() {
+        let p = PciBridge::board_spec_for(Personality::Prometheus);
+        let q = PciBridge::board_spec_for(Personality::Pcie);
+        assert_eq!(p.product, PRODUCT);
+        assert_eq!(q.product, PRODUCT_PCIE);
+        assert_eq!(q.product, 7);
+        assert_eq!(p.manufacturer, q.manufacturer);
+        assert_eq!(p.board_type, q.board_type);
+        assert_eq!(p.flags, q.flags);
+        assert_eq!(p.size_bytes, q.size_bytes);
+        assert_eq!(p.init_diag_vec, q.init_diag_vec);
+        // The default (and `board_spec()`) stay the frozen Prometheus card.
+        assert_eq!(Personality::default(), Personality::Prometheus);
+        assert_eq!(PciBridge::board_spec().product, PRODUCT);
+        // Product 7 is distinct from every other native card.
+        for other in [
+            crate::mirage::PRODUCT,
+            crate::hostblk::PRODUCT,
+            crate::fastram::PRODUCT,
+            crate::input::PRODUCT,
+            crate::rtgboard::PRODUCT,
+            crate::pktport::PRODUCT,
+            PRODUCT,
+        ] {
+            assert_ne!(q.product, other);
+        }
     }
 }

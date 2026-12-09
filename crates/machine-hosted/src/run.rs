@@ -1065,12 +1065,12 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     // `--graphics` documents above. This board carries no DiagArea and no
     // driver (this increment's own scope), so attaching it with no guest
     // software is inert but harmless.
-    let machine_bus = if args.pcibridge {
-        console.diag(
-            "pcibridge: Zorro III PCI shim attached (ADR 0005 stage 1) -- host bridge at \
-             00:00.0, virtio-net stub (1af4:1041) at 00:01.0",
-        );
-        machine_bus.with_pcibridge(&mut pcibridge_vpci)
+    let machine_bus = if let Some(personality) = args.pcibridge {
+        console.diag(&format!(
+            "pcibridge: Zorro III PCI shim attached (ADR 0005 stage 1, {personality:?} \
+             personality) -- host bridge at 00:00.0, virtio-net stub (1af4:1041) at 00:01.0",
+        ));
+        machine_bus.with_pcibridge_personality(&mut pcibridge_vpci, personality.to_personality())
     } else {
         machine_bus
     };
@@ -1426,7 +1426,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         if args.input_script.is_some() {
             console.diag(&crate::introspect::format_input_state(&mut bus.0));
         }
-        if args.pcibridge {
+        if args.pcibridge.is_some() {
             console.diag(&crate::introspect::format_pcibridge_state(&mut bus.0));
             console.diag(&net_harness_log.borrow().format());
         }

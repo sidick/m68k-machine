@@ -32,11 +32,23 @@ One Zorro III AUTOCONFIG board:
 | Field | Value |
 |---|---|
 | `er_Manufacturer` | `0x07DB` (2011) — the same NDK 3.2 `libraries/configregs.h` reserved "hacker" ID every native card here uses (`hostblk.rs`'s module docs carry the story of why `0xFFFF` was tried and rejected by real Kickstart 3.2.2). Still a stand-in: a real registered number is needed before this ships on hardware. |
-| `er_Product` | `6` — distinct from `mirage` (`0`), `hostblk` (`1`), `fastram` (`2`), `input` (`3`), `rtgboard` (`4`) and `pktport` (`5`). |
+| `er_Product` | `6` (Prometheus personality, the default) or `7` (`pcie` personality, `--pcibridge=pcie`) — see "Personalities" below. Distinct from `mirage` (`0`), `hostblk` (`1`), `fastram` (`2`), `input` (`3`), `rtgboard` (`4`) and `pktport` (`5`). |
 | `er_Type` | `ERT_ZORROIII` (extended-table code 0 → 16 MB window, same as every other Zorro III board here) |
 | `er_Flags` | `ERFF_ZORRO_III \| ERFF_EXTENDED` |
 | `er_InitDiagVec` | `0` — no DiagArea. Stage 2's `pci.library` is disk-loaded first; whether it ever moves into a board ROM is that increment's decision, not this one's. |
 | Window size | 16 MB: the register file in the first `0x28` bytes, the BAR aperture as the upper 8 MB (`0x800000`–`0xFFFFFF`), and everything between them unimplemented board space (reads `0`, writes discarded) — room for the register file to grow, the same posture `rtgboard`'s register/VRAM split documents. |
+
+### Personalities
+
+One implementation, two AUTOCONFIG identities (`docs/pcie-library.md`
+§9): product `6` is read by `prometheus.library`, product `7` by
+`pcie.library`. Everything else — register file, `VERSION` (still `2`),
+window, backend — is identical, and only one personality is attached per
+machine (`MachineBus::with_pcibridge_personality` panics on a second
+attach: both would share `INTX_ENABLE`, BAR assignment and ownership,
+and two libraries read-modify-writing `INTX_ENABLE` can silently deafen
+each other). A library started against the other personality's board
+does not find its product and fails closed.
 
 ## 2. What backs the shim — the load-bearing decision
 
@@ -238,11 +250,12 @@ not use it.
   contract. The card performs no address arithmetic that can wrap
   (`u64` sum of two zero-extended `u32`s).
 - The virtual topology behind machine-hosted fails closed in the same
-  way at its own layer: absent slots all-ones, config offsets past the
-  256-byte conventional space all-ones (PCIe extended config space is
-  deliberately not modelled — the first real device arrives behind a
-  conventional-bridge shape, per proposal §10.2's `pcie-pci-bridge`
-  topology), containment math `checked_sub`-based so a hostile BAR
+  way at its own layer: absent slots all-ones; config offsets
+  `0x100..0x1000` present but empty (read `0`, the PCIe "no extended
+  capabilities" answer `pcie.library` needs — `docs/pcie-library.md`
+  §6.3; writes discarded); offsets past 4 KB, or an access straddling
+  `0x100`/`0x1000`, all-ones. No device models extended capabilities
+  yet. Containment math `checked_sub`-based so a hostile BAR
   window near `u64::MAX` cannot wrap into matching.
 - Writes to read-only registers (`VERSION`), reserved slots, and the
   unimplemented gap are discarded; reads of write-only slots

@@ -840,9 +840,34 @@ impl<'a> MachineBus<'a> {
     /// board. Absent a call to this, the chain and every address this
     /// card would occupy are untouched -- the same "nothing changes
     /// unless attached" guarantee every other optional card here gives.
-    pub fn with_pcibridge(mut self, backend: &'a mut dyn pci::PciBackend) -> Self {
-        self.pcibridge_board = self.autoconfig.add_board(PciBridge::board_spec());
-        self.pcibridge = Some(PciBridge::new(backend));
+    pub fn with_pcibridge(self, backend: &'a mut dyn pci::PciBackend) -> Self {
+        self.with_pcibridge_personality(backend, pcibridge::Personality::Prometheus)
+    }
+
+    /// [`Self::with_pcibridge`], choosing which guest library the card
+    /// presents itself to (`docs/pcie-library.md` §9: product `6` for
+    /// `prometheus.library`, `7` for `pcie.library`).
+    ///
+    /// # Panics
+    ///
+    /// If a `pcibridge` is already attached. The two personalities share
+    /// one `INTX_ENABLE`, one BAR assignment and one ownership state, so
+    /// attaching both (or the same one twice) is a board-layer
+    /// construction bug, never guest input -- refused loudly here rather
+    /// than left to deafen a driver silently later.
+    pub fn with_pcibridge_personality(
+        mut self,
+        backend: &'a mut dyn pci::PciBackend,
+        personality: pcibridge::Personality,
+    ) -> Self {
+        assert!(
+            self.pcibridge.is_none(),
+            "only one pcibridge personality may be attached (docs/pcie-library.md §9)"
+        );
+        self.pcibridge_board = self
+            .autoconfig
+            .add_board(PciBridge::board_spec_for(personality));
+        self.pcibridge = Some(PciBridge::with_personality(backend, personality));
         // See `with_fast_ram`'s matching call: a no-op until AUTOCONFIG
         // places the board, but keeps every mutation site consistent.
         self.refresh_windows();
@@ -3875,6 +3900,90 @@ mod tests {
             pcibridge_read_u32(&mut bus, base + pcibridge::reg::CFG_DATA),
             0xFFFF_C000
         );
+    }
+
+    /// The `er_Product` the AUTOCONFIG window currently shows (logical
+    /// byte 1, nibble-complemented over the two even offsets `4`/`6`).
+    fn visible_er_product(bus: &mut MachineBus) -> u8 {
+        let base = autoconfig::AUTOCONFIG_BASE;
+        let hi = bus.read_byte(base + 4) >> 4;
+        let lo = bus.read_byte(base + 6) >> 4;
+        !((hi << 4) | lo)
+    }
+
+    /// `docs/pcie-library.md` §9: one card, two AUTOCONFIG identities,
+    /// chosen at attach time; the default stays the frozen Prometheus one.
+    #[test]
+    fn pcibridge_personality_selects_the_autoconfig_product() {
+        for (personality, want) in [
+            (pcibridge::Personality::Prometheus, pcibridge::PRODUCT),
+            (pcibridge::Personality::Pcie, pcibridge::PRODUCT_PCIE),
+        ] {
+            let mut ram = boxed_chip_ram();
+            let rom = [0u8; ROM_WINDOW_SIZE];
+            let mut host = pci::HostBridge::new();
+            let mut slots = [pci::VirtualSlot {
+                bdf: pci::Bdf {
+                    bus: 0,
+                    device: 0,
+                    function: 0,
+                },
+                device: &mut host,
+            }];
+            let mut vpci = pci::VirtualPciBus::new(&mut slots);
+            let mut bus =
+                new_bus(&mut ram, &rom).with_pcibridge_personality(&mut vpci, personality);
+            assert_eq!(visible_er_product(&mut bus), want, "{personality:?}");
+            assert_eq!(bus.pcibridge().unwrap().personality(), personality);
+        }
+
+        // `with_pcibridge` is the Prometheus personality, unchanged.
+        let mut ram = boxed_chip_ram();
+        let rom = [0u8; ROM_WINDOW_SIZE];
+        let mut host = pci::HostBridge::new();
+        let mut slots = [pci::VirtualSlot {
+            bdf: pci::Bdf {
+                bus: 0,
+                device: 0,
+                function: 0,
+            },
+            device: &mut host,
+        }];
+        let mut vpci = pci::VirtualPciBus::new(&mut slots);
+        let mut bus = new_bus(&mut ram, &rom).with_pcibridge(&mut vpci);
+        assert_eq!(visible_er_product(&mut bus), pcibridge::PRODUCT);
+    }
+
+    /// Attaching a second bridge (either personality) is refused: both
+    /// would share `INTX_ENABLE`, BARs and ownership.
+    #[test]
+    #[should_panic(expected = "only one pcibridge personality")]
+    fn a_second_pcibridge_is_refused() {
+        let mut ram = boxed_chip_ram();
+        let rom = [0u8; ROM_WINDOW_SIZE];
+        let mut host_a = pci::HostBridge::new();
+        let mut host_b = pci::HostBridge::new();
+        let mut slots_a = [pci::VirtualSlot {
+            bdf: pci::Bdf {
+                bus: 0,
+                device: 0,
+                function: 0,
+            },
+            device: &mut host_a,
+        }];
+        let mut slots_b = [pci::VirtualSlot {
+            bdf: pci::Bdf {
+                bus: 0,
+                device: 0,
+                function: 0,
+            },
+            device: &mut host_b,
+        }];
+        let mut vpci_a = pci::VirtualPciBus::new(&mut slots_a);
+        let mut vpci_b = pci::VirtualPciBus::new(&mut slots_b);
+        let _ = new_bus(&mut ram, &rom)
+            .with_pcibridge_personality(&mut vpci_a, pcibridge::Personality::Prometheus)
+            .with_pcibridge_personality(&mut vpci_b, pcibridge::Personality::Pcie);
     }
 
     /// Attach `pcibridge` after the whole existing native chain and prove

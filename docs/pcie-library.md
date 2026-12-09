@@ -625,9 +625,14 @@ real-ROM evidence, not absence of complaint.
 ## 12. Plan (maps to issue #18)
 
 1. **This document** and `pcibridge-protocol.md`'s personality
-   section. *(this commit: the former)*
+   section. *(done)*
 2. Host: product-7 personality + option + exclusivity check; 4 KB
-   per-function config in `VirtualPciBus`; unit tests.
+   per-function config; unit tests. *(done 2026-12-09:
+   `Personality`, `with_pcibridge_personality`, `--pcibridge=pcie`,
+   extended config answers `0`; real-ROM
+   `…_configures_the_pcie_personality_as_product_7`. Note the
+   exclusivity check is a construction-time panic, since the CLI
+   builds exactly one bridge.)*
 3. `m68k/pcie-library/` (gcc, disk-loadable) + probe + build and
    HDF-patch scripts.
 4. Real-ROM test as above.
