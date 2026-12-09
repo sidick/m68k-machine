@@ -45,11 +45,12 @@
 //!
 //! Config *writes* to a bridge (base class `0x06`, or a type-1/2 header), or
 //! to a function that does not answer, are refused and counted
-//! ([`EcamBackend::refused_config_writes`]): a guest that can rewrite the
+//! ([`EcamBackend::refused_bridge_writes`] and
+//! [`EcamBackend::refused_absent_writes`]): a guest that can rewrite the
 //! host bridge or the LPC/ISA bridge can move the ECAM window, change memory
 //! decode or poke the chipset, all of which walk round the aperture
-//! allow-list above. The class is read live on every write and fails
-//! closed. This also covers PCI-PCI bridges and root ports: programming
+//! allow-list above. Presence (vendor ID), base class and header type are
+//! read live on every write and the rule fails closed. This also covers PCI-PCI bridges and root ports: programming
 //! those is firmware's job here (the guest library is flat-bus and never
 //! walks bridges), and a topology that needs the guest to do it would need
 //! a narrower rule, which is why a refusal is counted and the board check
@@ -145,7 +146,8 @@ pub struct EcamBackend<M: Mmio> {
     calls_until_refresh: u32,
     windows_truncated: bool,
     functions_truncated: bool,
-    refused_config_writes: u32,
+    refused_bridge_writes: u32,
+    refused_absent_writes: u32,
 }
 
 fn all_ones(width: AccessWidth) -> u32 {
@@ -173,7 +175,8 @@ impl<M: Mmio> EcamBackend<M> {
             calls_until_refresh: 0,
             windows_truncated: false,
             functions_truncated: false,
-            refused_config_writes: 0,
+            refused_bridge_writes: 0,
+            refused_absent_writes: 0,
         };
         for w in windows {
             if w.len == 0 || w.base.checked_add(w.len).is_none() {
@@ -209,12 +212,21 @@ impl<M: Mmio> EcamBackend<M> {
         self.functions_truncated
     }
 
-    /// Config writes refused because they targeted a bridge or a function
-    /// that does not answer. Non-zero means a guest tried to program a
-    /// bridge (firmware's job here) or wrote to an empty slot; the board
-    /// should report it rather than let the refusal stay silent.
-    pub fn refused_config_writes(&self) -> u32 {
-        self.refused_config_writes
+    /// Config writes refused because they targeted a bridge (base class
+    /// `0x06`, or a type-1/2 header). Non-zero means a guest tried to
+    /// program a bridge, which is firmware's job here; the board check
+    /// fails on it rather than let the refusal stay silent.
+    pub fn refused_bridge_writes(&self) -> u32 {
+        self.refused_bridge_writes
+    }
+
+    /// Config writes dropped because the function did not answer (vendor
+    /// `0xFFFF`): an empty slot, a function that vanished, or a failed
+    /// read. Kept apart from [`Self::refused_bridge_writes`] so a harmless
+    /// probe of an empty slot is not mistaken for a bridge programming
+    /// attempt.
+    pub fn refused_absent_writes(&self) -> u32 {
+        self.refused_absent_writes
     }
 
     /// The ECAM region in use.
@@ -277,20 +289,26 @@ impl<M: Mmio> EcamBackend<M> {
     /// BAR assignment, enabling a function), so the extra reads are cheap.
     fn must_refuse_write(&mut self, bdf: Bdf) -> bool {
         if self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16) == 0xFFFF {
+            self.refused_absent_writes = self.refused_absent_writes.saturating_add(1);
             return true;
         }
         let class = self.cfg_read(bdf, OFF_BASE_CLASS, AccessWidth::W8);
         let layout = self.cfg_read(bdf, OFF_HEADER_TYPE, AccessWidth::W8) & 0x7F;
-        class == 0x06 || layout == 1 || layout == 2
+        if class == 0x06 || layout == 1 || layout == 2 {
+            self.refused_bridge_writes = self.refused_bridge_writes.saturating_add(1);
+            return true;
+        }
+        false
     }
 
     /// A write can acknowledge or mask a device's interrupt. If the cache
     /// currently says "asserted", it must not outlive the write, or the ISR
     /// that just cleared its source would be re-entered on a stale level
     /// (a storm). The "few calls" bound below is in `intx_levels` calls, not
-    /// time: `MachineBus` polls once per raster line crossed (~64 us of
-    /// emulated time), so it is a fraction of a millisecond of guest time
-    /// in practice. If it says "idle", a write can only make it *late* (the
+    /// time. It is only as fast as the board polls: `MachineBus` polls once
+    /// per raster line crossed (~64 us of emulated time), which makes it a
+    /// fraction of a millisecond of guest time; a board that polls less
+    /// often stretches it accordingly (nothing here can pin that). If it says "idle", a write can only make it *late* (the
     /// next refresh sees a new assertion), never wrong in a way that
     /// re-enters an ISR, so the refresh is merely brought forward to within
     /// a few calls: doorbell-heavy drivers would otherwise force a full poll
@@ -313,7 +331,6 @@ impl<M: Mmio> EcamBackend<M> {
         // Config *reads* of a bridge are fine (enumeration needs them);
         // *writes* are refused. See the module docs.
         if self.must_refuse_write(bdf) {
-            self.refused_config_writes = self.refused_config_writes.saturating_add(1);
             return;
         }
         self.mmio.write(addr, width, value);
@@ -740,11 +757,11 @@ mod tests {
         }
         let (mut b, h) = backend(host);
         assert_eq!(b.config_read(bdf(0, 0, 0), 0, AccessWidth::W16), 0x8086);
-        assert_eq!(b.refused_config_writes(), 0);
+        assert_eq!(b.refused_bridge_writes(), 0);
         h.borrow_mut().log.clear();
         b.config_write(bdf(0, 0, 0), 0x60, AccessWidth::W32, 0xDEAD_0000);
         assert_eq!(
-            b.refused_config_writes(),
+            b.refused_bridge_writes(),
             1,
             "refusal is counted, not silent"
         );
@@ -807,7 +824,7 @@ mod tests {
             7,
             "bit 7 of the header type is not a bridge"
         );
-        assert_eq!(b.refused_config_writes(), 0);
+        assert_eq!(b.refused_bridge_writes(), 0);
         b.config_write(bdf(0, 4, 0), 0x60, AccessWidth::W32, 9);
         b.config_write(bdf(0, 5, 0), 0x60, AccessWidth::W32, 9);
         assert_eq!(
@@ -820,11 +837,11 @@ mod tests {
             0,
             "type-2 header refused"
         );
-        assert_eq!(b.refused_config_writes(), 2);
+        assert_eq!(b.refused_bridge_writes(), 2);
     }
 
     #[test]
-    fn a_function_whose_class_cannot_be_read_is_not_writable() {
+    fn a_function_that_does_not_answer_is_not_writable() {
         let mut host = Host::default();
         host.function(0, 3, 0, 0x8086, 1, false);
         host.config.get_mut(&(0, 3, 0)).unwrap()[0x0B] = 0x01;
@@ -841,12 +858,18 @@ mod tests {
         h.borrow_mut().log.clear();
         b.config_write(bdf(0, 3, 0), 0x60, AccessWidth::W32, 9);
         assert!(h.borrow().log.iter().all(|&(w, _, _)| !w));
-        assert_eq!(b.refused_config_writes(), 1);
+        assert_eq!(b.refused_absent_writes(), 1);
+        assert_eq!(
+            b.refused_bridge_writes(),
+            0,
+            "an empty slot is not a bridge"
+        );
         // and a bridge that was never seen at enumeration is still refused
         h.borrow_mut().function(0, 9, 0, 0x8086, 0, false);
         h.borrow_mut().config.get_mut(&(0, 9, 0)).unwrap()[0x0B] = 0x06;
         b.config_write(bdf(0, 9, 0), 0x60, AccessWidth::W32, 9);
-        assert_eq!(b.refused_config_writes(), 2);
+        assert_eq!(b.refused_bridge_writes(), 1);
+        assert_eq!(b.refused_absent_writes(), 1);
     }
 
     #[test]
