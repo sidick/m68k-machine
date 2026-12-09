@@ -407,32 +407,52 @@ impl<'a> VirtualPciBus<'a> {
         let Some(window_end) = window_base.checked_add(window_len) else {
             return false;
         };
-        let mut next = window_base;
-        for slot in self.devices.iter_mut() {
-            for bar in 0u16..6 {
-                let reg = off::BAR0 + 4 * bar;
-                slot.device.config_write(reg, AccessWidth::W32, 0xFFFF_FFFF);
-                let mask = slot.device.config_read(reg, AccessWidth::W32) & !0xF;
-                if mask == 0 {
-                    continue; // not implemented
+        // Two passes over the same placement logic. The first sizes every BAR
+        // (restoring each as it goes) and checks that all of them fit, so a
+        // failure leaves the bus exactly as it was; only the second writes
+        // addresses and enables decoding.
+        for commit in [false, true] {
+            let mut next = window_base;
+            for slot in self.devices.iter_mut() {
+                for bar in 0u16..6 {
+                    let reg = off::BAR0 + 4 * bar;
+                    let original = slot.device.config_read(reg, AccessWidth::W32);
+                    slot.device.config_write(reg, AccessWidth::W32, 0xFFFF_FFFF);
+                    let probed = slot.device.config_read(reg, AccessWidth::W32);
+                    slot.device.config_write(reg, AccessWidth::W32, original);
+                    let mask = probed & !0xF;
+                    if mask == 0 {
+                        continue; // not implemented
+                    }
+                    // Only plain 32-bit memory BARs are placed. An I/O BAR
+                    // (bit 0) or a 64-bit one (type bits 2:1 = 2, which also
+                    // consumes the next register) would be sized and
+                    // written wrongly, so refuse rather than corrupt it.
+                    if probed & 1 != 0 || (probed >> 1) & 3 == 2 {
+                        return false;
+                    }
+                    let size = (!mask).wrapping_add(1) as u64;
+                    let Some(aligned) = next.checked_add(size - 1).map(|v| v & !(size - 1)) else {
+                        return false;
+                    };
+                    if aligned + size > window_end || aligned > u32::MAX as u64 {
+                        return false;
+                    }
+                    if commit {
+                        slot.device
+                            .config_write(reg, AccessWidth::W32, aligned as u32);
+                    }
+                    next = aligned + size;
                 }
-                let size = (!mask).wrapping_add(1) as u64;
-                let Some(aligned) = next.checked_add(size - 1).map(|v| v & !(size - 1)) else {
-                    return false;
-                };
-                if aligned + size > window_end || aligned > u32::MAX as u64 {
-                    return false;
+                if commit {
+                    let command = slot.device.config_read(off::COMMAND, AccessWidth::W16);
+                    slot.device.config_write(
+                        off::COMMAND,
+                        AccessWidth::W16,
+                        command | (command_bits::MEMORY_ENABLE | command_bits::BUS_MASTER) as u32,
+                    );
                 }
-                slot.device
-                    .config_write(reg, AccessWidth::W32, aligned as u32);
-                next = aligned + size;
             }
-            let command = slot.device.config_read(off::COMMAND, AccessWidth::W16);
-            slot.device.config_write(
-                off::COMMAND,
-                AccessWidth::W16,
-                command | (command_bits::MEMORY_ENABLE | command_bits::BUS_MASTER) as u32,
-            );
         }
         self.layout = Some(HostLayout {
             window_base,
@@ -3834,6 +3854,15 @@ mod tests {
         let mut bus = VirtualPciBus::new(&mut slots);
         assert!(!bus.firmware_assign(0x8000_0000, 0x1000), "BAR0 is 16 KiB");
         assert_eq!(bus.host_layout(), None);
+        // ...and a failed attempt must not have touched anything: the BAR still
+        // reads unassigned and decoding is still off.
+        let bdf = Bdf {
+            bus: 0,
+            device: 1,
+            function: 0,
+        };
+        assert_eq!(bus.config_read(bdf, 0x10, AccessWidth::W32), 0);
+        assert_eq!(bus.config_read(bdf, 4, AccessWidth::W16) & 6, 0);
         assert!(!bus.firmware_assign(u64::MAX - 10, 100), "wrapping window");
     }
 

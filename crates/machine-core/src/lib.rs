@@ -689,11 +689,9 @@ impl<'a> MachineBus<'a> {
         // never from constants (`docs/device-ledger.md`'s rule). The host
         // address is the buffer's own address, which on a real bus
         // (`board-qemu-q35`: UEFI, identity mapped) is what a device DMAs.
-        if self.pcibridge.is_some() {
-            let regions = self.ram.dma_regions();
-            if let Some(bridge) = self.pcibridge.as_mut() {
-                bridge.set_ram_regions(&regions);
-            }
+        let regions = self.ram.dma_regions();
+        if let Some(bridge) = self.pcibridge.as_mut() {
+            bridge.set_ram_regions(&regions);
         }
 
         debug_assert!(

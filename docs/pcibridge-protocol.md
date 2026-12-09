@@ -36,7 +36,7 @@ One Zorro III AUTOCONFIG board:
 | `er_Type` | `ERT_ZORROIII` (extended-table code 0 → 16 MB window, same as every other Zorro III board here) |
 | `er_Flags` | `ERFF_ZORRO_III \| ERFF_EXTENDED` |
 | `er_InitDiagVec` | `0` — no DiagArea. Stage 2's `pci.library` is disk-loaded first; whether it ever moves into a board ROM is that increment's decision, not this one's. |
-| Window size | 16 MB: the register file in the first `0x28` bytes, the BAR aperture as the upper 8 MB (`0x800000`–`0xFFFFFF`), and everything between them unimplemented board space (reads `0`, writes discarded) — room for the register file to grow, the same posture `rtgboard`'s register/VRAM split documents. |
+| Window size | 16 MB: the register file in the first `0x80` bytes (`0x00`–`0x28` the original registers, `0x28`–`0x80` the host-layout registers of §4a), the board ROM (pcie personality) at `0x1000`, the BAR aperture as the upper 8 MB (`0x800000`–`0xFFFFFF`), and everything between them unimplemented board space (reads `0`, writes discarded) — room for the register file to grow, the same posture `rtgboard`'s register/VRAM split documents. |
 
 ### Personalities
 
@@ -56,7 +56,7 @@ product `7`; only the first carries a **board ROM**: `ERTF_DIAGVALID`,
 `er_InitDiagVec = 0x1000`, and the DiagArea ROM
 (`assets/pcie-rom/pcie-diagrom.bin`) served read-only byte-for-byte from
 `0x1000` in the otherwise unimplemented gap between the register file
-(`0x00`–`0x28`) and the aperture (`0x800000`). Writes there are discarded
+(`0x00`–`0x80`) and the aperture (`0x800000`). Writes there are discarded
 and the other personalities serve nothing at those offsets. See
 `docs/pcie-library.md` §10 for what the ROM does.
 
@@ -184,6 +184,17 @@ Anything not listed reads `0` and discards writes.
 | `0x40`–`0x7F` | `DMA_TABLE` | 4 × 16 B | R | per RAM region: `guest_base`, `len`, `bus_base_hi`, `bus_base_lo` (u32 each, big-endian lanes) |
 | `0x800000`–`0xFFFFFF` | BAR aperture | — | RW (byte, word, long — §5) | 8 MB banked window into PCI memory space (§5) |
 
+Driver-side (stage 2) config-cycle shape:
+
+```
+CFG_ADDR   = bus<<20 | dev<<15 | fn<<12 | offset;
+CFG_WIDTH  = 4;
+CFG_OP     = 0;                    /* read */
+if (CFG_STATUS & STATUS_COMPLETED)
+    value = CFG_DATA;              /* $FFFFFFFF == nothing answered (§6) */
+CFG_STATUS = 0xFF;                 /* write-1-to-clear, ungated */
+```
+
 ### 4a. Host layout and DMA map (M2)
 
 Three questions a guest library cannot answer for itself on a *real* bus,
@@ -212,17 +223,6 @@ that never looks (`prometheus.library`) is unaffected.
 The aperture is still one 8 MB bank (`APERTURE_BASE`): BARs outside the
 bank, or bigger than it (a 16 MB VGA BAR), cannot be mapped and the guest
 leaves them unassigned.
-
-Driver-side (stage 2) config-cycle shape:
-
-```
-CFG_ADDR   = bus<<20 | dev<<15 | fn<<12 | offset;
-CFG_WIDTH  = 4;
-CFG_OP     = 0;                    /* read */
-if (CFG_STATUS & STATUS_COMPLETED)
-    value = CFG_DATA;              /* $FFFFFFFF == nothing answered (§6) */
-CFG_STATUS = 0xFF;                 /* write-1-to-clear, ungated */
-```
 
 ## 5. The BAR aperture: banked, address-invariant, byte-granular
 

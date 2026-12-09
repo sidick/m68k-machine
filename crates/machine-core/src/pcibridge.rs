@@ -240,7 +240,7 @@
 //! this guest-visible register file, not blocked on it changing shape.
 
 use crate::autoconfig::{BoardSpec, ERTF_DIAGVALID, ERT_ZORROIII};
-use crate::pci::{AccessWidth, Bdf, PciBackend};
+use crate::pci::{AccessWidth, Bdf, HostLayout, PciBackend};
 
 /// Reuses `hostblk`/`rtgboard`'s reserved manufacturer ID rather than
 /// minting a new placeholder — the same NDK 3.2 `libraries/configregs.h`
@@ -307,7 +307,7 @@ pub const DIAG_ROM: &[u8] = include_bytes!("../../../assets/pcie-rom/pcie-diagro
 
 /// Where [`DIAG_ROM`] sits within the board window — the value
 /// `er_InitDiagVec` advertises. Past the register file (which ends at
-/// `0x28`), far below the BAR aperture at `0x800000`; kept in step with the
+/// `0x80`: the original registers to `0x28`, then the host-layout ones), far below the BAR aperture at `0x800000`; kept in step with the
 /// loader's own `PCIE_ROM_BASE` by `scripts/build-pcie-rom.sh`.
 pub const ROM_BASE: u32 = 0x1000;
 
@@ -331,7 +331,7 @@ const ERFF_EXTENDED: u8 = 1 << 5;
 pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Where the BAR aperture starts within this board's 16 MB AUTOCONFIG
-/// window — well clear of the register file (which ends at `0x28`),
+/// window — well clear of the register file (which now ends at `0x80`),
 /// with room to spare before it for the register file to grow, the same
 /// reasoning `rtgboard::VRAM_BASE`'s doc comment gives for its own
 /// aperture placement.
@@ -546,25 +546,25 @@ impl<'a> PciBridge<'a> {
     /// The host's PCI memory window, clipped to what a 32-bit BAR can
     /// name: `(base, len)` with `base + len <= 2^32`, or `None` if the
     /// backend reports none (or only space above 4 GiB).
-    fn window32(&mut self) -> Option<(u32, u32)> {
-        let layout = self.backend.host_layout()?;
+    fn window32(layout: HostLayout) -> Option<(u32, u32)> {
         let base = u32::try_from(layout.window_base).ok()?;
         let room = (u32::MAX as u64 + 1) - base as u64;
-        let len = layout.window_len.min(room);
+        // A window covering all of 32-bit space from 0 would need a length
+        // of 2^32, which a u32 register cannot hold: give up the last byte.
+        let len = layout.window_len.min(room).min(u32::MAX as u64);
         (len != 0).then_some((base, len as u32))
     }
 
     /// [`reg::FEATURES`], recomputed on every read from the backend.
     fn features_word(&mut self) -> u32 {
         let mut word = 0;
-        if self.window32().is_some() {
-            word |= features::HOST_WINDOW;
-            if self
-                .backend
-                .host_layout()
-                .is_some_and(|l| l.bars_preassigned)
-            {
-                word |= features::BARS_PREASSIGNED;
+        // One query, both bits derived from it: two calls could disagree.
+        if let Some(layout) = self.backend.host_layout() {
+            if Self::window32(layout).is_some() {
+                word |= features::HOST_WINDOW;
+                if layout.bars_preassigned {
+                    word |= features::BARS_PREASSIGNED;
+                }
             }
         }
         if self.backend.dma_mapped() {
@@ -573,20 +573,45 @@ impl<'a> PciBridge<'a> {
         word
     }
 
-    /// One `u32` field of a [`reg::DMA_TABLE`] entry (`field` 0..4:
-    /// guest base, length, bus base high, bus base low). Zero for an
-    /// unmapped or out-of-range entry.
-    fn dma_field(&mut self, index: usize, field: usize) -> u32 {
-        if !self.backend.dma_mapped() || index >= self.ram_region_count {
-            return 0;
+    /// The `index`-th RAM region the backend can map, with its bus base:
+    /// `(guest_base, len, bus_base)`. The table is *compacted*: a region the
+    /// backend cannot map is skipped, not left as a zero hole, so all
+    /// `DMA_COUNT` entries are valid.
+    fn mapped_region(&mut self, index: usize) -> Option<(u32, u32, u64)> {
+        if !self.backend.dma_mapped() {
+            return None;
         }
-        let r = self.ram_regions[index];
-        let Some(bus) = self.backend.dma_bus_base(r.guest_base, r.len, r.host_addr) else {
+        let mut seen = 0;
+        for i in 0..self.ram_region_count {
+            let r = self.ram_regions[i];
+            if let Some(bus) = self.backend.dma_bus_base(r.guest_base, r.len, r.host_addr) {
+                if seen == index {
+                    return Some((r.guest_base, r.len, bus));
+                }
+                seen += 1;
+            }
+        }
+        None
+    }
+
+    /// How many regions [`Self::mapped_region`] yields.
+    fn mapped_region_count(&mut self) -> u32 {
+        let mut n = 0;
+        while self.mapped_region(n as usize).is_some() {
+            n += 1;
+        }
+        n
+    }
+
+    /// One `u32` field of a [`reg::DMA_TABLE`] entry (`field` 0..4:
+    /// guest base, length, bus base high, bus base low). Zero past the end.
+    fn dma_field(&mut self, index: usize, field: usize) -> u32 {
+        let Some((guest, len, bus)) = self.mapped_region(index) else {
             return 0;
         };
         match field {
-            0 => r.guest_base,
-            1 => r.len,
+            0 => guest,
+            1 => len,
             2 => (bus >> 32) as u32,
             _ => bus as u32,
         }
@@ -763,19 +788,23 @@ impl<'a> PciBridge<'a> {
             o if in_slot(o, reg::INTX_TEST) => low_byte(o, reg::INTX_TEST, self.intx_test),
             o if in_slot(o, reg::FEATURES) => byte_of(self.features_word(), o - reg::FEATURES),
             o if in_slot(o, reg::WINDOW_BASE) => {
-                let v = self.window32().map_or(0, |w| w.0);
+                let v = self
+                    .backend
+                    .host_layout()
+                    .and_then(Self::window32)
+                    .map_or(0, |w| w.0);
                 byte_of(v, o - reg::WINDOW_BASE)
             }
             o if in_slot(o, reg::WINDOW_LEN) => {
-                let v = self.window32().map_or(0, |w| w.1);
+                let v = self
+                    .backend
+                    .host_layout()
+                    .and_then(Self::window32)
+                    .map_or(0, |w| w.1);
                 byte_of(v, o - reg::WINDOW_LEN)
             }
             o if in_slot(o, reg::DMA_COUNT) => {
-                let v = if self.backend.dma_mapped() {
-                    self.ram_region_count as u32
-                } else {
-                    0
-                };
+                let v = self.mapped_region_count();
                 byte_of(v, o - reg::DMA_COUNT)
             }
             o if (reg::DMA_TABLE..reg::DMA_TABLE + 16 * MAX_DMA_REGIONS as u32).contains(&o) => {
@@ -1842,5 +1871,112 @@ mod tests {
         let r = be(blob, 12) as usize;
         assert_eq!(&code[r..r + 2], &[0x4A, 0xFC]);
         assert_eq!(be(code, r + 2) as usize, r);
+    }
+
+    /// A backend with a configurable layout and DMA policy, for the edge
+    /// cases of the host-layout registers.
+    struct Policy {
+        layout: Option<HostLayout>,
+        map_only_nonzero_bases: bool,
+    }
+
+    impl PciBackend for Policy {
+        fn config_read(&mut self, _: Bdf, _: u16, _: AccessWidth) -> u32 {
+            u32::MAX
+        }
+        fn config_write(&mut self, _: Bdf, _: u16, _: AccessWidth, _: u32) {}
+        fn mem_read(&mut self, _: u64, _: AccessWidth) -> u32 {
+            u32::MAX
+        }
+        fn mem_write(&mut self, _: u64, _: AccessWidth, _: u32) {}
+        fn host_layout(&mut self) -> Option<HostLayout> {
+            self.layout
+        }
+        fn dma_mapped(&self) -> bool {
+            true
+        }
+        fn dma_bus_base(&mut self, guest_base: u32, _len: u32, _host: u64) -> Option<u64> {
+            (!self.map_only_nonzero_bases || guest_base != 0)
+                .then_some(0x1_0000_0000 + guest_base as u64)
+        }
+    }
+
+    fn rd32(dev: &mut PciBridge, off: u32) -> u32 {
+        u32::from_be_bytes([
+            dev.read(off),
+            dev.read(off + 1),
+            dev.read(off + 2),
+            dev.read(off + 3),
+        ])
+    }
+
+    #[test]
+    fn a_window_from_zero_over_all_of_32_bit_space_is_clipped_not_truncated_to_zero() {
+        let mut p = Policy {
+            layout: Some(HostLayout {
+                window_base: 0,
+                window_len: 1 << 32,
+                bars_preassigned: false,
+            }),
+            map_only_nonzero_bases: false,
+        };
+        let mut dev = PciBridge::new(&mut p);
+        assert_eq!(rd32(&mut dev, reg::FEATURES) & features::HOST_WINDOW, 1);
+        assert_eq!(rd32(&mut dev, reg::WINDOW_BASE), 0);
+        assert_eq!(
+            rd32(&mut dev, reg::WINDOW_LEN),
+            u32::MAX,
+            "never a zero-length window"
+        );
+    }
+
+    #[test]
+    fn a_window_above_4_gib_or_empty_is_no_window_at_all() {
+        for (base, len) in [(1u64 << 32, 0x1000u64), (0x8000_0000, 0)] {
+            let mut p = Policy {
+                layout: Some(HostLayout {
+                    window_base: base,
+                    window_len: len,
+                    bars_preassigned: true,
+                }),
+                map_only_nonzero_bases: false,
+            };
+            let mut dev = PciBridge::new(&mut p);
+            assert_eq!(rd32(&mut dev, reg::FEATURES) & 3, 0, "{base:#x}+{len:#x}");
+            assert_eq!(rd32(&mut dev, reg::WINDOW_LEN), 0);
+        }
+    }
+
+    #[test]
+    fn the_dma_table_is_compacted_so_every_counted_entry_is_valid() {
+        let mut p = Policy {
+            layout: None,
+            map_only_nonzero_bases: true, // chip RAM (guest 0) is not visible to devices
+        };
+        let mut dev = PciBridge::new(&mut p);
+        dev.set_ram_regions(&[
+            RamRegion {
+                guest_base: 0,
+                len: 0x20_0000,
+                host_addr: 0x1000,
+            },
+            RamRegion {
+                guest_base: 0x5000_0000,
+                len: 0x10_0000,
+                host_addr: 0x2000,
+            },
+        ]);
+        assert_eq!(
+            rd32(&mut dev, reg::DMA_COUNT),
+            1,
+            "only the mapped region counts"
+        );
+        // entry 0 is the FAST ram region, not a zero hole for chip RAM
+        let at = reg::DMA_TABLE;
+        assert_eq!(rd32(&mut dev, at), 0x5000_0000);
+        assert_eq!(rd32(&mut dev, at + 4), 0x10_0000);
+        assert_eq!(rd32(&mut dev, at + 8), 1, "bus base high");
+        assert_eq!(rd32(&mut dev, at + 12), 0x5000_0000, "bus base low");
+        assert_eq!(rd32(&mut dev, at + 16), 0, "past the end reads zero");
     }
 }

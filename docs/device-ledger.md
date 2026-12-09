@@ -405,6 +405,14 @@ stage 3's. See `docs/pcibridge-protocol.md` for the register contract
 (now at protocol VERSION 2), and §2 there for the backing decision in
 full.
 
+**Host layout and DMA map (2026-12-09, M2).** `pcibridge` also publishes,
+read-only in the register gap `0x28`–`0x80`, what a real host has decided that
+a guest library cannot know: the PCI memory window, whether firmware already
+assigned the BARs, and a per-RAM-region DMA table (bus address of each RAM
+region). All zero on a host that says nothing, so `VERSION` stays 2 and
+`prometheus.library` is unaffected; see `docs/pcibridge-protocol.md` §4a and
+`docs/pcie-library.md` §14.
+
 **Second personality (2026-12-09, host half of `docs/pcie-library.md`
 step 2).** The same card can present as AUTOCONFIG product `7`
 (`--pcibridge=pcie`) for the planned `pcie.library`; product `6`
