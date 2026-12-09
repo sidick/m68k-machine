@@ -43,9 +43,9 @@
 //!
 //! # What a guest may write
 //!
-//! Config *writes* to a bridge (base class `0x06`), or to a function whose
-//! class cannot be read (all-ones), are refused and counted
-//! ([`EcamBackend::refused_bridge_writes`]): a guest that can rewrite the
+//! Config *writes* to a bridge (base class `0x06`, or a type-1/2 header), or
+//! to a function that does not answer, are refused and counted
+//! ([`EcamBackend::refused_config_writes`]): a guest that can rewrite the
 //! host bridge or the LPC/ISA bridge can move the ECAM window, change memory
 //! decode or poke the chipset, all of which walk round the aperture
 //! allow-list above. The class is read live on every write and fails
@@ -145,7 +145,7 @@ pub struct EcamBackend<M: Mmio> {
     calls_until_refresh: u32,
     windows_truncated: bool,
     functions_truncated: bool,
-    refused_bridge_writes: u32,
+    refused_config_writes: u32,
 }
 
 fn all_ones(width: AccessWidth) -> u32 {
@@ -173,7 +173,7 @@ impl<M: Mmio> EcamBackend<M> {
             calls_until_refresh: 0,
             windows_truncated: false,
             functions_truncated: false,
-            refused_bridge_writes: 0,
+            refused_config_writes: 0,
         };
         for w in windows {
             if w.len == 0 || w.base.checked_add(w.len).is_none() {
@@ -209,11 +209,12 @@ impl<M: Mmio> EcamBackend<M> {
         self.functions_truncated
     }
 
-    /// Config writes refused because they targeted a bridge. Non-zero means
-    /// a guest tried to program a bridge (firmware's job here); the board
+    /// Config writes refused because they targeted a bridge or a function
+    /// that does not answer. Non-zero means a guest tried to program a
+    /// bridge (firmware's job here) or wrote to an empty slot; the board
     /// should report it rather than let the refusal stay silent.
-    pub fn refused_bridge_writes(&self) -> u32 {
-        self.refused_bridge_writes
+    pub fn refused_config_writes(&self) -> u32 {
+        self.refused_config_writes
     }
 
     /// The ECAM region in use.
@@ -253,30 +254,43 @@ impl<M: Mmio> EcamBackend<M> {
         }
     }
 
-    /// Whether a config *write* to `bdf` must be refused: it is a bridge
-    /// (base class `0x06`: host bridge, PCI-PCI bridge, ISA/LPC bridge), or
-    /// its class cannot be read as a real class at all (all-ones: absent,
-    /// gone, or a transient error).
+    /// Whether a config *write* to `bdf` must be refused.
+    ///
+    /// Refused: a function that does not answer (vendor `0xFFFF`: absent,
+    /// gone, or a failed read), and a **bridge** -- recognised by either
+    /// its base class (`0x06`: host, PCI-PCI, ISA/LPC bridge) or its header
+    /// layout (type 1 = PCI-PCI bridge, type 2 = CardBus bridge), so a
+    /// bridge that mis-reports its class is still caught. A real device
+    /// whose base class is `0xFF` ("does not fit any defined class") is an
+    /// ordinary function and stays writable: the class byte alone cannot
+    /// tell it from an absent one, which is why presence is judged by the
+    /// vendor ID.
     ///
     /// A guest that can rewrite a bridge can move the ECAM window, the
     /// memory decode ranges or the chipset controls, which would walk
-    /// straight round the aperture allow-list. The class is read **live on
-    /// every write** and the answer fails closed: an unreadable class
-    /// refuses the write rather than permitting it, so no scan-time miss or
-    /// transient all-ones read can leave a bridge writable. Config writes
-    /// are rare (enumeration, BAR assignment, enabling a function), so the
-    /// extra read costs nothing that matters.
+    /// straight round the aperture allow-list. The check is made live on
+    /// every write rather than from a scan-time table, so a scan-time miss
+    /// cannot leave a bridge writable, and an unreadable function is
+    /// refused rather than allowed. It is a read followed by the write, not
+    /// one atomic step: a function that disappears between the two simply
+    /// takes a write nobody receives. Config writes are rare (enumeration,
+    /// BAR assignment, enabling a function), so the extra reads are cheap.
     fn must_refuse_write(&mut self, bdf: Bdf) -> bool {
-        matches!(
-            self.cfg_read(bdf, OFF_BASE_CLASS, AccessWidth::W8),
-            0x06 | 0xFF
-        )
+        if self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16) == 0xFFFF {
+            return true;
+        }
+        let class = self.cfg_read(bdf, OFF_BASE_CLASS, AccessWidth::W8);
+        let layout = self.cfg_read(bdf, OFF_HEADER_TYPE, AccessWidth::W8) & 0x7F;
+        class == 0x06 || layout == 1 || layout == 2
     }
 
     /// A write can acknowledge or mask a device's interrupt. If the cache
     /// currently says "asserted", it must not outlive the write, or the ISR
     /// that just cleared its source would be re-entered on a stale level
-    /// (a storm). If it says "idle", a write can only make it *late* (the
+    /// (a storm). The "few calls" bound below is in `intx_levels` calls, not
+    /// time: `MachineBus` polls once per raster line crossed (~64 us of
+    /// emulated time), so it is a fraction of a millisecond of guest time
+    /// in practice. If it says "idle", a write can only make it *late* (the
     /// next refresh sees a new assertion), never wrong in a way that
     /// re-enters an ISR, so the refresh is merely brought forward to within
     /// a few calls: doorbell-heavy drivers would otherwise force a full poll
@@ -299,7 +313,7 @@ impl<M: Mmio> EcamBackend<M> {
         // Config *reads* of a bridge are fine (enumeration needs them);
         // *writes* are refused. See the module docs.
         if self.must_refuse_write(bdf) {
-            self.refused_bridge_writes = self.refused_bridge_writes.saturating_add(1);
+            self.refused_config_writes = self.refused_config_writes.saturating_add(1);
             return;
         }
         self.mmio.write(addr, width, value);
@@ -726,11 +740,11 @@ mod tests {
         }
         let (mut b, h) = backend(host);
         assert_eq!(b.config_read(bdf(0, 0, 0), 0, AccessWidth::W16), 0x8086);
-        assert_eq!(b.refused_bridge_writes(), 0);
+        assert_eq!(b.refused_config_writes(), 0);
         h.borrow_mut().log.clear();
         b.config_write(bdf(0, 0, 0), 0x60, AccessWidth::W32, 0xDEAD_0000);
         assert_eq!(
-            b.refused_bridge_writes(),
+            b.refused_config_writes(),
             1,
             "refusal is counted, not silent"
         );
@@ -769,6 +783,47 @@ mod tests {
     }
 
     #[test]
+    fn a_real_class_ff_device_is_writable_but_a_mis_reporting_bridge_is_not() {
+        let mut host = Host::default();
+        host.function(0, 3, 0, 0x1234, 1, false); // class 0xFF, header type 0
+        host.config.get_mut(&(0, 3, 0)).unwrap()[0x0B] = 0xFF;
+        host.function(0, 4, 0, 0x8086, 0, false); // type-1 header, class 00
+        host.config.get_mut(&(0, 4, 0)).unwrap()[0x0E] = 0x01;
+        host.function(0, 5, 0, 0x8086, 0, false); // CardBus layout, class 01
+        host.config.get_mut(&(0, 5, 0)).unwrap()[0x0E] = 0x02;
+        host.config.get_mut(&(0, 5, 0)).unwrap()[0x0B] = 0x01;
+        host.function(0, 6, 0, 0x8086, 0, true); // multifunction bit alone is fine
+        host.config.get_mut(&(0, 6, 0)).unwrap()[0x0B] = 0x01;
+        let (mut b, h) = backend(host);
+        b.config_write(bdf(0, 3, 0), 0x60, AccessWidth::W32, 7);
+        assert_eq!(
+            h.borrow().config[&(0, 3, 0)][0x60],
+            7,
+            "class 0xFF is a device"
+        );
+        b.config_write(bdf(0, 6, 0), 0x60, AccessWidth::W32, 7);
+        assert_eq!(
+            h.borrow().config[&(0, 6, 0)][0x60],
+            7,
+            "bit 7 of the header type is not a bridge"
+        );
+        assert_eq!(b.refused_config_writes(), 0);
+        b.config_write(bdf(0, 4, 0), 0x60, AccessWidth::W32, 9);
+        b.config_write(bdf(0, 5, 0), 0x60, AccessWidth::W32, 9);
+        assert_eq!(
+            h.borrow().config[&(0, 4, 0)][0x60],
+            0,
+            "type-1 header refused"
+        );
+        assert_eq!(
+            h.borrow().config[&(0, 5, 0)][0x60],
+            0,
+            "type-2 header refused"
+        );
+        assert_eq!(b.refused_config_writes(), 2);
+    }
+
+    #[test]
     fn a_function_whose_class_cannot_be_read_is_not_writable() {
         let mut host = Host::default();
         host.function(0, 3, 0, 0x8086, 1, false);
@@ -786,12 +841,12 @@ mod tests {
         h.borrow_mut().log.clear();
         b.config_write(bdf(0, 3, 0), 0x60, AccessWidth::W32, 9);
         assert!(h.borrow().log.iter().all(|&(w, _, _)| !w));
-        assert_eq!(b.refused_bridge_writes(), 1);
+        assert_eq!(b.refused_config_writes(), 1);
         // and a bridge that was never seen at enumeration is still refused
         h.borrow_mut().function(0, 9, 0, 0x8086, 0, false);
         h.borrow_mut().config.get_mut(&(0, 9, 0)).unwrap()[0x0B] = 0x06;
         b.config_write(bdf(0, 9, 0), 0x60, AccessWidth::W32, 9);
-        assert_eq!(b.refused_bridge_writes(), 2);
+        assert_eq!(b.refused_config_writes(), 2);
     }
 
     #[test]

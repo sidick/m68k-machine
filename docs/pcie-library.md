@@ -792,6 +792,17 @@ from Rust with no 68k guest.
   PASSED` and both controllers (`scripts/run-qemu-q35.sh` adds a second
   `ich9-ahci`, with a null-backed disk, beside the built-in one UEFI uses).
 
+**What a guest may write.** Config writes are refused (and counted; the
+board check fails on any) for bridges — recognised by base class `06` or a
+type-1/2 header, read live on every write — and for functions that do not
+answer (vendor `FFFF`), because rewriting a bridge could move the ECAM
+window or the decode ranges and walk round the aperture allow-list.
+Everything else, BARs and COMMAND included, is writable, as a driver and the
+BAR assigner need. **Not confined:** a bus-master-enabled device DMAs
+wherever its guest-written descriptors say; on real hardware that is the
+IOMMU's job (VFIO), and there is none under UEFI on q35 — the board check's
+aperture test is named for CPU accesses only.
+
 What milestone 1 deliberately does **not** do, and what it showed M2 must
 solve (none of it is a surprise; the real bus just makes it concrete):
 

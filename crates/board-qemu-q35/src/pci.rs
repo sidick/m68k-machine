@@ -248,9 +248,9 @@ pub fn run_check(all_passed: &mut bool) {
     // After the whole check (the bus, and its borrow of the backend, is
     // gone): nothing the check did may have been refused. A refusal means
     // a guest tried to program a bridge, or a function vanished mid-write.
-    let refused = backend.refused_bridge_writes();
+    let refused = backend.refused_config_writes();
     print_line(&format!(
-        "PCI: {refused} config write(s) refused (bridge or unreadable class)"
+        "PCI: {refused} config write(s) refused (bridge, or a function that did not answer)"
     ));
     report_check("PCI: no config write was refused", refused == 0, all_passed);
 }
