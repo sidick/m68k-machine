@@ -606,14 +606,36 @@ product-7 personality (docs move with code), not here.
    script's hunk-magic/ROMTag/marker checks — **verifies ROM safety
    mechanically**: no `.data`/`.bss` in any library object, and a single
    CODE hunk in the final file.
-2. **Zorro board ROM** (DiagArea, per `m68k/hostblk-rom/hostblk-diagrom.s`)
-   so the library is resident before DOS and drivers can be
-   boot-critical. A vasm loader copies a prelinked blob out of board
-   ROM into `AllocMem` RAM and applies relocations — it **cannot be
-   linked at a fixed address** because AUTOCONFIG places the board
-   (address rule). The ROM region sits in the unused gap `0x28`–
-   `0x800000` of the 16 MB window. A newer `LIBS:` copy overrides the
-   ROM one (development convenience).
+2. **Zorro board ROM** *(built, step 5)*: the pcie personality's card
+   carries a DiagArea ROM (`assets/pcie-rom/pcie-diagrom.bin`, built by
+   `scripts/build-pcie-rom.sh` from `m68k/pcie-library/pcie-diagrom.s`,
+   committed like hostblk's), served from `ROM_BASE` (`0x1000`) in the
+   window's unused gap — far below the aperture at `0x800000`. It follows
+   `m68k/hostblk-rom/hostblk-diagrom.s`'s two addressing regimes:
+   - the **copied** part (`da_Size`, 126 bytes) is only `DiagEntry` and a
+     small `RTF_COLDSTART` Resident, `pcie.rom` (pri 30, before hostblk's
+     20, so the libraries exist before anything that opens them); and
+   - the **in-place** loader `RtInit` (its `rt_Init`, patched with board
+     base + `ROM_BASE`) runs straight off the board window. It
+     `AllocMem`s the image, copies it, **adds the load address to each of
+     the library's 77 recorded absolute words**, `CacheClearU`s, prints a
+     marker, and hands the library's own Resident to `InitResident`.
+   The library cannot run in place: it is linked to be relocated and
+   AUTOCONFIG places the board at a boot-time address (no hardcoded
+   addresses). `m68k/pcie-library/hunk2blob.py` turns the hunk executable
+   into the flat blob (`"PCRB"`, size, reloc count, Resident offset,
+   image, reloc offsets) and refuses anything it does not understand — no
+   DATA/BSS, one CODE hunk, relocations only against it, exactly one
+   self-referencing Resident. The loader is plain 68000 and the build
+   script asserts the 16-bit `dbra` bounds (image < 256 KB, < 64 K relocs).
+   Host side: `Personality::Pcie` has the ROM (`ERTF_DIAGVALID`,
+   `er_InitDiagVec = 0x1000`); `Personality::PcieDisk`
+   (`--pcibridge=pcie-disk`) is the same product-7 identity **without**
+   it, for images that load `LIBS:pcie.library`. **Which copy wins:** a
+   library already in memory (the ROM one) is what `OpenLibrary` finds, so
+   a `LIBS:` copy does *not* override it — an earlier draft of this
+   document claimed it would; it cannot without removing the resident
+   copy. Use `pcie-disk` to exercise the disk build.
 3. ROM safety is a hard constraint on the code: **no writable
    statics**, state in the base/`AllocMem` block, the resident tag
    `RTF_COLDSTART` with `RT_PRI` chosen after expansion/`FindConfigDev`
@@ -671,7 +693,11 @@ real-ROM evidence, not absence of complaint.
    `PCIEPROBE result: ALL PASS`, no ` FAIL`, no Prometheus code in the
    boot; wrong-personality boot fails closed.)*
 5. ROM packaging (§10.2) with serial markers from each library's own
-   init before DOS.
+   init before DOS. *(done 2026-12-09:
+   `kickstart_3_2_2_a1200_pcie_board_rom_makes_the_library_resident_with_no_files`
+   and `…_emu68_virtionet_device_runs_on_the_board_rom_library` boot
+   images carrying **no library files**; the loader's own serial marker
+   proves the ROM path, and the disk form's tests assert it is absent.)*
 6. First real-driver proof (§11). *(Emu68's `virtionet.device` done
    2026-12-09, see §12a; `sata.device` against a virtual AHCI device
    not started.)*

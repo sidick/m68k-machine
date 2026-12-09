@@ -443,8 +443,10 @@ pub struct Args {
     /// `--pcibridge` alone (or `=prometheus`) presents the card to
     /// `prometheus.library` (AUTOCONFIG product 6, the default and
     /// frozen); `--pcibridge=pcie` presents the same card as product 7
-    /// for `pcie.library` (`docs/pcie-library.md` §9). Only one
-    /// personality exists per run.
+    /// carrying the pcie.library board ROM, so the library is resident
+    /// with no files installed; `--pcibridge=pcie-disk` is product 7
+    /// without the ROM, for images that load `LIBS:pcie.library`
+    /// (`docs/pcie-library.md` §9/§10). Only one personality per run.
     #[arg(
         long,
         value_enum,
@@ -496,7 +498,10 @@ pub struct Args {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum PcibridgeArg {
     Prometheus,
+    /// Product 7 with the pcie.library board ROM (resident, no files).
     Pcie,
+    /// Product 7 without the board ROM (`LIBS:pcie.library` from disk).
+    PcieDisk,
 }
 
 impl PcibridgeArg {
@@ -504,6 +509,7 @@ impl PcibridgeArg {
         match self {
             PcibridgeArg::Prometheus => machine_core::pcibridge::Personality::Prometheus,
             PcibridgeArg::Pcie => machine_core::pcibridge::Personality::Pcie,
+            PcibridgeArg::PcieDisk => machine_core::pcibridge::Personality::PcieDisk,
         }
     }
 }
@@ -683,6 +689,10 @@ mod pcibridge_cli_tests {
             parse(&["--pcibridge=prometheus"]).unwrap().pcibridge,
             Some(PcibridgeArg::Prometheus)
         );
+        assert_eq!(
+            parse(&["--pcibridge=pcie-disk"]).unwrap().pcibridge,
+            Some(PcibridgeArg::PcieDisk)
+        );
         assert!(parse(&["--pcibridge=bogus"]).is_err());
     }
 
@@ -690,6 +700,10 @@ mod pcibridge_cli_tests {
     fn pcibridge_maps_to_the_core_personality() {
         use machine_core::pcibridge::Personality;
         assert_eq!(PcibridgeArg::Pcie.to_personality(), Personality::Pcie);
+        assert_eq!(
+            PcibridgeArg::PcieDisk.to_personality(),
+            Personality::PcieDisk
+        );
         assert_eq!(
             PcibridgeArg::Prometheus.to_personality(),
             Personality::Prometheus

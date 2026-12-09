@@ -50,6 +50,16 @@ and two libraries read-modify-writing `INTX_ENABLE` can silently deafen
 each other). A library started against the other personality's board
 does not find its product and fails closed.
 
+The pcie personality exists in two forms (`--pcibridge=pcie` and
+`--pcibridge=pcie-disk`, `Personality::{Pcie, PcieDisk}`). Both are
+product `7`; only the first carries a **board ROM**: `ERTF_DIAGVALID`,
+`er_InitDiagVec = 0x1000`, and the DiagArea ROM
+(`assets/pcie-rom/pcie-diagrom.bin`) served read-only byte-for-byte from
+`0x1000` in the otherwise unimplemented gap between the register file
+(`0x00`–`0x28`) and the aperture (`0x800000`). Writes there are discarded
+and the other personalities serve nothing at those offsets. See
+`docs/pcie-library.md` §10 for what the ROM does.
+
 ## 2. What backs the shim — the load-bearing decision
 
 The design question this increment existed to settle: **what stands on

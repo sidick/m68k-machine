@@ -1,0 +1,185 @@
+*-----------------------------------------------------------------------------
+* pcie-diagrom.s -- the pcibridge card's board ROM in its pcie personality
+* (docs/pcie-library.md section 10): a DiagArea plus a loader that puts
+* pcie.library / bcmpcie.library into RAM at boot, before DOS, so the
+* libraries are resident on any image with no files installed.
+*
+* MIT License. Copyright (c) 2026 the m68k Machine project. See ../LICENSE.
+*
+* Same shape as m68k/hostblk-rom/hostblk-diagrom.s (read its header for the
+* two addressing regimes; it is not repeated here):
+*
+*   - DiagStart..EndCopy is COPIED to RAM by expansion.library. It holds
+*     only DiagEntry (which patches the copy's own Resident with its new
+*     address) and the Resident ("pcie.rom", RTF_COLDSTART) -- small and
+*     self-contained.
+*   - Everything after EndCopy executes IN PLACE straight off this board's
+*     AUTOCONFIG window (RtInit, the loader) or is plain data served from
+*     it (Blob). The Resident's rt_Init points at RtInit, patched with the
+*     board base + ROM_BASE at DiagEntry time.
+*
+* The library itself cannot run in place: it is linked to be relocated, and
+* AUTOCONFIG places this board at a boot-time address (no hardcoded
+* addresses, docs/device-ledger.md). So RtInit copies the blob's image to
+* RAM, adds the load address to each of the library's recorded absolute
+* words (hunk2blob.py made that table), flushes the caches, and hands the
+* library's own Resident to exec's InitResident -- which is exactly what
+* the library's init_resident was written for.
+*
+* Blob layout (hunk2blob.py): "PCRB", image size, reloc count, Resident
+* offset, image, reloc offsets.
+*
+* Written for 68000: no instruction here needs more, because this runs
+* under whatever CPU model the guest was configured with.
+*-----------------------------------------------------------------------------
+
+PCIE_ROM_BASE   equ     $1000           ; where the ROM sits in the window
+                                        ; (pcibridge.rs ROM_BASE -- keep in step)
+
+RTC_MATCHWORD   equ     $4afc
+RTF_COLDSTART   equ     $01
+NT_UNKNOWN      equ     0
+MEMF_PUBLIC     equ     $0001
+
+_LVOInitResident equ    -102
+_LVOAllocMem    equ     -198
+_LVOCacheClearU equ     -636
+_LVORawPutChar  equ     -516
+
+DAC_WORDWIDE    equ     $80
+DAC_CONFIGTIME  equ     $10
+
+BLOB_MAGIC      equ     $50435242       ; "PCRB"
+
+DiagStart:
+        dc.b    DAC_WORDWIDE+DAC_CONFIGTIME     ; da_Config
+        dc.b    0                               ; da_Flags
+        dc.w    EndCopy-DiagStart               ; da_Size: bytes copied to RAM
+        dc.w    DiagEntry-DiagStart             ; da_DiagPoint
+        dc.w    BootEntry-DiagStart             ; da_BootPoint
+        dc.w    0                               ; da_Name
+        dc.w    0                               ; da_Reserved01
+        dc.w    0                               ; da_Reserved02
+
+*-----------------------------------------------------------------------------
+* DiagEntry -- A0 = board base, A2 = RAM copy base. Patch the Resident's
+* self-pointers with the copy's address and rt_Init with the in-place
+* loader's address, keep the copy (D0 != 0).
+*-----------------------------------------------------------------------------
+DiagEntry:
+        move.l  a2,d0
+        add.l   d0,(RtMatchTag-DiagStart)(a2)
+        add.l   d0,(RtEndSkip-DiagStart)(a2)
+        add.l   d0,(RtName-DiagStart)(a2)
+        add.l   d0,(RtIdString-DiagStart)(a2)
+        move.l  a0,d0
+        add.l   #PCIE_ROM_BASE,d0
+        add.l   d0,(RtInitField-DiagStart)(a2)
+        moveq   #1,d0
+        rts
+
+* Not a boot device: strap never reaches this (no BootNode is added), but
+* the field wants a valid offset.
+BootEntry:
+        rts
+
+Romtag:
+        dc.w    RTC_MATCHWORD
+RtMatchTag:
+        dc.l    Romtag-DiagStart                ; patched: + copy base
+RtEndSkip:
+        dc.l    EndCopy-DiagStart               ; patched: + copy base
+        dc.b    RTF_COLDSTART                   ; rt_Flags
+        dc.b    1                               ; rt_Version
+        dc.b    NT_UNKNOWN                      ; rt_Type
+        dc.b    30                              ; rt_Pri: before hostblk (20),
+                                                ;   so the libraries exist
+                                                ;   before anything that opens them
+RtName:
+        dc.l    RomNameString-DiagStart         ; patched: + copy base
+RtIdString:
+        dc.l    RomIdString-DiagStart           ; patched: + copy base
+RtInitField:
+        dc.l    RtInit-DiagStart                ; patched: + board base + ROM_BASE
+
+RomNameString:
+        dc.b    "pcie.rom",0
+        even
+RomIdString:
+        dc.b    "pcie.rom 1.0 (2026) pcibridge board ROM",0
+        even
+EndCopy:
+
+*-----------------------------------------------------------------------------
+* RtInit -- the Resident's rt_Init, run by exec's InitResident at cold start:
+* D0 = 0, A0 = segList (0, ROM module), A6 = ExecBase. Executes in place off
+* the board window, so every reference below is PC-relative.
+*
+* Returns D0 = the library base InitResident's init returned (0 if the
+* library declined to start -- e.g. no unclaimed product-7 board).
+*-----------------------------------------------------------------------------
+RtInit:
+        movem.l d2-d7/a2-a5,-(sp)
+        lea     Blob(pc),a3
+        cmp.l   #BLOB_MAGIC,(a3)
+        bne.w   .fail                   ; not a blob we understand: do nothing
+
+        move.l  4(a3),d2                ; image size, bytes (multiple of 4)
+        move.l  d2,d0
+        moveq   #MEMF_PUBLIC,d1
+        jsr     _LVOAllocMem(a6)
+        tst.l   d0
+        beq.s   .fail
+        move.l  d0,a4                   ; a4 = the library's load address
+
+        * copy the image: blob+16 -> a4, d2 bytes. dbra counts 16 bits, so
+        * the image must be under 256 KB (build-pcie-rom.sh asserts it).
+        lea     16(a3),a0
+        move.l  a4,a1
+        move.l  d2,d0
+        lsr.l   #2,d0
+        subq.w  #1,d0
+.copy:  move.l  (a0)+,(a1)+
+        dbra    d0,.copy
+
+        * relocate: the table follows the image; each entry is the byte
+        * offset of a longword that holds an image-relative address
+        move.l  8(a3),d4                ; relocation count (< 64K, asserted)
+        move.l  a4,d3                   ; load address
+        lea     16(a3),a5
+        add.l   d2,a5
+        subq.w  #1,d4
+        bmi.s   .relocated              ; none
+.rel:   move.l  (a5)+,d0
+        lea     0(a4,d0.l),a0
+        add.l   d3,(a0)
+        dbra    d4,.rel
+.relocated:
+
+        jsr     _LVOCacheClearU(a6)     ; code was just written as data
+
+        * Serial evidence that THIS path (the board ROM, not a disk file)
+        * ran: the library's own init markers are identical either way.
+        lea     LoadedMsg(pc),a2
+.msg:   move.b  (a2)+,d0
+        beq.s   .msg_done
+        jsr     _LVORawPutChar(a6)      ; RawPutChar(D0); a6 preserved
+        bra.s   .msg
+.msg_done:
+
+        move.l  a4,a1
+        add.l   12(a3),a1               ; the library's struct Resident
+        moveq   #0,d1                   ; segList NULL: it lives in a ROM-style
+        jsr     _LVOInitResident(a6)    ;   allocation we never free
+        bra.s   .done
+.fail:
+        moveq   #0,d0
+.done:
+        movem.l (sp)+,d2-d7/a2-a5
+        rts
+
+LoadedMsg:
+        dc.b    "pcie.rom: board ROM loader: library copied to RAM and relocated",10,0
+        cnop    0,4
+Blob:
+        incbin  "pcie.blob"

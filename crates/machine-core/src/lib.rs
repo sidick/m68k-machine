@@ -3918,6 +3918,7 @@ mod tests {
         for (personality, want) in [
             (pcibridge::Personality::Prometheus, pcibridge::PRODUCT),
             (pcibridge::Personality::Pcie, pcibridge::PRODUCT_PCIE),
+            (pcibridge::Personality::PcieDisk, pcibridge::PRODUCT_PCIE),
         ] {
             let mut ram = boxed_chip_ram();
             let rom = [0u8; ROM_WINDOW_SIZE];

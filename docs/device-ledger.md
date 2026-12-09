@@ -417,8 +417,11 @@ with the rc27 GCC) and `PCIEProbe`; proven by
 `kickstart_3_2_2_a1200_pcieprobe_proves_the_pcie_library_api`
 (`PCIEPROBE result: ALL PASS`). Step 6 landed too: Emu68's own, unmodified `virtionet.device` runs
 against it (`kickstart_3_2_2_a1200_emu68_virtionet_device_runs_on_our_pcie_library`,
-full SANA-II round trip; `docs/pcie-library.md` §12a). Board-ROM
-packaging (step 5) and `sata.device` are not done.
+full SANA-II round trip; `docs/pcie-library.md` §12a). Step 5 landed as well: with `--pcibridge=pcie` the card carries a board
+ROM (`assets/pcie-rom/`, DiagArea + in-place loader + relocatable
+blob) that makes `pcie.library`/`bcmpcie.library` resident before DOS on
+an image with no library files; `--pcibridge=pcie-disk` is the same
+product without it. `sata.device` is not done.
 
 **Stage 2 landed (2026-09-15), both halves.** Host side: the INTx→INT2
 routing (`INTX_STATUS`/`INTX_ENABLE`/`INTX_TEST`, level-triggered,

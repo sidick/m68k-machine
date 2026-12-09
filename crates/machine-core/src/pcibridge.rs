@@ -239,7 +239,7 @@
 //! virtio-net SANA-II driver) are later increments that build on top of
 //! this guest-visible register file, not blocked on it changing shape.
 
-use crate::autoconfig::{BoardSpec, ERT_ZORROIII};
+use crate::autoconfig::{BoardSpec, ERTF_DIAGVALID, ERT_ZORROIII};
 use crate::pci::{AccessWidth, Bdf, PciBackend};
 
 /// Reuses `hostblk`/`rtgboard`'s reserved manufacturer ID rather than
@@ -262,7 +262,8 @@ pub const PRODUCT: u8 = 6;
 pub const PRODUCT_PCIE: u8 = 7;
 
 /// Which guest library the card presents itself to. One implementation,
-/// two AUTOCONFIG identities; a machine attaches at most one
+/// two AUTOCONFIG identities (three variants: the second identity comes
+/// with or without its board ROM); a machine attaches at most one
 /// (`docs/pcie-library.md` §9 — both would share `INTX_ENABLE`, BAR
 /// assignment and ownership, and two libraries read-modify-writing the
 /// one `INTX_ENABLE` can silently deafen each other).
@@ -271,8 +272,15 @@ pub enum Personality {
     /// `prometheus.library` ([`PRODUCT`] `6`) — the frozen original.
     #[default]
     Prometheus,
-    /// `pcie.library` ([`PRODUCT_PCIE`] `7`).
+    /// `pcie.library` ([`PRODUCT_PCIE`] `7`), **resident from the board
+    /// ROM**: the card carries a DiagArea ([`DIAG_ROM`]) whose loader puts
+    /// `pcie.library`/`bcmpcie.library` in RAM before DOS, so an image
+    /// needs no library files (`docs/pcie-library.md` §10).
     Pcie,
+    /// The same product-`7` identity with **no** board ROM, for images that
+    /// load `LIBS:pcie.library` from disk (the development form, and the
+    /// way the disk-loadable build is exercised).
+    PcieDisk,
 }
 
 impl Personality {
@@ -280,10 +288,28 @@ impl Personality {
     pub const fn product(self) -> u8 {
         match self {
             Personality::Prometheus => PRODUCT,
-            Personality::Pcie => PRODUCT_PCIE,
+            Personality::Pcie | Personality::PcieDisk => PRODUCT_PCIE,
         }
     }
+
+    /// Whether this personality's card carries the board ROM.
+    pub const fn has_rom(self) -> bool {
+        matches!(self, Personality::Pcie)
+    }
 }
+
+/// The pcie personality's board ROM: a DiagArea, an in-place loader and
+/// the relocatable `pcie.library` blob, built by `scripts/build-pcie-rom.sh`
+/// from `m68k/pcie-library/` and committed, the same vendored-binary
+/// pattern `hostblk`'s ROM uses. One source of truth for what the card
+/// serves.
+pub const DIAG_ROM: &[u8] = include_bytes!("../../../assets/pcie-rom/pcie-diagrom.bin");
+
+/// Where [`DIAG_ROM`] sits within the board window — the value
+/// `er_InitDiagVec` advertises. Past the register file (which ends at
+/// `0x28`), far below the BAR aperture at `0x800000`; kept in step with the
+/// loader's own `PCIE_ROM_BASE` by `scripts/build-pcie-rom.sh`.
+pub const ROM_BASE: u32 = 0x1000;
 
 /// The Zorro III AUTOCONFIG window: 16 MB, extended-table code 0 — see
 /// `hostblk.rs`/`rtgboard.rs`'s module docs for why a 16 MB Zorro III
@@ -431,13 +457,20 @@ impl<'a> PciBridge<'a> {
     /// [`Self::board_spec`] for a given [`Personality`]: only
     /// `er_Product` differs.
     pub fn board_spec_for(personality: Personality) -> BoardSpec {
+        let rom = personality.has_rom();
         BoardSpec {
-            board_type: ERT_ZORROIII, // extended-table code 0 == 16 MB
+            // extended-table code 0 == 16 MB; ERTF_DIAGVALID iff the
+            // personality carries the board ROM
+            board_type: if rom {
+                ERT_ZORROIII | ERTF_DIAGVALID
+            } else {
+                ERT_ZORROIII
+            },
             product: personality.product(),
             flags: ERFF_ZORRO_III | ERFF_EXTENDED,
             manufacturer: MANUFACTURER,
             serial: 0,
-            init_diag_vec: 0,
+            init_diag_vec: if rom { ROM_BASE as u16 } else { 0 },
             size_bytes: WINDOW_BYTES,
         }
     }
@@ -611,6 +644,11 @@ impl<'a> PciBridge<'a> {
             o if in_slot(o, reg::INTX_STATUS) => low_byte(o, reg::INTX_STATUS, self.intx_status()),
             o if in_slot(o, reg::INTX_ENABLE) => low_byte(o, reg::INTX_ENABLE, self.intx_enable),
             o if in_slot(o, reg::INTX_TEST) => low_byte(o, reg::INTX_TEST, self.intx_test),
+            o if self.personality.has_rom()
+                && (ROM_BASE..ROM_BASE + DIAG_ROM.len() as u32).contains(&o) =>
+            {
+                DIAG_ROM[(o - ROM_BASE) as usize]
+            }
             o if (APERTURE_BASE_OFFSET..WINDOW_BYTES).contains(&o) => {
                 self.read_aperture(o - APERTURE_BASE_OFFSET)
             }
@@ -1478,7 +1516,7 @@ mod tests {
     #[test]
     fn pcie_personality_differs_from_prometheus_only_in_product() {
         let p = PciBridge::board_spec_for(Personality::Prometheus);
-        let q = PciBridge::board_spec_for(Personality::Pcie);
+        let q = PciBridge::board_spec_for(Personality::PcieDisk);
         assert_eq!(p.product, PRODUCT);
         assert_eq!(q.product, PRODUCT_PCIE);
         assert_eq!(q.product, 7);
@@ -1502,5 +1540,77 @@ mod tests {
         ] {
             assert_ne!(q.product, other);
         }
+    }
+
+    /// A bridge over an empty virtual bus, presenting `personality`.
+    fn with_bridge<R>(personality: Personality, f: impl FnOnce(&mut PciBridge) -> R) -> R {
+        let mut slots: [VirtualSlot; 0] = [];
+        let mut bus = VirtualPciBus::new(&mut slots);
+        let mut dev = PciBridge::with_personality(&mut bus, personality);
+        f(&mut dev)
+    }
+
+    #[test]
+    fn only_the_rom_personality_advertises_a_diagarea() {
+        use crate::autoconfig::ERTF_DIAGVALID;
+        let pcie = PciBridge::board_spec_for(Personality::Pcie);
+        assert_eq!(pcie.product, PRODUCT_PCIE);
+        assert_ne!(pcie.board_type & ERTF_DIAGVALID, 0);
+        assert_eq!(pcie.init_diag_vec as u32, ROM_BASE);
+        for p in [Personality::Prometheus, Personality::PcieDisk] {
+            let spec = PciBridge::board_spec_for(p);
+            assert_eq!(spec.board_type & ERTF_DIAGVALID, 0, "{p:?}");
+            assert_eq!(spec.init_diag_vec, 0, "{p:?}");
+        }
+        // The two product-7 variants differ in nothing else.
+        let disk = PciBridge::board_spec_for(Personality::PcieDisk);
+        assert_eq!(disk.product, pcie.product);
+        assert_eq!(disk.manufacturer, pcie.manufacturer);
+        assert_eq!(disk.size_bytes, pcie.size_bytes);
+    }
+
+    #[test]
+    fn rom_is_served_byte_for_byte_at_rom_base_by_the_rom_personality_only() {
+        with_bridge(Personality::Pcie, |dev| {
+            for (i, want) in DIAG_ROM.iter().enumerate() {
+                assert_eq!(dev.read(ROM_BASE + i as u32), *want, "byte {i}");
+            }
+            // One past the ROM and one before it read 0 (the
+            // unimplemented gap); the register file below is untouched.
+            assert_eq!(dev.read(ROM_BASE + DIAG_ROM.len() as u32), 0);
+            assert_eq!(dev.read(ROM_BASE - 1), 0);
+        });
+        for p in [Personality::Prometheus, Personality::PcieDisk] {
+            with_bridge(p, |dev| {
+                for i in 0..DIAG_ROM.len() as u32 {
+                    assert_eq!(dev.read(ROM_BASE + i), 0, "{p:?} must serve no ROM");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn rom_is_a_well_formed_diagarea_that_fits_below_the_aperture() {
+        let rom = DIAG_ROM;
+        // da_Config = word-wide + config-time, da_Flags = 0.
+        assert_eq!(rom[0], 0x90);
+        assert_eq!(rom[1], 0);
+        let da_size = u16::from_be_bytes([rom[2], rom[3]]) as usize;
+        let diag = u16::from_be_bytes([rom[4], rom[5]]) as usize;
+        let boot = u16::from_be_bytes([rom[6], rom[7]]) as usize;
+        assert!(da_size > 14 && da_size < rom.len());
+        assert!(diag >= 14 && diag < da_size && boot >= 14 && boot < da_size);
+        assert_eq!(
+            &rom[8..14],
+            &[0; 6],
+            "da_Name and the reserved words are zero"
+        );
+        // The blob is "PCRB"-tagged and long-aligned inside the ROM.
+        let at = rom
+            .windows(4)
+            .position(|w| w == b"PCRB")
+            .expect("the library blob");
+        assert_eq!(at % 4, 0);
+        assert!(ROM_BASE as usize + rom.len() < APERTURE_BASE_OFFSET as usize);
     }
 }

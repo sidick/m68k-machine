@@ -88,6 +88,23 @@ fn pcieprobe_hd_image() -> String {
     fixture("M68K_TEST_PCIEPROBE_HDF", "m68k-machine-pcieprobe.hdf")
 }
 
+/// The ROM form of the same probe image: `scripts/patch-pcieprobe-hdf.sh
+/// --rom` installs only `C/PCIEProbe` and prepends it to the startup
+/// sequence -- **no library files at all**; the libraries come from the
+/// pcibridge board ROM (`--pcibridge=pcie`).
+fn pcierom_hd_image() -> String {
+    fixture("M68K_TEST_PCIEROM_HDF", "m68k-machine-pcierom.hdf")
+}
+
+/// `emu68_virtionet_hd_image()`'s ROM form (`scripts/patch-emu68-virtionet-hdf.sh
+/// --rom`): their driver and our `VNetTest`, no library files.
+fn emu68_virtionet_rom_hd_image() -> String {
+    fixture(
+        "M68K_TEST_EMU68_VIRTIONET_ROM_HDF",
+        "m68k-machine-emu68-virtionet-rom.hdf",
+    )
+}
+
 /// The unmodified-Emu68-`virtionet.device` image (`docs/pcie-library.md`
 /// §11, step 6 of issue #18): `scripts/build-emu68-virtionet.sh` builds
 /// their driver into the git-ignored `nondistribution/emu68/`, and
@@ -1906,26 +1923,24 @@ fn kickstart_3_2_2_a1200_pciprobe_proves_the_prometheus_library_api() {
 /// `ALL PASS`, no ` FAIL` anywhere, and **no Prometheus code in the
 /// boot**. The guest's BAR0 PCI address is cross-checked against
 /// `--inspect`'s host-side read of what the device latched.
-#[test]
-#[ignore = "requires a user-supplied Kickstart ROM and the patched pcieprobe HDF on disk; run with --ignored"]
-fn kickstart_3_2_2_a1200_pcieprobe_proves_the_pcie_library_api() {
+fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool) {
     let rom = kickstart_a1200();
-    let hd = pcieprobe_hd_image();
-    if !have_fixtures(&[&rom, &hd]) {
+    if !have_fixtures(&[&rom, hd]) {
         return;
     }
 
     let serial_log_path = std::env::temp_dir().join(format!(
-        "machine-hosted-kickstart-pcieprobe-{}.serial.log",
-        std::process::id()
+        "machine-hosted-kickstart-pcieprobe-{}-{}.serial.log",
+        std::process::id(),
+        if from_board_rom { "rom" } else { "disk" }
     ));
 
     let (status, stdout) = run(&[
         "--rom",
         &rom,
         "--hostblk",
-        &hd,
-        "--pcibridge=pcie",
+        hd,
+        pcibridge_arg,
         "--max-frames",
         "3000",
         "--max-instructions",
@@ -1976,6 +1991,13 @@ fn kickstart_3_2_2_a1200_pcieprobe_proves_the_pcie_library_api() {
         !serial_log.contains(" FAIL"),
         "expected no failing probe check anywhere in the serial log:\n{serial_log}"
     );
+    // Which path loaded the library is itself evidence: the board-ROM
+    // loader announces itself, a disk load must not.
+    assert_eq!(
+        serial_log.contains("pcie.rom: board ROM loader: library copied to RAM and relocated"),
+        from_board_rom,
+        "board-ROM loader marker must appear iff the library came from the ROM:\n{serial_log}"
+    );
     // The pcie image carries no Prometheus code; nothing may name it.
     assert!(
         !serial_log.to_lowercase().contains("prometheus"),
@@ -2011,6 +2033,24 @@ fn kickstart_3_2_2_a1200_pcieprobe_proves_the_pcie_library_api() {
     );
 
     let _ = std::fs::remove_file(&serial_log_path);
+}
+
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched pcieprobe HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_pcieprobe_proves_the_pcie_library_api() {
+    // DISK form: product 7 without a board ROM, LIBS:pcie.library loaded.
+    run_pcieprobe("--pcibridge=pcie-disk", &pcieprobe_hd_image(), false);
+}
+
+/// `docs/pcie-library.md` §10, step 5: the library arrives from the
+/// pcibridge **board ROM** on an image that carries no library files. The
+/// DiagArea's in-place loader copies the relocatable blob to RAM, applies
+/// its relocations and starts the library before DOS; the very same probe
+/// then passes every check.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched pcierom HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_pcie_board_rom_makes_the_library_resident_with_no_files() {
+    run_pcieprobe("--pcibridge=pcie", &pcierom_hd_image(), true);
 }
 
 /// ADR 0005 stage 3's first-packet proof (`docs/virtionet.md`): boot real
@@ -2126,26 +2166,24 @@ fn kickstart_3_2_2_a1200_virtionet_first_packet_round_trip() {
 /// verdicts, the exact recorded frame, no ` FAIL`, no Prometheus code.
 /// (`VNetTest` reads with an explicit packet type: SANA-II has no
 /// wildcard, which this driver -- correctly -- enforces.)
-#[test]
-#[ignore = "requires a user-supplied Kickstart ROM and the patched emu68-virtionet HDF on disk; run with --ignored"]
-fn kickstart_3_2_2_a1200_emu68_virtionet_device_runs_on_our_pcie_library() {
+fn run_emu68_virtionet(pcibridge_arg: &str, hd: &str, from_board_rom: bool) {
     let rom = kickstart_a1200();
-    let hd = emu68_virtionet_hd_image();
-    if !have_fixtures(&[&rom, &hd]) {
+    if !have_fixtures(&[&rom, hd]) {
         return;
     }
 
     let serial_log_path = std::env::temp_dir().join(format!(
-        "machine-hosted-kickstart-emu68-virtionet-{}.serial.log",
-        std::process::id()
+        "machine-hosted-kickstart-emu68-virtionet-{}-{}.serial.log",
+        std::process::id(),
+        if from_board_rom { "rom" } else { "disk" }
     ));
 
     let (status, stdout) = run(&[
         "--rom",
         &rom,
         "--hostblk",
-        &hd,
-        "--pcibridge=pcie",
+        hd,
+        pcibridge_arg,
         "--max-frames",
         "3000",
         "--max-instructions",
@@ -2182,6 +2220,11 @@ fn kickstart_3_2_2_a1200_emu68_virtionet_device_runs_on_our_pcie_library() {
         !serial_log.contains(" FAIL"),
         "expected no failing check anywhere in the serial log:\n{serial_log}"
     );
+    assert_eq!(
+        serial_log.contains("pcie.rom: board ROM loader: library copied to RAM and relocated"),
+        from_board_rom,
+        "board-ROM loader marker must appear iff the library came from the ROM:\n{serial_log}"
+    );
     // Not our driver and not Prometheus: nothing of either may be named.
     assert!(
         !serial_log.to_lowercase().contains("prometheus") && !serial_log.contains("VNETDEV"),
@@ -2201,6 +2244,22 @@ fn kickstart_3_2_2_a1200_emu68_virtionet_device_runs_on_our_pcie_library() {
     );
 
     let _ = std::fs::remove_file(&serial_log_path);
+}
+
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched emu68-virtionet HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_emu68_virtionet_device_runs_on_our_pcie_library() {
+    // DISK form: LIBS:pcie.library loaded from the image.
+    run_emu68_virtionet("--pcibridge=pcie-disk", &emu68_virtionet_hd_image(), false);
+}
+
+/// Step 5 and step 6 together: Emu68's unmodified driver on an image with
+/// **no library files at all**, the library coming from the pcibridge
+/// board ROM -- which is what lets a ROM-resident driver be boot-critical.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched emu68-virtionet-rom HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_emu68_virtionet_device_runs_on_the_board_rom_library() {
+    run_emu68_virtionet("--pcibridge=pcie", &emu68_virtionet_rom_hd_image(), true);
 }
 
 /// A SANA-II conformance gate for `virtionet.device`, using `SanaConform`
