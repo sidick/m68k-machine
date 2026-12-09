@@ -44,10 +44,11 @@ xdf_assert_absent() {
     local listing
     listing="$("$XDFTOOL" -r "$image" list "$dir" 2>&1)" ||
         { echo "error: cannot list $dir on $image: $listing" >&2; exit 1; }
-    case "$(printf '%s\n' "$listing" | head -1)" in
-        "$dir "*DIR*) ;;
-        *) echo "error: listing of $dir on $image did not start with the directory itself" >&2; exit 1 ;;
-    esac
+    # AmigaDOS names are case-insensitive, so is this comparison.
+    if ! printf '%s\n' "$listing" | head -1 | awk -v d="$dir" 'tolower($1)==tolower(d) && $2=="DIR" {ok=1} END {exit !ok}'; then
+        echo "error: listing of $dir on $image did not start with the directory itself" >&2
+        exit 1
+    fi
     if [ "$(printf '%s\n' "$listing" | wc -l | tr -d ' ')" -lt 2 ]; then
         echo "error: listing of $dir on $image has no entries; refusing to call that 'absent'" >&2
         exit 1

@@ -87,6 +87,24 @@ fn pciprobe_hd_image() -> String {
 /// happens to say "out of memory" cannot trip it.
 fn assert_board_rom_loader_outcome(serial_log: &str, from_board_rom: bool) {
     const P: &str = "pcie.rom: board ROM loader: ";
+    // The strings below must be the loader's own: if `pcie-diagrom.s` is
+    // reworded, a `!contains` on the old text would silently stop checking.
+    for outcome in [
+        "library copied to RAM and relocated",
+        "library started",
+        "library declined to start; image freed",
+        "a pcie.library is already resident; image freed",
+        "blob magic wrong, not loading",
+        "out of memory, not loading",
+    ] {
+        let marker = format!("{P}{outcome}");
+        assert!(
+            machine_core::pcibridge::DIAG_ROM
+                .windows(marker.len())
+                .any(|w| w == marker.as_bytes()),
+            "{marker:?} is not in the embedded ROM: the test and pcie-diagrom.s have drifted apart"
+        );
+    }
     for ok in ["library copied to RAM and relocated", "library started"] {
         assert_eq!(
             serial_log.contains(&format!("{P}{ok}")),

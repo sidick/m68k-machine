@@ -632,10 +632,19 @@ product-7 personality (docs move with code), not here.
    self-referencing Resident. The loader is plain 68000 and the build
    script asserts the 16-bit `dbra` bounds (image < 256 KB, < 64 K relocs).
    The loader reports every outcome on serial: a wrong blob magic, an
-   allocation failure, `library copied to RAM and relocated`, then either
-   `library started` or `library declined to start; image freed` (and the
-   image really is freed: a library that returns NULL has registered
-   nothing). Staleness is guarded two ways: `scripts/build-pcie-rom.sh
+   allocation failure, `library copied to RAM and relocated`, then exactly
+   one of three results: `library started`; `library declined to start;
+   image freed` (the library returned NULL, which by contract means it
+   registered nothing that references the image); or `a pcie.library is
+   already resident; image freed` (the library's init returns the base of an
+   already-resident one so a second load shares it, and the loader's own
+   image would then be referenced by nothing). "Started" means the returned
+   base's `lib_IdString` points inside the loader's own image; anything else
+   is not ours. The already-resident branch is not reachable by any real
+   boot (the ROM library always initialises first) and has not been
+   exercised by a run. Every marker string the tests look for is asserted to
+   exist in the embedded ROM, so rewording a message in `pcie-diagrom.s`
+   fails the test instead of silently weakening it. Staleness is guarded two ways: `scripts/build-pcie-rom.sh
    --check` (needs vasm; also re-verifies `ROM_BASE` agreement) and a plain
    `cargo test` that parses the committed `pcie.library` and requires the
    ROM's embedded image and relocation table to match it.
