@@ -88,6 +88,19 @@ fn pcieprobe_hd_image() -> String {
     fixture("M68K_TEST_PCIEPROBE_HDF", "m68k-machine-pcieprobe.hdf")
 }
 
+/// The unmodified-Emu68-`virtionet.device` image (`docs/pcie-library.md`
+/// §11, step 6 of issue #18): `scripts/build-emu68-virtionet.sh` builds
+/// their driver into the git-ignored `nondistribution/emu68/`, and
+/// `scripts/patch-emu68-virtionet-hdf.sh` installs `pcie.library` +
+/// `bcmpcie.library` (ours), `Devs/virtionet.device` (THEIRS) and
+/// `C/VNetTest`. No prometheus.library and none of our own driver.
+fn emu68_virtionet_hd_image() -> String {
+    fixture(
+        "M68K_TEST_EMU68_VIRTIONET_HDF",
+        "m68k-machine-emu68-virtionet.hdf",
+    )
+}
+
 /// The `virtionet.device`/`VNetTest` patched HDF (ADR 0005 stage 3,
 /// `docs/virtionet.md`) -- the same `amibake` base as `hd_image()`,
 /// patched by `scripts/build-prometheus-library.sh` +
@@ -2082,6 +2095,99 @@ fn kickstart_3_2_2_a1200_virtionet_first_packet_round_trip() {
     // `m68k/vnettest` sends (dst broadcast, src the device's own MAC,
     // ethertype $88B5, "M68KVNET-TX-0001", zero-padded to the Ethernet
     // minimum -- the driver's own padding, not this test's).
+    let expected_frame_hex = "ff ff ff ff ff ff 02 6d 36 4b 00 01 88 b5 4d 36 \
+        38 4b 56 4e 45 54 2d 54 58 2d 30 30 30 31 00 00 00 00 00 00 00 00 00 \
+        00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
+    assert!(
+        stdout.contains("pcibridge net harness: 1 frame(s) transmitted by the guest"),
+        "expected --inspect to report exactly one transmitted frame:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("frame 0: 60 byte(s): {expected_frame_hex}")),
+        "expected the recorded frame's exact bytes:\n{stdout}"
+    );
+
+    let _ = std::fs::remove_file(&serial_log_path);
+}
+
+/// Step 6 of issue #18, the real compatibility proof: Emu68's own,
+/// unmodified `virtionet.device` (built from their source, never
+/// modified, not part of this repository) runs against **our**
+/// `pcie.library` on real Kickstart 3.2.2 with `--pcibridge=pcie` and
+/// completes a full SANA-II round trip through the virtio-net device
+/// model: it opens `pcie.library`, finds the function, maps its BARs via
+/// `GetBoardAttrs`/`pci_logic_to_physic_addr`/`ObtainPCIRegion`,
+/// negotiates virtio over LE-corrected `pci_in*/pci_out*`, allocates DMA
+/// with `AllocateDMAMemoryForBoard`, takes INTx through
+/// `AllocIntVectors`/`AddIntVectorServer`, transmits a frame the host
+/// records byte-exactly, and receives the harness's reply.
+///
+/// Positive evidence only: our library's init markers, `VNetTest`'s own
+/// verdicts, the exact recorded frame, no ` FAIL`, no Prometheus code.
+/// (`VNetTest` reads with an explicit packet type: SANA-II has no
+/// wildcard, which this driver -- correctly -- enforces.)
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched emu68-virtionet HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_emu68_virtionet_device_runs_on_our_pcie_library() {
+    let rom = kickstart_a1200();
+    let hd = emu68_virtionet_hd_image();
+    if !have_fixtures(&[&rom, &hd]) {
+        return;
+    }
+
+    let serial_log_path = std::env::temp_dir().join(format!(
+        "machine-hosted-kickstart-emu68-virtionet-{}.serial.log",
+        std::process::id()
+    ));
+
+    let (status, stdout) = run(&[
+        "--rom",
+        &rom,
+        "--hostblk",
+        &hd,
+        "--pcibridge=pcie",
+        "--max-frames",
+        "3000",
+        "--max-instructions",
+        "2000000000",
+        "--serial-log",
+        serial_log_path.to_str().unwrap(),
+        "--inspect",
+    ])
+    .unwrap();
+    eprintln!("exit: {status:?}");
+    eprintln!("{stdout}");
+
+    let serial_log = std::fs::read_to_string(&serial_log_path)
+        .unwrap_or_else(|e| panic!("read serial log {serial_log_path:?}: {e}"));
+
+    for marker in [
+        "pcie.library: found 1AF4:1041 at 00:01.0",
+        "pcie.library: init complete (pcie.library + bcmpcie.library)",
+        "VNETTEST opendevice: PASS virtionet.device unit 0 opened",
+        "VNETTEST station address: 02:6D:36:4B:00:01",
+        "VNETTEST online: expected $00000000 got $00000000 PASS",
+        "VNETTEST cmd_write: expected $00000000 got $00000000 PASS",
+        "VNETTEST tx frame: dst FF:FF:FF:FF:FF:FF ethertype $88B5 payload \"M68KVNET-TX-0001\" (16 bytes)",
+        "VNETTEST cmd_read: PASS received frame ethertype $88B5 payload \"M68KVNET-RX-REPLY-0001\" (22 bytes)",
+        "VNETTEST result: ALL PASS",
+    ] {
+        assert!(
+            serial_log.contains(marker),
+            "expected the serial narration to contain {marker:?} -- \
+             serial log:\n{serial_log}"
+        );
+    }
+    assert!(
+        !serial_log.contains(" FAIL"),
+        "expected no failing check anywhere in the serial log:\n{serial_log}"
+    );
+    // Not our driver and not Prometheus: nothing of either may be named.
+    assert!(
+        !serial_log.to_lowercase().contains("prometheus") && !serial_log.contains("VNETDEV"),
+        "neither prometheus.library nor our own virtionet driver may run here:\n{serial_log}"
+    );
+
     let expected_frame_hex = "ff ff ff ff ff ff 02 6d 36 4b 00 01 88 b5 4d 36 \
         38 4b 56 4e 45 54 2d 54 58 2d 30 30 30 31 00 00 00 00 00 00 00 00 00 \
         00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";

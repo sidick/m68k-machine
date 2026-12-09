@@ -415,8 +415,10 @@ with the rc27 GCC) and `PCIEProbe`; proven by
 `kickstart_3_2_2_a1200_configures_the_pcie_personality_as_product_7`
 (Kickstart's own `expansion.library` adopts the product-7 board) and
 `kickstart_3_2_2_a1200_pcieprobe_proves_the_pcie_library_api`
-(`PCIEPROBE result: ALL PASS`). Board-ROM packaging (step 5) and a real
-Emu68 driver (step 6) are not done.
+(`PCIEPROBE result: ALL PASS`). Step 6 landed too: Emu68's own, unmodified `virtionet.device` runs
+against it (`kickstart_3_2_2_a1200_emu68_virtionet_device_runs_on_our_pcie_library`,
+full SANA-II round trip; `docs/pcie-library.md` §12a). Board-ROM
+packaging (step 5) and `sata.device` are not done.
 
 **Stage 2 landed (2026-09-15), both halves.** Host side: the INTx→INT2
 routing (`INTX_STATUS`/`INTX_ENABLE`/`INTX_TEST`, level-triggered,

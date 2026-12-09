@@ -234,7 +234,13 @@ int main(void)
         io->ios2_Req.io_Command = CMD_READ;
         io->ios2_Data = (APTR)rxBuffer;
         io->ios2_DataLength = sizeof(rxBuffer);
-        io->ios2_PacketType = 0; /* accept any ethertype */
+        /* An explicit type, not 0: SANA-II has no wildcard read type
+         * (unmatched frames are what S2_READORPHAN is for). Our own
+         * driver happened to treat 0 as "any", which let this tool pass
+         * while a compliant driver -- Emu68's virtionet.device, run
+         * against pcie.library in docs/pcie-library.md step 6 -- rightly
+         * classed the reply as unclaimed. */
+        io->ios2_PacketType = VNET_TX_ETHERTYPE;
 
         /* Every prior command on this reused `io` went through DoIO, and
          * ReplyMsg leaves ln_Type at NT_REPLYMSG afterwards; neither

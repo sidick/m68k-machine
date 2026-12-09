@@ -23,6 +23,8 @@ skipped forever while still reporting success.
 | `kickstart-34.5.rom` | Kickstart 1.3, in its doubled 512 KB layout — exercises both the doubling detection and the "too old for Zorro III" path | as above, or `tools/amibake` |
 | `kickstart-46.143.rom` | A byte-swapped image, which is why it is here: it is the fixture for the transparent byte-swap path | as above |
 | `kickstart-47.7.rom` | Kickstart 3.2's first release | as above |
+| `emu68/virtionet.device` | Emu68's own, unmodified `virtionet.device` (MPL-2.0), run against this project's `pcie.library` | `scripts/build-emu68-virtionet.sh` (fetches and builds their source; also writes `emu68/PROVENANCE.txt`). Not licensed media, but kept out of the tree: it is their work, run as-is, never part of this repository |
+| `m68k-machine-emu68-virtionet.hdf` | The image that driver is tested from | `scripts/patch-emu68-virtionet-hdf.sh` |
 
 Each is overridable by environment variable — `M68K_TEST_HDF`,
 `M68K_TEST_KICKSTART`, and `M68K_TEST_KICKSTART_3_1` / `_3_2` / `_34_5` /

@@ -517,8 +517,12 @@ mappings are this project's choice (*Design*).
 
 Calling convention of the *client's* handler: exec's server convention —
 `A0 = $DFF000, A1 = is_Data, A5 = is_Code, A6 = SysBase, D1 = INTF_PORTS,
-D0 = 0` (the vector index); the client returns with `Z` set for "not
-mine, keep walking" or clear for "handled". The library calls each
+D0 = 0` (the vector index). The client's **D0 return value** says
+whether it claimed the interrupt: nonzero = handled, 0 = not mine, keep
+walking. (Not the Z flag: real clients are C functions
+`ULONG isr(D0 irq, A1 data, A6 SysBase)` that leave the flags arbitrary —
+found by running Emu68's `virtionet.device`, step 6 — and an assembly
+server ending `moveq #1,d0`/`moveq #0,d0` agrees with D0 too.) The library calls each
 registered, unmasked client whose line is asserted, in device order, and
 stops at the first that claims it. Its own `INTB_PORTS` server always
 returns `Z` set (the shared-chain rule: it can never know it is alone).
@@ -668,9 +672,46 @@ real-ROM evidence, not absence of complaint.
    boot; wrong-personality boot fails closed.)*
 5. ROM packaging (§10.2) with serial markers from each library's own
    init before DOS.
-6. First real-driver proof (§11).
+6. First real-driver proof (§11). *(Emu68's `virtionet.device` done
+   2026-12-09, see §12a; `sata.device` against a virtual AHCI device
+   not started.)*
 7. Docs in the same commits: `docs/device-ledger.md` row for product 7,
    ADR 0005 / `pci-library.md` status lines, `docs/combined-roadmap.md`.
+
+## 12a. Step 6 result: Emu68's `virtionet.device` runs unmodified
+
+Emu68's own `virtionet.device`, built from their unmodified source by
+`scripts/build-emu68-virtionet.sh` (their CI keeps artifacts for only two
+days and publishes no release, so there is no binary to download), runs on
+real Kickstart 3.2.2 against this library with `--pcibridge=pcie`:
+`kickstart_3_2_2_a1200_emu68_virtionet_device_runs_on_our_pcie_library`.
+`VNetTest` (our SANA-II tool) opens it, reads the station address, goes
+online, transmits a frame the host records byte-for-byte, and receives the
+harness's reply — a full virtio-net round trip, with no Prometheus code and
+none of our own driver on the image.
+
+What the real binary exercises that our probe did not, and what it taught:
+
+- **The handler's return value is D0, not the Z flag.** Their handler is
+  `ULONG isr(D0 irq, A1 data, A6 SysBase)` returning 1/0, flags arbitrary.
+  Our first dispatcher read the Z flag after the call, which would have
+  been wrong for exactly this client (§8.2 corrected; the library now
+  tests D0).
+- **BAR mapping goes logical → bus → logical**: `GetBoardAttrs`
+  (`PRM_MemoryAddrN`, `PRM_MemorySizeN`, `PRM_MemoryFlagsN`; it insists on
+  exactly three answers) → `pci_logic_to_physic_addr` →
+  `ObtainPCIRegion(bus, size)`. Our §5/§7 contract matched.
+- **DMA:** `AllocateDMAMemoryForBoard` with `MEM_NONCACHEABLE`, then the
+  driver demands the block be *bus-contiguous* (translates both ends) —
+  satisfied by identity translation of RAM.
+- **Vectors:** `AllocIntVectors(1,1,MSIX|INTX)` returns 1,
+  `GetIntVectorType` is `INTX`, `AddIntVectorServer(…, 0, …)`.
+- The failure that first looked like a library problem was **our test
+  tool**: `VNetTest` posted its `CMD_READ` with packet type `0`, a
+  wildcard that exists only in our own driver. SANA-II has none, and
+  Emu68's driver rightly classed the reply as unclaimed (it received it:
+  length 36, type `$88B5`, IRQ claimed). `VNetTest` now reads with the
+  explicit type; our own driver and `SanaConform` still pass.
 
 ## 13. Open points
 
