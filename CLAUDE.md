@@ -73,7 +73,9 @@ cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
   in vasm (`hostblk-rom`, `input-rom`, `pktport-rom` — read
   `hostblk-diagrom.s`'s header for the two addressing regimes and the
   vasm `dc.w` no-spaces trap), and gcc-built drivers/libraries
-  (`rtgboard-card`, `prometheus-library`, `virtionet-device`). Each
+  (`rtgboard-card`, `prometheus-library`, `pcie-library`, `virtionet-device`;
+  `pcie-library` is built with the AmigaDev 16.2 GCC under
+  `/opt/m68k-amigaos-gcc-16.2`, the rest still with `/opt/amiga/bin`). Each
   device has a `docs/*-protocol.md` contract document — the register
   map is specified there, not discovered from code.
 

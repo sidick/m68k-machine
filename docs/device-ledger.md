@@ -409,9 +409,14 @@ step 2).** The same card can present as AUTOCONFIG product `7`
 (`prometheus.library`) stays the default and is unchanged. One
 personality per machine. PCIe extended config space (`0x100..0x1000`) now
 reads as present-but-empty. The guest library itself is not built yet
-(`pcie.library`: issue #18, steps 3+). Proven so far: unit tests plus
+(`pcie.library`: issue #18). Step 3 landed the same day:
+`m68k/pcie-library/` (`pcie.library` + `bcmpcie.library`, ROM-safe, built
+with the rc27 GCC) and `PCIEProbe`; proven by
 `kickstart_3_2_2_a1200_configures_the_pcie_personality_as_product_7`
-(Kickstart's own `expansion.library` adopts the product-7 board).
+(Kickstart's own `expansion.library` adopts the product-7 board) and
+`kickstart_3_2_2_a1200_pcieprobe_proves_the_pcie_library_api`
+(`PCIEPROBE result: ALL PASS`). Board-ROM packaging (step 5) and a real
+Emu68 driver (step 6) are not done.
 
 **Stage 2 landed (2026-09-15), both halves.** Host side: the INTx→INT2
 routing (`INTX_STATUS`/`INTX_ENABLE`/`INTX_TEST`, level-triggered,

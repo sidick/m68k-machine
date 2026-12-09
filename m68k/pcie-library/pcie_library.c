@@ -1,0 +1,1559 @@
+/*
+ * pcie_library.c -- pcie.library (and its bcmpcie.library alias): the
+ * OpenPCI v3 / bcmpcie-compatible PCI bus library for the `pcibridge`
+ * Zorro III card in its product-7 personality.
+ *
+ * Written from docs/pcie-library.md, which records the ABI and the
+ * design; it is NOT derived from any third-party library source (that
+ * source is MPL-2.0 and sits behind the licensing firewall in
+ * CLAUDE.md). Section numbers in comments refer to that document.
+ *
+ * ROM-safe by construction (section 2): there are no writable statics.
+ * Everything mutable lives in one AllocMem'd `struct PcieShared`, reached
+ * through the library base; the only file-scope objects are const tables
+ * and strings. exec is reached through the architectural pointer at
+ * address 4, never a SysBase global.
+ *
+ * Two library bases (pcie.library, bcmpcie.library) share that one state,
+ * so a driver opening either name sees the same devices, ownership and
+ * interrupt bookkeeping.
+ */
+
+#include <exec/types.h>
+#include <exec/resident.h>
+#include <exec/libraries.h>
+#include <exec/execbase.h>
+#include <exec/memory.h>
+#include <exec/interrupts.h>
+#include <exec/lists.h>
+#include <hardware/intbits.h>
+#include <dos/dos.h>
+#include <proto/exec.h>
+#include <proto/expansion.h>
+#include <libraries/configvars.h>
+#include <utility/tagitem.h>
+#include <utility/hooks.h>
+#include <stdarg.h>
+
+#include <libraries/pcie.h>
+#include "pcie_card.h"
+
+/* exec via the fixed pointer at address 4 -- no writable global
+ * (section 2). Defined AFTER the proto headers, which only extern-
+ * declare SysBase for their inline call macros to name. */
+#undef SysBase
+#define SysBase (*(struct ExecBase **)4UL)
+
+/* ---- identity ------------------------------------------------------- */
+
+#define LIBVERSION  3 /* >= MIN_OPENPCI_VERSION, so an OpenLibrary asking
+                       * for the interface version succeeds (section 2) */
+#define LIBREVISION 0
+
+static const char name_pcie[]  = "pcie.library";
+static const char name_bcm[]   = "bcmpcie.library";
+static const char id_pcie[]    =
+    "$VER: pcie.library 3.0 (9.12.2026) m68k-machine\r\n";
+static const char id_bcm[]     =
+    "$VER: bcmpcie.library 3.0 (9.12.2026) pcie.library alias\r\n";
+static const char exp_name[]   = "expansion.library";
+
+/* ---- config-space constants used by this library's own enumeration -- */
+
+#define CFG_VENDOR_DEVICE 0x00
+#define CFG_COMMAND       0x04
+#define CFG_STATUS        0x06
+#define CFG_REVISION      0x08
+#define CFG_INTERFACE     0x09
+#define CFG_SUBCLASS      0x0A
+#define CFG_CLASS         0x0B
+#define CFG_HEADER_TYPE   0x0E
+#define CFG_BAR0          0x10
+#define CFG_SUBSYS_VENDOR 0x2C
+#define CFG_SUBSYS_ID     0x2E
+#define CFG_CAP_PTR       0x34
+#define CFG_INT_PIN       0x3D
+
+#define CMD_MEMORY  0x0002U
+#define CMD_MASTER  0x0004U
+#define CMD_INTX_DISABLE 0x0400U /* PCI 2.3 */
+
+#define STATUS_CAPLIST 0x0010U
+
+#define PCIE_MAX_DEVS 32
+
+/* ---- state ----------------------------------------------------------- */
+
+struct PcieDev {
+    struct pci_dev pub;       /* what callers see; MUST stay first */
+    UBYTE  bus, dev, fn, intpin;
+    UBYTE  revision, header;
+    UWORD  subvendor, subdevice;
+    ULONG  barpci[6];         /* PCI bus address; 0 = unassigned */
+    ULONG  barlen[6];
+    struct Interrupt *client; /* the registered server, or NULL */
+    UBYTE  vec_alloc;         /* AllocIntVectors held */
+    UBYTE  masked;            /* MaskIntVector in force */
+};
+
+struct DmaNode {
+    struct MinNode node;
+    APTR  mem;
+    ULONG size;
+};
+
+struct PcieShared {
+    UBYTE *regs;              /* the pcibridge board (cd_BoardAddr) */
+    UBYTE *aperture;          /* regs + PCIB_APERTURE_OFFSET */
+    ULONG  ndevs;
+    struct PcieDev devs[PCIE_MAX_DEVS];
+
+    struct Interrupt ports_server; /* the one INTB_PORTS server */
+    ULONG  server_clients;         /* clients riding it */
+
+    struct MinList dma;       /* DmaNode list */
+    APTR   seglist;
+    struct Library *bases[2];
+};
+
+struct PcieBase {
+    struct Library lib;
+    struct PcieShared *sh;
+};
+
+/* ---- diagnostics (RawDoFmt -> RawPutChar; no debug.lib) --------------- */
+
+extern void pcie_putch(void);
+
+static void dbg(const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    RawDoFmt((CONST_STRPTR)fmt, (APTR)ap, (void (*)())pcie_putch, NULL);
+    va_end(ap);
+}
+
+/* ---- the config-cycle helper (docs/pcibridge-protocol.md section 4) --
+ * Returns the DECODED VALUE the card latches -- real PCI values, so unlike
+ * prometheus.library no offset swapping happens anywhere in this file
+ * (section 6.1). Disable()-wrapped: the register file is shared state. */
+static ULONG cfg_cycle(struct PcieShared *sh, UBYTE bus, UBYTE dev, UBYTE fn,
+                       ULONG offset, UBYTE width, UBYTE op, ULONG wdata)
+{
+    UBYTE *regs = sh->regs;
+    ULONG addr = ((ULONG)bus << 20) | ((ULONG)dev << 15) |
+                 ((ULONG)fn << 12) | (offset & 0x0FFFUL);
+    UBYTE status;
+    ULONG result = 0xFFFFFFFFUL;
+
+    if (width == 1)
+        result = 0xFFUL;
+    else if (width == 2)
+        result = 0xFFFFUL;
+
+    Disable();
+
+    if (op == PCIB_OP_WRITE)
+        *(volatile ULONG *)(regs + PCIB_CFG_DATA) = wdata;
+
+    *(volatile ULONG *)(regs + PCIB_CFG_ADDR) = addr;
+    *(volatile UBYTE *)(regs + PCIB_CFG_WIDTH + 3) = width;
+    *(volatile UBYTE *)(regs + PCIB_CFG_OP + 3) = op;
+
+    status = *(volatile UBYTE *)(regs + PCIB_CFG_STATUS + 3);
+
+    if (status & PCIB_STATUS_REJECTED) {
+        dbg("pcie.library: CFG_OP REJECTED %02lx:%02lx.%lx off $%03lx "
+            "width %ld op %ld\n", (ULONG)bus, (ULONG)dev, (ULONG)fn,
+            offset, (ULONG)width, (ULONG)op);
+    } else if (op == PCIB_OP_READ) {
+        result = *(volatile ULONG *)(regs + PCIB_CFG_DATA);
+    }
+
+    *(volatile UBYTE *)(regs + PCIB_CFG_STATUS + 3) = 0xFF; /* W1C */
+
+    Enable();
+    return result;
+}
+
+static ULONG dev_cfg(struct PcieShared *sh, const struct PcieDev *d,
+                     ULONG offset, UBYTE width)
+{
+    return cfg_cycle(sh, d->bus, d->dev, d->fn, offset, width,
+                     PCIB_OP_READ, 0);
+}
+
+static void dev_cfg_w(struct PcieShared *sh, const struct PcieDev *d,
+                      ULONG offset, UBYTE width, ULONG value)
+{
+    cfg_cycle(sh, d->bus, d->dev, d->fn, offset, width, PCIB_OP_WRITE, value);
+}
+
+/* ---- device lookup / validation -------------------------------------- */
+
+/* Any pointer the library did not hand out is "no such device", never
+ * dereferenced (section 3.2). */
+static struct PcieDev *valid_dev(struct PcieShared *sh, const struct pci_dev *p)
+{
+    ULONG off;
+
+    if (!p || (ULONG)p < (ULONG)sh->devs)
+        return NULL;
+    off = (ULONG)p - (ULONG)sh->devs;
+    if (off >= sh->ndevs * sizeof(struct PcieDev) ||
+        (off % sizeof(struct PcieDev)) != 0)
+        return NULL;
+    return (struct PcieDev *)p;
+}
+
+static ULONG dev_class(const struct PcieDev *d)
+{
+    return d->pub.devclass;
+}
+
+/* ---- enumeration and BAR assignment (section 4) ----------------------- */
+
+static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
+                        ULONG *next_free)
+{
+    UWORD cmd;
+    int i;
+
+    cmd = (UWORD)dev_cfg(sh, d, CFG_COMMAND, 2);
+    dev_cfg_w(sh, d, CFG_COMMAND, 2, (ULONG)(cmd & ~CMD_MEMORY));
+
+    for (i = 0; i < 6; i++) {
+        ULONG off = CFG_BAR0 + (ULONG)i * 4;
+        ULONG orig, probed, mask, size, aligned;
+
+        orig = dev_cfg(sh, d, off, 4);
+
+        if (orig & 1UL)
+            continue; /* I/O BAR: not assigned (no I/O aperture) */
+
+        if (((orig >> 1) & 3UL) == 2UL) {
+            dbg("pcie.library: %02lx:%02lx.%lx BAR%ld is 64-bit -- left "
+                "unassigned\n", (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn,
+                (LONG)i);
+            i++;
+            continue;
+        }
+
+        dev_cfg_w(sh, d, off, 4, 0xFFFFFFFFUL);
+        probed = dev_cfg(sh, d, off, 4);
+        dev_cfg_w(sh, d, off, 4, orig);
+
+        mask = probed & ~0xFUL;
+        if (mask == 0)
+            continue; /* unimplemented */
+
+        size = (~mask) + 1UL;
+        if (size == 0)
+            continue;
+
+        aligned = (*next_free + (size - 1UL)) & ~(size - 1UL);
+        if (aligned < *next_free ||
+            aligned + size < aligned ||
+            aligned + size > PCIB_PCI_MEM_BASE + PCIB_PCI_MEM_BYTES) {
+            dbg("pcie.library: %02lx:%02lx.%lx BAR%ld (size $%06lx) does "
+                "not fit the PCI memory region -- left unassigned\n",
+                (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn, (LONG)i, size);
+            continue;
+        }
+
+        d->barpci[i] = aligned;
+        d->barlen[i] = size;
+        d->pub.base_address[i] = (ULONG)sh->aperture +
+                                 (aligned - PCIB_PCI_MEM_BASE);
+        d->pub.base_size[i] = probed; /* probe read-back (section 5.2) */
+        *next_free = aligned + size;
+
+        dev_cfg_w(sh, d, off, 4, aligned);
+
+        dbg("pcie.library: %02lx:%02lx.%lx BAR%ld -> PCI $%08lx size "
+            "$%06lx\n", (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn,
+            (LONG)i, aligned, size);
+    }
+
+    dev_cfg_w(sh, d, CFG_COMMAND, 2, (ULONG)(CMD_MEMORY | CMD_MASTER));
+    d->pub.master = CMD_MEMORY | CMD_MASTER;
+}
+
+static BOOL record_function(struct PcieShared *sh, UBYTE bus, UBYTE dev,
+                            UBYTE fn, ULONG *next_free)
+{
+    struct PcieDev *d;
+    ULONG vd, cls;
+
+    if (sh->ndevs >= PCIE_MAX_DEVS)
+        return FALSE;
+
+    d = &sh->devs[sh->ndevs];
+    d->bus = bus;
+    d->dev = dev;
+    d->fn = fn;
+
+    vd = cfg_cycle(sh, bus, dev, fn, CFG_VENDOR_DEVICE, 4, PCIB_OP_READ, 0);
+    d->pub.vendor = (UWORD)(vd & 0xFFFFUL);
+    d->pub.device = (UWORD)(vd >> 16);
+    d->pub.devfn = (UBYTE)((dev << 3) | fn);
+
+    cls = dev_cfg(sh, d, CFG_REVISION, 4);          /* class<<8 | revision */
+    d->revision = (UBYTE)(cls & 0xFF);
+    d->pub.devclass = cls >> 8;
+    d->header = (UBYTE)dev_cfg(sh, d, CFG_HEADER_TYPE, 1);
+    d->pub.hdr_type = d->header & 0x7F;
+    d->subvendor = (UWORD)dev_cfg(sh, d, CFG_SUBSYS_VENDOR, 2);
+    d->subdevice = (UWORD)dev_cfg(sh, d, CFG_SUBSYS_ID, 2);
+    d->intpin = (UBYTE)dev_cfg(sh, d, CFG_INT_PIN, 1);
+    d->pub.irq = (d->intpin >= 1 && d->intpin <= 4) ? d->intpin : 0;
+
+    dbg("pcie.library: found %04lx:%04lx at %02lx:%02lx.%lx\n",
+        (ULONG)d->pub.vendor, (ULONG)d->pub.device,
+        (ULONG)bus, (ULONG)dev, (ULONG)fn);
+
+    assign_bars(sh, d, next_free);
+
+    sh->ndevs++;
+    return TRUE;
+}
+
+/* Bus 0 only, flat (section 4): devices 0-31, function 0 always,
+ * functions 1-7 only under the multifunction header bit. */
+static void enumerate_bus0(struct PcieShared *sh)
+{
+    ULONG next_free = PCIB_PCI_MEM_BASE;
+    UWORD dev;
+
+    for (dev = 0; dev < 32; dev++) {
+        ULONG vd = cfg_cycle(sh, 0, (UBYTE)dev, 0, CFG_VENDOR_DEVICE, 4,
+                             PCIB_OP_READ, 0);
+        UBYTE hdr;
+
+        if ((UWORD)(vd & 0xFFFFUL) == 0xFFFF)
+            continue;
+        if (!record_function(sh, 0, (UBYTE)dev, 0, &next_free)) {
+            dbg("pcie.library: device cap (%ld) reached\n",
+                (LONG)PCIE_MAX_DEVS);
+            return;
+        }
+        hdr = (UBYTE)cfg_cycle(sh, 0, (UBYTE)dev, 0, CFG_HEADER_TYPE, 1,
+                               PCIB_OP_READ, 0);
+        if (hdr & 0x80) {
+            UBYTE fn;
+            for (fn = 1; fn < 8; fn++) {
+                ULONG v = cfg_cycle(sh, 0, (UBYTE)dev, fn, CFG_VENDOR_DEVICE,
+                                    4, PCIB_OP_READ, 0);
+                if ((UWORD)(v & 0xFFFFUL) == 0xFFFF)
+                    continue;
+                if (!record_function(sh, 0, (UBYTE)dev, fn, &next_free)) {
+                    dbg("pcie.library: device cap (%ld) reached\n",
+                        (LONG)PCIE_MAX_DEVS);
+                    return;
+                }
+            }
+        }
+    }
+
+    /* Link the (private) next/pred pointers in enumeration order. */
+    {
+        ULONG i;
+        for (i = 0; i < sh->ndevs; i++) {
+            sh->devs[i].pub.next =
+                (i + 1 < sh->ndevs) ? &sh->devs[i + 1].pub : NULL;
+            sh->devs[i].pub.pred = i ? &sh->devs[i - 1].pub : NULL;
+        }
+    }
+}
+
+/* ---- tag iteration (own, so no utility.library / amiga.lib needed) ---- */
+
+static const struct TagItem *next_tag(const struct TagItem **ip)
+{
+    const struct TagItem *t = *ip;
+
+    while (t) {
+        switch (t->ti_Tag) {
+        case TAG_DONE:
+            *ip = NULL;
+            return NULL;
+        case TAG_IGNORE:
+            t++;
+            break;
+        case TAG_MORE:
+            t = (const struct TagItem *)t->ti_Data;
+            break;
+        case TAG_SKIP:
+            t += t->ti_Data + 1;
+            break;
+        default:
+            *ip = t + 1;
+            return t;
+        }
+    }
+    *ip = NULL;
+    return NULL;
+}
+
+/* ---- port and memory-window I/O (section 6.2) ------------------------ */
+
+static UWORD swap16(UWORD v) { return (UWORD)((v << 8) | (v >> 8)); }
+static ULONG swap32(ULONG v)
+{
+    return (v << 24) | ((v & 0xFF00UL) << 8) | ((v >> 8) & 0xFF00UL) |
+           (v >> 24);
+}
+
+static UWORD Lpci_bus(void)
+{
+    return PCIE_BUS_ID;
+}
+
+static UBYTE Lpci_inb(APTR a __asm("a0"))
+{
+    return a ? *(volatile UBYTE *)a : 0xFF;
+}
+
+static void Lpci_outb(UBYTE v __asm("d0"), APTR a __asm("a0"))
+{
+    if (a)
+        *(volatile UBYTE *)a = v;
+}
+
+static UWORD Lpci_inw(APTR a __asm("a0"))
+{
+    return a ? swap16(*(volatile UWORD *)a) : 0xFFFF;
+}
+
+static void Lpci_outw(UWORD v __asm("d0"), APTR a __asm("a0"))
+{
+    if (a)
+        *(volatile UWORD *)a = swap16(v);
+}
+
+static ULONG Lpci_inl(APTR a __asm("a0"))
+{
+    return a ? swap32(*(volatile ULONG *)a) : 0xFFFFFFFFUL;
+}
+
+static void Lpci_outl(ULONG v __asm("d0"), APTR a __asm("a0"))
+{
+    if (a)
+        *(volatile ULONG *)a = swap32(v);
+}
+
+/* The three copy calls are plain CopyMem over the aperture: a byte
+ * stream, byte order not adjusted (section 6.2). */
+static void Lcopy(APTR src __asm("a0"), APTR dst __asm("a1"),
+                  ULONG n __asm("d0"))
+{
+    if (src && dst && n)
+        CopyMem(src, dst, n);
+}
+
+/* ---- find ------------------------------------------------------------- */
+
+static struct pci_dev *find_next(struct PcieShared *sh,
+                                 struct pci_dev *prev, ULONG *start)
+{
+    if (prev) {
+        struct PcieDev *p = valid_dev(sh, prev);
+        if (!p)
+            return NULL;
+        *start = (ULONG)(p - sh->devs) + 1;
+    } else {
+        *start = 0;
+    }
+    return (struct pci_dev *)1; /* "ok" sentinel, never returned */
+}
+
+static struct pci_dev *Lpci_find_device(UWORD vendor __asm("d0"),
+                                        UWORD device __asm("d1"),
+                                        struct pci_dev *prev __asm("a0"),
+                                        struct PcieBase *b __asm("a6"))
+{
+    struct PcieShared *sh = b->sh;
+    ULONG i;
+
+    if (!find_next(sh, prev, &i))
+        return NULL;
+    for (; i < sh->ndevs; i++) {
+        struct PcieDev *d = &sh->devs[i];
+        if (vendor != 0xFFFF && d->pub.vendor != vendor)
+            continue;
+        if (device != 0xFFFF && d->pub.device != device)
+            continue;
+        return &d->pub;
+    }
+    return NULL;
+}
+
+static struct pci_dev *Lpci_find_class(ULONG cls __asm("d0"),
+                                       struct pci_dev *prev __asm("a0"),
+                                       struct PcieBase *b __asm("a6"))
+{
+    struct PcieShared *sh = b->sh;
+    ULONG i;
+
+    if (!find_next(sh, prev, &i))
+        return NULL;
+    for (; i < sh->ndevs; i++) {
+        if (dev_class(&sh->devs[i]) == cls)
+            return &sh->devs[i].pub;
+    }
+    return NULL;
+}
+
+static struct pci_dev *Lpci_find_slot(UBYTE bus __asm("d0"),
+                                      ULONG devfn __asm("d1"),
+                                      struct PcieBase *b __asm("a6"))
+{
+    struct PcieShared *sh = b->sh;
+    ULONG i;
+
+    for (i = 0; i < sh->ndevs; i++) {
+        if (sh->devs[i].bus == bus && sh->devs[i].pub.devfn == (UBYTE)devfn)
+            return &sh->devs[i].pub;
+    }
+    return NULL;
+}
+
+/* ---- config accessors (section 6) -------------------------------------- */
+
+static ULONG read_cfg(struct PcieBase *b, struct pci_dev *dev,
+                      ULONG offset, UBYTE width)
+{
+    struct PcieDev *d = valid_dev(b->sh, dev);
+
+    if (!d || offset >= 0x1000UL || (offset & (width - 1)) != 0 ||
+        offset + width > 0x1000UL)
+        return width == 1 ? 0xFFUL : width == 2 ? 0xFFFFUL : 0xFFFFFFFFUL;
+    return dev_cfg(b->sh, d, offset, width);
+}
+
+static void write_cfg(struct PcieBase *b, struct pci_dev *dev,
+                      ULONG offset, UBYTE width, ULONG value)
+{
+    struct PcieDev *d = valid_dev(b->sh, dev);
+
+    if (!d || offset >= 0x1000UL || (offset & (width - 1)) != 0 ||
+        offset + width > 0x1000UL)
+        return;
+    dev_cfg_w(b->sh, d, offset, width, value);
+}
+
+/* Classic calls take a UBYTE offset; misaligned is a caller error and is
+ * aligned down (section 6.1). */
+static UBYTE Lrd_b(UBYTE reg __asm("d0"), struct pci_dev *dev __asm("a0"),
+                   struct PcieBase *b __asm("a6"))
+{ return (UBYTE)read_cfg(b, dev, reg, 1); }
+static UWORD Lrd_w(UBYTE reg __asm("d0"), struct pci_dev *dev __asm("a0"),
+                   struct PcieBase *b __asm("a6"))
+{ return (UWORD)read_cfg(b, dev, reg & ~1UL, 2); }
+static ULONG Lrd_l(UBYTE reg __asm("d0"), struct pci_dev *dev __asm("a0"),
+                   struct PcieBase *b __asm("a6"))
+{ return read_cfg(b, dev, reg & ~3UL, 4); }
+static void Lwr_b(UBYTE reg __asm("d0"), UBYTE v __asm("d1"),
+                  struct pci_dev *dev __asm("a0"),
+                  struct PcieBase *b __asm("a6"))
+{ write_cfg(b, dev, reg, 1, v); }
+static void Lwr_w(UBYTE reg __asm("d0"), UWORD v __asm("d1"),
+                  struct pci_dev *dev __asm("a0"),
+                  struct PcieBase *b __asm("a6"))
+{ write_cfg(b, dev, reg & ~1UL, 2, v); }
+static void Lwr_l(UBYTE reg __asm("d0"), ULONG v __asm("d1"),
+                  struct pci_dev *dev __asm("a0"),
+                  struct PcieBase *b __asm("a6"))
+{ write_cfg(b, dev, reg & ~3UL, 4, v); }
+
+static UBYTE Lxrd_b(ULONG reg __asm("d0"), struct pci_dev *dev __asm("a0"),
+                    struct PcieBase *b __asm("a6"))
+{ return (UBYTE)read_cfg(b, dev, reg, 1); }
+static UWORD Lxrd_w(ULONG reg __asm("d0"), struct pci_dev *dev __asm("a0"),
+                    struct PcieBase *b __asm("a6"))
+{ return (UWORD)read_cfg(b, dev, reg & ~1UL, 2); }
+static ULONG Lxrd_l(ULONG reg __asm("d0"), struct pci_dev *dev __asm("a0"),
+                    struct PcieBase *b __asm("a6"))
+{ return read_cfg(b, dev, reg & ~3UL, 4); }
+static void Lxwr_b(ULONG reg __asm("d0"), UBYTE v __asm("d1"),
+                   struct pci_dev *dev __asm("a0"),
+                   struct PcieBase *b __asm("a6"))
+{ write_cfg(b, dev, reg, 1, v); }
+static void Lxwr_w(ULONG reg __asm("d0"), UWORD v __asm("d1"),
+                   struct pci_dev *dev __asm("a0"),
+                   struct PcieBase *b __asm("a6"))
+{ write_cfg(b, dev, reg & ~1UL, 2, v); }
+static void Lxwr_l(ULONG reg __asm("d0"), ULONG v __asm("d1"),
+                   struct pci_dev *dev __asm("a0"),
+                   struct PcieBase *b __asm("a6"))
+{ write_cfg(b, dev, reg & ~3UL, 4, v); }
+
+static BOOL Lpci_set_master(struct pci_dev *dev __asm("a0"),
+                            struct PcieBase *b __asm("a6"))
+{
+    struct PcieShared *sh = b->sh;
+    struct PcieDev *d = valid_dev(sh, dev);
+    UWORD cmd;
+
+    if (!d)
+        return FALSE;
+    cmd = (UWORD)(dev_cfg(sh, d, CFG_COMMAND, 2) | CMD_MASTER);
+    dev_cfg_w(sh, d, CFG_COMMAND, 2, cmd);
+    d->pub.master = cmd;
+    return TRUE;
+}
+
+/* ---- capabilities (section 6.4) ----------------------------------------- */
+
+static ULONG find_cap(struct PcieShared *sh, struct PcieDev *d, UBYTE id)
+{
+    ULONG status = dev_cfg(sh, d, CFG_STATUS, 2);
+    ULONG hdr, offset, first, visited[2] = { 0, 0 };
+
+    if (!(status & STATUS_CAPLIST))
+        return 0;
+    hdr = dev_cfg(sh, d, CFG_HEADER_TYPE, 1) & 0x7F;
+    if (hdr > 2)
+        return 0;
+    offset = dev_cfg(sh, d, hdr == 2 ? 0x14 : CFG_CAP_PTR, 1);
+    first = hdr == 2 ? 0x48 : 0x40;
+
+    while ((offset &= 0xFC) != 0) {
+        ULONG idx, bit, v;
+
+        if (offset < first)
+            return 0;
+        idx = offset >> 2;
+        bit = 1UL << (idx & 31);
+        if (visited[idx >> 5] & bit)
+            return 0;
+        visited[idx >> 5] |= bit;
+        v = dev_cfg(sh, d, offset, 2);
+        if ((v & 0xFF) == 0xFF)
+            return 0;
+        if ((v & 0xFF) == id)
+            return offset;
+        offset = v >> 8;
+    }
+    return 0;
+}
+
+static ULONG find_ext_cap(struct PcieShared *sh, struct PcieDev *d, UWORD id)
+{
+    ULONG visited[32], offset = 0x100;
+    int i;
+
+    for (i = 0; i < 32; i++)
+        visited[i] = 0;
+
+    while (offset) {
+        ULONG idx, bit, v;
+
+        if (offset < 0x100 || offset > 0xFFC || (offset & 3))
+            return 0;
+        idx = offset >> 2;
+        bit = 1UL << (idx & 31);
+        if (visited[idx >> 5] & bit)
+            return 0;
+        visited[idx >> 5] |= bit;
+        v = dev_cfg(sh, d, offset, 4);
+        if (v == 0 || v == 0xFFFFFFFFUL)
+            return 0;
+        if ((v & 0xFFFF) == id)
+            return offset;
+        offset = v >> 20;
+    }
+    return 0;
+}
+
+static ULONG LFindCapability(struct pci_dev *dev __asm("a0"),
+                             UBYTE id __asm("d0"),
+                             struct PcieBase *b __asm("a6"))
+{
+    struct PcieDev *d = valid_dev(b->sh, dev);
+    return d ? find_cap(b->sh, d, id) : 0;
+}
+
+static ULONG LFindExtCapability(struct pci_dev *dev __asm("a0"),
+                                UWORD id __asm("d0"),
+                                struct PcieBase *b __asm("a6"))
+{
+    struct PcieDev *d = valid_dev(b->sh, dev);
+    return d ? find_ext_cap(b->sh, d, id) : 0;
+}
+
+/* ---- boards, tags and attributes (section 5) ----------------------------- */
+
+static BOOL tag_matches(const struct PcieDev *d, ULONG tag, ULONG value)
+{
+    ULONG actual, mask = 0xFFFFFFFFUL;
+
+    switch (tag) {
+    case PRM_Vendor:       actual = d->pub.vendor;          mask = 0xFFFF; break;
+    case PRM_Device:       actual = d->pub.device;          mask = 0xFFFF; break;
+    case PRM_Class:        actual = d->pub.devclass >> 16;  mask = 0xFF;   break;
+    case PRM_SubClass:     actual = d->pub.devclass >> 8;   mask = 0xFF;   break;
+    case PRM_Interface:    actual = d->pub.devclass;        mask = 0xFF;   break;
+    case PRM_Revision:     actual = d->revision;            mask = 0xFF;   break;
+    case PRM_SubsysVendor: actual = d->subvendor;           mask = 0xFFFF; break;
+    case PRM_SubsysID:     actual = d->subdevice;           mask = 0xFFFF; break;
+    case PRM_BusNumber:    actual = d->bus;                 break;
+    case PRM_SlotNumber:   actual = d->pub.devfn >> 3;      break;
+    case PRM_FunctionNumber: actual = d->pub.devfn & 7;     break;
+    case PRM_MemRangeLower:
+    case PRM_MemRangeUpper:
+        return FALSE; /* observable quirk: never matches (section 5.1) */
+    default:
+        return TRUE;  /* unrecognised tags are ignored */
+    }
+    return (actual & mask) == (value & mask);
+}
+
+static struct pci_dev *LFindBoardA(struct pci_dev *prev __asm("a0"),
+                                   struct TagItem *tags __asm("a1"),
+                                   struct PcieBase *b __asm("a6"))
+{
+    struct PcieShared *sh = b->sh;
+    ULONG i;
+
+    if (!find_next(sh, prev, &i))
+        return NULL;
+    for (; i < sh->ndevs; i++) {
+        const struct TagItem *it = tags, *t;
+        BOOL ok = TRUE;
+
+        while (ok && (t = next_tag(&it)) != NULL)
+            ok = tag_matches(&sh->devs[i], t->ti_Tag, t->ti_Data);
+        if (ok)
+            return &sh->devs[i].pub;
+    }
+    return NULL;
+}
+
+static BOOL attr(struct PcieShared *sh, const struct PcieDev *d, ULONG tag,
+                 ULONG *out)
+{
+    if (tag >= PRM_MemoryAddr0 && tag <= PRM_MemoryAddr5) {
+        *out = d->pub.base_address[tag - PRM_MemoryAddr0];
+    } else if (tag >= PRM_MemoryFlags0 && tag <= PRM_MemoryFlags5) {
+        *out = d->pub.base_size[tag - PRM_MemoryFlags0] & 15UL;
+    } else if (tag >= PRM_MemorySize0 && tag <= PRM_MemorySize5) {
+        ULONG raw = d->pub.base_size[tag - PRM_MemorySize0];
+        *out = raw ? (ULONG)(0UL - (raw & 0xFFFFFFF0UL)) : 0;
+    } else {
+        switch (tag) {
+        case PRM_Vendor:       *out = d->pub.vendor; break;
+        case PRM_Device:       *out = d->pub.device; break;
+        case PRM_Revision:     *out = d->revision; break;
+        case PRM_Class:        *out = (d->pub.devclass >> 16) & 0xFF; break;
+        case PRM_SubClass:     *out = (d->pub.devclass >> 8) & 0xFF; break;
+        case PRM_Interface:    *out = d->pub.devclass & 0xFF; break;
+        case PRM_HeaderType:   *out = d->header; break;
+        case PRM_SubsysVendor: *out = d->subvendor; break;
+        case PRM_SubsysID:     *out = d->subdevice; break;
+        case PRM_BusNumber:    *out = d->bus; break;
+        case PRM_SlotNumber:   *out = d->pub.devfn >> 3; break;
+        case PRM_FunctionNumber: *out = d->pub.devfn & 7; break;
+        case PRM_InterruptLine: *out = d->pub.irq; break;
+        case PRM_InterruptPin: *out = d->intpin; break;
+        case PRM_LegacyIOSpace: *out = (ULONG)d->pub.legacy_io; break;
+        case PRM_PCIToHostOffset: *out = 0; break;
+        case PRM_ROM_Address:  *out = d->pub.rom_address; break;
+        case PRM_ROM_Size:     *out = d->pub.rom_size; break;
+        case PRM_ROM_Flags:    *out = 0; break;
+        case PRM_BoardOwner:   *out = (ULONG)d->pub.owner; break;
+        case PRM_PCIMemWindowLow:  *out = PCIB_PCI_MEM_BASE; break;
+        case PRM_PCIMemWindowHigh: *out = PCIB_PCI_MEM_BASE + PCIB_PCI_MEM_BYTES; break;
+        default:
+            (void)sh;
+            return FALSE; /* incl. PRM_ConfigArea: no mapped config area */
+        }
+    }
+    return TRUE;
+}
+
+static ULONG LGetBoardAttrsA(struct pci_dev *dev __asm("a0"),
+                             struct TagItem *tags __asm("a1"),
+                             struct PcieBase *b __asm("a6"))
+{
+    struct PcieDev *d = valid_dev(b->sh, dev);
+    const struct TagItem *it = tags, *t;
+    ULONG count = 0;
+
+    if (!d || !tags)
+        return 0;
+    while ((t = next_tag(&it)) != NULL) {
+        ULONG v;
+        if (!t->ti_Data)
+            continue;
+        if (attr(b->sh, d, t->ti_Tag, &v)) {
+            *(ULONG *)t->ti_Data = v;
+            count++;
+        }
+    }
+    return count;
+}
+
+static BOOL LSetBoardAttrsA(struct pci_dev *dev __asm("a0"),
+                            struct TagItem *tags __asm("a1"),
+                            struct PcieBase *b __asm("a6"))
+{
+    struct PcieDev *d = valid_dev(b->sh, dev);
+    const struct TagItem *it = tags, *t;
+    BOOL ok = TRUE;
+
+    if (!d || !tags)
+        return FALSE;
+    while ((t = next_tag(&it)) != NULL) {
+        if (t->ti_Tag != PRM_BoardOwner) {
+            ok = FALSE;
+            continue;
+        }
+        Forbid();
+        if (t->ti_Data == 0 || d->pub.owner == NULL)
+            d->pub.owner = (struct Node *)t->ti_Data;
+        else
+            ok = FALSE;
+        Permit();
+    }
+    return ok;
+}
+
+/* ---- ownership (section 5.4) ---------------------------------------------- */
+
+static BOOL Lpci_obtain_card(struct pci_dev *dev __asm("a0"),
+                             struct PcieBase *b __asm("a6"))
+{
+    struct PcieDev *d = valid_dev(b->sh, dev);
+    BOOL ok = FALSE;
+
+    if (!d)
+        return FALSE;
+    Forbid();
+    if (d->pub.owner == NULL) {
+        d->pub.owner = (struct Node *)FindTask(NULL);
+        ok = TRUE;
+    }
+    Permit();
+    return ok;
+}
+
+static void Lpci_release_card(struct pci_dev *dev __asm("a0"),
+                              struct PcieBase *b __asm("a6"))
+{
+    struct PcieDev *d = valid_dev(b->sh, dev);
+
+    if (!d)
+        return;
+    Forbid();
+    if (d->pub.owner == (struct Node *)FindTask(NULL))
+        d->pub.owner = NULL;
+    Permit();
+}
+
+static ULONG Lprivate(void) { return 0; }
+
+/* ---- regions, translation and DMA (section 7) ------------------------------- */
+
+static APTR LObtainPCIRegion(struct pci_dev *dev __asm("a0"),
+                             ULONG region __asm("a1"),
+                             ULONG size __asm("d0"),
+                             struct PcieBase *b __asm("a6"))
+{
+    struct PcieShared *sh = b->sh;
+    struct PcieDev *d = valid_dev(sh, dev);
+    int i;
+
+    if (!d || region == 0)
+        return NULL;
+    for (i = 0; i < 6; i++) {
+        ULONG base = d->barpci[i], len = d->barlen[i], off;
+
+        if (!base || region < base)
+            continue;
+        off = region - base;
+        if (off > len || size > len - off)
+            continue;
+        return (APTR)((ULONG)sh->aperture + (region - PCIB_PCI_MEM_BASE));
+    }
+    return NULL;
+}
+
+static void LReleasePCIRegion(struct pci_dev *dev __asm("a0"),
+                              APTR addr __asm("a1"))
+{
+    (void)dev;
+    (void)addr; /* mappings last for the library's life */
+}
+
+static APTR Lpci_logic_to_physic(APTR addr __asm("a0"),
+                                 struct pci_dev *dev __asm("a1"),
+                                 struct PcieBase *b __asm("a6"))
+{
+    struct PcieShared *sh = b->sh;
+    struct PcieDev *d = valid_dev(sh, dev);
+    ULONG a = (ULONG)addr;
+    int i;
+
+    if (!addr)
+        return NULL;
+    if (d) {
+        for (i = 0; i < 6; i++) {
+            ULONG lbase, len = d->barlen[i];
+
+            if (!d->barpci[i])
+                continue;
+            lbase = (ULONG)sh->aperture + (d->barpci[i] - PCIB_PCI_MEM_BASE);
+            if (a >= lbase && a - lbase < len)
+                return (APTR)(d->barpci[i] + (a - lbase));
+        }
+    }
+    /* RAM: bus address == guest physical address (section 7.2). */
+    return TypeOfMem(addr) ? addr : NULL;
+}
+
+static APTR Lpci_physic_to_logic(APTR addr __asm("a0"),
+                                 struct pci_dev *dev __asm("a1"),
+                                 struct PcieBase *b __asm("a6"))
+{
+    struct PcieShared *sh = b->sh;
+    struct PcieDev *d = valid_dev(sh, dev);
+    ULONG a = (ULONG)addr;
+    int i;
+
+    if (!addr)
+        return NULL;
+    if (d) {
+        for (i = 0; i < 6; i++) {
+            ULONG pbase = d->barpci[i], len = d->barlen[i];
+
+            if (!pbase)
+                continue;
+            if (a >= pbase && a - pbase < len)
+                return (APTR)((ULONG)sh->aperture +
+                              (pbase - PCIB_PCI_MEM_BASE) + (a - pbase));
+        }
+    }
+    return TypeOfMem(addr) ? addr : NULL;
+}
+
+static APTR dma_alloc(struct PcieShared *sh, ULONG size)
+{
+    struct DmaNode *n;
+    APTR mem;
+
+    if (size == 0)
+        return NULL;
+    size = (size + 3UL) & ~3UL;
+    n = (struct DmaNode *)AllocMem(sizeof(*n), MEMF_PUBLIC | MEMF_CLEAR);
+    if (!n)
+        return NULL;
+    mem = AllocMem(size, MEMF_PUBLIC);
+    if (!mem) {
+        FreeMem(n, sizeof(*n));
+        return NULL;
+    }
+    n->mem = mem;
+    n->size = size;
+    Forbid();
+    AddTail((struct List *)&sh->dma, (struct Node *)n);
+    Permit();
+    return mem;
+}
+
+static void dma_free(struct PcieShared *sh, APTR mem)
+{
+    struct DmaNode *n, *found = NULL;
+
+    if (!mem)
+        return;
+    Forbid();
+    for (n = (struct DmaNode *)sh->dma.mlh_Head; n->node.mln_Succ;
+         n = (struct DmaNode *)n->node.mln_Succ) {
+        if (n->mem == mem) {
+            Remove((struct Node *)n);
+            found = n;
+            break;
+        }
+    }
+    Permit();
+    if (found) { /* unknown addresses are a no-op (section 7.3) */
+        FreeMem(found->mem, found->size);
+        FreeMem(found, sizeof(*found));
+    }
+}
+
+/* flags (MEM_PCI/NONCACHEABLE/24BITDMA) are accepted and ignored. */
+static APTR Lpci_allocdma(ULONG size __asm("d0"), ULONG flags __asm("d1"),
+                          struct PcieBase *b __asm("a6"))
+{
+    (void)flags;
+    return dma_alloc(b->sh, size);
+}
+
+static void Lpci_freedma(APTR mem __asm("a0"), ULONG size __asm("d0"),
+                         struct PcieBase *b __asm("a6"))
+{
+    (void)size;
+    dma_free(b->sh, mem);
+}
+
+static APTR LAllocDMAForBoard(struct pci_dev *dev __asm("a0"),
+                              ULONG size __asm("d0"), ULONG flags __asm("d1"),
+                              struct PcieBase *b __asm("a6"))
+{
+    (void)dev;
+    (void)flags;
+    return dma_alloc(b->sh, size);
+}
+
+static void LReleaseDMAForBoard(struct pci_dev *dev __asm("a0"),
+                                APTR mem __asm("a1"), ULONG size __asm("d0"),
+                                struct PcieBase *b __asm("a6"))
+{
+    (void)dev;
+    (void)size;
+    dma_free(b->sh, mem);
+}
+
+/* The reference accepts these and retains/calls nothing (section 7.3). */
+static BOOL LAddMemHandler(struct pci_dev *dev __asm("a0"),
+                           struct Hook *hook __asm("a1"),
+                           BYTE pri __asm("d0"))
+{
+    (void)dev; (void)hook; (void)pri;
+    return TRUE;
+}
+
+static BOOL LRemMemHandler(struct pci_dev *dev __asm("a0"),
+                           struct Hook *hook __asm("a1"))
+{
+    (void)dev; (void)hook;
+    return TRUE;
+}
+
+/* ---- MSI, FLR (section 8.5, 6.6): present, minimal --------------------------- */
+
+static LONG LEnableMSI(struct pci_dev *dev __asm("a0"))
+{ (void)dev; return PCIE_ERR_NOTSUPP; }
+static void LDisableMSI(struct pci_dev *dev __asm("a0")) { (void)dev; }
+static void LMaskMSI(struct pci_dev *dev __asm("a0")) { (void)dev; }
+static void LUnmaskMSI(struct pci_dev *dev __asm("a0")) { (void)dev; }
+static LONG LFLR(struct pci_dev *dev __asm("a0"))
+{ (void)dev; return PCIE_ERR_NOTSUPP; }
+
+/* ---- interrupts (section 8) -------------------------------------------------- */
+
+extern void pcie_int_server(void);
+extern ULONG pcie_call_server(APTR code, APTR data);
+
+/* The bridge's INTX_ENABLE bit for a line = "some registered, unmasked
+ * client sits on it". Recomputed from the device table every time, so
+ * removing or masking one client can never deafen another sharing the
+ * line (the section 8.3 hazard, solved by construction rather than by
+ * reference counts). Caller holds Disable(). */
+static void update_enable(struct PcieShared *sh)
+{
+    ULONG enable = 0, i;
+
+    for (i = 0; i < sh->ndevs; i++) {
+        struct PcieDev *d = &sh->devs[i];
+        if (d->client && !d->masked && d->intpin >= 1 && d->intpin <= 4)
+            enable |= 1UL << (d->intpin - 1);
+    }
+    *(volatile ULONG *)(sh->regs + PCIB_INTX_ENABLE) = enable;
+}
+
+/* INT2 dispatch (called from pcie_int_server, A1 = the shared state):
+ * walk the registered clients whose line is asserted, in device order,
+ * stopping at the first that claims it. Interrupt context: no
+ * allocation, no waiting. */
+void pcie_isr(struct PcieShared *sh)
+{
+    ULONG status = *(volatile ULONG *)(sh->regs + PCIB_INTX_STATUS);
+    ULONG i;
+
+    status &= *(volatile ULONG *)(sh->regs + PCIB_INTX_ENABLE);
+    if (!status)
+        return;
+    for (i = 0; i < sh->ndevs; i++) {
+        struct PcieDev *d = &sh->devs[i];
+        struct Interrupt *c = d->client;
+
+        if (!c || d->masked || d->intpin < 1 || d->intpin > 4)
+            continue;
+        if (!(status & (1UL << (d->intpin - 1))))
+            continue;
+        if (pcie_call_server((APTR)c->is_Code, c->is_Data))
+            break;
+    }
+}
+
+static LONG LAllocIntVectors(struct pci_dev *dev __asm("a0"),
+                             ULONG min __asm("d0"), ULONG max __asm("d1"),
+                             ULONG flags __asm("d2"),
+                             struct PcieBase *b __asm("a6"))
+{
+    struct PcieDev *d = valid_dev(b->sh, dev);
+    LONG result;
+
+    if (!d || min == 0 || min > max || (flags & ~PCI_IRQ_ALL_TYPES) != 0)
+        return PCIE_ERR_INVAL;
+    if (!(flags & PCI_IRQ_INTX) || min > 1)
+        return PCIE_ERR_NOTSUPP;
+    if (d->intpin < 1 || d->intpin > 4)
+        return PCIE_ERR_NODEV;
+
+    Disable();
+    if (d->vec_alloc) {
+        result = PCIE_ERR_BUSY;
+    } else {
+        d->vec_alloc = 1;
+        d->masked = 0;
+        result = 1;
+    }
+    Enable();
+    return result;
+}
+
+/* Detach whatever is on the device; caller holds Disable(). Returns
+ * TRUE if it dropped the last client riding the shared PORTS server. */
+static BOOL detach_client(struct PcieShared *sh, struct PcieDev *d)
+{
+    if (!d->client)
+        return FALSE;
+    d->client = NULL;
+    update_enable(sh);
+    return --sh->server_clients == 0;
+}
+
+static void LFreeIntVectors(struct pci_dev *dev __asm("a0"),
+                            struct PcieBase *b __asm("a6"))
+{
+    struct PcieShared *sh = b->sh;
+    struct PcieDev *d = valid_dev(sh, dev);
+    BOOL last;
+
+    if (!d)
+        return;
+    Disable();
+    last = detach_client(sh, d);
+    d->vec_alloc = 0;
+    d->masked = 0;
+    Enable();
+    if (last)
+        RemIntServer(INTB_PORTS, &sh->ports_server);
+}
+
+static LONG LAddIntVectorServer(struct pci_dev *dev __asm("a0"),
+                                ULONG vec __asm("d0"),
+                                struct Interrupt *intr __asm("a1"),
+                                struct PcieBase *b __asm("a6"))
+{
+    struct PcieShared *sh = b->sh;
+    struct PcieDev *d = valid_dev(sh, dev);
+    BOOL first = FALSE;
+    LONG result = PCIE_OK;
+
+    if (!d || !intr || !intr->is_Code || vec != 0 || !d->vec_alloc)
+        return PCIE_ERR_INVAL;
+
+    Disable();
+    if (d->client) {
+        result = (d->client == intr) ? PCIE_OK : PCIE_ERR_BUSY;
+    } else {
+        d->client = intr;
+        first = (sh->server_clients++ == 0);
+    }
+    Enable();
+
+    if (first)
+        AddIntServer(INTB_PORTS, &sh->ports_server);
+    if (result == PCIE_OK) {
+        Disable();
+        update_enable(sh);
+        Enable();
+    }
+    return result;
+}
+
+static void LRemIntVectorServer(struct pci_dev *dev __asm("a0"),
+                                ULONG vec __asm("d0"),
+                                struct Interrupt *intr __asm("a1"),
+                                struct PcieBase *b __asm("a6"))
+{
+    struct PcieShared *sh = b->sh;
+    struct PcieDev *d = valid_dev(sh, dev);
+    BOOL last = FALSE;
+
+    if (!d || vec != 0 || !intr)
+        return;
+    Disable();
+    if (d->client == intr)
+        last = detach_client(sh, d);
+    Enable();
+    if (last)
+        RemIntServer(INTB_PORTS, &sh->ports_server);
+}
+
+/* ISR-callable: no semaphores, no waiting (section 8.2). */
+static BOOL set_mask(struct PcieShared *sh, struct PcieDev *d, BOOL mask)
+{
+    if (!d || !d->vec_alloc || !d->client)
+        return FALSE;
+    Disable();
+    d->masked = mask ? 1 : 0;
+    update_enable(sh);
+    Enable();
+    return TRUE;
+}
+
+static BOOL LMaskIntVector(struct pci_dev *dev __asm("a0"),
+                           ULONG vec __asm("d0"),
+                           struct PcieBase *b __asm("a6"))
+{
+    return vec == 0 && set_mask(b->sh, valid_dev(b->sh, dev), TRUE);
+}
+
+static BOOL LUnmaskIntVector(struct pci_dev *dev __asm("a0"),
+                             ULONG vec __asm("d0"),
+                             struct PcieBase *b __asm("a6"))
+{
+    return vec == 0 && set_mask(b->sh, valid_dev(b->sh, dev), FALSE);
+}
+
+static ULONG LGetIntVectorType(struct pci_dev *dev __asm("a0"),
+                               struct PcieBase *b __asm("a6"))
+{
+    struct PcieDev *d = valid_dev(b->sh, dev);
+    return d && d->vec_alloc ? PCI_IRQ_INTX : 0;
+}
+
+/* PCI 2.3 INTx-disable on the function plus the bridge-side mask;
+ * returns TRUE iff the function's line is currently asserted. */
+static BOOL LCheckSetINTxMask(struct pci_dev *dev __asm("a0"),
+                              BOOL mask __asm("d0"),
+                              struct PcieBase *b __asm("a6"))
+{
+    struct PcieShared *sh = b->sh;
+    struct PcieDev *d = valid_dev(sh, dev);
+    ULONG status;
+    UWORD cmd;
+
+    if (!d || d->intpin < 1 || d->intpin > 4)
+        return FALSE;
+    cmd = (UWORD)dev_cfg(sh, d, CFG_COMMAND, 2);
+    cmd = mask ? (UWORD)(cmd | CMD_INTX_DISABLE)
+               : (UWORD)(cmd & ~CMD_INTX_DISABLE);
+    dev_cfg_w(sh, d, CFG_COMMAND, 2, cmd);
+    status = *(volatile ULONG *)(sh->regs + PCIB_INTX_STATUS);
+    return (status & (1UL << (d->intpin - 1))) ? TRUE : FALSE;
+}
+
+/* ---- legacy interrupt calls (section 8.4) --------------------------------------- */
+
+static BOOL Lpci_add_intserver(struct Interrupt *intr __asm("a0"),
+                               struct pci_dev *dev __asm("a1"),
+                               struct PcieBase *b __asm("a6"))
+{
+    struct PcieDev *d = valid_dev(b->sh, dev);
+
+    if (!d || !intr || !d->pub.irq)
+        return FALSE;
+    if (LAllocIntVectors(dev, 1, 1, PCI_IRQ_INTX, b) != 1)
+        return FALSE;
+    if (LAddIntVectorServer(dev, 0, intr, b) != PCIE_OK) {
+        LFreeIntVectors(dev, b);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void Lpci_rem_intserver(struct Interrupt *intr __asm("a0"),
+                               struct pci_dev *dev __asm("a1"),
+                               struct PcieBase *b __asm("a6"))
+{
+    if (!intr)
+        return;
+    LRemIntVectorServer(dev, 0, intr, b);
+    LFreeIntVectors(dev, b);
+}
+
+/* ---- library plumbing --------------------------------------------------------------- */
+
+static struct PcieBase *LOpen(ULONG ver __asm("d0"),
+                              struct PcieBase *b __asm("a6"))
+{
+    (void)ver;
+    b->lib.lib_OpenCnt++;
+    b->sh->bases[0]->lib_Flags &= (UBYTE)~LIBF_DELEXP;
+    b->sh->bases[1]->lib_Flags &= (UBYTE)~LIBF_DELEXP;
+    return b;
+}
+
+static void free_base(struct Library *l)
+{
+    FreeMem((UBYTE *)l - l->lib_NegSize, l->lib_NegSize + l->lib_PosSize);
+}
+
+static APTR LExpunge(struct PcieBase *b __asm("a6"))
+{
+    struct PcieShared *sh = b->sh;
+    APTR seg = NULL;
+
+    Forbid();
+    sh->bases[0]->lib_Flags |= LIBF_DELEXP;
+    sh->bases[1]->lib_Flags |= LIBF_DELEXP;
+    if (!sh->bases[0]->lib_OpenCnt && !sh->bases[1]->lib_OpenCnt) {
+        struct DmaNode *n;
+
+        /* Release anything a driver forgot, then drop the shared state. */
+        while ((n = (struct DmaNode *)RemHead((struct List *)&sh->dma)) != NULL) {
+            FreeMem(n->mem, n->size);
+            FreeMem(n, sizeof(*n));
+        }
+        if (sh->server_clients)
+            RemIntServer(INTB_PORTS, &sh->ports_server);
+        *(volatile ULONG *)(sh->regs + PCIB_INTX_ENABLE) = 0;
+
+        seg = sh->seglist;
+        Remove((struct Node *)sh->bases[0]);
+        Remove((struct Node *)sh->bases[1]);
+        {
+            struct Library *l0 = sh->bases[0], *l1 = sh->bases[1];
+            FreeMem(sh, sizeof(*sh));
+            free_base(l0);
+            free_base(l1);
+        }
+    }
+    Permit();
+    return seg;
+}
+
+static APTR LClose(struct PcieBase *b __asm("a6"))
+{
+    if (--b->lib.lib_OpenCnt == 0 && (b->lib.lib_Flags & LIBF_DELEXP))
+        return LExpunge(b);
+    return NULL;
+}
+
+static ULONG LReserved(void) { return 0; }
+
+/* The vector table (section 3.1): the four standard slots, then -30 ...
+ * -378 in the documented order. A misplaced slot is a silent
+ * wrong-function call, so the count is asserted at build time and the
+ * probe spot-checks LVOs. */
+static const APTR FuncTab[] = {
+    (APTR)LOpen, (APTR)LClose, (APTR)LExpunge, (APTR)LReserved,
+    (APTR)Lpci_bus,                 /*  -30 */
+    (APTR)Lpci_inb,                 /*  -36 */
+    (APTR)Lpci_outb,                /*  -42 */
+    (APTR)Lpci_inw,                 /*  -48 */
+    (APTR)Lpci_outw,                /*  -54 */
+    (APTR)Lpci_inl,                 /*  -60 */
+    (APTR)Lpci_outl,                /*  -66 */
+    (APTR)Lcopy,                    /*  -72 pci_to_hostcpy */
+    (APTR)Lcopy,                    /*  -78 host_to_pcicpy */
+    (APTR)Lcopy,                    /*  -84 pci_to_pcicpy */
+    (APTR)Lpci_find_device,         /*  -90 */
+    (APTR)Lpci_find_class,          /*  -96 */
+    (APTR)Lpci_find_slot,           /* -102 */
+    (APTR)Lrd_b,                    /* -108 */
+    (APTR)Lrd_w,                    /* -114 */
+    (APTR)Lrd_l,                    /* -120 */
+    (APTR)Lwr_b,                    /* -126 */
+    (APTR)Lwr_w,                    /* -132 */
+    (APTR)Lwr_l,                    /* -138 */
+    (APTR)Lpci_set_master,          /* -144 */
+    (APTR)Lpci_add_intserver,       /* -150 */
+    (APTR)Lpci_rem_intserver,       /* -156 */
+    (APTR)Lpci_allocdma,            /* -162 */
+    (APTR)Lpci_freedma,             /* -168 */
+    (APTR)Lpci_logic_to_physic,     /* -174 */
+    (APTR)Lpci_physic_to_logic,     /* -180 */
+    (APTR)Lpci_obtain_card,         /* -186 */
+    (APTR)Lpci_release_card,        /* -192 */
+    (APTR)Lprivate,                 /* -198 */
+    (APTR)LFindBoardA,              /* -204 */
+    (APTR)LGetBoardAttrsA,          /* -210 */
+    (APTR)LSetBoardAttrsA,          /* -216 */
+    (APTR)LAllocDMAForBoard,        /* -222 */
+    (APTR)LReleaseDMAForBoard,      /* -228 */
+    (APTR)LAddMemHandler,           /* -234 */
+    (APTR)LRemMemHandler,           /* -240 */
+    (APTR)LObtainPCIRegion,         /* -246 */
+    (APTR)LReleasePCIRegion,        /* -252 */
+    (APTR)LFindCapability,          /* -258 */
+    (APTR)LFindExtCapability,       /* -264 */
+    (APTR)LEnableMSI,               /* -270 */
+    (APTR)LDisableMSI,              /* -276 */
+    (APTR)LFLR,                     /* -282 */
+    (APTR)Lxrd_b,                   /* -288 */
+    (APTR)Lxrd_w,                   /* -294 */
+    (APTR)Lxrd_l,                   /* -300 */
+    (APTR)Lxwr_b,                   /* -306 */
+    (APTR)Lxwr_w,                   /* -312 */
+    (APTR)Lxwr_l,                   /* -318 */
+    (APTR)LMaskMSI,                 /* -324 */
+    (APTR)LUnmaskMSI,               /* -330 */
+    (APTR)LCheckSetINTxMask,        /* -336 */
+    (APTR)LAllocIntVectors,         /* -342 */
+    (APTR)LFreeIntVectors,          /* -348 */
+    (APTR)LAddIntVectorServer,      /* -354 */
+    (APTR)LRemIntVectorServer,      /* -360 */
+    (APTR)LMaskIntVector,           /* -366 */
+    (APTR)LUnmaskIntVector,         /* -372 */
+    (APTR)LGetIntVectorType,        /* -378 */
+    (APTR)-1
+};
+
+/* 4 standard + 59 public slots + the terminator. */
+typedef char pcie_functab_has_the_documented_length
+    [(sizeof(FuncTab) / sizeof(FuncTab[0]) == 64) ? 1 : -1];
+
+/* ---- resident init (non-AUTOINIT: we build two bases over one state) ---- */
+
+static struct Library *make_base(struct PcieShared *sh, APTR seglist,
+                                 const char *name, const char *id)
+{
+    struct PcieBase *b = (struct PcieBase *)MakeLibrary(
+        (APTR)FuncTab, NULL, NULL, sizeof(struct PcieBase), (BPTR)seglist);
+
+    if (!b)
+        return NULL;
+    b->sh = sh;
+    b->lib.lib_Node.ln_Type = NT_LIBRARY;
+    b->lib.lib_Node.ln_Name = (char *)name;
+    b->lib.lib_Flags = LIBF_SUMUSED | LIBF_CHANGED;
+    b->lib.lib_Version = LIBVERSION;
+    b->lib.lib_Revision = LIBREVISION;
+    b->lib.lib_IdString = (APTR)id;
+    return &b->lib;
+}
+
+static struct Library *init_resident(APTR seglist __asm("a0"),
+                                     struct ExecBase *sys __asm("a6"))
+{
+    struct Library *existing;
+    struct Library *exp;
+    struct ConfigDev *cd = NULL;
+    struct PcieShared *sh;
+    struct Library *l0, *l1;
+    BOOL claimed = FALSE;
+    ULONG version;
+    /* Local names the expansion.library inline macros expect, so there
+     * is no writable global (section 2). */
+    struct Library *ExpansionBase;
+
+    (void)sys;
+
+    Forbid();
+    existing = (struct Library *)FindName(&SysBase->LibList, (STRPTR)name_pcie);
+    if (!existing)
+        existing = (struct Library *)FindName(&SysBase->LibList,
+                                              (STRPTR)name_bcm);
+    Permit();
+    if (existing)
+        return existing; /* the other file loaded first: share it */
+
+    dbg("pcie.library: init entry\n");
+
+    exp = OpenLibrary((CONST_STRPTR)exp_name, 36);
+    if (!exp) {
+        dbg("pcie.library: init: expansion.library open failed\n");
+        return NULL;
+    }
+    ExpansionBase = exp;
+
+    while ((cd = FindConfigDev(cd, PCIBRIDGE_MANUFACTURER, PCIE_PRODUCT)) != NULL) {
+        if (cd->cd_Flags & CDF_CONFIGME) {
+            cd->cd_Flags &= ~CDF_CONFIGME;
+            claimed = TRUE;
+            break;
+        }
+    }
+    if (!claimed) {
+        dbg("pcie.library: init: no unclaimed pcibridge (manufacturer $%lx "
+            "product %ld) -- normal unless --pcibridge=pcie\n",
+            (ULONG)PCIBRIDGE_MANUFACTURER, (LONG)PCIE_PRODUCT);
+        CloseLibrary(exp);
+        return NULL;
+    }
+    {
+        UBYTE *board = (UBYTE *)cd->cd_BoardAddr;
+        CloseLibrary(exp);
+
+        sh = (struct PcieShared *)AllocMem(sizeof(*sh),
+                                           MEMF_PUBLIC | MEMF_CLEAR);
+        if (!sh) {
+            dbg("pcie.library: init: AllocMem failed\n");
+            return NULL;
+        }
+        sh->regs = board;
+    }
+    sh->aperture = sh->regs + PCIB_APERTURE_OFFSET;
+    sh->seglist = seglist;
+    sh->dma.mlh_Head = (struct MinNode *)&sh->dma.mlh_Tail;
+    sh->dma.mlh_Tail = NULL;
+    sh->dma.mlh_TailPred = (struct MinNode *)&sh->dma.mlh_Head;
+
+    version = *(volatile ULONG *)(sh->regs + PCIB_VERSION);
+    if (version != PCIBRIDGE_PROTOCOL_VERSION) {
+        dbg("pcie.library: init: PCIB_VERSION %ld, not %ld -- refusing\n",
+            (LONG)version, (LONG)PCIBRIDGE_PROTOCOL_VERSION);
+        FreeMem(sh, sizeof(*sh));
+        return NULL;
+    }
+    dbg("pcie.library: board at $%08lx, PCIB_VERSION %ld confirmed\n",
+        (ULONG)sh->regs, (LONG)version);
+
+    /* Quiesce the interrupt gate before anything can be registered. */
+    *(volatile ULONG *)(sh->regs + PCIB_INTX_ENABLE) = 0;
+
+    enumerate_bus0(sh);
+    *(volatile ULONG *)(sh->regs + PCIB_APERTURE_BASE) = PCIB_PCI_MEM_BASE;
+
+    sh->ports_server.is_Node.ln_Type = NT_INTERRUPT;
+    sh->ports_server.is_Node.ln_Pri = 0;
+    sh->ports_server.is_Node.ln_Name = (char *)name_pcie;
+    sh->ports_server.is_Data = sh;
+    sh->ports_server.is_Code = (void (*)())pcie_int_server;
+
+    l0 = make_base(sh, seglist, name_pcie, id_pcie);
+    l1 = make_base(sh, seglist, name_bcm, id_bcm);
+    if (!l0 || !l1) {
+        dbg("pcie.library: init: MakeLibrary failed\n");
+        if (l0) free_base(l0);
+        if (l1) free_base(l1);
+        FreeMem(sh, sizeof(*sh));
+        return NULL;
+    }
+    sh->bases[0] = l0;
+    sh->bases[1] = l1;
+
+    dbg("pcie.library: %ld function(s) recorded, aperture CPU base $%08lx\n",
+        (LONG)sh->ndevs, (ULONG)sh->aperture);
+
+    Forbid();
+    AddLibrary(l0);
+    AddLibrary(l1);
+    Permit();
+
+    dbg("pcie.library: init complete (pcie.library + bcmpcie.library)\n");
+    return l0;
+}
+
+static const struct Resident ROMTag __attribute__((used)) = {
+    RTC_MATCHWORD,
+    (struct Resident *)&ROMTag,
+    (APTR)(&ROMTag + 1),
+    0,                    /* disk-loadable first (section 10); the board-ROM
+                           * loader sets RTF_COLDSTART when it packages it */
+    LIBVERSION,
+    NT_LIBRARY,
+    0,
+    (char *)name_pcie,
+    (char *)id_pcie,
+    (APTR)init_resident
+};

@@ -78,6 +78,16 @@ fn pciprobe_hd_image() -> String {
     fixture("M68K_TEST_PCIPROBE_HDF", "m68k-machine-pciprobe.hdf")
 }
 
+/// The `pcie.library`/`PCIEProbe` patched HDF (`docs/pcie-library.md`
+/// §11) -- the same `amibake` base as `hd_image()`, patched by
+/// `scripts/build-pcie-library.sh` + `scripts/patch-pcieprobe-hdf.sh`:
+/// installs `Libs/pcie.library`, `Libs/bcmpcie.library` and
+/// `C/PCIEProbe`, and prepends `C:PCIEProbe` to `S/Startup-Sequence`.
+/// Boot it with `--pcibridge=pcie`; there is no Prometheus code in it.
+fn pcieprobe_hd_image() -> String {
+    fixture("M68K_TEST_PCIEPROBE_HDF", "m68k-machine-pcieprobe.hdf")
+}
+
 /// The `virtionet.device`/`VNetTest` patched HDF (ADR 0005 stage 3,
 /// `docs/virtionet.md`) -- the same `amibake` base as `hd_image()`,
 /// patched by `scripts/build-prometheus-library.sh` +
@@ -1865,6 +1875,126 @@ fn kickstart_3_2_2_a1200_pciprobe_proves_the_prometheus_library_api() {
         (0x2000_0000..0x2080_0000).contains(&guest_pci),
         "BAR0 must sit inside the policy region below the Zorro III \
          window (docs/pci-library.md §2), got {guest_pci:#010x}"
+    );
+
+    let _ = std::fs::remove_file(&serial_log_path);
+}
+
+/// `docs/pcie-library.md` §11: real Kickstart 3.2.2 boots the pcie-
+/// personality image with `--pcibridge=pcie`; `pcie.library` (built with
+/// the AmigaDev 16.2 rc27 GCC) finds its product-7 board, enumerates the
+/// virtual bus, and `PCIEProbe` exercises the public API: both library
+/// names, LE-correct config values (the opposite of prometheus.library's
+/// swapped presentation), BAR/region/translation, the LE-correcting port
+/// I/O, DMA, ownership, hostile calls, and real INT2 dispatch with
+/// mask/unmask through both the vector API and the legacy calls.
+///
+/// Positive evidence only: every library init marker, the probe's
+/// `ALL PASS`, no ` FAIL` anywhere, and **no Prometheus code in the
+/// boot**. The guest's BAR0 PCI address is cross-checked against
+/// `--inspect`'s host-side read of what the device latched.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched pcieprobe HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_pcieprobe_proves_the_pcie_library_api() {
+    let rom = kickstart_a1200();
+    let hd = pcieprobe_hd_image();
+    if !have_fixtures(&[&rom, &hd]) {
+        return;
+    }
+
+    let serial_log_path = std::env::temp_dir().join(format!(
+        "machine-hosted-kickstart-pcieprobe-{}.serial.log",
+        std::process::id()
+    ));
+
+    let (status, stdout) = run(&[
+        "--rom",
+        &rom,
+        "--hostblk",
+        &hd,
+        "--pcibridge=pcie",
+        "--max-frames",
+        "3000",
+        "--max-instructions",
+        "2000000000",
+        "--serial-log",
+        serial_log_path.to_str().unwrap(),
+        "--inspect",
+    ])
+    .unwrap();
+    eprintln!("exit: {status:?}");
+    eprintln!("{stdout}");
+
+    let serial_log = std::fs::read_to_string(&serial_log_path)
+        .unwrap_or_else(|e| panic!("read serial log {serial_log_path:?}: {e}"));
+
+    for marker in [
+        "pcie.library: board at ",
+        "PCIB_VERSION 2 confirmed",
+        "pcie.library: found 1AF4:1041 at 00:01.0",
+        "pcie.library: 00:01.0 BAR0 -> PCI $20000000 size $004000",
+        "pcie.library: init complete (pcie.library + bcmpcie.library)",
+        "PCIEPROBE openlibrary: PASS",
+        "PCIEPROBE openlibrary alias: PASS",
+        "PCIEPROBE vector table length (NegSize 378..380): expected $00000001 got $00000001 PASS",
+        "PCIEPROBE config long@0: expected $10411AF4 got $10411AF4 PASS",
+        "PCIEPROBE config word@0 (vendor): expected $00001AF4 got $00001AF4 PASS",
+        "PCIEPROBE config word@2 (device): expected $00001041 got $00001041 PASS",
+        "PCIEPROBE ext config long@0x100 (no ext caps): expected $00000000 got $00000000 PASS",
+        "PCIEPROBE ObtainPCIRegion whole BAR:",
+        "PCIEPROBE aperture long (master-abort): expected $FFFFFFFF got $FFFFFFFF PASS",
+        "PCIEPROBE bar0 device mac: expected 02:6D:36:4B:00:01 got 02:6D:36:4B:00:01 PASS",
+        "PCIEPROBE pci_inl swaps (LE-corrected): expected $4B366D02 got $4B366D02 PASS",
+        "PCIEPROBE dma logic->physic identity:",
+        "PCIEPROBE server called via INT2 (count): expected $00000001 got $00000001 PASS",
+        "PCIEPROBE no dispatch while masked: expected $00000001 got $00000001 PASS",
+        "PCIEPROBE dispatch after unmask (count): expected $00000002 got $00000002 PASS",
+        "PCIEPROBE legacy server called via INT2 (count): expected $00000001 got $00000001 PASS",
+        "PCIEPROBE intx: observed INTA via INT2 through both interfaces",
+        "PCIEPROBE result: ALL PASS",
+    ] {
+        assert!(
+            serial_log.contains(marker),
+            "expected the serial narration to contain {marker:?} -- \
+             serial log:\n{serial_log}"
+        );
+    }
+    assert!(
+        !serial_log.contains(" FAIL"),
+        "expected no failing probe check anywhere in the serial log:\n{serial_log}"
+    );
+    // The pcie image carries no Prometheus code; nothing may name it.
+    assert!(
+        !serial_log.to_lowercase().contains("prometheus"),
+        "no Prometheus code may run in a pcie-personality boot:\n{serial_log}"
+    );
+
+    let guest_pci = serial_log
+        .lines()
+        .find_map(|line| {
+            let rest = line.split("PCIEPROBE bar0: cpu $").nth(1)?;
+            rest.split("pci $").nth(1)?.split_whitespace().next()
+        })
+        .expect("the probe's 'PCIEPROBE bar0:' line with a pci $ field");
+    let guest_pci = u32::from_str_radix(guest_pci, 16).expect("parse the guest's BAR0 PCI address");
+
+    let host_pci = stdout
+        .lines()
+        .find_map(|line| {
+            line.contains("virtio-net stub (00:01.0) BAR0 raw")
+                .then(|| line.split("PCI address 0x").nth(1))?
+                .and_then(|rest| rest.split_whitespace().next())
+        })
+        .expect("--inspect's pcibridge BAR0 cross-check line");
+    let host_pci = u32::from_str_radix(host_pci, 16).expect("parse the host's BAR0 PCI address");
+
+    assert_eq!(
+        guest_pci, host_pci,
+        "guest-reported and host-introspected BAR0 PCI addresses must agree"
+    );
+    assert!(
+        (0x2000_0000..0x2080_0000).contains(&guest_pci),
+        "BAR0 must sit inside the policy region, got {guest_pci:#010x}"
     );
 
     let _ = std::fs::remove_file(&serial_log_path);

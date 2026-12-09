@@ -60,9 +60,15 @@ MPL code inside the MIT `m68k/` tree. So we implement the *API* over our
 *card*.
 
 - Shipped names: `pcie.library` (primary) and `bcmpcie.library` (alias,
-  same state, the way the original ships both). Version 1 revision 0
-  initially; clients ask `MIN_OPENPCI_VERSION` = 3 of the interface,
-  not of the library file.
+  same state, the way the original ships both). **Version 3 revision 0**
+  — at least `MIN_OPENPCI_VERSION`, so an `OpenLibrary` asking for the
+  interface version succeeds. One resident creates *two* library bases
+  over one shared state block (`MakeLibrary` twice, not AUTOINIT), so
+  either name sees the same devices, ownership and interrupt state. On
+  disk the alias needs its own file name (ramlib finds libraries by file
+  name): the patch script installs the same file as both
+  `Libs/pcie.library` and `Libs/bcmpcie.library`; whichever loads first
+  creates both bases and the second load finds them.
 - **ROM-safe from the start:** no writable statics anywhere; all state
   lives in the library base / an `AllocMem` block made at init. This is
   what lets the same code live in a Zorro board ROM (§10) and on disk.
@@ -231,10 +237,12 @@ State is built once; there is no hot-plug. A function whose BARs do not
 fit is left with `base_address[i] = 0`, narrated on serial, never
 truncated.
 
-The library holds a single `SignalSemaphore` over the catalog; calls
-that may be made from interrupt context (§6.7: `MaskIntVector`,
-`UnmaskIntVector`, `GetIntVectorType`, `CheckSetINTxMask`) must **not**
-take it (they would deadlock against a task-level holder).
+*As built:* the catalog is **immutable after init**. The only mutable
+fields (board owner, per-function interrupt state) are guarded by
+`Forbid`/`Disable`, and there is no semaphore at all — which is what
+makes `MaskIntVector`, `UnmaskIntVector`, `GetIntVectorType` and
+`CheckSetINTxMask` safe to call from interrupt context (§8.2): nothing
+they touch can be held by a task that is waiting on them.
 
 ## 5. Boards, tags and attributes
 
@@ -505,19 +513,29 @@ mappings are this project's choice (*Design*).
   Interrupt-callable.
 
 Calling convention of the *client's* handler: exec's server convention —
-`is_Code(D0 = irq number, A1 = is_Data, A6 = SysBase)`, `Z` set (D0
-= 0) = "not mine, keep walking", clear = "handled". The library calls
-each client on an asserted line in registration order and stops at the
-first claim.
+`A0 = $DFF000, A1 = is_Data, A5 = is_Code, A6 = SysBase, D1 = INTF_PORTS,
+D0 = 0` (the vector index); the client returns with `Z` set for "not
+mine, keep walking" or clear for "handled". The library calls each
+registered, unmasked client whose line is asserted, in device order, and
+stops at the first that claims it. Its own `INTB_PORTS` server always
+returns `Z` set (the shared-chain rule: it can never know it is alone).
 
 ### 8.3 Hardware routing (*Design*)
 
 The card's INTx plumbing is `INTX_STATUS`/`INTX_ENABLE`/`INTX_TEST`
 (`docs/pcibridge-protocol.md` §8): level-triggered, shared, onto
-`INT2`. The library installs **one** `INTB_PORTS` server at init,
-which dispatches to the clients above, and reference-counts
-`INTX_ENABLE` per pin line so removing one client never deafens
-another.
+`INT2`. The library installs **one** `INTB_PORTS` server, added when the
+first client registers and removed when the last leaves, which
+dispatches to the clients above. Instead of reference counts, the
+`INTX_ENABLE` register is *recomputed from the device table* on every
+add, remove, mask and unmask: a line's bit is set iff some registered,
+**unmasked** client sits on it. That makes "removing or masking one
+client deafens another" impossible by construction, and it is also how
+`MaskIntVector` works with a shared level-triggered line: masking
+drops the bridge-side enable, so an asserted line cannot storm.
+Limitation recorded: the mask is bridge-side only; `CheckSetINTxMask`
+additionally sets the PCI 2.3 `INTx Disable` bit in the function's own
+COMMAND register, which our virtual devices do not implement.
 
 **Exclusivity hazard (design rule):** `INTX_ENABLE` is one register
 for the whole card. If `prometheus.library` *and* `pcie.library` were
@@ -571,12 +589,14 @@ product-7 personality (docs move with code), not here.
 
 ## 10. Packaging
 
-1. **Disk-loadable first**: `LIBS:pcie.library` (+ `bcmpcie.library`
-   alias, created at init from the same base the way two library bases
-   share one state), AUTOINIT-style or via a `Resident`, built by a
-   `scripts/build-pcie-library.sh` mirroring
-   `build-prometheus-library.sh`'s positive verification (hunk magic,
-   ROMTag word, marker strings).
+1. **Disk-loadable first** *(built)*: `LIBS:pcie.library` and
+   `LIBS:bcmpcie.library` (the same file under both names), via a
+   non-AUTOINIT `Resident` whose init creates both bases (flags 0; the
+   board-ROM loader sets `RTF_COLDSTART` when it packages it). Built by
+   `scripts/build-pcie-library.sh`, which — beyond the Prometheus
+   script's hunk-magic/ROMTag/marker checks — **verifies ROM safety
+   mechanically**: no `.data`/`.bss` in any library object, and a single
+   CODE hunk in the final file.
 2. **Zorro board ROM** (DiagArea, per `m68k/hostblk-rom/hostblk-diagrom.s`)
    so the library is resident before DOS and drivers can be
    boot-critical. A vasm loader copies a prelinked blob out of board
@@ -595,8 +615,8 @@ product-7 personality (docs move with code), not here.
 The platform norm is silent failure; each claim needs serial-marker or
 real-ROM evidence, not absence of complaint.
 
-- **Probe tool** `m68k/pciprobe` successor (`pcieprobe`), public API
-  only, narrating `PCIEPROBE…` lines. Asserts: vector-table length and
+- **Probe tool** `m68k/pcie-library/PCIEProbe` (`pcieprobe.c`), public
+  API only, narrating `PCIEPROBE…` lines. Asserts: vector-table length and
   a spot-check of selected LVOs; the four §6.1 LE values on the
   virtio-net stub; BAR address/size/flags attrs and their round-trip
   through `ObtainPCIRegion`/`pci_logic_to_physic_addr`; aperture
@@ -634,8 +654,13 @@ real-ROM evidence, not absence of complaint.
    exclusivity check is a construction-time panic, since the CLI
    builds exactly one bridge.)*
 3. `m68k/pcie-library/` (gcc, disk-loadable) + probe + build and
-   HDF-patch scripts.
-4. Real-ROM test as above.
+   HDF-patch scripts. *(done 2026-12-09, built with the AmigaDev 16.2
+   rc27 GCC: `scripts/build-pcie-library.sh`,
+   `scripts/patch-pcieprobe-hdf.sh`.)*
+4. Real-ROM test as above. *(done:
+   `kickstart_3_2_2_a1200_pcieprobe_proves_the_pcie_library_api` —
+   `PCIEPROBE result: ALL PASS`, no ` FAIL`, no Prometheus code in the
+   boot; wrong-personality boot fails closed.)*
 5. ROM packaging (§10.2) with serial markers from each library's own
    init before DOS.
 6. First real-driver proof (§11).
