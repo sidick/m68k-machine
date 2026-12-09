@@ -1,0 +1,650 @@
+# `pcie.library` — the OpenPCI v3 / bcmpcie-compatible bus library
+
+**Status:** specification, written 2026-12-09 as step 1 of GitHub issue
+#18. **No implementation exists yet.** Per the licensing firewall
+(`CLAUDE.md`) this document is the thing the implementation is written
+*from*: every ABI fact it needs is recorded here in this project's own
+words, and the m68k code must be written against this file, not against
+any third-party source.
+
+**Context:** `docs/pci-library.md` (the sibling `prometheus.library`,
+whose structure this follows); `docs/pcibridge-protocol.md` (the card
+this library programs); `docs/adr-0005-networking-virtio-behind-pci-library.md`;
+`docs/device-ledger.md` (the address rule); `docs/virtionet.md`.
+
+**Purpose:** m68k PCI drivers from the Emu68 ecosystem (`sata.device`,
+`bcm5720.device`, `nvidia.card`, `matrox.card`, `vesa-graphics.card`,
+`virtionet.device`) open `pcie.library` (or its older name
+`bcmpcie.library`). Providing that API over our `pcibridge` lets those
+unmodified binaries run here, next to the Prometheus-API stack.
+
+---
+
+## 1. Provenance — where this contract comes from
+
+The API is the "bcmpcie.library / OpenPCI v3" interface. Three kinds of
+source were used, and they are kept apart:
+
+1. **The published interface description** — Emu68-tools'
+   `pcie.library/sfd/pcie.sfd` (the function list, registers and bias)
+   and its public headers (`struct pci_dev`, `PRM_*` tag values,
+   `PCIE_ERR_*` codes, `PCI_IRQ_*` flags, `MEM_*` flags). These are
+   pure interface identifiers: names, numbers, layouts.
+2. **Observed behaviour of the existing implementation**, read (never
+   copied, never paraphrased line by line) to learn what callers can
+   observe: which tag matches how, what `ObtainPCIRegion` takes and
+   returns, what the interrupt calls return in which situation.
+   Sections 4–8 record only such observable facts, restated in this
+   project's own terms.
+3. **This project's own design decisions** (flat bus, one INTx source,
+   the `pcibridge` backing, ROM residency). These are marked
+   *Design* and are ours to change.
+
+Licensing: Emu68-tools' `pcie.library` is **MPL-2.0** (file-level
+copyleft). Nothing from its files enters this repository; the
+`m68k/pcie-library/` headers and code are written fresh, and the
+interface *numbers* in §3–§7 are facts about an ABI, not expression.
+Its built binary is a separate work and may be run as-is, but is not
+what this project ships (§2). The upstream API lineage is rondoval's
+`bcmpcie.library` (GPL) and the OpenPCI v3 interface; neither source
+is used.
+
+## 2. What the library is, on this machine
+
+*Design.* A clean-room, gcc-built Amiga library, **not** a port of the
+Emu68 one. That one finds its host bridge through `devicetree.resource`,
+needs a message-capable `interrupt.library`, and expects memory-mapped
+ECAM; this machine has none of the three (our bridge is the
+`CFG_ADDR`/`CFG_DATA` register file of `pcibridge`). It would also be
+MPL code inside the MIT `m68k/` tree. So we implement the *API* over our
+*card*.
+
+- Shipped names: `pcie.library` (primary) and `bcmpcie.library` (alias,
+  same state, the way the original ships both). Version 1 revision 0
+  initially; clients ask `MIN_OPENPCI_VERSION` = 3 of the interface,
+  not of the library file.
+- **ROM-safe from the start:** no writable statics anywhere; all state
+  lives in the library base / an `AllocMem` block made at init. This is
+  what lets the same code live in a Zorro board ROM (§10) and on disk.
+- Finds its board only via `FindConfigDev()` for manufacturer `0x07DB`,
+  product **7** (§9), claiming `CDF_CONFIGME`. Never a hardcoded
+  address (`docs/device-ledger.md`). If the card is product 6 (the
+  Prometheus personality) the library refuses to start: fail closed.
+- Requires `pcibridge` `VERSION` ≥ 2. (No bump is needed for this
+  library: the register file is unchanged. Extended config space, §6.3,
+  is a *backend* capability, and a backend without it answers all-ones,
+  which the library treats as "absent".)
+
+## 3. The ABI
+
+### 3.1 Library vector table (SFD bias 30)
+
+Library base in A6. Standard LVOs −6…−24 (Open/Close/Expunge/Reserved),
+then, one 6-byte slot each:
+
+| LVO | Name | Args (register) | Returns |
+|---:|---|---|---|
+| −30 | `pci_bus` | – | `UWORD` bus-type id (§3.5) |
+| −36 | `pci_inb` | `APTR` a0 | `UBYTE` |
+| −42 | `pci_outb` | `UBYTE` d0, `APTR` a0 | – |
+| −48 | `pci_inw` | a0 | `UWORD` (LE-corrected) |
+| −54 | `pci_outw` | d0, a0 | – |
+| −60 | `pci_inl` | a0 | `ULONG` (LE-corrected) |
+| −66 | `pci_outl` | d0, a0 | – |
+| −72 | `pci_to_hostcpy` | src a0, dst a1, size d0 | – |
+| −78 | `host_to_pcicpy` | src a0, dst a1, size d0 | – |
+| −84 | `pci_to_pcicpy` | src a0, dst a1, size d0 | – |
+| −90 | `pci_find_device` | vendor d0, device d1, prev a0 | `struct pci_dev *` |
+| −96 | `pci_find_class` | class d0, prev a0 | `struct pci_dev *` |
+| −102 | `pci_find_slot` | bus d0, devfn d1 | `struct pci_dev *` |
+| −108 | `pci_read_config_byte` | reg d0, dev a0 | `UBYTE` |
+| −114 | `pci_read_config_word` | reg d0, dev a0 | `UWORD` |
+| −120 | `pci_read_config_long` | reg d0, dev a0 | `ULONG` |
+| −126 | `pci_write_config_byte` | reg d0, val d1, dev a0 | – |
+| −132 | `pci_write_config_word` | " | – |
+| −138 | `pci_write_config_long` | " | – |
+| −144 | `pci_set_master` | dev a0 | `BOOL` |
+| −150 | `pci_add_intserver` | intr a0, dev a1 | `BOOL` |
+| −156 | `pci_rem_intserver` | intr a0, dev a1 | – |
+| −162 | `pci_allocdma_mem` | size d0, flags d1 | `APTR` |
+| −168 | `pci_freedma_mem` | buf a0, size d0 | – |
+| −174 | `pci_logic_to_physic_addr` | addr a0, dev a1 | `APTR` (NULL = not mapped) |
+| −180 | `pci_physic_to_logic_addr` | addr a0, dev a1 | `APTR` (NULL = not mapped) |
+| −186 | `pci_obtain_card` | dev a0 | `BOOL` |
+| −192 | `pci_release_card` | dev a0 | – |
+| −198 | *(private slot)* | – | returns 0 |
+| −204 | `FindBoardA` | prev a0, tags a1 | `struct pci_dev *` |
+| −210 | `GetBoardAttrsA` | dev a0, tags a1 | `ULONG` count answered |
+| −216 | `SetBoardAttrsA` | dev a0, tags a1 | `BOOL` |
+| −222 | `AllocateDMAMemoryForBoard` | dev a0, size d0, flags d1 | `APTR` |
+| −228 | `ReleaseDMAMemoryForBoard` | dev a0, mem a1, size d0 | – |
+| −234 | `AddMemoryHandlerForBoard` | dev a0, hook a1, pri d0 | `BOOL` |
+| −240 | `RemMemoryHandlerForBoard` | dev a0, hook a1 | `BOOL` |
+| −246 | `ObtainPCIRegion` | dev a0, region a1, size d0 | `APTR` |
+| −252 | `ReleasePCIRegion` | dev a0, addr a1 | – |
+| −258 | `FindCapability` | dev a0, cap d0 (byte) | `ULONG` offset, 0 = none |
+| −264 | `FindExtCapability` | dev a0, cap d0 (word) | `ULONG` offset, 0 = none |
+| −270 | `EnableMSI` | dev a0 | `LONG` |
+| −276 | `DisableMSI` | dev a0 | – |
+| −282 | `FLR` | dev a0 | `LONG` |
+| −288 | `ReadExtConfigByte` | reg d0 (`ULONG`), dev a0 | `UBYTE` |
+| −294 | `ReadExtConfigWord` | " | `UWORD` |
+| −300 | `ReadExtConfigLong` | " | `ULONG` |
+| −306 | `WriteExtConfigByte` | reg d0, val d1, dev a0 | – |
+| −312 | `WriteExtConfigWord` | " | – |
+| −318 | `WriteExtConfigLong` | " | – |
+| −324 | `MaskMSI` | dev a0 | – |
+| −330 | `UnmaskMSI` | dev a0 | – |
+| −336 | `CheckSetINTxMask` | dev a0, mask d0 | `BOOL` |
+| −342 | `AllocIntVectors` | dev a0, min d0, max d1, flags d2 | `LONG` count or `PCIE_ERR_*` |
+| −348 | `FreeIntVectors` | dev a0 | – |
+| −354 | `AddIntVectorServer` | dev a0, vec d0, intr a1 | `LONG` `PCIE_OK`/error |
+| −360 | `RemIntVectorServer` | dev a0, vec d0, intr a1 | – |
+| −366 | `MaskIntVector` | dev a0, vec d0 | `BOOL` |
+| −372 | `UnmaskIntVector` | dev a0, vec d0 | `BOOL` |
+| −378 | `GetIntVectorType` | dev a0 | `ULONG` (`PCI_IRQ_*`, 0 = none) |
+
+The `…TagList`/varargs forms (`FindBoard`, `GetBoardAttrs`,
+`SetBoardAttrs`) are link-time stubs over the `…A` vectors; they
+occupy no slot. Calls are on D0/D1/A0/A1 scratch; all other registers
+preserved. `EnableMSI`, `DisableMSI`, `MaskMSI`, `UnmaskMSI`, `FLR` and
+the memory-handler pair have fixed, minimal behaviour in this version
+(§6.6, §7.3, §8.5).
+
+The vector-table slot count is **59 public slots after the four
+standard ones**, ending at −378 — a build-time assertion (as the
+reference does) and a probe check (§11) both guard the table length,
+because a misplaced slot is a silent wrong-function call.
+
+### 3.2 `struct pci_dev` (2-byte packing, 68k)
+
+Callers read this structure directly, so the layout is ABI. `#pragma
+pack(2)`; offsets in bytes:
+
+| Off | Size | Field | Meaning |
+|---:|---:|---|---|
+| 0 | 4 | `bus` | opaque (library private) |
+| 4 | 4 | `next` | private; callers must not walk it |
+| 8 | 4 | `pred` | private |
+| 12 | 1 | `devfn` | `(device << 3) \| function` |
+| 13 | 1 | `kludgefill` | padding |
+| 14 | 2 | `vendor` | vendor id |
+| 16 | 2 | `device` | device id |
+| 18 | 4 | `devclass` | 24-bit class code `(base<<16)\|(sub<<8)\|interface` |
+| 22 | 4 | `hdr_type` | header type |
+| 26 | 2 | `master` | mirrors the config COMMAND register |
+| 28 | 4 | `irq` | nonzero iff the function has an interrupt |
+| 32 | 24 | `base_address[6]` | BAR shadows, §5.2 |
+| 56 | 24 | `base_size[6]` | BAR size-probe shadows, §5.2 |
+| 80 | 4 | `rom_address` | expansion ROM address |
+| 84 | 4 | `rom_size` | expansion ROM size |
+| 88 | 4 | `reserved` | – |
+| 92 | 4 | `legacy_io` | legacy I/O window (0: none) |
+| 96 | 4 | `owner` | `struct Node *` owner, or NULL |
+
+A `struct pci_dev` handed out is valid until the library expunges;
+the library never frees one earlier. Enumeration is done once, at init
+(§4). Passing a pointer the library did not hand out to any call is
+answered as "no such device" (all-ones / NULL / `FALSE`), never
+dereferenced.
+
+### 3.3 Error codes (`PCIE_ERR_*`)
+
+`PCIE_OK 0`, `INVAL −1`, `BUSY −2`, `NODEV −3`, `NOTSUPP −4`,
+`NOMEM −5`, `IO −6`.
+
+### 3.4 Flags
+
+- `PCI_IRQ_INTX 1`, `PCI_IRQ_MSI 2`, `PCI_IRQ_MSIX 4`
+  (`PCI_IRQ_ALL_TYPES` = 7).
+- DMA flags (`pci_allocdma_mem` etc.): `MEM_PCI 1`,
+  `MEM_NONCACHEABLE 2`, `MEM_24BITDMA 4`. *Design:* accepted and
+  ignored — this machine's DMA memory is ordinary coherent RAM and
+  addressable by any device (§7). They must not be rejected.
+- `MIN_OPENPCI_VERSION 3`.
+
+### 3.5 `pci_bus()`
+
+Returns the constant `0x80`, the bus-type identifier clients already
+compare against (an identifier, not a probe result). Same constant here
+even though the bridge is not a BCM2711.
+
+## 4. Enumeration and the device catalog
+
+*Design.* At library init (after finding the card, §2):
+
+1. Enumerate bus 0 by config cycles, devices 0–31, functions 1–7 only
+   where header-type bit 7 says multifunction; vendor `0xFFFF` is
+   absent. Flat bus, no bridge walking (same recorded limitation as
+   `docs/pci-library.md` §2.2). Order is ascending (bus, device,
+   function); `FindBoard`'s "previous" continuation depends on a
+   stable order.
+2. Assign BARs exactly as `prometheus.library` does
+   (`docs/pci-library.md` §2.3: size-probe, ascending, size-aligned
+   from the policy region, `APERTURE_BASE` written once). The policy
+   region constants are shared with that library's documentation, not
+   re-derived; the same 8 MB region, below the Zorro III window.
+3. Enable memory decode + bus mastering after assignment.
+4. Fill each `struct pci_dev`.
+
+State is built once; there is no hot-plug. A function whose BARs do not
+fit is left with `base_address[i] = 0`, narrated on serial, never
+truncated.
+
+The library holds a single `SignalSemaphore` over the catalog; calls
+that may be made from interrupt context (§6.7: `MaskIntVector`,
+`UnmaskIntVector`, `GetIntVectorType`, `CheckSetINTxMask`) must **not**
+take it (they would deadlock against a task-level holder).
+
+## 5. Boards, tags and attributes
+
+### 5.1 Finding boards — `FindBoardA`
+
+`prev` = NULL starts at the first function; otherwise the walk resumes
+after `prev`. If `prev` is not a board the library issued, return NULL
+(never dereference it). A board matches if **every** tag in the list
+matches; an unrecognised tag matches (it is ignored, forward
+compatibility). `TAG_DONE` ends the list.
+
+Matching widths are part of the ABI (a client may pass a longword with
+junk in the high half):
+
+| Tag | Compared against | Mask on both sides |
+|---|---|---|
+| `PRM_Vendor`, `PRM_Device` | `vendor`, `device` | `0xFFFF` |
+| `PRM_SubsysVendor`, `PRM_SubsysID` | subsystem ids | `0xFFFF` |
+| `PRM_Class` | base class byte (class bits 23–16) | `0xFF` |
+| `PRM_SubClass` | bits 15–8 | `0xFF` |
+| `PRM_Interface` | bits 7–0 | `0xFF` |
+| `PRM_Revision` | revision | `0xFF` |
+| `PRM_BusNumber`, `PRM_SlotNumber`, `PRM_FunctionNumber` | full longword | none |
+| `PRM_MemRangeLower`, `PRM_MemRangeUpper` | **never match** | – |
+
+(The last row is an observable quirk of the reference: a search that
+names either memory-range filter always finds nothing. We reproduce it
+so a client that depends on that sees the same result.)
+
+`pci_find_device(vendor, device, prev)`: `0xFFFF` in either argument is
+a wildcard. `pci_find_class(class, prev)` compares **all 24 bits**
+against `devclass`. `pci_find_slot(bus, devfn)` has no continuation
+(prev = NULL always) and matches bus and `devfn`.
+
+### 5.2 `GetBoardAttrsA`
+
+Walks the list, and for each tag whose `ti_Data` is non-NULL stores the
+value through `ti_Data` as a `ULONG`; returns how many tags it
+answered. `TAG_IGNORE` and a NULL pointer are skipped; an unknown tag
+is skipped (not counted).
+
+| Tag | Value |
+|---|---|
+| `PRM_Vendor`, `PRM_Device` | the ids |
+| `PRM_Revision` | revision |
+| `PRM_Class`, `PRM_SubClass`, `PRM_Interface` | the three class bytes |
+| `PRM_HeaderType` | header type (bits 6–0; multifunction bit as stored) |
+| `PRM_SubsysVendor`, `PRM_SubsysID` | subsystem ids |
+| `PRM_BusNumber`, `PRM_SlotNumber`, `PRM_FunctionNumber` | location |
+| `PRM_InterruptPin` | config INTERRUPT_PIN (0 = none, 1 = INTA…) |
+| `PRM_InterruptLine` | the function's `irq` value |
+| `PRM_BoardOwner` | `owner` |
+| `PRM_LegacyIOSpace` | `legacy_io` (0 here) |
+| `PRM_PCIToHostOffset` | **0** |
+| `PRM_MemoryAddr0…5` | `base_address[n]` — see below |
+| `PRM_MemorySize0…5` | decoded BAR size in bytes |
+| `PRM_MemoryFlags0…5` | the four low BAR flag bits |
+| `PRM_ROM_Address`, `PRM_ROM_Size`, `PRM_ROM_Flags` | ROM address, size, enable bit; 0 here |
+| `PRM_PCIMemWindowLow`/`High` | bounds of the PCI memory policy window |
+| `PRM_ConfigArea` | **not answered** on this machine (no memory-mapped config area; the reference answers it from its ECAM mapping) |
+
+**Observable shadows.** `base_size[n]` holds the BAR's *probe
+read-back* (the value read after writing all-ones), not a size.
+`PRM_MemorySizeN` is derived: for a memory BAR,
+`0 − (probe & 0xFFFFFFF0)`; for an I/O BAR (bit 0 set of the address
+shadow), `0 − (probe & 0xFFFFFFFC)`; 0 if the BAR is unimplemented.
+`PRM_MemoryFlagsN` is `probe & 0xF`. Clients rely on the probe form
+(OpenPCI v3 convention), so the structure is populated that way.
+
+**`PRM_MemoryAddrN` and logical addresses.** Following the same choice
+as `prometheus.library` (`docs/pci-library.md` §2.4), the value
+returned is the **CPU-visible aperture address** — the *logical*
+address a driver pokes — so `base_address[n]` = board base + aperture
+offset + (BAR's PCI address − policy base). The PCI *bus* address of
+the BAR is what the library wrote to config space; translating between
+the two is §7's job.
+
+### 5.3 `SetBoardAttrsA`
+
+Only `PRM_BoardOwner` is settable. A tag list is processed in order,
+`TAG_IGNORE` skipped; any other tag makes the overall result `FALSE`
+(the remaining tags are still processed). Setting a **non-NULL** owner
+succeeds only if the board is currently unowned; setting **NULL**
+always succeeds and clears the owner. An unknown `dev` or a NULL tag
+list returns `FALSE`.
+
+### 5.4 Ownership
+
+- `pci_obtain_card(dev)` → `FALSE` if unowned-check fails (already
+  owned) or `dev` unknown; else sets `owner = FindTask(NULL)` and
+  returns `TRUE`.
+- `pci_release_card(dev)` clears `owner` only if the caller's task is
+  the current owner (silent no-op otherwise).
+- Owner is advisory: it does not stop config or region calls. It is a
+  cooperation lock between drivers, as on real Prometheus.
+
+## 6. Config space and port I/O
+
+### 6.1 Value contract — the *opposite* of the Prometheus byte-order quirk
+
+This library presents **real PCI values**, little-endian-corrected for
+the big-endian CPU:
+
+```
+pci_read_config_long(dev, 0) == (device << 16) | vendor
+pci_read_config_word(dev, 0) == vendor
+pci_read_config_word(dev, 2) == device
+pci_read_config_byte(dev, 0) == vendor & 0xFF   /* low byte first, as PCI */
+```
+
+For the virtio-net stub (`1af4:1041`): long@0 = `$10411AF4`, word@0 =
+`$1AF4`, word@2 = `$1041`, byte@0 = `$F4`, byte@3 = `$10`. This is
+exactly what `pcibridge`'s `CFG_DATA` already carries (value-carrying
+shim, `docs/pcibridge-protocol.md` §3), so the library does **no offset
+swapping** — contrast `prometheus.library`'s `^2`/`^3` swaps
+(`docs/pci-library.md` §3). Any "tidied" or "Prometheus-style"
+implementation fails one of these with a different concrete value, and
+the probe asserts all four (§11).
+
+Offsets: a read/write at an offset not aligned to its width is **not
+defined** by the ABI (caller error); the library aligns down. `reg`
+for the classic calls is a `UBYTE` (0–255). The `…ExtConfig…` calls
+take a `ULONG` up to `0xFFF` (§6.3); beyond that the read returns
+all-ones and a write is dropped.
+
+A call on an unknown `dev` returns all-ones of the call's width and
+drops writes.
+
+### 6.2 Port and memory-window I/O
+
+`pci_inb/inw/inl`, `pci_outb/outw/outl` take a *logical* address (a
+BAR aperture address) and are **LE-corrected**: the 16/32-bit forms
+byte-swap between the CPU and the little-endian PCI side. `pci_in*` of
+a NULL address returns all-ones; `pci_out*` of NULL is dropped.
+Because our aperture is *address-invariant* (`docs/pcibridge-protocol.md`
+§5) — byte k of the aperture is byte k of PCI memory — a straight
+big-endian load followed by a swap yields the device's LE value, which
+is the model this contract assumes. `pci_to_hostcpy`, `host_to_pcicpy`
+and `pci_to_pcicpy` are plain `CopyMem` over the aperture (byte order
+is *not* adjusted: the data is a byte stream).
+
+### 6.3 Extended config space (the one backend gap)
+
+`FindExtCapability` and `ReadExtConfig*`/`WriteExtConfig*` address the
+4 KB space. `pcibridge`'s `CFG_ADDR` already carries a 12-bit offset, so
+**no guest-visible change** is needed; the gap is host-side:
+`VirtualPciBus` currently answers all-ones for offsets ≥ 256. Step 2 of
+the plan (§12) gives it a real 4 KB per-function space (zero beyond the
+legacy header and capability chain, bounds-checked). Until then the ext
+calls answer "none/all-ones", which is also the correct fail-closed
+reading for a function without extended capabilities.
+
+### 6.4 Capabilities
+
+`FindCapability(dev, id)`: returns the config offset of the first
+capability with that id, 0 if none, the function has no capability list
+(status bit 4 clear), or the chain is malformed. The chain walk is
+bounded (a revisit, a pointer below the legal first offset `0x40`, or
+an id byte of `0xFF` ends it with "none" — the cycle/garbage case the
+hostile-input rules require). The list pointer is at `0x34`.
+`FindExtCapability(dev, id)`: walks the 4 KB chain from `0x100`; header
+longword bits 15–0 = id, bits 31–20 = next offset; ends on zero, all
+zeros/ones, a misaligned or out-of-range pointer, or a revisit.
+
+### 6.5 `pci_set_master`
+
+Sets `COMMAND.bus-master` (bit 2) read-modify-write and updates
+`master`; returns `TRUE` on success, `FALSE` for an unknown `dev`.
+
+### 6.6 FLR
+
+*Design:* returns `PCIE_ERR_NOTSUPP` this version. (A PCIe function-level
+reset needs the device's own FLR capability bit and a defined wait; no
+device on this machine has one yet.)
+
+## 7. Memory, regions and DMA
+
+### 7.1 `ObtainPCIRegion(dev, region, size)`
+
+`region` is a **PCI bus address** inside one of the board's memory
+BARs (the value drivers read from config / that the library assigned);
+`size` is how much the caller intends to use. Returns the **logical**
+(CPU-visible aperture) address for `region`, or NULL if `region` is 0,
+the board has no assigned BARs, the BAR is an I/O BAR, or
+`region + size` runs past the BAR. A request is checked against *each*
+of the board's BARs. Overflow-safe arithmetic throughout (the guest
+controls both values). `ReleasePCIRegion` is a no-op: mappings last for
+the library's life.
+
+### 7.2 Translation
+
+- `pci_logic_to_physic_addr(addr, dev)`: *logical → bus*. If `addr`
+  falls inside one of `dev`'s BARs' logical ranges, returns the PCI bus
+  address; otherwise, if it is ordinary RAM, returns its bus address —
+  on this machine **bus address = guest physical address** for all RAM
+  (`docs/pci-library.md` §4), identity. NULL if neither.
+- `pci_physic_to_logic_addr(addr, dev)`: the inverse. BAR bus address →
+  aperture logical; RAM identity.
+
+This is the contract bounce-buffer drivers (and `virtionet.device`)
+use. As with Prometheus, it is deliberately *more permissive* than real
+bridges that cannot bus-master into host RAM.
+
+### 7.3 DMA memory
+
+`pci_allocdma_mem(size, flags)` / `AllocateDMAMemoryForBoard`: allocate
+host RAM (`AllocMem(MEMF_PUBLIC)`, longword-rounded) addressable by
+devices at its guest physical address; the `dev` argument and `flags`
+are ignored (§3.4). `pci_freedma_mem(buf, size)` /
+`ReleaseDMAMemoryForBoard` free it; unknown addresses are a no-op, not
+a fault. Cache: no API, per `docs/pci-library.md` §4 (`CacheClearE()`
+is the drivers' tool and a no-op here).
+
+`AddMemoryHandlerForBoard`/`RemMemoryHandlerForBoard` accept and return
+`TRUE`, retaining and calling nothing (the reference does the same;
+clients register low-memory hooks defensively).
+
+## 8. Interrupts
+
+### 8.1 The model clients use
+
+Modern drivers do:
+
+```
+n = AllocIntVectors(dev, 1, 1, PCI_IRQ_MSI | PCI_IRQ_INTX);  /* ≥1 on success */
+AddIntVectorServer(dev, 0, &intr);                            /* PCIE_OK */
+...
+RemIntVectorServer(dev, 0, &intr);
+FreeIntVectors(dev);
+```
+
+and use `GetIntVectorType` afterwards to see which kind they got.
+Older drivers call `pci_add_intserver`/`pci_rem_intserver` instead.
+
+### 8.2 `AllocIntVectors(dev, min, max, flags)`
+
+*This machine supports exactly one INTx vector per function.* The
+count return, `BUSY` on a second allocation and the idempotent
+re-add below are ABI behaviour clients can observe; the other error
+mappings are this project's choice (*Design*).
+
+- `dev` unknown, `min == 0`, `min > max`, or `flags & ~PCI_IRQ_ALL_TYPES`
+  → `PCIE_ERR_INVAL`.
+- A function that already holds an allocation → `PCIE_ERR_BUSY`.
+- `flags` without `PCI_IRQ_INTX` (MSI/MSI-X only) → `PCIE_ERR_NOTSUPP`
+  (until a Phase 5 host with real MSI).
+- `min > 1` → `PCIE_ERR_NOTSUPP`; function with INTERRUPT_PIN = 0 →
+  `PCIE_ERR_NODEV`.
+- Success: allocate one vector, mask the function's `INTx` line at the
+  card (`INTX_ENABLE` bit), type `PCI_IRQ_INTX`, **return 1**.
+- `AddIntVectorServer(dev, 0, intr)`: `intr->is_Code` must be non-NULL;
+  vector out of range / no allocation → `PCIE_ERR_INVAL`; a second
+  server for the same vector → `PCIE_ERR_BUSY`, **except** that the
+  same `intr` added again is `PCIE_OK` (idempotent). On success the
+  function's line is unmasked.
+- `RemIntVectorServer`: only the registered `intr` may remove its
+  server (`INVAL` otherwise); removing masks the line again.
+- `FreeIntVectors`: masks, detaches any server, releases the
+  allocation; calling it with nothing allocated is a no-op.
+- `MaskIntVector`/`UnmaskIntVector(dev, 0)`: `TRUE` on success, `FALSE`
+  if no server is registered. **Callable from interrupt context** — no
+  semaphores, no `Wait`.
+- `GetIntVectorType`: `PCI_IRQ_INTX` once a vector is allocated and
+  ready; else 0.
+- `CheckSetINTxMask(dev, mask)`: sets or clears the function's INTx
+  mask; returns `TRUE` iff an INTx source is currently asserted for the
+  function (the PCI 2.3 `INTx Disable` pattern for shared lines).
+  Interrupt-callable.
+
+Calling convention of the *client's* handler: exec's server convention —
+`is_Code(D0 = irq number, A1 = is_Data, A6 = SysBase)`, `Z` set (D0
+= 0) = "not mine, keep walking", clear = "handled". The library calls
+each client on an asserted line in registration order and stops at the
+first claim.
+
+### 8.3 Hardware routing (*Design*)
+
+The card's INTx plumbing is `INTX_STATUS`/`INTX_ENABLE`/`INTX_TEST`
+(`docs/pcibridge-protocol.md` §8): level-triggered, shared, onto
+`INT2`. The library installs **one** `INTB_PORTS` server at init,
+which dispatches to the clients above, and reference-counts
+`INTX_ENABLE` per pin line so removing one client never deafens
+another.
+
+**Exclusivity hazard (design rule):** `INTX_ENABLE` is one register
+for the whole card. If `prometheus.library` *and* `pcie.library` were
+both live over the same card, each's read-modify-write of that register
+could clear the other's bits and silently deafen a driver. Hence §9:
+one personality per boot, enforced.
+
+### 8.4 Legacy calls
+
+`pci_add_intserver(intr, dev)` ≡ `AllocIntVectors(dev,1,1,INTX)` then
+`AddIntVectorServer(dev,0,intr)`; `TRUE` only if both succeed (and
+the allocation is undone on failure); requires `dev->irq != 0`.
+`pci_rem_intserver` ≡ `RemIntVectorServer` + `FreeIntVectors`.
+
+### 8.5 MSI / MSI-X
+
+`EnableMSI` returns `PCIE_ERR_NOTSUPP` (no device on this machine
+needs it; drivers fall back to `PCI_IRQ_INTX`). `DisableMSI`,
+`MaskMSI`, `UnmaskMSI` are no-ops. If `FindCapability(dev, 5)` is
+asked it still answers truthfully for functions that have one — the
+device may *offer* MSI; the library just can't deliver it.
+
+## 9. Two personalities of one card
+
+*Design — decided with the repo owner, recorded in issue #18.*
+
+`pcibridge` stays a single host implementation. It presents **one of
+two AUTOCONFIG identities**, chosen by a host option (e.g.
+`--pcibridge=prometheus|pcie`, default `prometheus`, so every
+existing test and image is unchanged):
+
+| Personality | `er_Product` | Library | Status |
+|---|---:|---|---|
+| Prometheus | 6 | `prometheus.library` v3 | frozen, unchanged |
+| pcie | **7** | `pcie.library` | this document |
+
+- Both libraries find the card by product id, so a wrong-library /
+  wrong-card pairing fails closed (not found → init fails with a
+  serial marker), never silently misbehaves.
+- Constructing **both** personalities over the same backend is a
+  host-side **error** (§8.3's `INTX_ENABLE` hazard; also shared BAR
+  assignment and ownership). One of the two, per boot.
+- Layering `prometheus.library` over `pcie.library` (so one library
+  serves both APIs in one boot) is possible later and is out of scope
+  here: it would keep only the Prometheus offset-swap (§6.1 contrast),
+  tag mapping and lazy `AllocIntVectors`, and needs `AddIntVectorServer`
+  to chain several servers on one vector. Parked.
+
+Ledger/protocol-doc changes are made in the commit that adds the
+product-7 personality (docs move with code), not here.
+
+## 10. Packaging
+
+1. **Disk-loadable first**: `LIBS:pcie.library` (+ `bcmpcie.library`
+   alias, created at init from the same base the way two library bases
+   share one state), AUTOINIT-style or via a `Resident`, built by a
+   `scripts/build-pcie-library.sh` mirroring
+   `build-prometheus-library.sh`'s positive verification (hunk magic,
+   ROMTag word, marker strings).
+2. **Zorro board ROM** (DiagArea, per `m68k/hostblk-rom/hostblk-diagrom.s`)
+   so the library is resident before DOS and drivers can be
+   boot-critical. A vasm loader copies a prelinked blob out of board
+   ROM into `AllocMem` RAM and applies relocations — it **cannot be
+   linked at a fixed address** because AUTOCONFIG places the board
+   (address rule). The ROM region sits in the unused gap `0x28`–
+   `0x800000` of the 16 MB window. A newer `LIBS:` copy overrides the
+   ROM one (development convenience).
+3. ROM safety is a hard constraint on the code: **no writable
+   statics**, state in the base/`AllocMem` block, the resident tag
+   `RTF_COLDSTART` with `RT_PRI` chosen after expansion/`FindConfigDev`
+   are usable.
+
+## 11. Verification plan (positive evidence)
+
+The platform norm is silent failure; each claim needs serial-marker or
+real-ROM evidence, not absence of complaint.
+
+- **Probe tool** `m68k/pciprobe` successor (`pcieprobe`), public API
+  only, narrating `PCIEPROBE…` lines. Asserts: vector-table length and
+  a spot-check of selected LVOs; the four §6.1 LE values on the
+  virtio-net stub; BAR address/size/flags attrs and their round-trip
+  through `ObtainPCIRegion`/`pci_logic_to_physic_addr`; aperture
+  master-abort all-ones; DMA identity; `FindBoard` tag widths and the
+  memory-range "never match" quirk; ownership obtain/release/second
+  obtain failing; `AllocIntVectors` return values for each flag
+  combination, the server being called through a real `INTX_TEST`
+  `INT2` dispatch, and mask/unmask; hostile calls (bogus `pci_dev *`,
+  NULL addresses, over-long regions) failing closed.
+- **Real-ROM test** `…_pcie_probe_proves_the_pcie_library_api`:
+  Kickstart 3.2.2, pcie personality, patched HDF; `PCIEPROBE result:
+  ALL PASS`, no ` FAIL` line, **no Prometheus code in the boot**; BAR
+  PCI address cross-checked against `--inspect`'s host-side read, as for
+  Prometheus.
+- **Default mode unchanged:** the existing
+  `…_pciprobe_proves_the_prometheus_library_api` and the full real-ROM
+  baseline still green.
+- **First real driver:** Emu68 `virtionet.device` against
+  `VirtioNetStub` (the Emu68-tools `virtionet.device` submodule is empty in the local
+  checkout — pull it first), then `sata.device` against a
+  virtual AHCI function. Running the *built binary* is allowed by the
+  firewall.
+- Host unit tests for the extended-config bounds, personality
+  selection, and the exclusivity error.
+
+## 12. Plan (maps to issue #18)
+
+1. **This document** and `pcibridge-protocol.md`'s personality
+   section. *(this commit: the former)*
+2. Host: product-7 personality + option + exclusivity check; 4 KB
+   per-function config in `VirtualPciBus`; unit tests.
+3. `m68k/pcie-library/` (gcc, disk-loadable) + probe + build and
+   HDF-patch scripts.
+4. Real-ROM test as above.
+5. ROM packaging (§10.2) with serial markers from each library's own
+   init before DOS.
+6. First real-driver proof (§11).
+7. Docs in the same commits: `docs/device-ledger.md` row for product 7,
+   ADR 0005 / `pci-library.md` status lines, `docs/combined-roadmap.md`.
+
+## 13. Open points
+
+- `pci_find_slot`'s `devfn` is a `ULONG`: callers pass a byte, but we
+  mask to a byte rather than reject larger values. Reconfirm with a
+  driver that uses it.
+- Whether `AddIntVectorServer` should *chain* several servers on one
+  vector (matters only for layering, §9). Single-owner for now.
+- `PRM_ConfigArea` is unanswered (§5.2). If a driver that needs it
+  turns up, the answer would have to be a real mapped config window.
+- A registered AUTOCONFIG manufacturer id is still needed before
+  hardware (same stand-in caveat as the other cards).
