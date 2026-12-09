@@ -907,6 +907,9 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     // regardless (`with_pcibridge` borrows it `&'a mut`, machine-core has
     // no allocator), the same lifetime shape every other card's backing
     // storage has here.
+    // Scratch the `dtboard` card's tree is generated into (borrowed by the
+    // bus for as long as it is alive, like the pcibridge slots below).
+    let mut dtboard_blob = vec![0u8; machine_core::fdt::MACHINE_TREE_MAX];
     let mut pcibridge_hostbridge = pci::HostBridge::new();
     // ADR 0005 stage 3's NetBackend seam (`docs/virtionet.md`): the
     // harness backend simply replaces `NullNetBackend` whenever
@@ -1104,6 +1107,44 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
              personality) -- host bridge at 00:00.0, virtio-net stub (1af4:1041) at 00:01.0",
         ));
         machine_bus.with_pcibridge_personality(&mut pcibridge_vpci, personality.to_personality())
+    } else {
+        machine_bus
+    };
+    // After `pcibridge`, for the same chain-position reason: nothing above
+    // may move. The tree it serves is generated when the guest asks, from
+    // the map as it is then.
+    let machine_bus = if args.dtboard {
+        console.diag("dtboard: device-tree card attached (docs/devicetree-resource.md)");
+        if let Some(path) = &args.dtboard_blob {
+            match std::fs::read(path) {
+                Ok(bytes) if bytes.len() <= machine_core::dtboard::BLOB_MAX => {
+                    console.diag(&format!(
+                        "dtboard: serving {} verbatim ({} bytes)",
+                        path.display(),
+                        bytes.len()
+                    ));
+                    dtboard_blob = bytes;
+                }
+                Ok(bytes) => {
+                    return setup_error(
+                        console,
+                        format!(
+                            "--dtboard-blob {}: {} bytes exceeds the {}-byte window",
+                            path.display(),
+                            bytes.len(),
+                            machine_core::dtboard::BLOB_MAX
+                        ),
+                    );
+                }
+                Err(e) => {
+                    return setup_error(console, format!("--dtboard-blob {}: {e}", path.display()));
+                }
+            }
+            let len = dtboard_blob.len();
+            machine_bus.with_dtboard_fixed(&mut dtboard_blob, len)
+        } else {
+            machine_bus.with_dtboard(&mut dtboard_blob, args.cpu.dt_name())
+        }
     } else {
         machine_bus
     };

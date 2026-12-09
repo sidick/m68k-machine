@@ -34,7 +34,7 @@ One machine core, exercised on both harnesses from the start (the q35 desktop lo
 
 Written once, byte-identical on both platforms:
 
-- Zorro III AUTOCONFIG shim + DiagArea injection (manufacturer ID allocated); `devicetree.resource` (FDT on virt; ACPI→FDT synthesis on q35).
+- Zorro III AUTOCONFIG shim + DiagArea injection (manufacturer ID allocated); `devicetree.resource` (FDT on virt; ACPI→FDT synthesis on q35) — **done in the hosted runner** (issue #19: `dtboard`, tree generated from the live map, 2026-12-09); passing the bare-metal boards' firmware FDT through is the remaining part.
 - MIRAGE block card: host backend in the machine core (file/RAM/zero backing; cached mode deferred to Phase 6), m68k driver + RDB-mounting boot ROM. Doubles as MIRAGE spec-hardening.
 - `pci.library` (Prometheus API) over each harness's ECAM; virtio-net SANA-II, virtio-input, virtio-gpu; P96 `.card` + SetSwitch.
 - amitools-built boot HD (3.2 + P96 + screenmode prefs); unattended-boot CI gate on both harnesses.

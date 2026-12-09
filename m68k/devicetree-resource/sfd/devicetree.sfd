@@ -1,0 +1,21 @@
+==id $Id: devicetree.sfd 1.0 $
+* "devicetree.resource"
+* Written for this project from the ABI facts in docs/devicetree-resource.md
+==base _DeviceTreeBase
+==basetype APTR
+==libname devicetree
+==include <exec/types.h>
+==bias 6
+==public
+APTR DT_OpenKey(const char * name) (A0)
+void DT_CloseKey(APTR key) (A0)
+APTR DT_GetChild(APTR key, APTR prev) (A0,A1)
+APTR DT_FindProperty(APTR key, const char * property) (A0,A1)
+APTR DT_GetProperty(APTR key, APTR prev) (A0,A1)
+ULONG DT_GetPropLen(APTR property) (A0)
+const char * DT_GetPropName(APTR property) (A0)
+CONST_APTR DT_GetPropValue(APTR property) (A0)
+APTR DT_GetParent(APTR key) (A0)
+const char * DT_GetKeyName(APTR key) (A0)
+APTR DT_FindPropertyRecursive(APTR key, const char * property) (A0,A1)
+==end

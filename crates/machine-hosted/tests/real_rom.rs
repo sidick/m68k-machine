@@ -145,6 +145,14 @@ fn pcierom_hd_image() -> String {
     fixture("M68K_TEST_PCIEROM_HDF", "m68k-machine-pcierom.hdf")
 }
 
+/// The `DTProbe` image (`docs/devicetree-resource.md`, issue #19):
+/// `scripts/patch-dtprobe-hdf.sh` installs only `C/DTProbe` -- no
+/// `devicetree.resource` file at all; the resource comes from the dtboard
+/// board ROM (`--dtboard`).
+fn dtprobe_hd_image() -> String {
+    fixture("M68K_TEST_DTPROBE_HDF", "m68k-machine-dtprobe.hdf")
+}
+
 /// `emu68_virtionet_hd_image()`'s ROM form (`scripts/patch-emu68-virtionet-hdf.sh
 /// --rom`): their driver and our `VNetTest`, no library files.
 fn emu68_virtionet_rom_hd_image() -> String {
@@ -5282,5 +5290,289 @@ fn seeded_divergence_e_dropped_blitter_span_detected_via_ram_digest_at_end() {
     assert!(
         bad_out.contains("chip RAM"),
         "expected the mismatch to name chip RAM specifically:\n{bad_out}"
+    );
+}
+
+// ---- devicetree.resource (docs/devicetree-resource.md, issue #19) --------
+
+/// Boot with the given dtboard arguments and return the serial log. Every
+/// DTProbe/loader line is asserted against by the callers; nothing here
+/// reads the absence of a complaint as success.
+fn run_dtprobe(label: &str, extra: &[&str], hd: &str) -> String {
+    let rom = kickstart_a1200();
+    let log = std::env::temp_dir().join(format!(
+        "machine-hosted-dtprobe-{}-{label}.serial.log",
+        std::process::id()
+    ));
+    let mut args = vec![
+        "--rom",
+        &rom,
+        "--hostblk",
+        hd,
+        "--max-frames",
+        "3000",
+        "--max-instructions",
+        "2000000000",
+        "--serial-log",
+        log.to_str().unwrap(),
+        "--inspect",
+    ];
+    args.extend_from_slice(extra);
+    let (status, stdout) = run(&args).unwrap();
+    eprintln!("exit: {status:?}");
+    eprintln!("{stdout}");
+    std::fs::read_to_string(&log).unwrap_or_else(|e| panic!("read serial log {log:?}: {e}"))
+}
+
+/// The resource, read by a real Kickstart, against facts the guest learns
+/// separately (exec's MaxLocMem, the fast-RAM ConfigDev, AttnFlags, the
+/// bridge's raw registers). Three machines: no bridge, a bridge on the legacy
+/// layout, a bridge on the host layout (non-identity DMA).
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched dtprobe HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource() {
+    let rom = kickstart_a1200();
+    let hd = dtprobe_hd_image();
+    if !have_fixtures(&[&rom, &hd]) {
+        return;
+    }
+    for (label, extra, nodes, pci_markers) in [
+        ("plain", vec!["--dtboard"], 6, vec![]),
+        (
+            "legacy",
+            vec!["--dtboard", "--pcibridge=pcie"],
+            7,
+            vec!["DTPROBE bridge: features $00, 0 DMA region(s)"],
+        ),
+        (
+            "host",
+            vec![
+                "--dtboard",
+                "--pcibridge=pcie",
+                "--pcibridge-layout=host",
+            ],
+            7,
+            vec![
+                "DTPROBE bridge: features $07, 2 DMA region(s)",
+                "DTPROBE /pci ranges window base == WINDOW_BASE: expected $80000000 got $80000000 PASS",
+                "DTPROBE dma-ranges bus address (low): expected $10000000 got $10000000 PASS",
+            ],
+        ),
+    ] {
+        let serial = run_dtprobe(label, &extra, &hd);
+        let node_line = format!("devicetree.resource: {nodes} node(s)");
+        for marker in [
+            "dt.rom: board ROM loader: library copied to RAM and relocated",
+            "dt.rom: board ROM loader: library started",
+            node_line.as_str(),
+            "DTPROBE resource node type (NT_RESOURCE=8): expected $00000008 got $00000008 PASS",
+            "DTPROBE chip RAM size == exec's MaxLocMem: expected $00200000 got $00200000 PASS",
+            "DTPROBE a memory node sits at the fast-RAM board's AUTOCONFIG base: expected $00000001 got $00000001 PASS",
+            "DTPROBE cpu compatible matches exec's AttnFlags: expected $00000001 got $00000001 PASS",
+            "DTPROBE result: ALL PASS",
+        ]
+        .into_iter()
+        .chain(pci_markers.iter().copied())
+        {
+            assert!(
+                serial.contains(marker),
+                "{label}: expected {marker:?} -- serial log:\n{serial}"
+            );
+        }
+        assert!(
+            !serial.lines().any(|l| l.starts_with("DTPROBE") && l.ends_with("FAIL")),
+            "{label}: a DTPROBE check failed:\n{serial}"
+        );
+    }
+}
+
+/// Without the card there is no resource, and the probe says so (the positive
+/// control for every "resource present" claim above).
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched dtprobe HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_without_a_dtboard_there_is_no_devicetree_resource() {
+    let rom = kickstart_a1200();
+    let hd = dtprobe_hd_image();
+    if !have_fixtures(&[&rom, &hd]) {
+        return;
+    }
+    let serial = run_dtprobe("absent", &[], &hd);
+    assert!(
+        serial.contains("DTPROBE openresource: FAIL devicetree.resource is not present"),
+        "expected the probe to report the resource absent:\n{serial}"
+    );
+    assert!(!serial.contains("devicetree.resource: init entry"));
+}
+
+/// A tree this test builds, then breaks in one specific way.
+fn dt_good_blob() -> Vec<u8> {
+    use machine_core::fdt::{build_machine_tree, MachineDesc, MACHINE_TREE_MAX};
+    let desc = MachineDesc {
+        cpu: "68040",
+        memory: [(0, 0x0020_0000), (0x5000_0000, 0x1000_0000)],
+        memory_count: 2,
+        pci: None,
+    };
+    let mut buf = vec![0u8; MACHINE_TREE_MAX];
+    let n = build_machine_tree(&desc, &mut buf).unwrap();
+    buf.truncate(n);
+    buf
+}
+
+fn be32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+fn set_be32(b: &mut [u8], at: usize, v: u32) {
+    b[at..at + 4].copy_from_slice(&v.to_be_bytes());
+}
+
+/// Offset of the first FDT_PROP token in the structure block.
+fn first_prop_token(b: &[u8]) -> usize {
+    let mut at = be32_at(b, 8) as usize;
+    while be32_at(b, at) != 3 {
+        at += 4;
+    }
+    at
+}
+
+/// The guest's C parser against hostile trees (docs/devicetree-resource.md
+/// section 5): a handful of specific lies, then a sweep of single-byte
+/// corruptions -- and for EVERY one the guest must reach the same verdict as
+/// the host's independent Rust reader (accept what it accepts, refuse what it
+/// refuses), never crash, and never register a tree it refused. Needs no
+/// disk: the resource decides at cold start.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_devicetree_resource_fails_closed_on_hostile_trees() {
+    use machine_core::fdt::Fdt;
+    let rom = kickstart_a1200();
+    if !have_fixtures(&[&rom]) {
+        return;
+    }
+    let good = dt_good_blob();
+    let tok = first_prop_token(&good);
+    let struct_off = be32_at(&good, 8) as usize;
+    let struct_len = be32_at(&good, 36) as usize;
+
+    let mut cases: Vec<(String, Vec<u8>)> = vec![("good".into(), good.clone())];
+    let mut with = |name: &str, f: &dyn Fn(&mut Vec<u8>)| {
+        let mut b = good.clone();
+        f(&mut b);
+        cases.push((name.to_string(), b));
+    };
+    with("bad magic", &|b| set_be32(b, 0, 0));
+    with("totalsize past the file", &|b| set_be32(b, 4, 0x7fff_ffff));
+    with("struct offset past the file", &|b| {
+        set_be32(b, 8, 0xffff_fff0)
+    });
+    with("struct offset misaligned", &|b| set_be32(b, 8, 59));
+    with("strings length huge", &|b| set_be32(b, 32, 0xffff_ffff));
+    with("struct length huge", &|b| set_be32(b, 36, 0xffff_ffff));
+    with("version too old", &|b| set_be32(b, 20, 15));
+    with("last_comp_version too new", &|b| set_be32(b, 24, 99));
+    with("property length oversized", &|b| {
+        set_be32(b, tok + 4, 0x7fff_fff0)
+    });
+    with("property length 0xffffffff", &|b| {
+        set_be32(b, tok + 4, u32::MAX)
+    });
+    with("property name offset outside strings", &|b| {
+        set_be32(b, tok + 8, 0x00ff_ffff)
+    });
+    with("unknown token", &|b| set_be32(b, tok, 0xdead_beef));
+    with("FDT_END missing", &|b| {
+        set_be32(b, struct_off + struct_len - 4, 4)
+    });
+    with("extra END_NODE", &|b| {
+        set_be32(b, struct_off + struct_len - 4, 2)
+    });
+    with("truncated mid-structure", &|b| b.truncate(struct_off + 20));
+    with("header only", &|b| b.truncate(40));
+    with("strings unterminated", &|b| {
+        let so = be32_at(b, 12) as usize;
+        let sl = be32_at(b, 32) as usize;
+        b[so..so + sl].fill(b'x');
+    });
+    // A sweep: one byte replaced, at positions spread over the whole blob.
+    let mut state = 0x2545_f491u32;
+    for _ in 0..24 {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let at = (state >> 8) as usize % good.len();
+        let val = [0u8, 0xff, 0x80, 0x01, 0x7f][(state >> 3) as usize % 5];
+        let mut b = good.clone();
+        b[at] = val;
+        cases.push((format!("byte {at} := {val:#04x}"), b));
+    }
+
+    let mut mismatches = Vec::new();
+    for (i, (name, blob)) in cases.iter().enumerate() {
+        let host_ok = Fdt::new(blob).and_then(|f| f.validate()).is_ok();
+        let path = std::env::temp_dir().join(format!(
+            "machine-hosted-dtprobe-{}-hostile-{i}.dtb",
+            std::process::id()
+        ));
+        std::fs::write(&path, blob).unwrap();
+        let log = std::env::temp_dir().join(format!(
+            "machine-hosted-dtprobe-{}-hostile-{i}.serial.log",
+            std::process::id()
+        ));
+        let (status, stdout) = run(&[
+            "--rom",
+            &rom,
+            "--dtboard",
+            "--dtboard-blob",
+            path.to_str().unwrap(),
+            "--max-frames",
+            "300",
+            "--max-instructions",
+            "400000000",
+            "--serial-log",
+            log.to_str().unwrap(),
+        ])
+        .unwrap();
+        let serial = std::fs::read_to_string(&log).unwrap_or_default();
+        let started = serial.contains("dt.rom: board ROM loader: library started");
+        let declined =
+            serial.contains("dt.rom: board ROM loader: library declined to start; image freed");
+        eprintln!(
+            "[{i:2}] {name:<40} host {} guest {} (exit {status:?})",
+            if host_ok { "accepts" } else { "refuses" },
+            if started {
+                "STARTED"
+            } else if declined {
+                "declined"
+            } else {
+                "NEITHER"
+            }
+        );
+        let _ = stdout;
+        // exactly one outcome, and no wedge or crash on the way
+        if started == declined {
+            mismatches.push(format!("{name}: no single loader outcome:\n{serial}"));
+        } else if started != host_ok {
+            mismatches.push(format!(
+                "{name}: host {} but guest {}",
+                if host_ok { "accepts" } else { "refuses" },
+                if started { "started" } else { "declined" }
+            ));
+        }
+        if declined {
+            assert!(
+                serial.contains("devicetree.resource: init:"),
+                "{name}: a declined resource must say why:\n{serial}"
+            );
+            assert!(
+                !serial.contains("devicetree.resource: ") || !serial.contains(" node(s)"),
+                "{name}: a refused tree must not also be registered:\n{serial}"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    assert!(
+        mismatches.is_empty(),
+        "guest and host disagree on {} tree(s):\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
     );
 }

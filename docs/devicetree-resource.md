@@ -1,0 +1,185 @@
+# devicetree.resource — the machine's description, for guests that ask
+
+**Status:** implemented in the hosted runner (2026-12-09, issue #19); see §7
+for what is proven and what is not. Written *before* the implementation, as
+the licensing firewall requires: Emu68's `devicetree.resource` is MPL-2.0, so
+the ABI facts below were recorded here in our own words and the code is
+written from this document, not from their source.
+
+## 1. Is it worth doing? (issue #19, plan step 1)
+
+Surveyed 2026-12-09 against `Emu68-tools`. Who opens `devicetree.resource`:
+
+| Consumer | What it reads | Verdict |
+|---|---|---|
+| `ListDeviceTree` | everything (generic walker) | **useful oracle**: run unmodified, it prints whatever we emit |
+| `Emu68Info`, `Emu68Version`, `Emu68EDID` | `/emu68`, mailbox/EDID nodes | Pi/Emu68-specific; need nodes we will never emit |
+| `i2c.library` | nothing (the call is commented out) | no |
+| Emu68's `pcie.library` | `ranges`, `dma-ranges`, `bus-range`, `interrupt-map`, `iommus`… | **out of scope** (see below) |
+| `sata.device`, `virtionet.device`, `bcm5720`, … | nothing | no |
+
+So no driver we run today needs it. Its value is (a) our own guests can ask
+the machine what it is without a bespoke register per question, (b) the
+bare-metal boards can pass their firmware's description through, and (c) it is
+the prerequisite for ever running Emu68's real `pcie.library`, which would
+also need an interrupt controller library (`interrupt.library`), explicitly
+out of scope. This is therefore scoped as **the resource and an honest tree**,
+not a compatibility target for Emu68's tools.
+
+## 2. The ABI (facts, recorded for implementation)
+
+* A **resource** named `devicetree.resource`, version 1, `NT_RESOURCE`,
+  found with `OpenResource`. Eleven read-only calls, SFD bias 6:
+
+  | LVO | Call | Registers |
+  |---|---|---|
+  | −6 | `DT_OpenKey(name)` | A0 |
+  | −12 | `DT_CloseKey(key)` | A0 |
+  | −18 | `DT_GetChild(key, prev)` | A0, A1 |
+  | −24 | `DT_FindProperty(key, name)` | A0, A1 |
+  | −30 | `DT_GetProperty(key, prev)` | A0, A1 |
+  | −36 | `DT_GetPropLen(prop)` | A0 |
+  | −42 | `DT_GetPropName(prop)` | A0 |
+  | −48 | `DT_GetPropValue(prop)` | A0 |
+  | −54 | `DT_GetParent(key)` | A0 |
+  | −60 | `DT_GetKeyName(key)` | A0 |
+  | −66 | `DT_FindPropertyRecursive(key, name)` | A0, A1 |
+
+  Library base in A6; results in D0. Keys and properties are **opaque
+  handles**. Client code must treat them so; ours are pointers, as theirs.
+* **Semantics clients rely on:**
+  * `DT_OpenKey` takes only **absolute** paths. `"/"` is the root. Each
+    component matches a node name exactly, **except** that a node named
+    `name@unit` also matches the bare `name` (so `"/memory"` finds
+    `memory@0`). Anything not found, or a relative path: NULL.
+  * Empty path components are skipped (`"/cpus/"` is `"/cpus"`); the
+    contract above does not depend on it.
+  * `DT_GetChild(key, NULL)` is the first child; `DT_GetChild(key, prev)` is
+    the sibling after `prev` (so `key` is ignored when `prev` is given).
+    A NULL `key` means the root. NULL at the end.
+  * `DT_GetProperty` likewise enumerates properties.
+  * `DT_GetParent(NULL)` returns the root; the root's parent is NULL.
+  * `DT_FindProperty(NULL, …)` is NULL. `DT_FindPropertyRecursive` tries the
+    node, then each ancestor to the root.
+  * `DT_GetPropLen(NULL)` is 0; `DT_GetPropValue` of a NULL or zero-length
+    property is NULL; `DT_GetPropName`/`DT_GetKeyName` of NULL return the
+    constant string `"(null)"` (never NULL).
+  * Values are **big-endian cells exactly as in the blob** (FDT is
+    big-endian; so is the 68k, so no swapping), and the value pointer is
+    valid for the life of the resource. `DT_CloseKey` is a no-op.
+  * Enumeration order is not part of the contract. Ours is **document order**.
+* The resource is RTF_COLDSTART. Emu68's finds its blob at the end of its own
+  ROM image and also adds `/memory` ranges as system RAM. **Ours does
+  neither:** the blob arrives from the card (§3), and RAM is already
+  AUTOCONFIGured (fast RAM board, chip RAM) — adding it from the tree too
+  would count it twice. The tree *describes* the machine; it does not
+  replace AUTOCONFIG.
+
+## 3. Delivery: the `dtboard` card
+
+A tiny Zorro III AUTOCONFIG board (manufacturer `0x07DB`, **product 8**),
+the same shape as `pcibridge`'s ROM-carrying personality and for the same
+reason: the guest code travels with the device, nothing is installed on a
+disk, and the board ROM is the one place a ROM-resident resource can come from
+without touching Kickstart.
+
+* 64 KiB window. `0x0000..0x00FF` registers (read-only except `LATCH`),
+  `0x1000` the DiagArea + resource ROM (the `pcie.rom` loader pattern, §10 of
+  `pcie-library.md`), `0x8000..0xFFFF` the **blob window** (up to 32 KiB).
+* Registers (one hot byte per 4-byte slot, u32 as four big-endian lanes —
+  the project's idiom): `MAGIC` ("DTRE"), `VERSION`, `FDT_LEN`, `FDT_OFFSET`
+  (always `0x8000`, so a future host may move it), `LATCH` (write).
+* **Why a LATCH doorbell:** the tree must describe the *final* memory map, and
+  the guest only knows it is final once expansion has finished. The resource
+  rings `LATCH` from its init (which runs after every board is configured),
+  the bus generates the FDT **from the live map** into the card's buffer, and
+  the resource then reads `FDT_LEN` and copies the blob out. Nothing in the
+  tree is a constant: addresses come from `MachineBus`/`GuestMemory`/the
+  AUTOCONFIG chain, never from a literal (device-ledger rule 2).
+* The resource copies the blob into its own `AllocMem` memory and parses it
+  there: it never depends on the card's window staying put, and the parse is
+  over memory it owns.
+
+## 4. What the tree says
+
+Generated, never hand-written addresses. A conservative, honest subset:
+
+```
+/                      #address-cells=1 #size-cells=1
+                       compatible="m68k-machine,amiga" model="m68k-machine"
+  cpus/cpu@0           device_type="cpu" compatible="motorola,mc680<NN>"
+  memory@<chip base>   device_type="memory" reg=<base size>      (chip RAM)
+  memory@<fast base>   device_type="memory" reg=<base size>      (when attached)
+  chosen               (empty; reserved for later)
+  pci                  only when a pcibridge is attached:
+                       compatible="m68k-machine,pcibridge" device_type="pci"
+                       #address-cells=3 #size-cells=2
+                       ranges=<…> dma-ranges=<…>   (m68k,bars-preassigned flag)
+```
+
+The node deliberately claims **no** ECAM `reg`, `bus-range` or
+`pci-host-ecam-generic` compatible: the guest reaches PCI config space
+through the bridge's registers, never through memory-mapped ECAM, so a
+generic-ECAM driver pointed at this node would be misled. (Running Emu68's
+real `pcie.library` would need an ECAM window the guest can actually touch
+plus an interrupt controller library — the out-of-scope item of §1.)
+
+`ranges`/`dma-ranges` use the Linux/OpenFirmware PCI encodings
+(child address 3 cells, parent address 1 cell, size 2 cells). They come from
+what the bridge actually published (`host_layout()`, the DMA map), so the tree
+and the `pcibridge` registers cannot disagree — and the test asserts they
+don't.
+
+## 5. Hostile input
+
+The guest parser takes a blob from a device register window, so it is
+**bounds-checked everywhere**: header magic/version, `totalsize` ≤ the length
+the card reported ≤ the window, every offset and length checked with checked
+arithmetic against the blob, every string required to terminate inside the
+strings block, a recursion depth cap (nodes nest ≤ 16), a node/property count
+cap, `FDT_END` required. Anything wrong: the resource **does not register**
+(fails closed, serial line explaining which check failed) rather than serving
+a partial tree. The host-side writer is the only producer we ship, but the
+parser is tested against truncated, cyclic-offset, oversized-length and
+unterminated inputs regardless.
+
+## 6. Provenance
+
+* ABI facts above: derived from `devicetree_lib.sfd` and from reading
+  Emu68's implementation on 2026-12-09 for semantics only; recorded here,
+  then implemented from this document. No code or header is copied.
+* FDT format: the public Devicetree Specification (v0.4), clean implementation.
+* Their `ListDeviceTree` may be built from source and *run* as an oracle
+  (separate MPL work, git-ignored, never linked) — the same arrangement as
+  `virtionet.device` and `sata.device`.
+
+## 7. What is proven (2026-12-09)
+
+* **Host:** `fdt.rs` writer + validating reader (16 tests incl. truncation at
+  every length, header lies, oversized lengths, unterminated names, runaway
+  nesting, a single-byte-flip sweep that must never panic); `dtboard.rs` (10
+  tests incl. latch semantics, fail-closed generation, and a guard that the
+  ROM embeds the *committed* resource — negative-controlled: a rebuilt
+  resource with a stale ROM fails both it and `build-dt-rom.sh --check`).
+* **Real Kickstart 3.2.2:** `kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource`
+  boots three machines (no bridge, bridge on the legacy layout, bridge on the
+  host layout) and `DTProbe` reports `ALL PASS`: the resource arrives from the
+  board ROM with no files on the image; chip RAM equals exec's `MaxLocMem`,
+  fast RAM sits at its ConfigDev base with its `cd_BoardSize`, the CPU matches
+  `AttnFlags`, and `/pci` `ranges`/`dma-ranges` equal the bridge's raw
+  registers (including the non-identity bus addresses). Negative control: a
+  tree 4 KiB too large in the host generator fails exactly the two size
+  checks. `…without_a_dtboard_there_is_no_devicetree_resource` is the
+  positive control for every "present" claim.
+* **Hostile trees:** `…devicetree_resource_fails_closed_on_hostile_trees`
+  serves 42 crafted/corrupted trees through `--dtboard-blob` and requires the
+  guest's C parser to reach the same accept/refuse verdict as the host's Rust
+  reader on every one, with exactly one loader outcome and no registration of
+  a refused tree.
+
+Not done: no Emu68 consumer runs against it (§1: none that we run needs it;
+building `ListDeviceTree` as an oracle remains optional); the bare-metal
+boards (`board-qemu-virt` has a real firmware FDT, `board-qemu-q35` would
+synthesise one from ACPI) do not attach the card — passing a firmware tree
+through is the next step and needs a `with_dtboard_fixed`-style path plus
+adjusting the tree for what the guest actually sees.

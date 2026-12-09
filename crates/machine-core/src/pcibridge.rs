@@ -543,6 +543,28 @@ impl<'a> PciBridge<'a> {
         }
     }
 
+    /// What this bridge publishes, as `devicetree.resource`'s `/pci` node
+    /// states it (`docs/devicetree-resource.md` section 4): derived from the
+    /// very same queries the registers answer from, so the tree and the
+    /// registers cannot disagree.
+    pub fn device_tree_desc(&mut self) -> crate::fdt::PciDesc {
+        let layout = self.backend.host_layout();
+        let mut d = crate::fdt::PciDesc {
+            window: layout.and_then(Self::window32),
+            bars_preassigned: layout.is_some_and(|l| l.bars_preassigned)
+                && layout.and_then(Self::window32).is_some(),
+            ..Default::default()
+        };
+        while d.dma_count < MAX_DMA_REGIONS {
+            let Some((guest, len, bus)) = self.mapped_region(d.dma_count) else {
+                break;
+            };
+            d.dma[d.dma_count] = (guest, len, bus);
+            d.dma_count += 1;
+        }
+        d
+    }
+
     /// The host's PCI memory window, clipped to what a 32-bit BAR can
     /// name: `(base, len)` with `base + len <= 2^32`, or `None` if the
     /// backend reports none (or only space above 4 GiB).

@@ -456,6 +456,23 @@ pub struct Args {
     )]
     pub pcibridge: Option<PcibridgeArg>,
 
+    /// Attach the `dtboard` Zorro III card: the machine's description as a
+    /// flattened device tree, served with its own board ROM so
+    /// `devicetree.resource` is resident with no files installed
+    /// (`docs/devicetree-resource.md`, issue #19). The tree is generated
+    /// from the live memory map when the guest asks for it. Independent of
+    /// `--pcibridge`; with one attached, the tree also carries its `/pci`
+    /// node.
+    #[arg(long)]
+    pub dtboard: bool,
+
+    /// With `--dtboard`: serve the device tree in this `.dtb` file verbatim
+    /// instead of generating the machine's. The guest validates it like any
+    /// other and refuses to register `devicetree.resource` if it is
+    /// malformed (up to 32 KiB).
+    #[arg(long, value_name = "PATH", requires = "dtboard")]
+    pub dtboard_blob: Option<std::path::PathBuf>,
+
     /// How the virtual PCI bus presents itself to the guest. `legacy` (the
     /// default) is the contract every existing image knows: the guest
     /// library assigns BARs from its own fixed region and bus addresses are
@@ -670,6 +687,15 @@ pub enum CpuBackend {
 pub enum CpuModel {
     #[value(name = "68040")]
     M68040,
+}
+
+impl CpuModel {
+    /// The model number as the device tree names it (`motorola,mc<this>`).
+    pub fn dt_name(self) -> &'static str {
+        match self {
+            CpuModel::M68040 => "68040",
+        }
+    }
 }
 
 impl From<CpuModel> for m68k::CpuType {

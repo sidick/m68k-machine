@@ -58,7 +58,8 @@ cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
   `hostblk` (block storage, doorbell + INT2), `pktport` (DosPacket
   transport to host filesystems), `rtgboard` (RTG display), `input`,
   `pcibridge` + `pci.rs` (`PciBackend` seam; `VirtioNetStub` is a real
-  virtio-net device model). Register-file idiom: one hot byte per
+  virtio-net device model). `dtboard` + `fdt.rs` serve the machine's own
+  device tree, generated from the live map (`docs/devicetree-resource.md`). Register-file idiom: one hot byte per
   4-byte-aligned slot, u32s as four big-endian byte lanes; checked
   arithmetic on every guest-controlled value; hostile input fails
   closed, never panics.
@@ -73,8 +74,9 @@ cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
   in vasm (`hostblk-rom`, `input-rom`, `pktport-rom` — read
   `hostblk-diagrom.s`'s header for the two addressing regimes and the
   vasm `dc.w` no-spaces trap), and gcc-built drivers/libraries
-  (`rtgboard-card`, `prometheus-library`, `pcie-library`, `virtionet-device`;
-  `pcie-library` is built with the AmigaDev 16.2 GCC under
+  (`rtgboard-card`, `prometheus-library`, `pcie-library`, `virtionet-device`,
+  `devicetree-resource`;
+  `pcie-library` and `devicetree-resource` are built with the AmigaDev 16.2 GCC under
   `/opt/m68k-amigaos-gcc-16.2`, the rest still with `/opt/amiga/bin`). Each
   device has a `docs/*-protocol.md` contract document — the register
   map is specified there, not discovered from code.

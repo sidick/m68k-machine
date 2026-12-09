@@ -177,6 +177,7 @@ only once `hostblk` no longer occupies one of them for the duration.
 | `input` native input card | permanent | — | never; the machine's own keyboard/mouse path |
 | `rtgboard` native RTG display board | permanent | — | never; ADR 0002's generic-board tier. P96 `.card` driver landed, first light verified — see below |
 | `pcibridge` PCI/ECAM shim | permanent | — | never; ADR 0005 — the machine's real bus surface, growing more load-bearing over time like AUTOCONFIG itself |
+| `dtboard` device-tree card + `devicetree.resource` | permanent | — | never; the machine describing itself to the guest (issue #19). Generated from the live map, so it cannot drift from it |
 | virtio-net function + `virtionet.device` | permanent, QEMU/KVM tier | — | never on that tier; ADR 0005 — under KVM this is the production NIC, not a stand-in. Bare-metal is ADR 0001's open question, not this one's |
 
 ### Permanent
@@ -432,6 +433,21 @@ ROM (`assets/pcie-rom/`, DiagArea + in-place loader + relocatable
 blob) that makes `pcie.library`/`bcmpcie.library` resident before DOS on
 an image with no library files; `--pcibridge=pcie-disk` is the same
 product without it. `sata.device` is not done.
+
+**`dtboard` device-tree card** — `dtboard.rs` + `fdt.rs`, issue #19,
+`docs/devicetree-resource.md`. A Zorro III card (product 8) that serves the
+guest the machine's description as a flattened device tree and carries
+`devicetree.resource` in its own board ROM (`assets/dt-rom/`, generated from
+the one loader source `pcie-diagrom.s` shares). The tree is generated when
+the guest rings the doorbell, from the live map: chip RAM from the real
+backing store, fast RAM at the base AUTOCONFIG gave it, the `/pci` node from
+exactly what `pcibridge` publishes — never a constant (rule 2). It describes
+the machine; it does **not** add RAM or replace AUTOCONFIG. Proven on real
+Kickstart by `DTProbe` against facts the guest learns separately (exec's
+`MaxLocMem`, the fast-RAM ConfigDev, `AttnFlags`, the bridge's raw
+registers), and its C parser is held to the host's Rust reader on 42 hostile
+trees. Attached by `machine-hosted --dtboard` (and `--dtboard-blob` to serve a
+file verbatim); the bare-metal boards do not attach it yet.
 
 **Stage 2 landed (2026-09-15), both halves.** Host side: the INTx→INT2
 routing (`INTX_STATUS`/`INTX_ENABLE`/`INTX_TEST`, level-triggered,

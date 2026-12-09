@@ -1,0 +1,547 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * devicetree_resource.c -- devicetree.resource for m68k-machine
+ * (GitHub issue #19).
+ *
+ * Written from docs/devicetree-resource.md, which records the ABI and the
+ * design; it is NOT derived from any third-party source (the Emu68
+ * implementation is MPL-2.0 and sits behind the licensing firewall in
+ * CLAUDE.md). Section numbers in comments refer to that document.
+ *
+ * ROM-safe by construction (the same rule as pcie.library): no writable
+ * statics. Everything mutable lives in AllocMem'd memory reached through
+ * the resource base; the only file-scope objects are const tables and
+ * strings. exec is reached through the architectural pointer at address 4.
+ *
+ * The blob is INPUT (section 5): it is copied out of the card's window
+ * into memory this resource owns, then validated token by token with every
+ * offset and length checked against the copy, before a single node is
+ * built. A blob that fails any check registers nothing: the resource
+ * declines to start (returns NULL) and frees what it took.
+ */
+
+#include <exec/types.h>
+#include <exec/resident.h>
+#include <exec/libraries.h>
+#include <exec/execbase.h>
+#include <exec/memory.h>
+#include <proto/exec.h>
+#include <proto/expansion.h>
+#include <libraries/configvars.h>
+#include <stdarg.h>
+
+#include "dt_card.h"
+
+#undef SysBase
+#define SysBase (*(struct ExecBase **)4UL)
+
+#define DT_VERSION  1
+#define DT_REVISION 0
+#define DT_PRIORITY 100
+
+static const char name_dt[] = "devicetree.resource";
+static const char id_dt[] =
+    "$VER: devicetree.resource 1.0 (9.12.2026) m68k-machine\r\n";
+static const char exp_name[] = "expansion.library";
+static const char null_str[] = "(null)";
+
+/* ---- diagnostics (RawDoFmt -> RawPutChar; same sink as pcie.library) --- */
+
+extern void dt_putch(void);
+
+static void dbg(const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    RawDoFmt((CONST_STRPTR)fmt, (APTR)ap, (void (*)())dt_putch, NULL);
+    va_end(ap);
+}
+
+/* ---- the parsed tree (our own design; handles are pointers to these) --- */
+
+struct DtProp {
+    struct DtProp *next;
+    const char *name;
+    const UBYTE *value; /* NULL when the property is empty */
+    ULONG len;
+};
+
+struct DtNode {
+    struct DtNode *parent;
+    struct DtNode *next;       /* next sibling, document order */
+    struct DtNode *child;      /* first child */
+    struct DtNode *last_child; /* build-time append point */
+    struct DtProp *props;
+    struct DtProp *last_prop;
+    const char *name;          /* full name, including any @unit */
+};
+
+struct DtBase {
+    struct Library lib;
+    struct DtNode *root;
+    UBYTE *blob;               /* the owned copy */
+    ULONG blob_size;           /* allocation size, for freeing */
+    APTR arena;                /* nodes + props, one allocation */
+    ULONG arena_size;
+};
+
+/* ---- FDT validation + build (section 5) ------------------------------ */
+
+#define FDT_MAGIC      0xd00dfeedUL
+#define TOK_BEGIN_NODE 1UL
+#define TOK_END_NODE   2UL
+#define TOK_PROP       3UL
+#define TOK_NOP        4UL
+#define TOK_END        9UL
+#define MAX_DEPTH      16
+#define MAX_ITEMS      4096UL
+
+/* The blob is at least longword-aligned (AllocMem), and every offset the
+ * format uses is checked 4-aligned, so these are aligned loads. */
+static BOOL be32(const UBYTE *b, ULONG total, ULONG off, ULONG *out)
+{
+    if (off > total || total - off < 4)
+        return FALSE;
+    *out = ((ULONG)b[off] << 24) | ((ULONG)b[off + 1] << 16) |
+           ((ULONG)b[off + 2] << 8) | (ULONG)b[off + 3];
+    return TRUE;
+}
+
+/* Validate the whole blob; with `arena` non-NULL also build the tree into
+ * it (nodes first, then props, sized from a counting pass). Returns TRUE
+ * on success and the totals in *nodes / *props. */
+static BOOL parse_fdt(const UBYTE *blob, ULONG blob_len, APTR arena,
+                      struct DtNode **root_out, ULONG *nodes_out,
+                      ULONG *props_out)
+{
+    ULONG total, struct_off, str_off, rsv_off, version, last_comp;
+    ULONG str_len, struct_len;
+    const UBYTE *s, *strs;
+    ULONG at = 0, depth = 0, items = 0, nodes = 0, props = 0;
+    BOOL root_closed = FALSE;
+    struct DtNode *stack[MAX_DEPTH];
+    struct DtNode *node_pool = NULL;
+    struct DtProp *prop_pool = NULL;
+
+    if (!be32(blob, blob_len, 0, &total) || total != FDT_MAGIC)
+        return FALSE;
+    if (!be32(blob, blob_len, 4, &total) ||
+        !be32(blob, blob_len, 8, &struct_off) ||
+        !be32(blob, blob_len, 12, &str_off) ||
+        !be32(blob, blob_len, 16, &rsv_off) ||
+        !be32(blob, blob_len, 20, &version) ||
+        !be32(blob, blob_len, 24, &last_comp) ||
+        !be32(blob, blob_len, 32, &str_len) ||
+        !be32(blob, blob_len, 36, &struct_len))
+        return FALSE;
+    if (total < 40 || total > blob_len)
+        return FALSE;
+    if (last_comp > 17 || version < last_comp || version < 16)
+        return FALSE;
+    if (struct_off > total || struct_len > total - struct_off ||
+        str_off > total || str_len > total - str_off ||
+        rsv_off > total || total - rsv_off < 16 ||
+        (struct_off & 3) || (struct_len & 3))
+        return FALSE;
+
+    s = blob + struct_off;
+    strs = blob + str_off;
+
+    if (arena) {
+        node_pool = (struct DtNode *)arena;
+        prop_pool = (struct DtProp *)(node_pool + *nodes_out);
+    }
+
+    for (;;) {
+        ULONG tok;
+
+        if (!be32(s, struct_len, at, &tok))
+            return FALSE;
+        at += 4;
+        switch (tok) {
+        case TOK_BEGIN_NODE: {
+            ULONG n = 0, padded;
+            struct DtNode *node = NULL;
+
+            if (root_closed || depth >= MAX_DEPTH)
+                return FALSE;
+            while (at + n < struct_len && s[at + n] != 0)
+                n++;
+            if (at + n >= struct_len)
+                return FALSE; /* unterminated */
+            padded = (n + 1 + 3) & ~3UL;
+            if (padded > struct_len - at)
+                return FALSE;
+            if (++items > MAX_ITEMS)
+                return FALSE;
+            if (node_pool) {
+                node = node_pool++;
+                node->name = (const char *)(s + at);
+                node->parent = depth ? stack[depth - 1] : NULL;
+                if (node->parent) {
+                    if (node->parent->last_child)
+                        node->parent->last_child->next = node;
+                    else
+                        node->parent->child = node;
+                    node->parent->last_child = node;
+                } else {
+                    *root_out = node;
+                }
+            }
+            stack[depth++] = node;
+            nodes++;
+            at += padded;
+            break;
+        }
+        case TOK_END_NODE:
+            if (depth == 0)
+                return FALSE;
+            depth--;
+            if (depth == 0)
+                root_closed = TRUE;
+            break;
+        case TOK_PROP: {
+            ULONG len, nameoff, pad, n = 0;
+
+            if (depth == 0)
+                return FALSE;
+            if (!be32(s, struct_len, at, &len) ||
+                !be32(s, struct_len, at + 4, &nameoff))
+                return FALSE;
+            at += 8;
+            if (len > struct_len - at)
+                return FALSE;
+            pad = (len + 3) & ~3UL;
+            if (pad > struct_len - at)
+                return FALSE;
+            if (nameoff >= str_len)
+                return FALSE;
+            while (nameoff + n < str_len && strs[nameoff + n] != 0)
+                n++;
+            if (nameoff + n >= str_len)
+                return FALSE; /* unterminated name */
+            if (++items > MAX_ITEMS)
+                return FALSE;
+            if (prop_pool) {
+                struct DtNode *owner = stack[depth - 1];
+                struct DtProp *p = prop_pool++;
+
+                p->name = (const char *)(strs + nameoff);
+                p->value = len ? s + at : NULL;
+                p->len = len;
+                if (owner->last_prop)
+                    owner->last_prop->next = p;
+                else
+                    owner->props = p;
+                owner->last_prop = p;
+            }
+            props++;
+            at += pad;
+            break;
+        }
+        case TOK_NOP:
+            break;
+        case TOK_END:
+            if (depth != 0 || !root_closed)
+                return FALSE;
+            *nodes_out = nodes;
+            *props_out = props;
+            return TRUE;
+        default:
+            return FALSE;
+        }
+    }
+}
+
+/* ---- the eleven calls (section 2) ------------------------------------ */
+
+#define REG(r) __asm(#r)
+
+static BOOL comp_matches(const char *name, const char *comp, ULONG clen)
+{
+    ULONG i;
+
+    for (i = 0; i < clen; i++)
+        if (name[i] != comp[i])
+            return FALSE;
+    return name[clen] == 0 || name[clen] == '@';
+}
+
+static APTR L_OpenKey(const char *path REG(a0), struct DtBase *b REG(a6))
+{
+    struct DtNode *cur = b->root;
+
+    if (!path || path[0] != '/')
+        return NULL;
+    for (;;) {
+        const char *comp;
+        ULONG clen = 0;
+        struct DtNode *c;
+
+        while (*path == '/')
+            path++;
+        if (*path == 0)
+            return cur;
+        comp = path;
+        while (path[clen] && path[clen] != '/')
+            clen++;
+        for (c = cur->child; c; c = c->next)
+            if (comp_matches(c->name, comp, clen))
+                break;
+        if (!c)
+            return NULL;
+        cur = c;
+        path += clen;
+    }
+}
+
+static void L_CloseKey(APTR key REG(a0), struct DtBase *b REG(a6))
+{
+    (void)key;
+    (void)b;
+}
+
+static APTR L_GetChild(struct DtNode *key REG(a0), struct DtNode *prev REG(a1),
+                       struct DtBase *b REG(a6))
+{
+    if (prev)
+        return prev->next;
+    return (key ? key : b->root)->child;
+}
+
+static APTR L_FindProperty(struct DtNode *key REG(a0), const char *name REG(a1),
+                           struct DtBase *b REG(a6))
+{
+    struct DtProp *p;
+
+    (void)b;
+    if (!key || !name)
+        return NULL;
+    for (p = key->props; p; p = p->next) {
+        const char *x = p->name, *y = name;
+
+        while (*x && *x == *y) {
+            x++;
+            y++;
+        }
+        if (*x == 0 && *y == 0)
+            return p;
+    }
+    return NULL;
+}
+
+static APTR L_GetProperty(struct DtNode *key REG(a0), struct DtProp *prev REG(a1),
+                          struct DtBase *b REG(a6))
+{
+    if (prev)
+        return prev->next;
+    return (key ? key : b->root)->props;
+}
+
+static ULONG L_GetPropLen(struct DtProp *p REG(a0), struct DtBase *b REG(a6))
+{
+    (void)b;
+    return p ? p->len : 0;
+}
+
+static const char *L_GetPropName(struct DtProp *p REG(a0), struct DtBase *b REG(a6))
+{
+    (void)b;
+    return p && p->name ? p->name : null_str;
+}
+
+static const UBYTE *L_GetPropValue(struct DtProp *p REG(a0), struct DtBase *b REG(a6))
+{
+    (void)b;
+    return p ? p->value : NULL;
+}
+
+static APTR L_GetParent(struct DtNode *key REG(a0), struct DtBase *b REG(a6))
+{
+    return key ? key->parent : b->root;
+}
+
+static const char *L_GetKeyName(struct DtNode *key REG(a0), struct DtBase *b REG(a6))
+{
+    (void)b;
+    return key && key->name ? key->name : null_str;
+}
+
+static APTR L_FindPropertyRecursive(struct DtNode *key REG(a0),
+                                    const char *name REG(a1),
+                                    struct DtBase *b REG(a6))
+{
+    while (key) {
+        APTR p = L_FindProperty(key, name, b);
+
+        if (p)
+            return p;
+        key = key->parent;
+    }
+    return NULL;
+}
+
+/* Eleven calls, no standard Open/Close/Expunge/Reserved slots (a
+ * resource): the first is at -6. */
+static const APTR FuncTab[] = {
+    (APTR)L_OpenKey, (APTR)L_CloseKey, (APTR)L_GetChild,
+    (APTR)L_FindProperty, (APTR)L_GetProperty, (APTR)L_GetPropLen,
+    (APTR)L_GetPropName, (APTR)L_GetPropValue, (APTR)L_GetParent,
+    (APTR)L_GetKeyName, (APTR)L_FindPropertyRecursive, (APTR)-1L
+};
+
+/* ---- resident init ---------------------------------------------------- */
+
+static void free_base_parts(struct DtBase *b)
+{
+    if (b->arena)
+        FreeMem(b->arena, b->arena_size);
+    if (b->blob)
+        FreeMem(b->blob, b->blob_size);
+}
+
+/* CONTRACT with the board-ROM loader (the same one pcie.library keeps):
+ * returns a base whose lib_IdString points into this image (started), the
+ * base of a resource that was already present (shared), or NULL
+ * (declined). Every NULL return happens before anything is registered, and
+ * frees what was taken, because the loader then frees THIS image. */
+static struct Library *init_resident(APTR seglist REG(a0),
+                                     struct ExecBase *sys REG(a6))
+{
+    struct Library *existing;
+    struct Library *ExpansionBase;
+    struct ConfigDev *cd = NULL, *found = NULL;
+    volatile UBYTE *regs;
+    struct DtBase *b;
+    ULONG len, off, status, board_size, i, nodes = 0, props = 0;
+    UBYTE *copy;
+
+    (void)sys;
+
+    Forbid();
+    existing = (struct Library *)FindName(&SysBase->ResourceList, (STRPTR)name_dt);
+    Permit();
+    if (existing)
+        return existing;
+
+    dbg("devicetree.resource: init entry\n");
+
+    ExpansionBase = OpenLibrary((CONST_STRPTR)exp_name, 36);
+    if (!ExpansionBase) {
+        dbg("devicetree.resource: init: expansion.library open failed\n");
+        return NULL;
+    }
+    while ((cd = FindConfigDev(cd, DTBOARD_MANUFACTURER, DTBOARD_PRODUCT)) != NULL) {
+        if (cd->cd_Flags & CDF_CONFIGME) {
+            cd->cd_Flags &= ~CDF_CONFIGME;
+            found = cd;
+            break;
+        }
+    }
+    CloseLibrary(ExpansionBase);
+    if (!found) {
+        dbg("devicetree.resource: init: no unclaimed dtboard (manufacturer "
+            "$%lx product %ld)\n",
+            (ULONG)DTBOARD_MANUFACTURER, (LONG)DTBOARD_PRODUCT);
+        return NULL;
+    }
+    regs = (volatile UBYTE *)found->cd_BoardAddr;
+    board_size = found->cd_BoardSize ? found->cd_BoardSize : 0x10000UL;
+
+#define GIVE_BACK_AND_FAIL(msg, ...)                                         \
+    do {                                                                     \
+        dbg("devicetree.resource: init: " msg "\n", ##__VA_ARGS__);          \
+        found->cd_Flags |= CDF_CONFIGME;                                     \
+        return NULL;                                                         \
+    } while (0)
+
+    if (*(volatile ULONG *)(regs + DTB_MAGIC) != DTB_MAGIC_VALUE)
+        GIVE_BACK_AND_FAIL("bad board magic $%08lx",
+                           *(volatile ULONG *)(regs + DTB_MAGIC));
+    if (*(volatile ULONG *)(regs + DTB_VERSION) != DTB_PROTOCOL_VERSION)
+        GIVE_BACK_AND_FAIL("board protocol version %ld, not %ld",
+                           (LONG)*(volatile ULONG *)(regs + DTB_VERSION),
+                           (LONG)DTB_PROTOCOL_VERSION);
+
+    /* Ring the doorbell: the host snapshots the live memory map now, after
+     * expansion has configured every board (section 3). */
+    *(volatile ULONG *)(regs + DTB_LATCH) = 1;
+    status = *(volatile ULONG *)(regs + DTB_STATUS);
+    if (status != DTB_ST_OK)
+        GIVE_BACK_AND_FAIL("the host did not produce a tree (status %ld)",
+                           (LONG)status);
+    len = *(volatile ULONG *)(regs + DTB_FDT_LEN);
+    off = *(volatile ULONG *)(regs + DTB_FDT_OFFSET);
+    if (len < 40 || len > DTB_MAX_BLOB || (off & 3) || off > board_size ||
+        len > board_size - off)
+        GIVE_BACK_AND_FAIL("blob at +$%lx length %ld is outside the board",
+                           off, (LONG)len);
+
+    b = (struct DtBase *)MakeLibrary((APTR)FuncTab, NULL, NULL,
+                                     sizeof(struct DtBase), (BPTR)seglist);
+    if (!b)
+        GIVE_BACK_AND_FAIL("MakeLibrary failed");
+
+    /* Copy the blob out of the card's window: we never depend on it
+     * staying put, and every later check is against memory we own. */
+    b->blob_size = (len + 3) & ~3UL;
+    copy = (UBYTE *)AllocMem(b->blob_size, MEMF_PUBLIC | MEMF_CLEAR);
+    if (!copy) {
+        FreeMem((UBYTE *)b - b->lib.lib_NegSize,
+                b->lib.lib_NegSize + b->lib.lib_PosSize);
+        GIVE_BACK_AND_FAIL("out of memory for the blob");
+    }
+    for (i = 0; i < b->blob_size / 4; i++)
+        ((volatile ULONG *)copy)[i] = *(volatile ULONG *)(regs + off + i * 4);
+    b->blob = copy;
+
+#undef GIVE_BACK_AND_FAIL
+#define DECLINE(msg)                                                         \
+    do {                                                                     \
+        dbg("devicetree.resource: init: " msg "\n");                         \
+        free_base_parts(b);                                                  \
+        FreeMem((UBYTE *)b - b->lib.lib_NegSize,                             \
+                b->lib.lib_NegSize + b->lib.lib_PosSize);                    \
+        found->cd_Flags |= CDF_CONFIGME;                                     \
+        return NULL;                                                         \
+    } while (0)
+
+    /* Pass 1: validate everything, count. Pass 2: build. */
+    if (!parse_fdt(copy, len, NULL, NULL, &nodes, &props))
+        DECLINE("the device tree is malformed -- refusing to serve any of it");
+    b->arena_size = nodes * sizeof(struct DtNode) + props * sizeof(struct DtProp);
+    b->arena = AllocMem(b->arena_size, MEMF_PUBLIC | MEMF_CLEAR);
+    if (!b->arena)
+        DECLINE("out of memory for the tree");
+    if (!parse_fdt(copy, len, b->arena, &b->root, &nodes, &props) || !b->root)
+        DECLINE("the second pass disagreed with the first");
+
+    b->lib.lib_Node.ln_Type = NT_RESOURCE;
+    b->lib.lib_Node.ln_Name = (char *)name_dt;
+    b->lib.lib_Flags = LIBF_SUMUSED | LIBF_CHANGED;
+    b->lib.lib_Version = DT_VERSION;
+    b->lib.lib_Revision = DT_REVISION;
+    b->lib.lib_IdString = (APTR)id_dt;
+    SumLibrary(&b->lib);
+    AddResource(b);
+    dbg("devicetree.resource: %ld node(s), %ld propert%s, %ld bytes\n",
+        (LONG)nodes, (LONG)props, props == 1 ? "y" : "ies", (LONG)len);
+    found->cd_Driver = b;
+#undef DECLINE
+    return &b->lib;
+}
+
+static const struct Resident ROMTag __attribute__((used)) = {
+    RTC_MATCHWORD,
+    (struct Resident *)&ROMTag,
+    (APTR)(&ROMTag + 1),
+    0, /* started by the board-ROM loader handing this Resident to
+        * InitResident; no reliance on exec's cold-start scan */
+    DT_VERSION,
+    NT_RESOURCE,
+    DT_PRIORITY,
+    (char *)name_dt,
+    (char *)id_dt,
+    (APTR)init_resident
+};

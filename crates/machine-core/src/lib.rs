@@ -51,7 +51,9 @@ pub mod chipset;
 pub mod cia;
 pub mod cirrus;
 pub mod display;
+pub mod dtboard;
 pub mod fastram;
+pub mod fdt;
 pub mod graffity;
 pub mod hostblk;
 pub mod input;
@@ -515,6 +517,13 @@ pub struct MachineBus<'a> {
     /// `pcibridge`'s placed window, the same shape and the same reason,
     /// checked by [`Self::pcibridge_target`].
     pcibridge_window: Option<(u32, u32)>,
+    /// The `dtboard` card ([`dtboard`], `docs/devicetree-resource.md`), when
+    /// the board layer attached one via [`Self::with_dtboard`], and the CPU
+    /// model text its tree names.
+    dtboard: Option<dtboard::Dtboard<'a>>,
+    dtboard_cpu: &'static str,
+    /// AUTOCONFIG chain index `dtboard`'s board landed at.
+    dtboard_board: Option<usize>,
 
     /// While set, the ROM is mirrored over the bottom of the address
     /// space so the CPU's reset vector fetch from `$000000`/`$000004`
@@ -649,6 +658,9 @@ impl<'a> MachineBus<'a> {
             pcibridge: None,
             pcibridge_board: None,
             pcibridge_window: None,
+            dtboard: None,
+            dtboard_cpu: "68000",
+            dtboard_board: None,
             overlay: true,
             pending_clocks: 0,
             // Placeholder, replaced by the `recompute_next_event` call
@@ -864,6 +876,74 @@ impl<'a> MachineBus<'a> {
         self.rtg_board = self.autoconfig.add_board(RtgBoard::board_spec());
         self.rtg = Some(RtgBoard::new(vram, catalog));
         self
+    }
+
+    /// Attach the `dtboard` Zorro III card, which serves the guest the
+    /// machine's description as a flattened device tree and carries the
+    /// guest's `devicetree.resource` in its board ROM
+    /// (`docs/devicetree-resource.md`). `blob` is caller-owned scratch the
+    /// tree is generated into (at most [`dtboard::BLOB_MAX`] bytes of it are
+    /// served; [`fdt::MACHINE_TREE_MAX`] is ample today); `cpu` names the CPU
+    /// model in the tree (`"68040"`). Absent a call to this, the chain and
+    /// every address this card would occupy are untouched.
+    ///
+    /// The tree is generated when the *guest* rings the card's doorbell, from
+    /// the memory map as it is then (never constants): see
+    /// [`Self::refresh_device_tree`].
+    pub fn with_dtboard(mut self, blob: &'a mut [u8], cpu: &'static str) -> Self {
+        self.dtboard_board = self.autoconfig.add_board(dtboard::Dtboard::board_spec());
+        self.dtboard = Some(dtboard::Dtboard::new(blob));
+        self.dtboard_cpu = cpu;
+        self
+    }
+
+    /// [`Self::with_dtboard`], serving `blob[..len]` verbatim instead of a
+    /// generated tree (`--dtboard-blob`): see
+    /// [`dtboard::Dtboard::with_fixed_tree`].
+    pub fn with_dtboard_fixed(mut self, blob: &'a mut [u8], len: usize) -> Self {
+        self.dtboard_board = self.autoconfig.add_board(dtboard::Dtboard::board_spec());
+        self.dtboard = Some(dtboard::Dtboard::with_fixed_tree(blob, len));
+        self
+    }
+
+    /// The attached `dtboard` card, for host-side checks.
+    pub fn dtboard(&self) -> Option<&dtboard::Dtboard<'a>> {
+        self.dtboard.as_ref()
+    }
+
+    /// Where AUTOCONFIG placed the `dtboard` window, once the guest has
+    /// configured it.
+    pub fn dtboard_board_base(&self) -> Option<u32> {
+        self.autoconfig
+            .placement(self.dtboard_board?)
+            .map(|p| p.base)
+    }
+
+    /// Describe this machine as it is *now*: RAM from the real backing
+    /// stores and the placement AUTOCONFIG gave fast RAM, PCI from what the
+    /// bridge actually publishes. Every address is read off the live bus.
+    fn machine_description(&mut self) -> fdt::MachineDesc<'static> {
+        let regions = self.ram.dma_regions();
+        let mut desc = fdt::MachineDesc {
+            cpu: self.dtboard_cpu,
+            memory: [(0, 0); 2],
+            memory_count: 0,
+            pci: None,
+        };
+        for r in regions.iter().filter(|r| r.len != 0) {
+            desc.memory[desc.memory_count] = (r.guest_base, r.len);
+            desc.memory_count += 1;
+        }
+        desc.pci = self.pcibridge.as_mut().map(|b| b.device_tree_desc());
+        desc
+    }
+
+    /// Generate the tree into `dtboard` (the doorbell's job).
+    fn refresh_device_tree(&mut self) {
+        let desc = self.machine_description();
+        if let Some(card) = self.dtboard.as_mut() {
+            card.publish(|buf| fdt::build_machine_tree(&desc, buf));
+        }
     }
 
     /// Attach the `pcibridge` Zorro III shim (ADR 0005 stage 1,
@@ -1692,6 +1772,13 @@ impl<'a> MachineBus<'a> {
                     Some(dev) => dev.read(offset),
                     None => OPEN_BUS_BYTE,
                 }
+            } else if Some(idx) == self.dtboard_board {
+                match &self.dtboard {
+                    // Pure queries only (module docs): no interrupt, no
+                    // state changed by a read.
+                    Some(dev) => dev.read(offset),
+                    None => OPEN_BUS_BYTE,
+                }
             } else if Some(idx) == self.pcibridge_board {
                 match &mut self.pcibridge {
                     // No interrupt check needed here even though this card
@@ -2090,6 +2177,17 @@ impl<'a> MachineBus<'a> {
                     dev.write(offset, value);
                     // No interrupt check here -- see `read_byte`'s matching
                     // arm above.
+                }
+            } else if Some(idx) == self.dtboard_board {
+                let rang = match &mut self.dtboard {
+                    Some(dev) => {
+                        dev.write(offset, value);
+                        dev.take_latch()
+                    }
+                    None => false,
+                };
+                if rang {
+                    self.refresh_device_tree();
                 }
             } else if Some(idx) == self.pcibridge_board {
                 if let Some(dev) = &mut self.pcibridge {
