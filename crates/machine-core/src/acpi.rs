@@ -155,8 +155,15 @@ fn root_tables(mem: &dyn PhysRead, rsdp: u64) -> [Option<(u64, usize)>; 2] {
 /// physical address `rsdp`. `None` for anything absent or malformed.
 pub fn find_ecam(mem: &dyn PhysRead, rsdp: u64) -> Option<EcamRegion> {
     for (root, entry_bytes) in root_tables(mem, rsdp).into_iter().flatten() {
-        if let Some(region) = find_in_root(mem, root, entry_bytes) {
-            return Some(region);
+        // ACPI: the RSDT is to be ignored when a valid XSDT exists. So the
+        // RSDT is a fallback only for an XSDT that is unreadable or fails
+        // its own header/checksum validation; a *valid* XSDT with no usable
+        // MCFG is the answer ("none"), not a reason to trust the older table.
+        match read_sdt_header(mem, root) {
+            Some((sig, _)) if &sig == b"XSDT" || &sig == b"RSDT" => {
+                return find_in_root(mem, root, entry_bytes);
+            }
+            _ => continue,
         }
     }
     None
@@ -348,6 +355,19 @@ mod tests {
         assert_eq!(find_ecam(&mem, RSDP).unwrap().base, 0xB000_0000);
         // ...and with neither usable, nothing is found.
         mem.0.pop();
+        assert_eq!(find_ecam(&mem, RSDP), None);
+    }
+
+    #[test]
+    fn a_valid_xsdt_without_mcfg_does_not_fall_back_to_a_stale_rsdt() {
+        // XSDT is valid but names no MCFG; an RSDT beside it does. ACPI says
+        // the RSDT is ignored when the XSDT is valid, so the answer is None.
+        let mut r = Vec::new();
+        r.extend_from_slice(&(TABLE as u32).to_le_bytes());
+        let mut mem = world(&[mcfg_entry(0xB000_0000, 0, 0, 255)]);
+        mem.0[0] = (RSDP, rsdp(2, 0x5000, XSDT));
+        mem.0[1] = (XSDT, sdt(b"XSDT", &OTHER.to_le_bytes())); // APIC only
+        mem.0.push((0x5000, sdt(b"RSDT", &r)));
         assert_eq!(find_ecam(&mem, RSDP), None);
     }
 
