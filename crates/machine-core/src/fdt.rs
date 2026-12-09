@@ -575,12 +575,15 @@ pub fn build_machine_tree(desc: &MachineDesc<'_>, buf: &mut [u8]) -> Result<usiz
     let mut compat = [0u8; 32];
     let prefix = b"motorola,mc";
     let cpu = desc.cpu.as_bytes();
-    if prefix.len() + cpu.len() <= compat.len() {
+    if prefix.len() + cpu.len() <= compat.len() && desc.cpu.is_ascii() {
         compat[..prefix.len()].copy_from_slice(prefix);
         compat[prefix.len()..prefix.len() + cpu.len()].copy_from_slice(cpu);
         if let Ok(s) = core::str::from_utf8(&compat[..prefix.len() + cpu.len()]) {
             w.prop_str("compatible", s);
         }
+    } else {
+        // Never a cpu node quietly missing its identity.
+        w.fail(FdtError::Overflow);
     }
     w.prop_cells("reg", &[0]);
     w.end_node();
@@ -756,6 +759,16 @@ mod tests {
         let fdt = Fdt::new(&blob).unwrap();
         assert_eq!(fdt.validate(), Ok(5));
         assert!(fdt.find_property("/memory@40000000", "reg").is_none());
+    }
+
+    #[test]
+    fn an_unrepresentable_cpu_name_is_an_error_not_a_nameless_cpu() {
+        let mut d = desc();
+        d.cpu = "this-model-name-is-far-too-long-to-fit";
+        let mut buf = vec![0u8; MACHINE_TREE_MAX];
+        assert!(build_machine_tree(&d, &mut buf).is_err());
+        d.cpu = "68\u{e9}";
+        assert!(build_machine_tree(&d, &mut buf).is_err());
     }
 
     #[test]

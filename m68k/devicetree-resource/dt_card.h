@@ -17,7 +17,8 @@
 #define DTB_VERSION      0x04 /* RO: 1 */
 #define DTB_FDT_LEN      0x08 /* RO: blob length in bytes (0 until latched) */
 #define DTB_FDT_OFFSET   0x0C /* RO: blob offset within the board */
-#define DTB_LATCH        0x10 /* WO: any write snapshots the live machine */
+#define DTB_LATCH        0x10 /* WO: a write covering the low-order byte (any
+                          * 32-bit store) snapshots the live machine */
 #define DTB_STATUS       0x14 /* RO: DTB_ST_* of the last latch */
 
 #define DTB_MAGIC_VALUE  0x44545245UL /* 'DTRE' */

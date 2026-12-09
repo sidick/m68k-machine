@@ -891,7 +891,7 @@ impl<'a> MachineBus<'a> {
     /// the memory map as it is then (never constants): see
     /// [`Self::refresh_device_tree`].
     pub fn with_dtboard(mut self, blob: &'a mut [u8], cpu: &'static str) -> Self {
-        self.dtboard_board = self.autoconfig.add_board(dtboard::Dtboard::board_spec());
+        self.dtboard_board = Self::register_dtboard(&mut self.autoconfig);
         self.dtboard = Some(dtboard::Dtboard::new(blob));
         self.dtboard_cpu = cpu;
         self
@@ -901,9 +901,21 @@ impl<'a> MachineBus<'a> {
     /// generated tree (`--dtboard-blob`): see
     /// [`dtboard::Dtboard::with_fixed_tree`].
     pub fn with_dtboard_fixed(mut self, blob: &'a mut [u8], len: usize) -> Self {
-        self.dtboard_board = self.autoconfig.add_board(dtboard::Dtboard::board_spec());
+        self.dtboard_board = Self::register_dtboard(&mut self.autoconfig);
         self.dtboard = Some(dtboard::Dtboard::with_fixed_tree(blob, len));
         self
+    }
+
+    /// Put the card on the AUTOCONFIG chain. A full chain is a board-layer
+    /// construction bug (a card nothing can address would report as
+    /// attached and silently never answer), so it is refused loudly.
+    fn register_dtboard(autoconfig: &mut AutoConfig) -> Option<usize> {
+        let idx = autoconfig.add_board(dtboard::Dtboard::board_spec());
+        assert!(
+            idx.is_some(),
+            "AUTOCONFIG chain full: dtboard cannot be attached"
+        );
+        idx
     }
 
     /// The attached `dtboard` card, for host-side checks.

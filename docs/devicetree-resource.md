@@ -100,6 +100,11 @@ without touching Kickstart.
   there: it never depends on the card's window staying put, and the parse is
   over memory it owns.
 
+* **Length vs `totalsize`:** `FDT_LEN` is the byte count the card serves; the
+  tree's own `totalsize` may be smaller (bytes after it are ignored) but
+  never larger. A host-supplied tree of odd length is served as given; the
+  guest copies whole longwords and the pad reads as zero.
+
 ## 4. What the tree says
 
 Generated, never hand-written addresses. A conservative, honest subset:
