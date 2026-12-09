@@ -43,6 +43,7 @@ MEMF_PUBLIC     equ     $0001
 
 _LVOInitResident equ    -102
 _LVOAllocMem    equ     -198
+_LVOFreeMem     equ     -210
 _LVOCacheClearU equ     -636
 _LVORawPutChar  equ     -516
 
@@ -122,14 +123,22 @@ RtInit:
         movem.l d2-d7/a2-a5,-(sp)
         lea     Blob(pc),a3
         cmp.l   #BLOB_MAGIC,(a3)
-        bne.w   .fail                   ; not a blob we understand: do nothing
+        beq.s   .magic_ok
+        lea     BadMagicMsg(pc),a0
+        bsr.w   Print
+        bra.w   .fail                   ; not a blob we understand: do nothing
+.magic_ok:
 
         move.l  4(a3),d2                ; image size, bytes (multiple of 4)
         move.l  d2,d0
         moveq   #MEMF_PUBLIC,d1
         jsr     _LVOAllocMem(a6)
         tst.l   d0
-        beq.s   .fail
+        bne.s   .have_ram
+        lea     NoRamMsg(pc),a0
+        bsr.w   Print
+        bra.w   .fail
+.have_ram:
         move.l  d0,a4                   ; a4 = the library's load address
 
         * copy the image: blob+16 -> a4, d2 bytes. dbra counts 16 bits, so
@@ -160,26 +169,60 @@ RtInit:
 
         * Serial evidence that THIS path (the board ROM, not a disk file)
         * ran: the library's own init markers are identical either way.
-        lea     LoadedMsg(pc),a2
-.msg:   move.b  (a2)+,d0
-        beq.s   .msg_done
-        jsr     _LVORawPutChar(a6)      ; RawPutChar(D0); a6 preserved
-        bra.s   .msg
-.msg_done:
+        lea     LoadedMsg(pc),a0
+        bsr.w   Print
 
         move.l  a4,a1
         add.l   12(a3),a1               ; the library's struct Resident
         moveq   #0,d1                   ; segList NULL: it lives in a ROM-style
         jsr     _LVOInitResident(a6)    ;   allocation we never free
+        move.l  d0,d5                   ; the library base, or 0 if it declined
+        beq.s   .declined
+        lea     StartedMsg(pc),a0
+        bsr.w   Print
+        move.l  d5,d0
         bra.s   .done
+.declined:
+        * The library returned NULL (no unclaimed product-7 board, version
+        * mismatch, ...): it registered nothing and released what it took,
+        * so the image we put in RAM is dead weight. Give it back, and say
+        * so, so "copied" is never mistaken for "running".
+        lea     DeclinedMsg(pc),a0
+        bsr.w   Print
+        move.l  a4,a1
+        move.l  d2,d0
+        jsr     _LVOFreeMem(a6)
 .fail:
         moveq   #0,d0
 .done:
         movem.l (sp)+,d2-d7/a2-a5
         rts
 
+*-----------------------------------------------------------------------------
+* Print -- A0 = NUL-terminated string, A6 = ExecBase. Writes it with exec's
+* RawPutChar (a library call: preserves everything but D0/D1/A0/A1, which
+* is why the pointer is kept in A2, saved here). Clobbers D0.
+*-----------------------------------------------------------------------------
+Print:
+        move.l  a2,-(sp)
+        move.l  a0,a2
+.next:  move.b  (a2)+,d0
+        beq.s   .end
+        jsr     _LVORawPutChar(a6)
+        bra.s   .next
+.end:   move.l  (sp)+,a2
+        rts
+
 LoadedMsg:
         dc.b    "pcie.rom: board ROM loader: library copied to RAM and relocated",10,0
+StartedMsg:
+        dc.b    "pcie.rom: board ROM loader: library started",10,0
+DeclinedMsg:
+        dc.b    "pcie.rom: board ROM loader: library declined to start; image freed",10,0
+BadMagicMsg:
+        dc.b    "pcie.rom: board ROM loader: blob magic wrong, not loading",10,0
+NoRamMsg:
+        dc.b    "pcie.rom: board ROM loader: out of memory, not loading",10,0
         cnop    0,4
 Blob:
         incbin  "pcie.blob"

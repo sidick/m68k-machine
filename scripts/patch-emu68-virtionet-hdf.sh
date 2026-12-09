@@ -41,14 +41,9 @@ LIB_SRC="$REPO_ROOT/m68k/pcie-library/pcie.library"
 DEV_SRC="$REPO_ROOT/nondistribution/emu68/virtionet.device"
 TEST_SRC="$REPO_ROOT/m68k/vnettest/VNetTest"
 
-XDFTOOL="${XDFTOOL:-xdftool}"
-if ! command -v "$XDFTOOL" >/dev/null 2>&1; then
-    for candidate in "$HOME/.local/bin/xdftool" \
-        "$HOME/src/amitools/.venv/bin/xdftool" "$HOME/.venvs/amitools/bin/xdftool"; do
-        if [ -x "$candidate" ]; then XDFTOOL="$candidate"; break; fi
-    done
-fi
-command -v "$XDFTOOL" >/dev/null 2>&1 || { echo "error: xdftool not found (pip install amitools)" >&2; exit 1; }
+# shellcheck source=lib/xdf.sh
+. "$SCRIPT_DIR/lib/xdf.sh"
+xdf_find
 
 [ -f "$SRC" ] || { echo "error: source image not found: $SRC" >&2; exit 1; }
 [ "$ROM" = 1 ] || [ -f "$LIB_SRC" ] || { echo "error: $LIB_SRC not found; run scripts/build-pcie-library.sh" >&2; exit 1; }
@@ -77,37 +72,21 @@ ARGS+=(write "$DEV_SRC" Devs/virtionet.device + write "$TEST_SRC" C/VNetTest
 "$XDFTOOL" "$OUT" "${ARGS[@]}"
 
 echo "==> verifying image contents"
-verify() { # image-path source
-    local rb="$TMP/readback"
-    "$XDFTOOL" -r "$OUT" read "$1" "$rb" >/dev/null
-    cmp -s "$2" "$rb" || { echo "error: read-back $1 differs from $2" >&2; exit 1; }
-    echo "==>   confirmed: $1 is byte-identical to $2"
-}
+verify() { xdf_verify "$OUT" "$1" "$2" "$TMP"; }
 if [ "$ROM" = 0 ]; then
     verify Libs/pcie.library "$LIB_SRC"
     verify Libs/bcmpcie.library "$LIB_SRC"
 else
-    for gone in Libs/pcie.library Libs/bcmpcie.library; do
-        if "$XDFTOOL" -r "$OUT" read "$gone" "$TMP/none" >/dev/null 2>&1; then
-            echo "error: $gone is on a --rom image; the library must come from the board ROM" >&2
-            exit 1
-        fi
-    done
-    echo "==>   confirmed: no pcie library files on the image (board ROM only)"
+    xdf_assert_absent "$OUT" Libs pcie.library bcmpcie.library
 fi
 verify Devs/virtionet.device "$DEV_SRC"
 verify C/VNetTest "$TEST_SRC"
-verify S/Startup-Sequence "$STARTUP_NEW"
-[ "$(head -1 "$TMP/readback")" = "C:VNetTest" ] || { echo "error: first startup line is not C:VNetTest" >&2; exit 1; }
-cmp -s "$STARTUP_ORIG" <(tail -n +2 "$TMP/readback") || { echo "error: original Startup-Sequence not intact" >&2; exit 1; }
+"$XDFTOOL" -r "$OUT" read S/Startup-Sequence "$TMP/startup.readback" >/dev/null
+cmp -s "$STARTUP_NEW" "$TMP/startup.readback" || { echo "error: read-back S/Startup-Sequence differs" >&2; exit 1; }
+[ "$(head -1 "$TMP/startup.readback")" = "C:VNetTest" ] || { echo "error: first startup line is not C:VNetTest" >&2; exit 1; }
+cmp -s "$STARTUP_ORIG" <(tail -n +2 "$TMP/startup.readback") || { echo "error: original Startup-Sequence not intact" >&2; exit 1; }
 echo "==>   confirmed: S/Startup-Sequence = 'C:VNetTest' + original, intact"
 
-# This image must carry NO prometheus.library and none of our own driver.
-for gone in Libs/prometheus.library; do
-    if "$XDFTOOL" -r "$OUT" read "$gone" "$TMP/none" >/dev/null 2>&1; then
-        echo "error: $gone is present on the image; it must not be" >&2
-        exit 1
-    fi
-done
-echo "==>   confirmed: no prometheus.library on the image"
+# This image must carry no prometheus.library and none of our own driver.
+xdf_assert_absent "$OUT" Libs prometheus.library
 echo "all checks passed"

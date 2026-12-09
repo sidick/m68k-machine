@@ -62,26 +62,14 @@ PY
 # 2. loader + blob -> flat ROM. -m68000: runs under any guest CPU model.
 cp "$SRC_DIR/pcie-diagrom.s" "$WORK/"
 (cd "$WORK" && "$VASM" -Fbin -m68000 -o pcie-diagrom.bin pcie-diagrom.s >/dev/null)
-if [ "$CHECK" = 1 ]; then
-    if cmp -s "$WORK/pcie-diagrom.bin" "$OUT"; then
-        echo "ok: the committed $OUT matches pcie.library and pcie-diagrom.s"
-        exit 0
-    fi
-    echo "error: the committed $OUT is stale -- it does not match a fresh build of" >&2
-    echo "       pcie.library + pcie-diagrom.s; run scripts/build-pcie-rom.sh and commit it" >&2
-    exit 1
-fi
-mkdir -p "$OUT_DIR"
-cp "$WORK/pcie-diagrom.bin" "$OUT"
-SIZE=$(wc -c < "$OUT" | tr -d ' ')
-echo "built $OUT ($SIZE bytes)"
-
-# --- Verify positively. ----------------------------------------------------
-python3 -I - "$OUT" "$WORK/pcie.blob" "$REPO_ROOT/crates/machine-core/src/pcibridge.rs" <<'PY'
+verify_rom() { # path to the ROM to verify
+    python3 -I - "$1" "$WORK/pcie.blob" "$REPO_ROOT/crates/machine-core/src/pcibridge.rs" \
+        "$SRC_DIR/pcie-diagrom.s" <<'PY'
 import re, struct, sys
 rom = open(sys.argv[1], 'rb').read()
 blob = open(sys.argv[2], 'rb').read()
 rs = open(sys.argv[3]).read()
+src = open(sys.argv[4]).read()
 
 # DiagArea header: da_Config, da_Flags, da_Size, da_DiagPoint, da_BootPoint,
 # da_Name, two reserved words (must be zero).
@@ -103,11 +91,29 @@ assert m, "no Resident in the DiagArea copy"
 print("verified: Resident (RTC_MATCHWORD) inside the copied region at +0x%X" % m.start())
 
 # ROM_BASE must agree between the loader source, this ROM and pcibridge.rs.
-src = open(sys.argv[1].replace('assets/pcie-rom/pcie-diagrom.bin', 'm68k/pcie-library/pcie-diagrom.s')).read()
 a = int(re.search(r'PCIE_ROM_BASE\s+equ\s+\$([0-9a-fA-F]+)', src).group(1), 16)
 b = int(re.search(r'pub const ROM_BASE: u32 = (0x[0-9a-fA-F_]+);', rs).group(1).replace('_', ''), 16)
 assert a == b, "ROM_BASE mismatch: loader %#x vs pcibridge.rs %#x" % (a, b)
 assert a + len(rom) < 0x800000, "ROM would run into the BAR aperture"
 print("verified: ROM_BASE %#x agrees with pcibridge.rs; ROM ends at %#x, below the aperture" % (a, a + len(rom)))
 PY
+}
+
+# The cross-file checks (ROM_BASE agreement above all) run on the FRESH build
+# in both modes, so --check can never say "ok" for a drifted constant.
+verify_rom "$WORK/pcie-diagrom.bin"
+
+if [ "$CHECK" = 1 ]; then
+    if cmp -s "$WORK/pcie-diagrom.bin" "$OUT"; then
+        echo "ok: the committed $OUT matches pcie.library and pcie-diagrom.s"
+        exit 0
+    fi
+    echo "error: the committed $OUT is stale -- it does not match a fresh build of" >&2
+    echo "       pcie.library + pcie-diagrom.s; run scripts/build-pcie-rom.sh and commit it" >&2
+    exit 1
+fi
+mkdir -p "$OUT_DIR"
+cp "$WORK/pcie-diagrom.bin" "$OUT"
+SIZE=$(wc -c < "$OUT" | tr -d ' ')
+echo "built $OUT ($SIZE bytes)"
 echo "all checks passed"

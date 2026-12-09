@@ -1613,4 +1613,90 @@ mod tests {
         assert_eq!(at % 4, 0);
         assert!(ROM_BASE as usize + rom.len() < APERTURE_BASE_OFFSET as usize);
     }
+
+    /// The ROM embeds a copy of `m68k/pcie-library/pcie.library`; a library
+    /// rebuilt without rebuilding the ROM would leave the board shipping
+    /// stale code. `scripts/build-pcie-rom.sh --check` catches that but
+    /// needs vasm; this test needs nothing, so plain `cargo test` (and CI)
+    /// does. It parses the committed hunk file and requires the ROM's blob
+    /// image and relocation table to be exactly its CODE hunk and RELOC32
+    /// offsets.
+    #[test]
+    fn rom_blob_is_the_committed_library_not_a_stale_copy() {
+        const LIB: &[u8] = include_bytes!("../../../m68k/pcie-library/pcie.library");
+        let be = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+
+        // -- the library hunk file: one CODE hunk, its RELOC32 offsets
+        assert_eq!(be(LIB, 0), 0x3F3, "hunk header");
+        let mut i = 4;
+        while be(LIB, i) != 0 {
+            i += 4 + 4 * be(LIB, i) as usize;
+        }
+        i += 4;
+        let (first, last) = (be(LIB, i + 4), be(LIB, i + 8));
+        assert_eq!((first, last), (0, 0), "exactly one hunk");
+        i += 12;
+        assert_eq!(be(LIB, i) & 0xC000_0000, 0, "no explicit memory attributes");
+        i += 4;
+        assert_eq!(be(LIB, i), 0x3E9, "CODE hunk");
+        let longs = (be(LIB, i + 4) & 0x3FFF_FFFF) as usize;
+        let code = &LIB[i + 8..i + 8 + 4 * longs];
+        i += 8 + 4 * longs;
+        let mut relocs = std::vec::Vec::new();
+        while i < LIB.len() {
+            match be(LIB, i) {
+                0x3EC => {
+                    i += 4;
+                    while be(LIB, i) != 0 {
+                        let n = be(LIB, i) as usize;
+                        assert_eq!(be(LIB, i + 4), 0, "relocations target the one hunk");
+                        for k in 0..n {
+                            relocs.push(be(LIB, i + 8 + 4 * k));
+                        }
+                        i += 8 + 4 * n;
+                    }
+                    i += 4;
+                }
+                0x3F2 => i += 4, // END
+                0x3F0 => {
+                    // SYMBOL: (name length in longwords, name, value)*, 0
+                    i += 4;
+                    while be(LIB, i) != 0 {
+                        i += 4 + 4 * (be(LIB, i) & 0x00FF_FFFF) as usize + 4;
+                    }
+                    i += 4;
+                }
+                0x3F1 => i += 8 + 4 * be(LIB, i + 4) as usize, // DEBUG
+                other => panic!("unexpected hunk type {other:#x}"),
+            }
+        }
+        relocs.sort_unstable();
+
+        // -- the ROM's blob
+        // The magic also appears inside the loader's own compare
+        // instruction, so take the 4-aligned candidate whose header sizes
+        // account for the rest of the ROM exactly.
+        let blob = (126..DIAG_ROM.len().saturating_sub(16))
+            .filter(|n| n % 4 == 0 && &DIAG_ROM[*n..*n + 4] == b"PCRB")
+            .map(|n| &DIAG_ROM[n..])
+            .find(|b| b.len() == 16 + be(b, 4) as usize + 4 * be(b, 8) as usize)
+            .expect("the library blob (a header whose sizes fill the rest of the ROM)");
+        let size = be(blob, 4) as usize;
+        let count = be(blob, 8) as usize;
+        assert_eq!(
+            &blob[16..16 + size],
+            code,
+            "ROM image != committed pcie.library"
+        );
+        let rom_relocs: std::vec::Vec<u32> =
+            (0..count).map(|k| be(blob, 16 + size + 4 * k)).collect();
+        assert_eq!(
+            rom_relocs, relocs,
+            "ROM relocation table != committed pcie.library"
+        );
+        // and its Resident really is inside the image, self-referencing
+        let r = be(blob, 12) as usize;
+        assert_eq!(&code[r..r + 2], &[0x4A, 0xFC]);
+        assert_eq!(be(code, r + 2) as usize, r);
+    }
 }

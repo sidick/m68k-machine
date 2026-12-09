@@ -1600,8 +1600,11 @@ static const struct Resident ROMTag __attribute__((used)) = {
     RTC_MATCHWORD,
     (struct Resident *)&ROMTag,
     (APTR)(&ROMTag + 1),
-    0,                    /* disk-loadable first (section 10); the board-ROM
-                           * loader sets RTF_COLDSTART when it packages it */
+    0,                    /* no RTF_COLDSTART: ramlib's InitResident starts it
+                           * when loaded from disk, and the board-ROM loader
+                           * (pcie-diagrom.s) hands this very Resident to
+                           * InitResident directly (section 10); neither
+                           * relies on exec's cold-start scan */
     LIBVERSION,
     NT_LIBRARY,
     0,

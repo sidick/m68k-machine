@@ -83,7 +83,9 @@ fn pciprobe_hd_image() -> String {
 /// `scripts/build-pcie-library.sh` + `scripts/patch-pcieprobe-hdf.sh`:
 /// installs `Libs/pcie.library`, `Libs/bcmpcie.library` and
 /// `C/PCIEProbe`, and prepends `C:PCIEProbe` to `S/Startup-Sequence`.
-/// Boot it with `--pcibridge=pcie`; there is no Prometheus code in it.
+/// Boot it with `--pcibridge=pcie-disk` (the product-7 card without the
+/// board ROM, so the library is loaded from this image); there is no
+/// Prometheus code in it.
 fn pcieprobe_hd_image() -> String {
     fixture("M68K_TEST_PCIEPROBE_HDF", "m68k-machine-pcieprobe.hdf")
 }
@@ -1910,8 +1912,9 @@ fn kickstart_3_2_2_a1200_pciprobe_proves_the_prometheus_library_api() {
     let _ = std::fs::remove_file(&serial_log_path);
 }
 
-/// `docs/pcie-library.md` §11: real Kickstart 3.2.2 boots the pcie-
-/// personality image with `--pcibridge=pcie`; `pcie.library` (built with
+/// `docs/pcie-library.md` §11: real Kickstart 3.2.2 boots a pcie-
+/// personality image (`--pcibridge=pcie-disk` with the library on the image,
+/// `--pcibridge=pcie` with it coming from the board ROM); `pcie.library` (built with
 /// the AmigaDev 16.2 rc27 GCC) finds its product-7 board, enumerates the
 /// virtual bus, and `PCIEProbe` exercises the public API: both library
 /// names, LE-correct config values (the opposite of prometheus.library's
@@ -1993,6 +1996,19 @@ fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool) {
     );
     // Which path loaded the library is itself evidence: the board-ROM
     // loader announces itself, a disk load must not.
+    // The loader's whole outcome, not just that it ran: on the ROM path the
+    // library must have STARTED, and none of the failure outcomes may appear.
+    assert_eq!(
+        serial_log.contains("pcie.rom: board ROM loader: library started"),
+        from_board_rom,
+        "board-ROM loader must report the library started iff it came from the ROM:\n{serial_log}"
+    );
+    for failure in ["declined to start", "blob magic wrong", "out of memory"] {
+        assert!(
+            !serial_log.contains(failure),
+            "board-ROM loader reported a failure ({failure}):\n{serial_log}"
+        );
+    }
     assert_eq!(
         serial_log.contains("pcie.rom: board ROM loader: library copied to RAM and relocated"),
         from_board_rom,
@@ -2153,7 +2169,8 @@ fn kickstart_3_2_2_a1200_virtionet_first_packet_round_trip() {
 /// Step 6 of issue #18, the real compatibility proof: Emu68's own,
 /// unmodified `virtionet.device` (built from their source, never
 /// modified, not part of this repository) runs against **our**
-/// `pcie.library` on real Kickstart 3.2.2 with `--pcibridge=pcie` and
+/// `pcie.library` on real Kickstart 3.2.2 (library from `LIBS:` with
+/// `--pcibridge=pcie-disk`, or from the board ROM with `--pcibridge=pcie`) and
 /// completes a full SANA-II round trip through the virtio-net device
 /// model: it opens `pcie.library`, finds the function, maps its BARs via
 /// `GetBoardAttrs`/`pci_logic_to_physic_addr`/`ObtainPCIRegion`,
@@ -2220,6 +2237,19 @@ fn run_emu68_virtionet(pcibridge_arg: &str, hd: &str, from_board_rom: bool) {
         !serial_log.contains(" FAIL"),
         "expected no failing check anywhere in the serial log:\n{serial_log}"
     );
+    // The loader's whole outcome, not just that it ran: on the ROM path the
+    // library must have STARTED, and none of the failure outcomes may appear.
+    assert_eq!(
+        serial_log.contains("pcie.rom: board ROM loader: library started"),
+        from_board_rom,
+        "board-ROM loader must report the library started iff it came from the ROM:\n{serial_log}"
+    );
+    for failure in ["declined to start", "blob magic wrong", "out of memory"] {
+        assert!(
+            !serial_log.contains(failure),
+            "board-ROM loader reported a failure ({failure}):\n{serial_log}"
+        );
+    }
     assert_eq!(
         serial_log.contains("pcie.rom: board ROM loader: library copied to RAM and relocated"),
         from_board_rom,

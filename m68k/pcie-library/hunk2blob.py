@@ -45,7 +45,17 @@ def main(src, dst):
     table, first, last = w(i), w(i + 4), w(i + 8)
     if first != 0 or last != 0:
         sys.exit("expected exactly one hunk, got %d..%d" % (first, last))
-    i += 12 + 4 * (last - first + 1)
+    i += 12
+    # The size table: one longword per hunk, whose top two bits are memory
+    # attribute flags. Both set (0xC0000000) means a further longword of
+    # explicit memory attributes follows that entry.
+    declared = []
+    for _ in range(last - first + 1):
+        entry = w(i)
+        i += 4
+        if entry & 0xC0000000 == 0xC0000000:
+            i += 4
+        declared.append(entry & 0x3FFFFFFF)
 
     image = None
     relocs = []
@@ -55,9 +65,18 @@ def main(src, dst):
         if t == HUNK_CODE:
             if image is not None:
                 sys.exit("more than one CODE hunk")
-            n = w(i) & 0x3FFFFFFF
-            image = bytearray(b[i + 4:i + 4 + 4 * n])
-            i += 4 + 4 * n
+            raw = w(i)
+            n = raw & 0x3FFFFFFF
+            i += 4
+            if raw & 0xC0000000 == 0xC0000000:
+                i += 4              # explicit memory attributes longword
+            if i + 4 * n > len(b):
+                sys.exit("CODE hunk runs past the end of the file")
+            if n != declared[0]:
+                sys.exit("CODE hunk is %d longwords but the header declares %d"
+                         % (n, declared[0]))
+            image = bytearray(b[i:i + 4 * n])
+            i += 4 * n
         elif t in (HUNK_DATA, HUNK_BSS):
             sys.exit("DATA/BSS hunk present: the library is not ROM-safe")
         elif t == HUNK_RELOC32:
@@ -80,6 +99,8 @@ def main(src, dst):
             sys.exit("unexpected hunk type 0x%X" % t)
     if image is None:
         sys.exit("no CODE hunk")
+    if i != len(b):
+        sys.exit("%d trailing bytes after the last hunk" % (len(b) - i))
 
     size = len(image)
     for r in relocs:
@@ -107,4 +128,7 @@ def main(src, dst):
 
 if len(sys.argv) != 3:
     sys.exit(__doc__)
-main(sys.argv[1], sys.argv[2])
+try:
+    main(sys.argv[1], sys.argv[2])
+except struct.error:
+    sys.exit("truncated hunk file")

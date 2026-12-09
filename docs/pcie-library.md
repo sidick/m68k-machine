@@ -573,8 +573,9 @@ device may *offer* MSI; the library just can't deliver it.
 
 `pcibridge` stays a single host implementation. It presents **one of
 two AUTOCONFIG identities**, chosen by a host option (e.g.
-`--pcibridge=prometheus|pcie`, default `prometheus`, so every
-existing test and image is unchanged):
+`--pcibridge=prometheus|pcie|pcie-disk`, default `prometheus`, so every
+existing test and image is unchanged; `pcie` carries the board ROM of §10,
+`pcie-disk` is the same product-7 card without it):
 
 | Personality | `er_Product` | Library | Status |
 |---|---:|---|---|
@@ -600,8 +601,10 @@ product-7 personality (docs move with code), not here.
 
 1. **Disk-loadable first** *(built)*: `LIBS:pcie.library` and
    `LIBS:bcmpcie.library` (the same file under both names), via a
-   non-AUTOINIT `Resident` whose init creates both bases (flags 0; the
-   board-ROM loader sets `RTF_COLDSTART` when it packages it). Built by
+   non-AUTOINIT `Resident` whose init creates both bases (flags 0, no
+   `RTF_COLDSTART`: ramlib starts it from disk, and the board-ROM loader
+   hands this very Resident to `InitResident` itself, so neither relies on
+   exec's cold-start scan). Built by
    `scripts/build-pcie-library.sh`, which — beyond the Prometheus
    script's hunk-magic/ROMTag/marker checks — **verifies ROM safety
    mechanically**: no `.data`/`.bss` in any library object, and a single
@@ -628,6 +631,14 @@ product-7 personality (docs move with code), not here.
    DATA/BSS, one CODE hunk, relocations only against it, exactly one
    self-referencing Resident. The loader is plain 68000 and the build
    script asserts the 16-bit `dbra` bounds (image < 256 KB, < 64 K relocs).
+   The loader reports every outcome on serial: a wrong blob magic, an
+   allocation failure, `library copied to RAM and relocated`, then either
+   `library started` or `library declined to start; image freed` (and the
+   image really is freed: a library that returns NULL has registered
+   nothing). Staleness is guarded two ways: `scripts/build-pcie-rom.sh
+   --check` (needs vasm; also re-verifies `ROM_BASE` agreement) and a plain
+   `cargo test` that parses the committed `pcie.library` and requires the
+   ROM's embedded image and relocation table to match it.
    Host side: `Personality::Pcie` has the ROM (`ERTF_DIAGVALID`,
    `er_InitDiagVec = 0x1000`); `Personality::PcieDisk`
    (`--pcibridge=pcie-disk`) is the same product-7 identity **without**
@@ -637,9 +648,10 @@ product-7 personality (docs move with code), not here.
    document claimed it would; it cannot without removing the resident
    copy. Use `pcie-disk` to exercise the disk build.
 3. ROM safety is a hard constraint on the code: **no writable
-   statics**, state in the base/`AllocMem` block, the resident tag
-   `RTF_COLDSTART` with `RT_PRI` chosen after expansion/`FindConfigDev`
-   are usable.
+   statics**, state in the base/`AllocMem` block. Start-up ordering is the
+   *board ROM's* resident (`pcie.rom`, `RTF_COLDSTART`, priority 30 — late
+   enough that `expansion.library` and `FindConfigDev` are usable, early
+   enough to precede hostblk); the library's own Resident is not scanned.
 
 ## 11. Verification plan (positive evidence)
 
@@ -709,7 +721,9 @@ real-ROM evidence, not absence of complaint.
 Emu68's own `virtionet.device`, built from their unmodified source by
 `scripts/build-emu68-virtionet.sh` (their CI keeps artifacts for only two
 days and publishes no release, so there is no binary to download), runs on
-real Kickstart 3.2.2 against this library with `--pcibridge=pcie`:
+real Kickstart 3.2.2 against this library with `--pcibridge=pcie-disk`
+(library from `LIBS:`; the same run from the board ROM is
+`…_emu68_virtionet_device_runs_on_the_board_rom_library`):
 `kickstart_3_2_2_a1200_emu68_virtionet_device_runs_on_our_pcie_library`.
 `VNetTest` (our SANA-II tool) opens it, reads the station address, goes
 online, transmits a frame the host records byte-for-byte, and receives the
