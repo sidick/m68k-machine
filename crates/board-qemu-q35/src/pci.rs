@@ -341,8 +341,28 @@ fn check_through_bridge(
         all_passed,
     );
 
-    for bdf in ahci {
-        check_ahci(&mut bus, bdf, all_passed);
+    for bdf in &ahci {
+        check_ahci(&mut bus, *bdf, all_passed);
+    }
+
+    // M2: what the bridge tells the guest about this host, checked against
+    // what the host really is -- and then the real thing: an AHCI IDENTIFY
+    // through the DMA table.
+    check_host_layout(&mut bus, windows, &ahci, all_passed);
+    // QEMU's built-in ICH9 AHCI is the controller UEFI itself drives (it
+    // holds the ESP), at the fixed q35 slot 00:1f.2; the extra controller
+    // `scripts/run-qemu-q35.sh` adds is the one this check may reprogram.
+    // Exclude the firmware's by that address, so a different QEMU layout
+    // makes the check FAIL (no controller picked) instead of ever touching
+    // firmware's.
+    let target = ahci.iter().copied().find(|b| *b != (0, 0x1f, 2));
+    report_check(
+        "PCI: a second AHCI controller (not the firmware's) is available for the DMA check",
+        target.is_some(),
+        all_passed,
+    );
+    if let Some(bdf) = target {
+        ahci_identify(&mut bus, bdf, all_passed);
     }
 
     // The aperture's allow-list: addresses outside the root bridge's MMIO
@@ -451,4 +471,367 @@ fn check_ahci(bus: &mut MachineBus, bdf: (u8, u8, u8), all_passed: &mut bool) {
         hi << 16 | lo == vs,
         all_passed,
     );
+}
+
+// ---- M2: host layout and DMA, proven on the real controller ----------------
+
+/// A little-endian 32-bit store into guest RAM (AHCI's structures are LE;
+/// the 68k bus is big-endian).
+fn put_le32(bus: &mut MachineBus, guest: u32, v: u32) {
+    for (i, b) in v.to_le_bytes().iter().enumerate() {
+        bus.write_byte(guest + i as u32, *b);
+    }
+}
+
+fn get_le32(bus: &mut MachineBus, guest: u32) -> u32 {
+    u32::from_le_bytes([
+        bus.read_byte(guest),
+        bus.read_byte(guest + 1),
+        bus.read_byte(guest + 2),
+        bus.read_byte(guest + 3),
+    ])
+}
+
+/// The bridge's host-layout registers, against the facts: the window is the
+/// root bridge's own, every 32-bit memory BAR the firmware assigned lies
+/// inside it, and the DMA table's chip-RAM entry is the real address of the
+/// board's chip RAM buffer.
+fn check_host_layout(
+    bus: &mut MachineBus,
+    windows: &[MemWindow],
+    ahci: &[(u8, u8, u8)],
+    all_passed: &mut bool,
+) {
+    let _ = ahci;
+    let feat = get32(bus, BRIDGE_BASE + reg::FEATURES);
+    let (base, len) = (
+        get32(bus, BRIDGE_BASE + reg::WINDOW_BASE),
+        get32(bus, BRIDGE_BASE + reg::WINDOW_LEN),
+    );
+    print_line(&format!(
+        "PCI: bridge FEATURES {feat:#x}, window {base:#010x}+{len:#x}, DMA regions {}",
+        get32(bus, BRIDGE_BASE + reg::DMA_COUNT)
+    ));
+    let want = machine_core::pcibridge::features::HOST_WINDOW
+        | machine_core::pcibridge::features::BARS_PREASSIGNED
+        | machine_core::pcibridge::features::DMA_MAP;
+    report_check(
+        "PCI: the bridge advertises a host window, preassigned BARs and a DMA map",
+        feat == want,
+        all_passed,
+    );
+    let lowest = windows
+        .iter()
+        .filter(|w| w.base <= u32::MAX as u64)
+        .min_by_key(|w| w.base);
+    report_check(
+        "PCI: the advertised window is the root bridge's lowest 32-bit window",
+        lowest.is_some_and(|w| w.base == base as u64 && w.len == len as u64),
+        all_passed,
+    );
+
+    // Every 32-bit memory BAR of every function: inside the window, or the
+    // "firmware assigned all of them there" claim is false. (64-bit BARs
+    // and I/O BARs are not what a 32-bit library maps, so they are skipped.)
+    let (mut seen, mut outside) = (0u32, 0u32);
+    for dev in 0u8..32 {
+        for func in 0u8..8 {
+            let bdf = (0, dev, func);
+            let Some(id) = cfg(bus, bdf, 0, 4, None) else {
+                continue;
+            };
+            if id & 0xFFFF == 0xFFFF {
+                continue;
+            }
+            let header = cfg(bus, bdf, 0x0C, 4, None).unwrap_or(0) >> 16 & 0x7F;
+            if header != 0 {
+                continue;
+            }
+            for bar in 0..6u16 {
+                let v = cfg(bus, bdf, 0x10 + 4 * bar, 4, None).unwrap_or(0);
+                if v & 1 != 0 || (v >> 1) & 3 != 0 || v & !0xF == 0 {
+                    continue; // I/O, 64-bit, or unassigned
+                }
+                seen += 1;
+                if (v as u64) < base as u64 || (v as u64) >= base as u64 + len as u64 {
+                    outside += 1;
+                    print_line(&format!(
+                        "PCI: {:02x}:{:02x}.{} BAR{bar} at {v:#010x} is OUTSIDE the window",
+                        bdf.0, bdf.1, bdf.2
+                    ));
+                }
+            }
+        }
+    }
+    print_line(&format!(
+        "PCI: {seen} firmware-assigned 32-bit memory BAR(s), {outside} outside the window"
+    ));
+    report_check(
+        "PCI: every firmware-assigned 32-bit memory BAR lies inside the advertised window",
+        seen > 0 && outside == 0,
+        all_passed,
+    );
+
+    // The DMA table's chip-RAM entry: guest 0, the full size, and bus base =
+    // the real address of the buffer the board gave MachineBus as chip RAM.
+    let entry = BRIDGE_BASE + reg::DMA_TABLE;
+    let real = core::ptr::addr_of!(CHIP_RAM) as usize as u64;
+    let got = (get32(bus, entry) as u64, get32(bus, entry + 4) as u64);
+    let bus_base = (get32(bus, entry + 8) as u64) << 32 | get32(bus, entry + 12) as u64;
+    print_line(&format!(
+        "PCI: DMA table chip RAM: guest {:#x}+{:#x} -> bus {bus_base:#x} (the buffer is at {real:#x})",
+        got.0, got.1
+    ));
+    report_check(
+        "PCI: the DMA table maps chip RAM at the buffer's real (host physical) address",
+        got == (0, CHIP_RAM_SIZE as u64) && bus_base == real,
+        all_passed,
+    );
+    report_check(
+        "PCI: that bus address fits the 32 bits a driver can express",
+        bus_base < (1 << 32) && bus_base + CHIP_RAM_SIZE as u64 <= (1 << 32),
+        all_passed,
+    );
+}
+
+/// AHCI HBA / port register offsets (AHCI 1.3.1).
+mod ahci_reg {
+    pub const CAP: u32 = 0x00;
+    pub const GHC: u32 = 0x04;
+    pub const IS: u32 = 0x08;
+    pub const PI: u32 = 0x0C;
+    pub const PORT0: u32 = 0x100;
+    pub const PORT_STRIDE: u32 = 0x80;
+    pub const CLB: u32 = 0x00;
+    pub const CLBU: u32 = 0x04;
+    pub const FB: u32 = 0x08;
+    pub const FBU: u32 = 0x0C;
+    pub const P_IS: u32 = 0x10;
+    pub const P_IE: u32 = 0x14;
+    pub const CMD: u32 = 0x18;
+    pub const TFD: u32 = 0x20;
+    pub const SIG: u32 = 0x24;
+    pub const SSTS: u32 = 0x28;
+    pub const SERR: u32 = 0x30;
+    pub const CI: u32 = 0x38;
+}
+
+/// Program QEMU's real AHCI controller the way `sata.device` does and
+/// IDENTIFY its disk, with the controller DMAing into **guest RAM at bus
+/// addresses taken from the bridge's DMA table**. If that table were wrong
+/// the 512 bytes would land elsewhere (or the controller would fault); the
+/// model string arriving in our buffer is the proof.
+fn ahci_identify(bus: &mut MachineBus, bdf: (u8, u8, u8), all_passed: &mut bool) {
+    let name = format!("{:02x}:{:02x}.{}", bdf.0, bdf.1, bdf.2);
+    let bar5 = cfg(bus, bdf, 0x24, 4, None).unwrap_or(0) & !0xF;
+    put32(bus, BRIDGE_BASE + reg::APERTURE_BASE, bar5);
+    let ap = BRIDGE_BASE + machine_core::pcibridge::APERTURE_BASE_OFFSET;
+    let rd = |bus: &mut MachineBus, off: u32| bus.read_long(ap + off).swap_bytes();
+    let wr = |bus: &mut MachineBus, off: u32, v: u32| bus.write_long(ap + off, v.swap_bytes());
+
+    // Bus address of guest RAM address `g`, from the bridge's table.
+    let entry = BRIDGE_BASE + reg::DMA_TABLE;
+    let (base_hi, base_lo) = (get32(bus, entry + 8), get32(bus, entry + 12));
+    let to_bus = |g: u32| -> u32 { base_lo + g }; // asserted to fit in check_host_layout
+    if base_hi != 0 {
+        report_check(
+            &format!("PCI: {name} DMA table bus base is below 4 GiB"),
+            false,
+            all_passed,
+        );
+        return;
+    }
+
+    // AHCI enable, find the port with a device on it.
+    let ghc = rd(bus, ahci_reg::GHC);
+    wr(bus, ahci_reg::GHC, ghc | 0x8000_0000);
+    let pi = rd(bus, ahci_reg::PI);
+    let port = (0..32u32).find(|p| {
+        pi & (1 << p) != 0
+            && rd(
+                bus,
+                ahci_reg::PORT0 + p * ahci_reg::PORT_STRIDE + ahci_reg::SSTS,
+            ) & 0xF
+                == 3
+    });
+    let Some(port) = port else {
+        report_check(
+            &format!("PCI: {name} has a port with a device present"),
+            false,
+            all_passed,
+        );
+        return;
+    };
+    let p = ahci_reg::PORT0 + port * ahci_reg::PORT_STRIDE;
+    print_line(&format!(
+        "PCI: {name} port {port} has a device (SSTS {:#x})",
+        rd(bus, p + ahci_reg::SSTS)
+    ));
+
+    let wait = |bus: &mut MachineBus, off: u32, mask: u32, want: u32| -> bool {
+        for _ in 0..200_000 {
+            if rd(bus, off) & mask == want {
+                return true;
+            }
+        }
+        false
+    };
+
+    // Stop the engine (FRE/ST off, wait CR/FR clear), as sata.device does.
+    let cmd = rd(bus, p + ahci_reg::CMD);
+    wr(bus, p + ahci_reg::CMD, cmd & !1);
+    let stopped = wait(bus, p + ahci_reg::CMD, 1 << 15, 0);
+    let cmd = rd(bus, p + ahci_reg::CMD);
+    wr(bus, p + ahci_reg::CMD, cmd & !0x10);
+    let stopped = stopped && wait(bus, p + ahci_reg::CMD, 1 << 14, 0);
+    report_check(
+        &format!("PCI: {name} port {port} engine stops"),
+        stopped,
+        all_passed,
+    );
+    if !stopped {
+        return;
+    }
+
+    // Guest RAM layout (chip RAM, at a guest address well inside it): the
+    // command list (1 KiB-aligned), the received-FIS area, the command
+    // table (128-byte-aligned) and the data buffer -- sata.device's own.
+    //
+    // AHCI wants the command list 1 KiB-aligned *as the controller sees it*
+    // -- a bus address. The board's chip RAM buffer is not itself aligned
+    // (it sits at an arbitrary address in the UEFI image), so the guest
+    // address is nudged until its bus address is, exactly the adjustment
+    // sata.device computes from pci_logic_to_physic_addr().
+    // (Well above the 512 KB ROM overlay a freshly reset MachineBus maps at
+    // address 0: below it, guest reads would see the ROM, not the RAM the
+    // controller DMAs into.)
+    const BUFFER_AT: u32 = 0x0010_0000;
+    let adjust = 0u32.wrapping_sub(to_bus(BUFFER_AT)) & 1023;
+    let g = BUFFER_AT + adjust;
+    print_line(&format!(
+        "PCI: {name} command list at guest {g:#x}, bus {:#x}",
+        to_bus(g)
+    ));
+    let (list, fis, table, data) = (g, g + 1024, g + 1280, g + 2048);
+    for off in (0..4096).step_by(4) {
+        put_le32(bus, g + off, 0);
+    }
+    wr(bus, p + ahci_reg::CLB, to_bus(list));
+    wr(bus, p + ahci_reg::CLBU, 0);
+    wr(bus, p + ahci_reg::FB, to_bus(fis));
+    wr(bus, p + ahci_reg::FBU, 0);
+    wr(bus, p + ahci_reg::SERR, !0);
+    wr(bus, p + ahci_reg::P_IS, !0);
+    wr(bus, ahci_reg::IS, 1 << port);
+    wr(bus, p + ahci_reg::P_IE, 0x0040_004F);
+    let cmd = rd(bus, p + ahci_reg::CMD);
+    wr(bus, p + ahci_reg::CMD, cmd | 0x10);
+    wr(bus, p + ahci_reg::CMD, cmd | 0x11);
+    report_check(
+        &format!("PCI: {name} device ready (SIG 0x101, not busy)"),
+        rd(bus, p + ahci_reg::SIG) == 0x101 && wait(bus, p + ahci_reg::TFD, 0x88, 0),
+        all_passed,
+    );
+
+    // One command: IDENTIFY DEVICE (0xEC), one PRD for the 512-byte buffer.
+    put_le32(bus, list, 5 | 1 << 16); // CFL = 5 dwords, PRDTL = 1
+    put_le32(bus, list + 8, to_bus(table));
+    // H2D register FIS, byte 0 = type 0x27, byte 1 = C bit (0x80), byte 2 = command 0xEC
+    put_le32(bus, table, 0x00EC_8027);
+    put_le32(bus, table + 128, to_bus(data)); // PRD: data base
+    put_le32(bus, table + 128 + 12, 511 | 1 << 31); // 512 bytes, interrupt on completion
+    wr(bus, ahci_reg::GHC, 0x8000_0002); // AE | IE
+    wr(bus, p + ahci_reg::CI, 1);
+    let done = wait(bus, p + ahci_reg::CI, 1, 0);
+    report_check(
+        &format!("PCI: {name} IDENTIFY command completes"),
+        done,
+        all_passed,
+    );
+    // The controller writes the byte count it moved back into the command
+    // header it fetched from guest RAM: a second read of memory it reached
+    // through the translated address.
+    report_check(
+        &format!(
+            "PCI: {name} the controller wrote PRDBC = 512 into the command header in guest RAM"
+        ),
+        get_le32(bus, list + 4) == 512,
+        all_passed,
+    );
+
+    // The controller raised its interrupt: the polled INTx path with a live
+    // device (what M1 could not test). Read until it shows or we give up.
+    let mut intx = 0;
+    for _ in 0..200 {
+        intx = get32(bus, BRIDGE_BASE + reg::INTX_STATUS);
+        if intx != 0 {
+            break;
+        }
+    }
+    print_line(&format!(
+        "PCI: {name} INTX_STATUS after completion {intx:#x}"
+    ));
+    report_check(
+        &format!("PCI: {name} completion interrupt reaches INTX_STATUS"),
+        intx != 0,
+        all_passed,
+    );
+    // Acknowledge it the way sata.device does (port IS, then HBA IS) and the
+    // line must fall -- a stale 'asserted' would be an interrupt storm.
+    let pis = rd(bus, p + ahci_reg::P_IS);
+    wr(bus, p + ahci_reg::P_IS, pis);
+    wr(bus, ahci_reg::IS, 1 << port);
+    let mut after = !0;
+    for _ in 0..200 {
+        after = get32(bus, BRIDGE_BASE + reg::INTX_STATUS);
+        if after == 0 {
+            break;
+        }
+    }
+    report_check(
+        &format!("PCI: {name} INTX_STATUS falls once the guest acknowledges it"),
+        after == 0,
+        all_passed,
+    );
+
+    // The data: arrived in OUR buffer, through the translated address.
+    let mut bytes = [0u8; 512];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = bus.read_byte(data + i as u32);
+    }
+    // ATA strings are byte-swapped within each 16-bit word.
+    let ata_string = |first: usize, words: usize| -> String {
+        let mut s = String::new();
+        for w in first..first + words {
+            s.push(bytes[2 * w + 1] as char);
+            s.push(bytes[2 * w] as char);
+        }
+        String::from(s.trim_end())
+    };
+    let model = ata_string(27, 20);
+    let sectors = u32::from_le_bytes([bytes[120], bytes[121], bytes[122], bytes[123]]);
+    print_line(&format!(
+        "PCI: {name} IDENTIFY model {model:?}, {sectors} sectors"
+    ));
+    report_check(
+        &format!("PCI: {name} IDENTIFY data landed in guest RAM through the DMA table (model QEMU HARDDISK)"),
+        model.starts_with("QEMU HARDDISK"),
+        all_passed,
+    );
+    report_check(
+        &format!("PCI: {name} IDENTIFY reports the 16 MiB null disk (32768 sectors)"),
+        sectors == 32768,
+        all_passed,
+    );
+
+    // Leave the controller as found: engine stopped, interrupts off.
+    wr(bus, ahci_reg::GHC, 0x8000_0000);
+    let cmd = rd(bus, p + ahci_reg::CMD);
+    wr(bus, p + ahci_reg::CMD, cmd & !1);
+    let _ = wait(bus, p + ahci_reg::CMD, 1 << 15, 0);
+    let cmd = rd(bus, p + ahci_reg::CMD);
+    wr(bus, p + ahci_reg::CMD, cmd & !0x10);
+    let _ = wait(bus, p + ahci_reg::CMD, 1 << 14, 0);
+    wr(bus, p + ahci_reg::P_IE, 0);
+    let _ = ahci_reg::CAP;
 }

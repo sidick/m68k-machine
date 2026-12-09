@@ -74,6 +74,16 @@ a null-backed disk) beside the built-in one that UEFI drives, and the job
 asserts both are seen (`2 AHCI controller(s)`). No m68k guest software runs
 for this; see `docs/pcie-library.md` §14.
 
+The q35 job also proves **milestone 2** on the real controller: the bridge's
+host-layout registers are checked against the facts (the window is the root
+bridge's, every firmware-assigned 32-bit BAR lies inside it, the DMA table's
+chip-RAM entry is the buffer's real address), and a Rust-side driver then
+programs QEMU's extra AHCI controller the way `sata.device` does — an
+`IDENTIFY` whose DMA goes to **bus addresses taken from that table**. The
+model string `QEMU HARDDISK` arriving in the board's guest RAM, `PRDBC = 512`
+written back into the command header, and the completion interrupt rising
+and falling through the polled-INTx path are all asserted.
+
 **Poll for the last line you intend to assert.**
 `scripts/ci-grep-serial.sh` kills QEMU the moment its marker matches, so
 waiting on an earlier line races the rest of the output. Polling

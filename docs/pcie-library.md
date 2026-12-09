@@ -844,7 +844,7 @@ wherever its guest-written descriptors say; on real hardware that is the
 IOMMU's job (VFIO), and there is none under UEFI on q35 — the board check's
 aperture test is named for CPU accesses only.
 
-**Milestone 2 (parts a and b done; part c, the q35 board, next).** The
+**Milestone 2 (done: a, b and c).** The
 three gaps below are closed in the
 protocol first (`docs/pcibridge-protocol.md` §4a: `FEATURES`, `WINDOW_*`,
 `DMA_TABLE`; version unchanged, all zero on a host that says nothing),
@@ -861,7 +861,29 @@ BARs preassigned in `0x80000000`–`0x81000000`, RAM at bus address = guest +
 unmodified `virtionet.device` against it, in both the disk and ROM forms.
 **Negative control, run:** the same library told to ignore the DMA map
 fails Emu68's driver in that layout (`io_Error 10`), so the translation is
-what carries the round trip.
+what carries the round trip. Part (c), `board-qemu-q35`: with QEMU's real
+AHCI controllers behind the real ECAM backend, a Rust-side driver on the
+board reads the bridge's registers and checks them against the facts, then
+runs `sata.device`'s own sequence (engine stop, command list / FIS / table,
+IDENTIFY, 512-byte PRD) against the extra `ich9-ahci` — with every DMA
+address taken from the bridge's DMA table. On q35 the table maps chip RAM
+(guest `0`) to the buffer's real host address (`0x1d8fd020`-ish, below 4 GiB);
+the model `QEMU HARDDISK` and 32768 sectors arrive in guest RAM, `PRDBC`
+is written back into the command header, and the completion interrupt
+appears in `INTX_STATUS` and falls on acknowledge. Findings worth keeping:
+the chip-RAM buffer is not 1 KiB-aligned, so the command list address must be
+nudged until its **bus** address is (exactly what `sata.device` computes from
+`pci_logic_to_physic_addr()`), and a freshly reset `MachineBus` has the 512 KB
+ROM overlay at address 0, so guest reads below it see the ROM.
+
+The library fails closed where the host's description is bad: a host that
+advertises `DMA_MAP` but publishes no usable region makes translation
+**fail** rather than fall back to the identity; a malformed window places no
+BARs rather than rewriting firmware's; a BAR the library refuses to place
+does not get memory decode enabled; the aperture bank is chosen to cover the
+most BARs; and a bus address of 0 (indistinguishable from NULL) is refused.
+These edge branches are covered by reasoning, not by a host that produces
+them; the layouts exercised end to end are the legacy and the host one.
 
 What milestone 1 deliberately does **not** do, and what it showed M2 must
 solve (none of it is a surprise; the real bus just makes it concrete):

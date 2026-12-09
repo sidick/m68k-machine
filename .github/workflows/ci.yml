@@ -172,6 +172,9 @@ jobs:
             "PHASE0 BOARD-QEMU-Q35: ALL CHECKS PASSED" \
             "PHASE4 BOARD-QEMU-Q35: PCI CHECKS PASSED" \
             "function(s), 2 AHCI controller(s)" \
+            "IDENTIFY data landed in guest RAM through the DMA table" \
+            "completion interrupt reaches INTX_STATUS" \
+            "INTX_STATUS falls once the guest acknowledges it" \
             "PHASE1 BOARD-QEMU-Q35: overlay cleared" \
             "GUEST | callroms done" \
             "'chip memory'"

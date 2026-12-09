@@ -466,7 +466,12 @@ pub struct Args {
     /// is how the real-Kickstart tests prove `pcie.library` against a
     /// non-identity host. Only for the pcie personalities: the frozen
     /// `prometheus.library` does not read the host-layout registers.
-    #[arg(long, value_enum, default_value_t = PcibridgeLayoutArg::Legacy)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = PcibridgeLayoutArg::Legacy,
+        requires = "pcibridge"
+    )]
     pub pcibridge_layout: PcibridgeLayoutArg,
 
     /// Record a `docs/cpu-core-proposal.md` §5.3 replay log of this run to
