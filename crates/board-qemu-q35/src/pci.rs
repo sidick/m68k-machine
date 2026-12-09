@@ -348,14 +348,14 @@ fn check_through_bridge(
     // M2: what the bridge tells the guest about this host, checked against
     // what the host really is -- and then the real thing: an AHCI IDENTIFY
     // through the DMA table.
-    check_host_layout(&mut bus, windows, &ahci, all_passed);
+    check_host_layout(&mut bus, windows, first_bus, all_passed);
     // QEMU's built-in ICH9 AHCI is the controller UEFI itself drives (it
     // holds the ESP), at the fixed q35 slot 00:1f.2; the extra controller
     // `scripts/run-qemu-q35.sh` adds is the one this check may reprogram.
     // Exclude the firmware's by that address, so a different QEMU layout
     // makes the check FAIL (no controller picked) instead of ever touching
     // firmware's.
-    let target = ahci.iter().copied().find(|b| *b != (0, 0x1f, 2));
+    let target = ahci.iter().copied().find(|b| *b != (first_bus, 0x1f, 2));
     report_check(
         "PCI: a second AHCI controller (not the firmware's) is available for the DMA check",
         target.is_some(),
@@ -499,10 +499,9 @@ fn get_le32(bus: &mut MachineBus, guest: u32) -> u32 {
 fn check_host_layout(
     bus: &mut MachineBus,
     windows: &[MemWindow],
-    ahci: &[(u8, u8, u8)],
+    first_bus: u8,
     all_passed: &mut bool,
 ) {
-    let _ = ahci;
     let feat = get32(bus, BRIDGE_BASE + reg::FEATURES);
     let (base, len) = (
         get32(bus, BRIDGE_BASE + reg::WINDOW_BASE),
@@ -536,7 +535,7 @@ fn check_host_layout(
     let (mut seen, mut outside) = (0u32, 0u32);
     for dev in 0u8..32 {
         for func in 0u8..8 {
-            let bdf = (0, dev, func);
+            let bdf = (first_bus, dev, func);
             let Some(id) = cfg(bus, bdf, 0, 4, None) else {
                 continue;
             };
@@ -547,16 +546,26 @@ fn check_host_layout(
             if header != 0 {
                 continue;
             }
-            for bar in 0..6u16 {
+            let mut bar = 0u16;
+            while bar < 6 {
                 let v = cfg(bus, bdf, 0x10 + 4 * bar, 4, None).unwrap_or(0);
-                if v & 1 != 0 || (v >> 1) & 3 != 0 || v & !0xF == 0 {
-                    continue; // I/O, 64-bit, or unassigned
+                let at = bar;
+                bar += 1;
+                if v & 1 != 0 {
+                    continue; // I/O
+                }
+                if (v >> 1) & 3 == 2 {
+                    bar += 1; // 64-bit: its upper half is not a BAR of its own
+                    continue;
+                }
+                if v & !0xF == 0 {
+                    continue; // unassigned
                 }
                 seen += 1;
                 if (v as u64) < base as u64 || (v as u64) >= base as u64 + len as u64 {
                     outside += 1;
                     print_line(&format!(
-                        "PCI: {:02x}:{:02x}.{} BAR{bar} at {v:#010x} is OUTSIDE the window",
+                        "PCI: {:02x}:{:02x}.{} BAR{at} at {v:#010x} is OUTSIDE the window",
                         bdf.0, bdf.1, bdf.2
                     ));
                 }
@@ -596,7 +605,6 @@ fn check_host_layout(
 
 /// AHCI HBA / port register offsets (AHCI 1.3.1).
 mod ahci_reg {
-    pub const CAP: u32 = 0x00;
     pub const GHC: u32 = 0x04;
     pub const IS: u32 = 0x08;
     pub const PI: u32 = 0x0C;
@@ -624,6 +632,11 @@ mod ahci_reg {
 fn ahci_identify(bus: &mut MachineBus, bdf: (u8, u8, u8), all_passed: &mut bool) {
     let name = format!("{:02x}:{:02x}.{}", bdf.0, bdf.1, bdf.2);
     let bar5 = cfg(bus, bdf, 0x24, 4, None).unwrap_or(0) & !0xF;
+    // Memory decode and bus mastering, as pcie.library (and sata.device)
+    // set them: the controller cannot fetch its command list without
+    // mastering, and the check must not depend on what firmware left on.
+    let command = cfg(bus, bdf, 4, 2, None).unwrap_or(0);
+    cfg(bus, bdf, 4, 2, Some(command | 0x6));
     put32(bus, BRIDGE_BASE + reg::APERTURE_BASE, bar5);
     let ap = BRIDGE_BASE + machine_core::pcibridge::APERTURE_BASE_OFFSET;
     let rd = |bus: &mut MachineBus, off: u32| bus.read_long(ap + off).swap_bytes();
@@ -632,15 +645,20 @@ fn ahci_identify(bus: &mut MachineBus, bdf: (u8, u8, u8), all_passed: &mut bool)
     // Bus address of guest RAM address `g`, from the bridge's table.
     let entry = BRIDGE_BASE + reg::DMA_TABLE;
     let (base_hi, base_lo) = (get32(bus, entry + 8), get32(bus, entry + 12));
-    let to_bus = |g: u32| -> u32 { base_lo + g }; // asserted to fit in check_host_layout
-    if base_hi != 0 {
+    // Checked: a table whose bus range does not fit 32 bits must stop this
+    // check, not wrap into an address the controller would DMA to.
+    let in_range = |g: u32| base_lo.checked_add(g);
+    if base_hi != 0 || in_range(CHIP_RAM_SIZE as u32).is_none() {
         report_check(
-            &format!("PCI: {name} DMA table bus base is below 4 GiB"),
+            &format!("PCI: {name} DMA table bus range fits below 4 GiB"),
             false,
             all_passed,
         );
         return;
     }
+    // Every guest address used below lies inside chip RAM, which the check
+    // above proved fits, so this plain add cannot wrap.
+    let to_bus = |g: u32| -> u32 { base_lo + g };
 
     // AHCI enable, find the port with a device on it.
     let ghc = rd(bus, ahci_reg::GHC);
@@ -762,7 +780,7 @@ fn ahci_identify(bus: &mut MachineBus, bdf: (u8, u8, u8), all_passed: &mut bool)
     // The controller raised its interrupt: the polled INTx path with a live
     // device (what M1 could not test). Read until it shows or we give up.
     let mut intx = 0;
-    for _ in 0..200 {
+    for _ in 0..100_000 {
         intx = get32(bus, BRIDGE_BASE + reg::INTX_STATUS);
         if intx != 0 {
             break;
@@ -782,7 +800,7 @@ fn ahci_identify(bus: &mut MachineBus, bdf: (u8, u8, u8), all_passed: &mut bool)
     wr(bus, p + ahci_reg::P_IS, pis);
     wr(bus, ahci_reg::IS, 1 << port);
     let mut after = !0;
-    for _ in 0..200 {
+    for _ in 0..100_000 {
         after = get32(bus, BRIDGE_BASE + reg::INTX_STATUS);
         if after == 0 {
             break;
@@ -833,5 +851,4 @@ fn ahci_identify(bus: &mut MachineBus, bdf: (u8, u8, u8), all_passed: &mut bool)
     wr(bus, p + ahci_reg::CMD, cmd & !0x10);
     let _ = wait(bus, p + ahci_reg::CMD, 1 << 14, 0);
     wr(bus, p + ahci_reg::P_IE, 0);
-    let _ = ahci_reg::CAP;
 }

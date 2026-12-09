@@ -463,6 +463,16 @@ the library's life.
   address (so on a mapped host the *guest* address is not a RAM bus
   address, which the probe asserts); identity on a legacy host.
 
+**Translation is per address, not per buffer** (the OpenPCI calls carry no
+length): on a host whose RAM regions are not contiguous in bus space, a
+buffer that starts in one region and runs into the next is only addressable
+if the caller checks contiguity — which is exactly what the real drivers do
+(Emu68's `virtionet.device` and `sata.device` translate both ends of a DMA
+block and refuse it unless the difference matches). The library
+cannot enforce it; `AllocateDMAMemoryForBoard` returns single `AllocMem`
+blocks, which lie in one region. Bus address 0 and guest address 0 are
+refused in both directions, since the API's failure value is NULL.
+
 This is the contract bounce-buffer drivers (and `virtionet.device`)
 use. As with Prometheus, it is deliberately *more permissive* than real
 bridges that cannot bus-master into host RAM.

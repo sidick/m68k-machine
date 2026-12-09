@@ -380,7 +380,9 @@ static BOOL bus_to_ram(struct PcieShared *sh, ULONG a, ULONG *ram)
         if (e->bus_hi == 0 && a >= e->bus_lo && a - e->bus_lo < e->len) {
             ULONG g = e->guest + (a - e->bus_lo);
 
-            if (!TypeOfMem((APTR)g))
+            /* Guest address 0 is as unrepresentable as bus address 0 in an
+             * API whose failure value is NULL: refuse it, symmetrically. */
+            if (g == 0 || !TypeOfMem((APTR)g))
                 return FALSE;
             *ram = g;
             return TRUE;
@@ -515,8 +517,11 @@ static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
              * sized it, and wrote the original back above. */
             ULONG addr = orig & ~0xFUL;
 
-            if (addr == 0 || addr < sh->win_base ||
-                size - 1UL > sh->win_last - addr /* inclusive: ok to end at 4 GiB */) {
+            /* Inclusive-last comparison (a window may end exactly at 4 GiB):
+             * reject a BAR below OR above the window BEFORE subtracting, or
+             * win_last - addr wraps and an above-window BAR looks inside. */
+            if (addr == 0 || addr < sh->win_base || addr > sh->win_last ||
+                size - 1UL > sh->win_last - addr) {
                 dbg("pcie.library: %02lx:%02lx.%lx BAR%ld (at $%08lx size "
                     "$%06lx) is unassigned or outside the host window -- "
                     "left alone\n", (ULONG)d->bus, (ULONG)d->dev,
