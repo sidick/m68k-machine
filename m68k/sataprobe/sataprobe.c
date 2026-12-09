@@ -127,8 +127,8 @@ int main(void)
 
         if (err) {
             KPrintF((CONST_STRPTR)"SATAPROBE unit %ld: OpenDevice error %ld "
-                    "(no such unit)\n", unit, (LONG)err);
-            break;
+                    "(skipping)\n", unit, (LONG)err);
+            continue;
         }
         if (do_io(TD_GETGEOMETRY, &geo, sizeof(geo), 0) == 0 &&
             do_io(CMD_READ, sec0, SECTOR, 0) == 0) {

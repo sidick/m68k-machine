@@ -20,6 +20,7 @@ target_dir="${CARGO_TARGET_DIR:-"$repo_root/target"}"
 # BUILD_PROFILE=release for runs that need the interpreter's speed (the
 # Kickstart experiment, scripts/run-qemu-q35-kickstart.sh); CI uses debug.
 profile="${BUILD_PROFILE:-debug}"
+case "$profile" in debug|release) ;; *) echo "error: BUILD_PROFILE must be debug or release" >&2; exit 1 ;; esac
 profile_flag=()
 [[ "$profile" == "release" ]] && profile_flag=(--release)
 efi_bin="$target_dir/x86_64-unknown-uefi/$profile/board-qemu-q35.efi"

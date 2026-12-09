@@ -409,6 +409,16 @@ fn load_kickstart() -> Option<Vec<u8>> {
     let sfs = boot::get_image_file_system(boot::image_handle()).ok()?;
     let mut fs = FileSystem::new(sfs);
     let path = uefi::cstr16!("\\KICKSTART.ROM");
+    match fs.try_exists(path) {
+        Ok(false) => return None, // none staged: the normal (CI) case, no noise
+        Ok(true) => {}
+        Err(e) => {
+            print_line(&format!(
+                "Kickstart: cannot look for \\KICKSTART.ROM ({e:?}) -- booting embedded AROS"
+            ));
+            return None;
+        }
+    }
     match fs.read(path) {
         Ok(bytes) if !bytes.is_empty() => {
             print_line(&format!(
@@ -421,7 +431,14 @@ fn load_kickstart() -> Option<Vec<u8>> {
             print_line("Kickstart: \\KICKSTART.ROM is empty -- booting embedded AROS");
             None
         }
-        Err(_) => None, // none staged: the normal (CI) case, no noise
+        Err(e) => {
+            // It IS there and could not be read: never quietly boot
+            // something else in its place.
+            print_line(&format!(
+                "Kickstart: \\KICKSTART.ROM unreadable ({e:?}) -- booting embedded AROS"
+            ));
+            None
+        }
     }
 }
 
@@ -890,16 +907,24 @@ fn boot_guest(kickstart: Option<Vec<u8>>, mut ecam: Option<pci::EcamHost>) {
         "still mapped"
     };
 
+    // A Kickstart run ends with its own marker name, so a grep for the
+    // AROS markers CI asserts can never be satisfied by a Kickstart run
+    // (or the reverse).
+    let marker = if kickstart.is_some() {
+        "PHASE1 BOARD-QEMU-Q35-KICKSTART"
+    } else {
+        "PHASE1 BOARD-QEMU-Q35"
+    };
     print_line("");
     match outcome {
         BootOutcome::CleanHalt => print_line(&format!(
-            "PHASE1 BOARD-QEMU-Q35: CPU HALTED CLEANLY -- {total_instructions} instructions, {frames} frames, overlay {overlay_word}, final PC {final_pc:#010x}"
+            "{marker}: CPU HALTED CLEANLY -- {total_instructions} instructions, {frames} frames, overlay {overlay_word}, final PC {final_pc:#010x}"
         )),
         BootOutcome::LimitReached(which) => print_line(&format!(
-            "PHASE1 BOARD-QEMU-Q35: LIMIT REACHED ({which}) -- {total_instructions} instructions, {frames} frames, overlay {overlay_word}, final PC {final_pc:#010x}"
+            "{marker}: LIMIT REACHED ({which}) -- {total_instructions} instructions, {frames} frames, overlay {overlay_word}, final PC {final_pc:#010x}"
         )),
         BootOutcome::Wedged => print_line(&format!(
-            "PHASE1 BOARD-QEMU-Q35: WEDGED -- {total_instructions} instructions, {frames} frames, overlay {overlay_word}, final PC {final_pc:#010x}"
+            "{marker}: WEDGED -- {total_instructions} instructions, {frames} frames, overlay {overlay_word}, final PC {final_pc:#010x}"
         )),
     }
 

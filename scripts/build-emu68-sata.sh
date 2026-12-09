@@ -22,6 +22,7 @@
 # machine is verified rather than assumed. SATA_DEBUG=0 builds without.
 #
 # Usage: build-emu68-sata.sh [sata.device-ref] [pcie.library-ref]
+# (default: the pinned commits below)
 
 set -euo pipefail
 
@@ -29,8 +30,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="$REPO_ROOT/nondistribution/emu68"
 
-SATA_REF="${1:-}"
-PCIE_REF="${2:-}"
+# Pinned (CLAUDE.md: by rev, never branch) so the M3 result is reproducible;
+# pass refs to try newer ones. These are the commits it was first proven on.
+SATA_REF="${1:-cf04345e9c87300dbb601ff0e4cc9586635e9f23}"
+PCIE_REF="${2:-e325a48f98fe7bcb9018254059ee275082890f8b}"
 
 CC="${M68K_CC:-/opt/m68k-amigaos-gcc-16.2/bin/m68k-amigaos-gcc}"
 SFDC="${SFDC:-$(dirname "$CC")/sfdc}"
@@ -102,7 +105,7 @@ void *memcpy(void *d, const void *s, size_t n)
     return d;
 }
 SHIM
-"$CC" -Os -m68040 -ffreestanding -fno-builtin -c "$WORK/memcpy_shim.c" -o "$B/memcpy_shim.o"
+"$CC" -Os -m68040 -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns -c "$WORK/memcpy_shim.c" -o "$B/memcpy_shim.o"
 OBJS+=("$B/memcpy_shim.o")
 
 mkdir -p "$OUT_DIR"
