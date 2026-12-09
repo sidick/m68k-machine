@@ -1481,6 +1481,15 @@ static struct Library *make_base(struct PcieShared *sh, APTR seglist,
     return &b->lib;
 }
 
+/* CONTRACT with the board-ROM loader (pcie-diagrom.s): this returns
+ *   - a base whose lib_IdString points into this image: started;
+ *   - the base of a library that was already resident: shared (the loader
+ *     frees its own image, which nothing references);
+ *   - NULL: declined. The loader then FREES the image, so every path that
+ *     returns NULL must leave nothing referencing the image -- no interrupt
+ *     server added, no SetFunction patch, no list node, no pointer handed
+ *     to another library. Today every NULL return happens before any of
+ *     that is created; keep it so (or free what was taken first). */
 static struct Library *init_resident(APTR seglist __asm("a0"),
                                      struct ExecBase *sys __asm("a6"))
 {

@@ -178,9 +178,31 @@ RtInit:
         jsr     _LVOInitResident(a6)    ;   allocation we never free
         move.l  d0,d5                   ; the library base, or 0 if it declined
         beq.s   .declined
+        * Non-NULL is not enough: the library's init also returns the base
+        * of a pcie.library that was ALREADY resident (so a second load
+        * shares it). That one lives in someone else's image, not ours, and
+        * ours would sit in RAM referenced by nothing. A base we created has
+        * lib_IdString (offset 24, a string inside the library image) within
+        * [a4, a4+size); anything else means we did not start it.
+        move.l  d5,a0
+        move.l  24(a0),d0               ; lib_IdString
+        cmp.l   a4,d0
+        blo.s   .not_ours
+        move.l  a4,d1
+        add.l   d2,d1
+        cmp.l   d1,d0
+        bhs.s   .not_ours
         lea     StartedMsg(pc),a0
         bsr.w   Print
         move.l  d5,d0
+        bra.s   .done
+.not_ours:
+        lea     SharedMsg(pc),a0
+        bsr.w   Print
+        move.l  a4,a1
+        move.l  d2,d0
+        jsr     _LVOFreeMem(a6)
+        move.l  d5,d0                   ; the resident library is still the answer
         bra.s   .done
 .declined:
         * The library returned NULL (no unclaimed product-7 board, version
@@ -217,6 +239,8 @@ LoadedMsg:
         dc.b    "pcie.rom: board ROM loader: library copied to RAM and relocated",10,0
 StartedMsg:
         dc.b    "pcie.rom: board ROM loader: library started",10,0
+SharedMsg:
+        dc.b    "pcie.rom: board ROM loader: a pcie.library is already resident; image freed",10,0
 DeclinedMsg:
         dc.b    "pcie.rom: board ROM loader: library declined to start; image freed",10,0
 BadMagicMsg:

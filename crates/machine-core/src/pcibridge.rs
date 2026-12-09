@@ -1542,6 +1542,18 @@ mod tests {
         }
     }
 
+    /// The library blob inside [`DIAG_ROM`]: the loader's own `cmp.l
+    /// #'PCRB'` immediate contains the magic too, so take the 4-aligned
+    /// candidate whose header sizes account for the rest of the ROM exactly.
+    fn rom_blob() -> &'static [u8] {
+        let be = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+        (126..DIAG_ROM.len().saturating_sub(16))
+            .filter(|n| n % 4 == 0 && &DIAG_ROM[*n..*n + 4] == b"PCRB")
+            .map(|n| &DIAG_ROM[n..])
+            .find(|b| b.len() == 16 + be(b, 4) as usize + 4 * be(b, 8) as usize)
+            .expect("the library blob (a header whose sizes fill the rest of the ROM)")
+    }
+
     /// A bridge over an empty virtual bus, presenting `personality`.
     fn with_bridge<R>(personality: Personality, f: impl FnOnce(&mut PciBridge) -> R) -> R {
         let mut slots: [VirtualSlot; 0] = [];
@@ -1605,12 +1617,12 @@ mod tests {
             &[0; 6],
             "da_Name and the reserved words are zero"
         );
-        // The blob is "PCRB"-tagged and long-aligned inside the ROM.
-        let at = rom
-            .windows(4)
-            .position(|w| w == b"PCRB")
-            .expect("the library blob");
+        // The blob is "PCRB"-tagged and long-aligned inside the ROM, after
+        // the copied DiagArea region.
+        let blob = rom_blob();
+        let at = rom.len() - blob.len();
         assert_eq!(at % 4, 0);
+        assert!(at >= da_size);
         assert!(ROM_BASE as usize + rom.len() < APERTURE_BASE_OFFSET as usize);
     }
 
@@ -1673,14 +1685,7 @@ mod tests {
         relocs.sort_unstable();
 
         // -- the ROM's blob
-        // The magic also appears inside the loader's own compare
-        // instruction, so take the 4-aligned candidate whose header sizes
-        // account for the rest of the ROM exactly.
-        let blob = (126..DIAG_ROM.len().saturating_sub(16))
-            .filter(|n| n % 4 == 0 && &DIAG_ROM[*n..*n + 4] == b"PCRB")
-            .map(|n| &DIAG_ROM[n..])
-            .find(|b| b.len() == 16 + be(b, 4) as usize + 4 * be(b, 8) as usize)
-            .expect("the library blob (a header whose sizes fill the rest of the ROM)");
+        let blob = rom_blob();
         let size = be(blob, 4) as usize;
         let count = be(blob, 8) as usize;
         assert_eq!(

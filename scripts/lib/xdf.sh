@@ -42,7 +42,7 @@ xdf_verify() {
 xdf_assert_absent() {
     local image="$1" dir="$2"; shift 2
     local listing
-    listing="$("$XDFTOOL" "$image" list "$dir" 2>&1)" ||
+    listing="$("$XDFTOOL" -r "$image" list "$dir" 2>&1)" ||
         { echo "error: cannot list $dir on $image: $listing" >&2; exit 1; }
     case "$(printf '%s\n' "$listing" | head -1)" in
         "$dir "*DIR*) ;;
@@ -54,7 +54,7 @@ xdf_assert_absent() {
     fi
     local name
     for name in "$@"; do
-        if printf '%s\n' "$listing" | awk -v n="$name" 'NR>1 && $1==n {found=1} END {exit !found}'; then
+        if printf '%s\n' "$listing" | awk -v n="$name" 'NR>1 && tolower($1)==tolower(n) {found=1} END {exit !found}'; then
             echo "error: $dir/$name is on $image, which must not carry it" >&2
             exit 1
         fi

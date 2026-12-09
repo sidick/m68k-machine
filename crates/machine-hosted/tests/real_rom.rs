@@ -78,6 +78,35 @@ fn pciprobe_hd_image() -> String {
     fixture("M68K_TEST_PCIPROBE_HDF", "m68k-machine-pciprobe.hdf")
 }
 
+/// What the pcie board-ROM loader (`m68k/pcie-library/pcie-diagrom.s`) must
+/// have said on serial. On the ROM path it announces the copy and then
+/// reports the library STARTED; on the disk path it must say nothing at all;
+/// and none of its other outcomes (declined, already resident elsewhere, bad
+/// blob, no memory) may appear on either. Markers are matched whole, with
+/// the `pcie.rom: board ROM loader:` prefix, so an unrelated guest line that
+/// happens to say "out of memory" cannot trip it.
+fn assert_board_rom_loader_outcome(serial_log: &str, from_board_rom: bool) {
+    const P: &str = "pcie.rom: board ROM loader: ";
+    for ok in ["library copied to RAM and relocated", "library started"] {
+        assert_eq!(
+            serial_log.contains(&format!("{P}{ok}")),
+            from_board_rom,
+            "board-ROM loader marker {ok:?} must appear iff the library came from the ROM:\n{serial_log}"
+        );
+    }
+    for failure in [
+        "library declined to start; image freed",
+        "a pcie.library is already resident; image freed",
+        "blob magic wrong, not loading",
+        "out of memory, not loading",
+    ] {
+        assert!(
+            !serial_log.contains(&format!("{P}{failure}")),
+            "board-ROM loader reported a failure ({failure}):\n{serial_log}"
+        );
+    }
+}
+
 /// The `pcie.library`/`PCIEProbe` patched HDF (`docs/pcie-library.md`
 /// §11) -- the same `amibake` base as `hd_image()`, patched by
 /// `scripts/build-pcie-library.sh` + `scripts/patch-pcieprobe-hdf.sh`:
@@ -1994,26 +2023,7 @@ fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool) {
         !serial_log.contains(" FAIL"),
         "expected no failing probe check anywhere in the serial log:\n{serial_log}"
     );
-    // Which path loaded the library is itself evidence: the board-ROM
-    // loader announces itself, a disk load must not.
-    // The loader's whole outcome, not just that it ran: on the ROM path the
-    // library must have STARTED, and none of the failure outcomes may appear.
-    assert_eq!(
-        serial_log.contains("pcie.rom: board ROM loader: library started"),
-        from_board_rom,
-        "board-ROM loader must report the library started iff it came from the ROM:\n{serial_log}"
-    );
-    for failure in ["declined to start", "blob magic wrong", "out of memory"] {
-        assert!(
-            !serial_log.contains(failure),
-            "board-ROM loader reported a failure ({failure}):\n{serial_log}"
-        );
-    }
-    assert_eq!(
-        serial_log.contains("pcie.rom: board ROM loader: library copied to RAM and relocated"),
-        from_board_rom,
-        "board-ROM loader marker must appear iff the library came from the ROM:\n{serial_log}"
-    );
+    assert_board_rom_loader_outcome(&serial_log, from_board_rom);
     // The pcie image carries no Prometheus code; nothing may name it.
     assert!(
         !serial_log.to_lowercase().contains("prometheus"),
@@ -2237,24 +2247,7 @@ fn run_emu68_virtionet(pcibridge_arg: &str, hd: &str, from_board_rom: bool) {
         !serial_log.contains(" FAIL"),
         "expected no failing check anywhere in the serial log:\n{serial_log}"
     );
-    // The loader's whole outcome, not just that it ran: on the ROM path the
-    // library must have STARTED, and none of the failure outcomes may appear.
-    assert_eq!(
-        serial_log.contains("pcie.rom: board ROM loader: library started"),
-        from_board_rom,
-        "board-ROM loader must report the library started iff it came from the ROM:\n{serial_log}"
-    );
-    for failure in ["declined to start", "blob magic wrong", "out of memory"] {
-        assert!(
-            !serial_log.contains(failure),
-            "board-ROM loader reported a failure ({failure}):\n{serial_log}"
-        );
-    }
-    assert_eq!(
-        serial_log.contains("pcie.rom: board ROM loader: library copied to RAM and relocated"),
-        from_board_rom,
-        "board-ROM loader marker must appear iff the library came from the ROM:\n{serial_log}"
-    );
+    assert_board_rom_loader_outcome(&serial_log, from_board_rom);
     // Not our driver and not Prometheus: nothing of either may be named.
     assert!(
         !serial_log.to_lowercase().contains("prometheus") && !serial_log.contains("VNETDEV"),
