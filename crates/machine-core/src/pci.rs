@@ -48,9 +48,9 @@
 //!
 //! # The real-ECAM mapping this trait must support
 //!
-//! A future bare-metal implementation (not built here; documented so one
-//! can be written against this trait without re-deriving the addressing)
-//! backs [`PciBackend::config_read`]/[`PciBackend::config_write`] as a
+//! [`crate::pci_ecam::EcamBackend`] is that implementation (built for
+//! `board-qemu-q35`; `board-qemu-virt` has none yet). The mapping, which
+//! it follows, backs [`PciBackend::config_read`]/[`PciBackend::config_write`] as a
 //! single volatile load/store of the requested `width` at:
 //!
 //! ```text

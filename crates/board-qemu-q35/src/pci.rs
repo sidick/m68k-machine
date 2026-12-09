@@ -23,6 +23,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 
@@ -236,6 +237,12 @@ pub fn run_check(all_passed: &mut bool) {
         backend.polled_functions()
     ));
 
+    report_check(
+        "PCI: no MMIO window or INTx function was dropped for lack of table space",
+        !backend.windows_truncated() && !backend.functions_truncated(),
+        all_passed,
+    );
+
     check_through_bridge(&mut backend, region, &windows, all_passed);
 }
 
@@ -329,28 +336,38 @@ fn check_through_bridge(
     }
 
     // The aperture's allow-list: addresses outside the root bridge's MMIO
-    // windows must read all-ones, even when the guest names them.
-    let aperture = |addr: u32| BRIDGE_BASE + machine_core::pcibridge::APERTURE_BASE_OFFSET + addr;
-    let probe = |bus: &mut MachineBus, pci_addr: u32| -> u32 {
-        put32(bus, BRIDGE_BASE + reg::APERTURE_BASE, pci_addr);
-        bus.read_long(aperture(0))
-    };
+    // windows must read all-ones, even when the guest names them. Targets
+    // are derived, not assumed: low memory, the ECAM window itself, and the
+    // byte just below and just above every window. Anything that happens to
+    // fall inside some window is not a valid "outside" probe and is
+    // skipped, but the check fails unless enough real probes were made, so
+    // it can never pass by testing nothing.
     let inside = |a: u64| windows.iter().any(|w| a >= w.base && a < w.base + w.len);
-    let mut refused = true;
-    // Low memory (firmware tables, the IVT) and the ECAM window itself are
-    // not PCI memory-space targets; the ECAM base is only tried when the
-    // firmware did not put a window over it.
-    for target in [0x0000_1000u32, 0x000F_0000, region.base as u32] {
-        if inside(target as u64) {
+    let mut targets: Vec<u64> = vec![0x1000, 0xF_0000, region.base];
+    for w in windows {
+        targets.push(w.base.saturating_sub(0x1000));
+        targets.push(w.base + w.len);
+    }
+    let (mut probed, mut leaked) = (0u32, 0u32);
+    for t in targets {
+        // The bridge's APERTURE_BASE is 32 bits; a higher target cannot be
+        // named by the guest at all.
+        if t > u32::MAX as u64 || inside(t) {
             continue;
         }
-        if probe(&mut bus, target) != 0xFFFF_FFFF {
-            refused = false;
+        put32(&mut bus, BRIDGE_BASE + reg::APERTURE_BASE, t as u32);
+        probed += 1;
+        if bus.read_long(BRIDGE_BASE + machine_core::pcibridge::APERTURE_BASE_OFFSET) != 0xFFFF_FFFF
+        {
+            leaked += 1;
         }
     }
+    print_line(&format!(
+        "PCI: aperture probed {probed} address(es) outside the windows, {leaked} answered"
+    ));
     report_check(
         "PCI: aperture refuses addresses outside the root bridge's windows",
-        refused,
+        probed >= 3 && leaked == 0,
         all_passed,
     );
 

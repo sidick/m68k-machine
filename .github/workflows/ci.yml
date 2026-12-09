@@ -171,7 +171,7 @@ jobs:
           ./scripts/check-serial-markers.sh q35-serial.log \
             "PHASE0 BOARD-QEMU-Q35: ALL CHECKS PASSED" \
             "PHASE4 BOARD-QEMU-Q35: PCI CHECKS PASSED" \
-            "2 AHCI controller(s)" \
+            "function(s), 2 AHCI controller(s)" \
             "PHASE1 BOARD-QEMU-Q35: overlay cleared" \
             "GUEST | callroms done" \
             "'chip memory'"

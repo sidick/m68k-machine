@@ -41,6 +41,20 @@
 //! all-ones and discards writes, exactly like an access nothing claims. The
 //! access must also be naturally aligned and lie wholly inside one window.
 //!
+//! # What a guest may write
+//!
+//! Config *writes* to bridges (base class `0x06`) are refused: a guest that
+//! can rewrite the host bridge or the LPC/ISA bridge can move the ECAM
+//! window, change memory decode or poke the chipset, all of which walk round
+//! the aperture allow-list above. Every other function is writable,
+//! including its BARs and COMMAND, because that is how a driver (and the
+//! BAR assigner) works. **What this does not stop:** a bus-master-enabled
+//! device DMAs wherever its guest-programmed descriptors say, and a real
+//! IOMMU (VFIO) is what confines that on real hardware; there is none
+//! under UEFI on q35. The guest here is the machine's own operating system,
+//! not an untrusted tenant, so this milestone records the limit instead of
+//! hiding it.
+//!
 //! # INTx without an interrupt controller
 //!
 //! PCI 2.3 functions report "my INTx line is asserted" in config STATUS
@@ -53,7 +67,12 @@
 //! cached and refreshed every [`INTX_REFRESH_CALLS`] calls: a deasserted
 //! line can look asserted for a short while, which only ever costs a
 //! spurious interrupt that the shared-line discipline already tolerates,
-//! never a lost one.
+//! never a lost one. Any *write* the backend lets through (a driver
+//! acknowledging its interrupt) invalidates the cache, so the next read
+//! re-polls: without that, an ISR that has just cleared its source would be
+//! re-entered on a stale "asserted" until the counter ran out. Functions or
+//! windows beyond the table capacities are counted, not silently dropped
+//! ([`EcamBackend::functions_truncated`], [`EcamBackend::windows_truncated`]).
 
 use crate::acpi::EcamRegion;
 use crate::pci::{AccessWidth, Bdf, PciBackend};
@@ -84,6 +103,7 @@ pub const INTX_REFRESH_CALLS: u32 = 32;
 const OFF_VENDOR: u16 = 0x00;
 const OFF_COMMAND: u16 = 0x04;
 const OFF_STATUS: u16 = 0x06;
+const OFF_BASE_CLASS: u16 = 0x0B;
 const OFF_HEADER_TYPE: u16 = 0x0E;
 const OFF_INT_PIN: u16 = 0x3D;
 const STATUS_INTX: u32 = 1 << 3;
@@ -115,6 +135,8 @@ pub struct EcamBackend<M: Mmio> {
     function_count: usize,
     cached_levels: u32,
     calls_until_refresh: u32,
+    windows_truncated: bool,
+    functions_truncated: bool,
 }
 
 fn all_ones(width: AccessWidth) -> u32 {
@@ -140,14 +162,18 @@ impl<M: Mmio> EcamBackend<M> {
             function_count: 0,
             cached_levels: 0,
             calls_until_refresh: 0,
+            windows_truncated: false,
+            functions_truncated: false,
         };
         for w in windows {
-            if w.len != 0
-                && w.base.checked_add(w.len).is_some()
-                && backend.window_count < MAX_WINDOWS
-            {
+            if w.len == 0 || w.base.checked_add(w.len).is_none() {
+                continue; // degenerate: ignored, not a truncation
+            }
+            if backend.window_count < MAX_WINDOWS {
                 backend.windows[backend.window_count] = *w;
                 backend.window_count += 1;
+            } else {
+                backend.windows_truncated = true;
             }
         }
         backend.enumerate();
@@ -157,6 +183,20 @@ impl<M: Mmio> EcamBackend<M> {
     /// Functions found with an interrupt pin (what INTx polling covers).
     pub fn polled_functions(&self) -> usize {
         self.function_count
+    }
+
+    /// Whether some window handed to [`Self::new`] did not fit
+    /// [`MAX_WINDOWS`] and was dropped: the guest would then read all-ones
+    /// from a real BAR, silently. The board should treat it as an error.
+    pub fn windows_truncated(&self) -> bool {
+        self.windows_truncated
+    }
+
+    /// Whether some function with an interrupt pin did not fit
+    /// [`MAX_FUNCTIONS`] and is therefore never polled: its interrupts
+    /// would be lost. The board should treat it as an error.
+    pub fn functions_truncated(&self) -> bool {
+        self.functions_truncated
     }
 
     /// The ECAM region in use.
@@ -196,10 +236,29 @@ impl<M: Mmio> EcamBackend<M> {
         }
     }
 
+    /// Whether the function at `bdf` is a bridge (base class `0x06`: host
+    /// bridge, PCI-PCI bridge, ISA/LPC bridge). A guest that can rewrite a
+    /// bridge's registers can remap the ECAM window itself, the memory
+    /// decode ranges or the platform's own chipset control, which would
+    /// walk straight round the aperture allow-list.
+    fn is_bridge(&mut self, bdf: Bdf) -> bool {
+        self.cfg_read(bdf, OFF_BASE_CLASS, AccessWidth::W8) == 0x06
+    }
+
     fn cfg_write(&mut self, bdf: Bdf, offset: u16, width: AccessWidth, value: u32) {
-        if let Some(addr) = self.config_addr(bdf, offset, width) {
-            self.mmio.write(addr, width, value);
+        let Some(addr) = self.config_addr(bdf, offset, width) else {
+            return;
+        };
+        // Config *reads* of a bridge are fine (enumeration needs them);
+        // *writes* are refused. See the module docs.
+        if self.is_bridge(bdf) {
+            return;
         }
+        self.mmio.write(addr, width, value);
+        // A write can acknowledge or mask a device's interrupt; the cached
+        // INTx levels must not outlive it, or the ISR that just cleared the
+        // source would be re-entered on a stale "asserted".
+        self.calls_until_refresh = 0;
     }
 
     /// Whether `[addr, addr + bytes)` lies wholly inside one allowed window
@@ -244,12 +303,16 @@ impl<M: Mmio> EcamBackend<M> {
                         continue;
                     }
                     let pin = self.cfg_read(bdf, OFF_INT_PIN, AccessWidth::W8);
-                    if (1..=4).contains(&pin) && self.function_count < MAX_FUNCTIONS {
-                        self.functions[self.function_count] = IntxFunction {
-                            bdf,
-                            line: (pin - 1) as u8,
-                        };
-                        self.function_count += 1;
+                    if (1..=4).contains(&pin) {
+                        if self.function_count < MAX_FUNCTIONS {
+                            self.functions[self.function_count] = IntxFunction {
+                                bdf,
+                                line: (pin - 1) as u8,
+                            };
+                            self.function_count += 1;
+                        } else {
+                            self.functions_truncated = true;
+                        }
                     }
                 }
             }
@@ -296,6 +359,9 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
     fn mem_write(&mut self, addr: u64, width: AccessWidth, value: u32) {
         if self.mem_allowed(addr, width) {
             self.mmio.write(addr, width, value);
+            // As for config writes: a register write is how a driver acks
+            // its interrupt, so the cached levels are no longer current.
+            self.calls_until_refresh = 0;
         }
     }
 
@@ -603,6 +669,74 @@ mod tests {
             b.intx_levels();
         }
         assert_eq!(b.intx_levels(), 0);
+    }
+
+    #[test]
+    fn config_writes_to_bridges_are_refused_but_reads_are_not() {
+        let mut host = Host::default();
+        host.function(0, 0, 0, 0x8086, 0, false); // host bridge
+        host.function(0, 3, 0, 0x8086, 1, false); // ordinary device
+        {
+            // class 06:00 (bridge) at offset 0x0B
+            host.config.get_mut(&(0, 0, 0)).unwrap()[0x0B] = 0x06;
+            host.config.get_mut(&(0, 3, 0)).unwrap()[0x0B] = 0x01;
+        }
+        let (mut b, h) = backend(host);
+        assert_eq!(b.config_read(bdf(0, 0, 0), 0, AccessWidth::W16), 0x8086);
+        h.borrow_mut().log.clear();
+        b.config_write(bdf(0, 0, 0), 0x60, AccessWidth::W32, 0xDEAD_0000);
+        assert!(
+            h.borrow().log.iter().all(|&(w, _, _)| !w),
+            "no write may reach a bridge"
+        );
+        assert_eq!(h.borrow().config[&(0, 0, 0)][0x60], 0);
+        // an ordinary function is writable
+        b.config_write(bdf(0, 3, 0), 0x60, AccessWidth::W32, 0x1234_5678);
+        assert_eq!(h.borrow().config[&(0, 3, 0)][0x60], 0x78);
+    }
+
+    #[test]
+    fn a_register_write_invalidates_the_intx_cache_so_an_ack_is_seen_at_once() {
+        let mut host = Host::default();
+        host.function(0, 1, 0, 0x1AF4, 1, false);
+        let (mut b, h) = backend(host);
+        h.borrow_mut().config.get_mut(&(0, 1, 0)).unwrap()[6] = 0x08; // asserted
+        for _ in 0..=INTX_REFRESH_CALLS {
+            b.intx_levels();
+        }
+        assert_eq!(b.intx_levels(), 1, "cached asserted");
+        // The ISR clears the source (here: the fake's status) and writes a
+        // register to acknowledge; the very next read must see the line low.
+        h.borrow_mut().config.get_mut(&(0, 1, 0)).unwrap()[6] = 0;
+        b.mem_write(0x8000_0000, AccessWidth::W32, 1);
+        assert_eq!(b.intx_levels(), 0, "mem_write invalidates");
+        h.borrow_mut().config.get_mut(&(0, 1, 0)).unwrap()[6] = 0x08;
+        for _ in 0..=INTX_REFRESH_CALLS {
+            b.intx_levels();
+        }
+        h.borrow_mut().config.get_mut(&(0, 1, 0)).unwrap()[6] = 0;
+        b.config_write(bdf(0, 1, 0), 0x3C, AccessWidth::W8, 0);
+        assert_eq!(b.intx_levels(), 0, "config_write invalidates");
+    }
+
+    #[test]
+    fn truncation_is_reported_not_silent() {
+        let (b, _) = backend(Host::default());
+        assert!(!b.windows_truncated() && !b.functions_truncated());
+        let host = std::rc::Rc::new(std::cell::RefCell::new(Host::default()));
+        let many = [MemWindow {
+            base: 0x1000,
+            len: 16,
+        }; MAX_WINDOWS + 1];
+        assert!(EcamBackend::new(Fake(host), region(), &many).windows_truncated());
+        let mut hosts = Host::default();
+        for dev in 0..32u8 {
+            for bus in 0..4u8 {
+                hosts.function(bus, dev, 0, 0x1AF4, 1, false);
+            }
+        }
+        let (b, _) = backend(hosts);
+        assert!(b.functions_truncated());
     }
 
     #[test]

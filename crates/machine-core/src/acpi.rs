@@ -36,14 +36,20 @@ pub struct EcamRegion {
 
 impl EcamRegion {
     /// Bytes the window covers: 1 MiB per bus.
+    ///
+    /// A region with `end_bus < start_bus` (the fields are public, so a
+    /// caller can build one) covers nothing and answers 0 rather than
+    /// underflowing.
     pub fn len(&self) -> u64 {
-        (self.end_bus as u64 - self.start_bus as u64 + 1) << 20
+        match (self.end_bus as u64).checked_sub(self.start_bus as u64) {
+            Some(span) => (span + 1) << 20,
+            None => 0,
+        }
     }
 
-    /// Never empty (at least one bus); present for the usual pairing with
-    /// [`Self::len`].
+    /// Whether the region covers no buses at all.
     pub fn is_empty(&self) -> bool {
-        false
+        self.len() == 0
     }
 }
 
@@ -113,42 +119,50 @@ fn read_sdt_header(mem: &dyn PhysRead, addr: u64) -> Option<([u8; 4], u32)> {
     Some((h[0..4].try_into().ok()?, length))
 }
 
-/// The root table's entry addresses, as `(table_addr, entry_bytes, count)`
-/// after validating the RSDP. Prefers the XSDT (64-bit entries) when the
-/// RSDP is revision 2+ and has one, else the RSDT.
-fn root_table(mem: &dyn PhysRead, rsdp: u64) -> Option<(u64, usize)> {
+/// The root-table candidates the RSDP names, best first: the XSDT (64-bit
+/// entries) when the RSDP is revision 2+ with a valid extended checksum and
+/// an XSDT address, then the RSDT (32-bit entries). Both are offered so a
+/// corrupt or unreadable XSDT does not hide a good RSDT.
+fn root_tables(mem: &dyn PhysRead, rsdp: u64) -> [Option<(u64, usize)>; 2] {
+    let mut out = [None, None];
     let mut r = [0u8; RSDP_V2_BYTES];
     if !mem.read(rsdp, &mut r[..RSDP_V1_BYTES]) {
-        return None;
+        return out;
     }
-    if &r[0..8] != b"RSD PTR " || byte_sum(mem, rsdp, RSDP_V1_BYTES as u32)? != 0 {
-        return None;
+    if &r[0..8] != b"RSD PTR " || byte_sum(mem, rsdp, RSDP_V1_BYTES as u32) != Some(0) {
+        return out;
     }
-    let revision = r[15];
-    if revision >= 2 {
-        if !mem.read(rsdp, &mut r) {
-            return None;
-        }
-        let length = le32(&r, 20)?;
-        if length as usize >= RSDP_V2_BYTES && length <= 4096 && byte_sum(mem, rsdp, length)? == 0 {
-            let xsdt = le64(&r, 24)?;
+    let rsdt = le32(&r, 16).unwrap_or(0) as u64;
+    if r[15] >= 2 && mem.read(rsdp, &mut r) {
+        let length = le32(&r, 20).unwrap_or(0);
+        if length as usize >= RSDP_V2_BYTES
+            && length <= 4096
+            && byte_sum(mem, rsdp, length) == Some(0)
+        {
+            let xsdt = le64(&r, 24).unwrap_or(0);
             if xsdt != 0 {
-                return Some((xsdt, 8));
+                out[0] = Some((xsdt, 8));
             }
         }
     }
-    let rsdt = le32(&r, 16)? as u64;
     if rsdt != 0 {
-        Some((rsdt, 4))
-    } else {
-        None
+        out[1] = Some((rsdt, 4));
     }
+    out
 }
 
 /// Find the `MCFG` table's segment-0 ECAM allocation via the RSDP at
 /// physical address `rsdp`. `None` for anything absent or malformed.
 pub fn find_ecam(mem: &dyn PhysRead, rsdp: u64) -> Option<EcamRegion> {
-    let (root, entry_bytes) = root_table(mem, rsdp)?;
+    for (root, entry_bytes) in root_tables(mem, rsdp).into_iter().flatten() {
+        if let Some(region) = find_in_root(mem, root, entry_bytes) {
+            return Some(region);
+        }
+    }
+    None
+}
+
+fn find_in_root(mem: &dyn PhysRead, root: u64, entry_bytes: usize) -> Option<EcamRegion> {
     let (sig, length) = read_sdt_header(mem, root)?;
     if &sig != b"XSDT" && &sig != b"RSDT" {
         return None;
@@ -320,6 +334,36 @@ mod tests {
         mem.0[0] = (RSDP, rsdp(0, XSDT as u32, 0));
         mem.0[1] = (XSDT, sdt(b"RSDT", &r));
         assert_eq!(find_ecam(&mem, RSDP).unwrap().base, 0xE000_0000);
+    }
+
+    #[test]
+    fn a_corrupt_xsdt_does_not_hide_a_good_rsdt() {
+        let mut r = Vec::new();
+        r.extend_from_slice(&(TABLE as u32).to_le_bytes());
+        let mut mem = world(&[mcfg_entry(0xB000_0000, 0, 0, 255)]);
+        // v2 RSDP naming BOTH: an XSDT whose checksum is broken, and an RSDT.
+        mem.0[0] = (RSDP, rsdp(2, 0x5000, XSDT));
+        mem.0[1].1[9] ^= 1; // corrupt the XSDT
+        mem.0.push((0x5000, sdt(b"RSDT", &r)));
+        assert_eq!(find_ecam(&mem, RSDP).unwrap().base, 0xB000_0000);
+        // ...and with neither usable, nothing is found.
+        mem.0.pop();
+        assert_eq!(find_ecam(&mem, RSDP), None);
+    }
+
+    #[test]
+    fn region_len_never_underflows() {
+        let bad = EcamRegion {
+            base: 0xB000_0000,
+            segment: 0,
+            start_bus: 9,
+            end_bus: 3,
+        };
+        assert_eq!(bad.len(), 0);
+        assert!(bad.is_empty());
+        let one = EcamRegion { end_bus: 9, ..bad };
+        assert_eq!(one.len(), 1 << 20);
+        assert!(!one.is_empty());
     }
 
     #[test]

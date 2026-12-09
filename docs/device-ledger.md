@@ -389,9 +389,11 @@ format/DisplayID coupling, in particular).
 **`pcibridge` PCI/ECAM shim** — `pcibridge.rs` over `pci.rs`. ADR 0005
 stage 1: the Zorro III card exposing a PCI configuration/BAR space to
 the guest, backed through the `PciBackend` trait — a host-side virtual
-topology on `machine-hosted` (which has no real PCI bus), real ECAM on
-the QEMU board crates when their turn comes (the mapping is documented
-on the trait; the wiring is deliberately not this increment's).
+topology on `machine-hosted` (which has no real PCI bus), and, since
+2026-12-09, real ECAM on `board-qemu-q35` (`pci_ecam::EcamBackend`, ECAM
+base from ACPI `MCFG`; milestone 1 proven against QEMU's own AHCI
+controllers, `docs/pcie-library.md` §14). `board-qemu-virt` is not wired
+yet.
 Permanent under the ledger's own definitions because PCI *is* how this
 machine's real hardware attaches — QEMU today, KVM in Phase 4, VFIO or
 bare-metal PCIe in Phase 5 — so like AUTOCONFIG it grows more

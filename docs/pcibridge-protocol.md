@@ -100,10 +100,15 @@ had to see a real-shaped device before stage 3 owned the rings.
 BAR now carries real feature negotiation, two virtqueues, a fixed MAC,
 and a SANA-II driver (`virtionet.device`) driving it end to end.
 
-**The real-ECAM backing is documented, not built** (the QEMU boards do
-not even have storage yet). The trait's own doc comment carries the
-mapping a board crate implements when its turn comes: a config access
-is one volatile load/store of the requested width at
+**The real-ECAM backing is built (2026-12-09, `board-qemu-q35`).**
+`machine_core::pci_ecam::EcamBackend` implements it over an `Mmio` seam
+(the board's volatile accesses), with the ECAM base found from ACPI `MCFG`
+(`machine_core::acpi`) rather than assumed, and a deliberately narrow
+aperture door; `docs/pcie-library.md` §14 has the design, the allow-list
+and what milestone 1 proved against QEMU's AHCI controllers. The virt
+(aarch64) board is not wired yet. The mapping it implements, also carried
+by the trait's own doc comment: a config access is one volatile load/store
+of the requested width at
 
 ```text
 ecam_base + (bus << 20 | device << 15 | function << 12 | offset)
@@ -429,10 +434,8 @@ could never produce), and a completed `CMD_READ`.
   `prometheus.library`'s public API alone. What stage 3 does *not*
   include is recorded there, not here: a real host tap/socket
   `NetBackend` is deliberately deferred.
-- **No board-crate wiring.** `board-qemu-virt`/`board-qemu-q35` gain a
-  real-ECAM `PciBackend` implementation when they gain devices at all;
-  this increment owes them a demonstrably ECAM-backable trait contract
-  (§2), which is what landed. `devicetree.resource`-based ECAM base
-  discovery (ADR 0005's "arrives early" cost) is likewise deferred to
-  the board-crate increment: on machine-hosted there is no ECAM base to
-  discover.
+- **No board-crate wiring (as of stage 1).** *Since landed for q35:*
+  `board-qemu-q35` now has a real-ECAM `PciBackend`
+  (`machine_core::pci_ecam`), with the ECAM base discovered from ACPI
+  `MCFG` (UEFI's configuration table) instead of `devicetree.resource`;
+  `board-qemu-virt` is still unwired. See `docs/pcie-library.md` §14.
