@@ -910,3 +910,48 @@ solve (none of it is a surprise; the real bus just makes it concrete):
 - **Interrupt delivery** is polled status only; fine for a shared level
   line, but its latency and storm behaviour are untested with a live device.
 - The `virt` (aarch64) board is not wired yet; the same two modules apply.
+
+### 14.1 M3: the real sata.device on the real AHCI controller
+
+The question M2c left open: M2c proved the *Rust* side could drive QEMU's
+AHCI controller through `EcamBackend` and the host layout; M3 asks whether a
+**guest** can, with a driver nobody on this project wrote.
+
+`board-qemu-q35` now boots **Kickstart from the ESP** when `\KICKSTART.ROM`
+is there (staged by `KICKSTART_ROM=… scripts/run-qemu-q35.sh`), and only
+then attaches the `pcibridge` (pcie personality, board ROM) to the real ECAM
+bus it built for the M1/M2 checks. Without that file it boots its embedded
+AROS exactly as before and no bridge is attached — what public CI asserts is
+unchanged. Kickstart runs with larger limits (6000 frames, 4G instructions);
+it is a much longer boot.
+
+`scripts/test-q35-sata.sh` (by hand: it needs licensed media) then:
+
+1. builds the **unmodified** AmigaPorts `sata.device` (MPL-2.0, from their
+   source, `scripts/build-emu68-sata.sh`; same firewall arrangement as the
+   virtionet build — fetched to a scratch dir, built to the git-ignored
+   `nondistribution/emu68/`, only run; `SATA_DEBUG` on so it narrates);
+2. patches `Devs/sata.device` and `C/SataProbe` into a copy of the boot
+   image, asserting the image has **no** `pcie.library` (it must come from
+   the board ROM);
+3. gives QEMU a raw 16 MiB image on a second `ich9-ahci` whose sectors hold
+   a known pattern (`scripts/make-sata-test-img.py`);
+4. boots, and `SataProbe` — a plain CLI program using only the public exec
+   device interface — finds the test disk **by a signature in sector 0**
+   (never by unit number: the driver also finds q35's own AHCI), checks the
+   geometry, reads seven scattered sectors and an 8-sector run against the
+   host's pattern, writes 8 sectors, flushes, and reads them back;
+5. **after QEMU exits, the host verifies the image file**: the guest's 8
+   sectors are there and the other 32760 are untouched.
+
+Result: it works first time, in the order the tests are run. The driver's
+own narration shows it finding both AHCI controllers through `pcie.library`
+(`00:02.0` and `00:1F.2`), reads match byte for byte, and the write is in
+the file. Nothing in the library or the driver was changed to make this so.
+
+What this does and does not prove: the driver issued real AHCI commands
+(PRDT, command list, FIS) whose addresses `pcie.library` translated through
+the host's DMA map, on a real controller, and completed through the INTx path
+M2 built. It is *one* drive on *one* controller type under QEMU's TCG, and
+the disk behind it is a plain file. It says nothing about ARM SoC
+controllers, DMA coherence, or an IOMMU (section 14, last list).

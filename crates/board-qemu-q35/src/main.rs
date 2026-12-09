@@ -358,14 +358,14 @@ fn main() -> Status {
     // Real PCIe (milestone 1): ECAM backend + pcibridge over whatever QEMU
     // puts on the bus, read through the whole stack.
     let mut pci_passed = true;
-    pci::run_check(&mut pci_passed);
+    let ecam = pci::run_check(&mut pci_passed);
     if pci_passed {
         print_line("PHASE4 BOARD-QEMU-Q35: PCI CHECKS PASSED");
     } else {
         print_line("PHASE4 BOARD-QEMU-Q35: PCI CHECKS FAILED");
     }
 
-    boot_aros();
+    boot_guest(load_kickstart(), ecam);
 
     // Nothing left to do: park the core. The CI/dev harness kills QEMU
     // once it has seen the marker line above rather than waiting for this
@@ -396,6 +396,51 @@ fn main() -> Status {
 /// the public CI boot target rather than a real Kickstart image.
 static AROS_ROM: &[u8] = include_bytes!("../../../assets/aros/aros-amiga-m68k-rom.bin");
 static AROS_EXT_ROM: &[u8] = include_bytes!("../../../assets/aros/aros-amiga-m68k-ext.bin");
+
+/// A Kickstart ROM the operator put on the ESP, if any: `\KICKSTART.ROM`.
+///
+/// Kickstart is licensed media and cannot be embedded the way the AROS pair
+/// is (`nondistribution/README.md`), so this board only ever boots it from a
+/// file the operator supplied (`scripts/run-qemu-q35-kickstart.sh` stages
+/// one). With no such file the board boots its embedded AROS exactly as
+/// before, which is what public CI runs.
+fn load_kickstart() -> Option<Vec<u8>> {
+    use uefi::fs::FileSystem;
+    let sfs = boot::get_image_file_system(boot::image_handle()).ok()?;
+    let mut fs = FileSystem::new(sfs);
+    let path = uefi::cstr16!("\\KICKSTART.ROM");
+    match fs.read(path) {
+        Ok(bytes) if !bytes.is_empty() => {
+            print_line(&format!(
+                "Kickstart: \\KICKSTART.ROM loaded from the ESP ({} bytes)",
+                bytes.len()
+            ));
+            Some(bytes)
+        }
+        Ok(_) => {
+            print_line("Kickstart: \\KICKSTART.ROM is empty -- booting embedded AROS");
+            None
+        }
+        Err(_) => None, // none staged: the normal (CI) case, no noise
+    }
+}
+
+/// Run limits for one boot: frames, retired instructions, and the longest
+/// run of identical PCs before it is called a wedge.
+struct RunLimits {
+    max_frames: u64,
+    max_instructions: u64,
+    tight_loop: u64,
+}
+
+/// Kickstart is a much longer boot than AROS (to a DOS prompt and a
+/// startup-sequence), and it has legitimately long polling loops, so every
+/// bound is larger. Same figures `machine-hosted`'s Kickstart tests use.
+const KICKSTART_LIMITS: RunLimits = RunLimits {
+    max_frames: 6000,
+    max_instructions: 4_000_000_000,
+    tight_loop: 200_000_000,
+};
 
 /// Bounds and pacing for the AROS boot run below. See
 /// `board-qemu-virt/src/main.rs`'s identical constants for the
@@ -560,13 +605,29 @@ fn track_exception(
 /// ticking the bus in raster-line slices while the CPU is `Stopped`
 /// (`docs/phase0-findings.md`'s STOP/interrupt-resume contract) instead
 /// of freezing machine time along with the CPU.
-fn boot_aros() {
+fn boot_guest(kickstart: Option<Vec<u8>>, mut ecam: Option<pci::EcamHost>) {
     print_line("");
-    print_line("-- booting AROS 68k on a real m68k::CpuCore --");
+    let limits = if kickstart.is_some() {
+        print_line("-- booting Kickstart (from the ESP) on a real m68k::CpuCore --");
+        KICKSTART_LIMITS
+    } else {
+        print_line("-- booting AROS 68k on a real m68k::CpuCore --");
+        RunLimits {
+            max_frames: BOOT_MAX_FRAMES,
+            max_instructions: BOOT_MAX_INSTRUCTIONS,
+            tight_loop: BOOT_TIGHT_LOOP_THRESHOLD,
+        }
+    };
     print_line("");
 
-    report_rom_identify("main", AROS_ROM);
-    report_rom_identify("ext", AROS_EXT_ROM);
+    let (main_rom, ext_rom): (&[u8], Option<&[u8]>) = match &kickstart {
+        Some(k) => (k.as_slice(), None),
+        None => (AROS_ROM, Some(AROS_EXT_ROM)),
+    };
+    report_rom_identify("main", main_rom);
+    if let Some(ext) = ext_rom {
+        report_rom_identify("ext", ext);
+    }
 
     // Heap-allocate via the `uefi` crate's boot-services-backed allocator
     // (`Cargo.toml`'s `global_allocator` feature): 2 MB is too large for
@@ -594,7 +655,10 @@ fn boot_aros() {
         print_line(line);
     }
 
-    let mut machine_bus = MachineBus::new(&mut chip_ram, AROS_ROM).with_ext_rom(AROS_EXT_ROM);
+    let mut machine_bus = MachineBus::new(&mut chip_ram, main_rom);
+    if let Some(ext) = ext_rom {
+        machine_bus = machine_bus.with_ext_rom(ext);
+    }
     if let Some(mem) = fast_ram.mem {
         machine_bus = machine_bus.with_fast_ram(mem);
     }
@@ -608,6 +672,21 @@ fn boot_aros() {
         print_line("hostblk: unit 0 attached (read-only)");
     } else {
         print_line("hostblk: no drive attached");
+    }
+
+    // The pcibridge, in its ROM-carrying pcie personality, on the real ECAM
+    // bus -- only for a Kickstart boot, so the AROS run CI asserts is
+    // byte-for-byte what it was. The guest's pcie.library comes out of the
+    // card's own board ROM; nothing is installed on the disk for it.
+    if kickstart.is_some() {
+        match ecam.as_mut() {
+            Some(host) => {
+                machine_bus = machine_bus
+                    .with_pcibridge_personality(host, machine_core::pcibridge::Personality::Pcie);
+                print_line("pcibridge: pcie personality (board ROM) attached to the real ECAM bus");
+            }
+            None => print_line("pcibridge: no ECAM bus found -- guest has no PCI"),
+        }
     }
 
     let mut bus = Bus(machine_bus);
@@ -652,7 +731,7 @@ fn boot_aros() {
                     last_pc = pc;
                     same_pc_streak = 1;
                 }
-                if same_pc_streak >= BOOT_TIGHT_LOOP_THRESHOLD {
+                if same_pc_streak >= limits.tight_loop {
                     print_line(&format!(
                         "wedge: tight loop at PC {pc:#010x} ({same_pc_streak} instructions with no progress)"
                     ));
@@ -679,11 +758,11 @@ fn boot_aros() {
                     ));
                 }
 
-                if total_instructions >= BOOT_MAX_INSTRUCTIONS {
+                if total_instructions >= limits.max_instructions {
                     hook_limit = Some("max-instructions");
                     return CycleBatchControl::Return;
                 }
-                if frames >= BOOT_MAX_FRAMES {
+                if frames >= limits.max_frames {
                     hook_limit = Some("max-frames");
                     return CycleBatchControl::Return;
                 }
@@ -712,7 +791,7 @@ fn boot_aros() {
                 }
 
                 let frames = bus.0.frames();
-                if frames >= BOOT_MAX_FRAMES {
+                if frames >= limits.max_frames {
                     break 'outer BootOutcome::LimitReached("max-frames");
                 }
 

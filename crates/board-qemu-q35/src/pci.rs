@@ -39,6 +39,10 @@ use uefi::table::cfg::ConfigTableEntry;
 
 use super::{print_line, report_check, CHIP_RAM};
 
+/// The real-ECAM backend this board builds, kept alive after the M1/M2
+/// check so the guest machine's pcibridge can sit on the very same bus.
+pub type EcamHost = EcamBackend<VolatileMmio>;
+
 /// Reads firmware tables straight out of (identity-mapped) physical memory.
 struct UefiPhys;
 
@@ -63,7 +67,7 @@ impl PhysRead for UefiPhys {
 /// Volatile ECAM/BAR access. The `EcamBackend` has already confined every
 /// address (to the ECAM window or an allow-listed MMIO range) and checked
 /// natural alignment.
-struct VolatileMmio;
+pub struct VolatileMmio;
 
 impl Mmio for VolatileMmio {
     fn read(&mut self, addr: u64, width: AccessWidth) -> u32 {
@@ -195,17 +199,17 @@ fn cfg(
 
 /// Run the M1 check: ECAM discovery, the backend, the bridge, and QEMU's
 /// real AHCI controllers read through the whole stack.
-pub fn run_check(all_passed: &mut bool) {
+pub fn run_check(all_passed: &mut bool) -> Option<EcamHost> {
     print_line("PCI: milestone 1 -- real ECAM backend under pcibridge");
 
     let Some(rsdp) = acpi_rsdp() else {
         report_check("PCI: ACPI RSDP in the UEFI config table", false, all_passed);
-        return;
+        return None;
     };
     print_line(&format!("PCI: ACPI RSDP at {rsdp:#x}"));
     let Some(region) = find_ecam(&UefiPhys, rsdp) else {
         report_check("PCI: MCFG describes a valid ECAM window", false, all_passed);
-        return;
+        return None;
     };
     print_line(&format!(
         "PCI: ECAM base {:#x}, segment {}, buses {}..={} ({} MiB)",
@@ -254,6 +258,7 @@ pub fn run_check(all_passed: &mut bool) {
         backend.refused_absent_writes()
     ));
     report_check("PCI: no config write was refused", refused == 0, all_passed);
+    Some(backend)
 }
 
 fn check_through_bridge(

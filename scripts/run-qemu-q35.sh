@@ -17,16 +17,27 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 target_dir="${CARGO_TARGET_DIR:-"$repo_root/target"}"
-efi_bin="$target_dir/x86_64-unknown-uefi/debug/board-qemu-q35.efi"
+# BUILD_PROFILE=release for runs that need the interpreter's speed (the
+# Kickstart experiment, scripts/run-qemu-q35-kickstart.sh); CI uses debug.
+profile="${BUILD_PROFILE:-debug}"
+profile_flag=()
+[[ "$profile" == "release" ]] && profile_flag=(--release)
+efi_bin="$target_dir/x86_64-unknown-uefi/$profile/board-qemu-q35.efi"
 esp_dir="$target_dir/board-qemu-q35-esp"
 
-echo "==> building board-qemu-q35 for x86_64-unknown-uefi" >&2
-cargo build -p board-qemu-q35 --target x86_64-unknown-uefi --manifest-path "$repo_root/Cargo.toml"
+echo "==> building board-qemu-q35 for x86_64-unknown-uefi ($profile)" >&2
+cargo build -p board-qemu-q35 --target x86_64-unknown-uefi --manifest-path "$repo_root/Cargo.toml" ${profile_flag[@]+"${profile_flag[@]}"}
 
 echo "==> assembling ESP at $esp_dir" >&2
 rm -rf "$esp_dir"
 mkdir -p "$esp_dir/efi/boot"
 cp "$efi_bin" "$esp_dir/efi/boot/bootx64.efi"
+# A Kickstart ROM (licensed, never in the repo) the board loads from the ESP
+# instead of booting its embedded AROS. Opt-in; CI never sets it.
+if [[ -n "${KICKSTART_ROM:-}" ]]; then
+    cp "$KICKSTART_ROM" "$esp_dir/KICKSTART.ROM"
+    echo "==> staged $KICKSTART_ROM as \\KICKSTART.ROM" >&2
+fi
 
 # Locate OVMF/edk2 code-only (read-only) firmware. Known paths, in order:
 # Homebrew macOS (qemu package), then common Linux distro locations. Ubuntu
@@ -60,6 +71,13 @@ if [[ -z "$ovmf_code" ]]; then
 fi
 
 echo "==> using firmware: $ovmf_code" >&2
+# The extra controller's disk: null-backed by default, or a real raw file
+# (SATA_IMG=...) when a guest should read and write recognisable data.
+sata_blockdev=(-blockdev driver=null-co,node-name=sata0,size=16777216)
+if [[ -n "${SATA_IMG:-}" ]]; then
+    sata_blockdev=(-blockdev "driver=file,node-name=sata0f,filename=$SATA_IMG,cache.direct=off" -blockdev driver=raw,node-name=sata0,file=sata0f)
+fi
+
 # A second AHCI controller (with a null-backed 16 MiB disk) beside q35's
 # built-in one, which UEFI itself drives for the ESP: the real-PCIe
 # milestones (docs/pcie-library.md) read it through pcibridge and, later,
@@ -75,6 +93,6 @@ exec qemu-system-x86_64 \
     -drive format=raw,file="fat:rw:$esp_dir" \
     -net none \
     -device ich9-ahci,id=sata1 \
-    -blockdev driver=null-co,node-name=sata0,size=16777216 \
+    "${sata_blockdev[@]}" \
     -device ide-hd,drive=sata0,bus=sata1.0 \
     "$@"
