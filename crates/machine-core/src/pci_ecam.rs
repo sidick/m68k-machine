@@ -1,0 +1,618 @@
+//! A [`PciBackend`] over a real ECAM window: the host's own PCIe bus,
+//! reached by memory-mapped config cycles, instead of
+//! [`crate::pci::VirtualPciBus`]'s simulated one.
+//!
+//! This is the "real-ECAM mapping" `pci.rs`'s module docs and
+//! `docs/pcibridge-protocol.md` §2 have always described and deferred. It
+//! is what lets whatever the host provides — QEMU's AHCI controller, a
+//! VFIO-passed-through card, a real board's root complex — appear on the
+//! guest's PCI bus through the unchanged `pcibridge`, with no guest-side
+//! change (`docs/combined-roadmap.md` Phase 4).
+//!
+//! # Where the unsafe lives
+//!
+//! This module has none. Every access goes through the [`Mmio`] seam the
+//! board layer implements (volatile loads and stores at physical
+//! addresses, which is the one `unsafe` thing a board has to do); the
+//! backend itself, and so everything unit-tested here, is safe, allocator-
+//! free code over a fixed-capacity table.
+//!
+//! # Config cycles
+//!
+//! `pcibridge` hands the backend a `(bus, device, function, offset, width)`
+//! and a *value*; ECAM on every little-endian host this project targets
+//! returns exactly that, so there is no swapping. The ECAM address is
+//! `base + ((bus - start_bus) << 20 | device << 15 | function << 12 |
+//! offset)`. A bus outside the region's range, a device/function beyond
+//! 31/7, a misaligned or out-of-range offset all fail closed (all-ones
+//! read, discarded write) without touching the hardware: a guest that
+//! names nonsense must never reach an arbitrary physical address, and an
+//! absent function on a real bus answers all-ones by itself (master abort).
+//!
+//! # Memory-space access: a deliberately narrow door
+//!
+//! The `pcibridge` aperture lets the guest name any PCI memory address
+//! (its `APERTURE_BASE` is a plain 32-bit register). Against a simulated
+//! bus that is harmless; against a real one a loose backend would hand the
+//! guest a window onto host RAM, the local APIC, flash — every physical
+//! address. So [`EcamBackend::mem_read`]/[`EcamBackend::mem_write`] reach
+//! hardware **only inside an allow-list of windows the board supplies**
+//! (the host bridge's firmware-assigned MMIO ranges). Anything else reads
+//! all-ones and discards writes, exactly like an access nothing claims. The
+//! access must also be naturally aligned and lie wholly inside one window.
+//!
+//! # INTx without an interrupt controller
+//!
+//! PCI 2.3 functions report "my INTx line is asserted" in config STATUS
+//! bit 3 and let software mask it with COMMAND bit 10. [`EcamBackend`]
+//! polls those for every function that has an interrupt pin and ORs them
+//! onto INTA-D, which is all `pcibridge`'s level-triggered INTx-to-INT2
+//! contract needs — no IOAPIC, no GIC, no interrupt handler on the host
+//! side. Config reads on a real bus are slow (a trapping MMIO access under
+//! a hypervisor), and `intx_levels` is read very often, so the result is
+//! cached and refreshed every [`INTX_REFRESH_CALLS`] calls: a deasserted
+//! line can look asserted for a short while, which only ever costs a
+//! spurious interrupt that the shared-line discipline already tolerates,
+//! never a lost one.
+
+use crate::acpi::EcamRegion;
+use crate::pci::{AccessWidth, Bdf, PciBackend};
+
+/// Volatile access to physical memory, implemented by the board layer.
+/// Reads return the value zero-extended; both must tolerate any address
+/// (the caller has already confined it) and never panic.
+pub trait Mmio {
+    fn read(&mut self, addr: u64, width: AccessWidth) -> u32;
+    fn write(&mut self, addr: u64, width: AccessWidth, value: u32);
+}
+
+/// One physical-address range the guest may reach through the aperture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MemWindow {
+    pub base: u64,
+    pub len: u64,
+}
+
+/// Capacity of the allow-list (the root bridge's 32- and 64-bit MMIO
+/// ranges are the realistic content).
+pub const MAX_WINDOWS: usize = 8;
+/// Capacity of the INTx-polling table.
+pub const MAX_FUNCTIONS: usize = 64;
+/// `intx_levels` calls between hardware refreshes (see the module docs).
+pub const INTX_REFRESH_CALLS: u32 = 32;
+
+const OFF_VENDOR: u16 = 0x00;
+const OFF_COMMAND: u16 = 0x04;
+const OFF_STATUS: u16 = 0x06;
+const OFF_HEADER_TYPE: u16 = 0x0E;
+const OFF_INT_PIN: u16 = 0x3D;
+const STATUS_INTX: u32 = 1 << 3;
+const COMMAND_INTX_DISABLE: u32 = 1 << 10;
+
+#[derive(Clone, Copy)]
+struct IntxFunction {
+    bdf: Bdf,
+    /// INTA = 0 .. INTD = 3 (config `Interrupt Pin` minus one).
+    line: u8,
+}
+
+const NO_FUNCTION: IntxFunction = IntxFunction {
+    bdf: Bdf {
+        bus: 0,
+        device: 0,
+        function: 0,
+    },
+    line: 0,
+};
+
+/// A real-ECAM [`PciBackend`].
+pub struct EcamBackend<M: Mmio> {
+    mmio: M,
+    region: EcamRegion,
+    windows: [MemWindow; MAX_WINDOWS],
+    window_count: usize,
+    functions: [IntxFunction; MAX_FUNCTIONS],
+    function_count: usize,
+    cached_levels: u32,
+    calls_until_refresh: u32,
+}
+
+fn all_ones(width: AccessWidth) -> u32 {
+    match width {
+        AccessWidth::W8 => 0xFF,
+        AccessWidth::W16 => 0xFFFF,
+        AccessWidth::W32 => 0xFFFF_FFFF,
+    }
+}
+
+impl<M: Mmio> EcamBackend<M> {
+    /// Build a backend over `region`, allowing aperture access only inside
+    /// `windows` (extra entries beyond [`MAX_WINDOWS`] and empty ones are
+    /// ignored), and enumerate the bus once to learn which functions have
+    /// an interrupt pin to poll.
+    pub fn new(mmio: M, region: EcamRegion, windows: &[MemWindow]) -> Self {
+        let mut backend = Self {
+            mmio,
+            region,
+            windows: [MemWindow::default(); MAX_WINDOWS],
+            window_count: 0,
+            functions: [NO_FUNCTION; MAX_FUNCTIONS],
+            function_count: 0,
+            cached_levels: 0,
+            calls_until_refresh: 0,
+        };
+        for w in windows {
+            if w.len != 0
+                && w.base.checked_add(w.len).is_some()
+                && backend.window_count < MAX_WINDOWS
+            {
+                backend.windows[backend.window_count] = *w;
+                backend.window_count += 1;
+            }
+        }
+        backend.enumerate();
+        backend
+    }
+
+    /// Functions found with an interrupt pin (what INTx polling covers).
+    pub fn polled_functions(&self) -> usize {
+        self.function_count
+    }
+
+    /// The ECAM region in use.
+    pub fn region(&self) -> EcamRegion {
+        self.region
+    }
+
+    /// The allow-list in effect.
+    pub fn windows(&self) -> &[MemWindow] {
+        &self.windows[..self.window_count]
+    }
+
+    /// The ECAM address of `(bdf, offset)`, or `None` if it names anything
+    /// the window does not cover (see the module docs).
+    fn config_addr(&self, bdf: Bdf, offset: u16, width: AccessWidth) -> Option<u64> {
+        if bdf.bus < self.region.start_bus
+            || bdf.bus > self.region.end_bus
+            || bdf.device >= 32
+            || bdf.function >= 8
+            || offset >= 4096
+            || (offset as u32) & (width.bytes() - 1) != 0
+            || offset as u32 + width.bytes() > 4096
+        {
+            return None;
+        }
+        let rel = ((bdf.bus - self.region.start_bus) as u64) << 20
+            | (bdf.device as u64) << 15
+            | (bdf.function as u64) << 12
+            | offset as u64;
+        self.region.base.checked_add(rel)
+    }
+
+    fn cfg_read(&mut self, bdf: Bdf, offset: u16, width: AccessWidth) -> u32 {
+        match self.config_addr(bdf, offset, width) {
+            Some(addr) => self.mmio.read(addr, width),
+            None => all_ones(width),
+        }
+    }
+
+    fn cfg_write(&mut self, bdf: Bdf, offset: u16, width: AccessWidth, value: u32) {
+        if let Some(addr) = self.config_addr(bdf, offset, width) {
+            self.mmio.write(addr, width, value);
+        }
+    }
+
+    /// Whether `[addr, addr + bytes)` lies wholly inside one allowed window
+    /// and is naturally aligned.
+    fn mem_allowed(&self, addr: u64, width: AccessWidth) -> bool {
+        let bytes = width.bytes() as u64;
+        if addr & (bytes - 1) != 0 {
+            return false;
+        }
+        let Some(end) = addr.checked_add(bytes) else {
+            return false;
+        };
+        self.windows().iter().any(|w| {
+            // `new` guaranteed base + len does not wrap.
+            addr >= w.base && end <= w.base + w.len
+        })
+    }
+
+    /// Learn which functions have an interrupt pin. Bus range is whatever
+    /// the region covers; the table is capped, so a hostile or huge bus
+    /// cannot overflow it (functions past the cap are simply not polled).
+    fn enumerate(&mut self) {
+        let (start, end) = (self.region.start_bus, self.region.end_bus);
+        for bus in start..=end {
+            for device in 0u8..32 {
+                let f0 = Bdf {
+                    bus,
+                    device,
+                    function: 0,
+                };
+                if self.cfg_read(f0, OFF_VENDOR, AccessWidth::W16) == 0xFFFF {
+                    continue;
+                }
+                let multi = self.cfg_read(f0, OFF_HEADER_TYPE, AccessWidth::W8) & 0x80 != 0;
+                for function in 0u8..(if multi { 8 } else { 1 }) {
+                    let bdf = Bdf {
+                        bus,
+                        device,
+                        function,
+                    };
+                    if self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16) == 0xFFFF {
+                        continue;
+                    }
+                    let pin = self.cfg_read(bdf, OFF_INT_PIN, AccessWidth::W8);
+                    if (1..=4).contains(&pin) && self.function_count < MAX_FUNCTIONS {
+                        self.functions[self.function_count] = IntxFunction {
+                            bdf,
+                            line: (pin - 1) as u8,
+                        };
+                        self.function_count += 1;
+                    }
+                }
+            }
+            if bus == 255 {
+                break; // `start..=end` with end = 255 must terminate
+            }
+        }
+    }
+
+    fn poll_intx(&mut self) -> u32 {
+        let mut levels = 0u32;
+        for i in 0..self.function_count {
+            let IntxFunction { bdf, line } = self.functions[i];
+            let status = self.cfg_read(bdf, OFF_STATUS, AccessWidth::W16);
+            let command = self.cfg_read(bdf, OFF_COMMAND, AccessWidth::W16);
+            // An absent function reads all-ones: do not mistake that for
+            // an asserted line.
+            if status != 0xFFFF && status & STATUS_INTX != 0 && command & COMMAND_INTX_DISABLE == 0
+            {
+                levels |= 1 << line;
+            }
+        }
+        levels
+    }
+}
+
+impl<M: Mmio> PciBackend for EcamBackend<M> {
+    fn config_read(&mut self, bdf: Bdf, offset: u16, width: AccessWidth) -> u32 {
+        self.cfg_read(bdf, offset, width)
+    }
+
+    fn config_write(&mut self, bdf: Bdf, offset: u16, width: AccessWidth, value: u32) {
+        self.cfg_write(bdf, offset, width, value);
+    }
+
+    fn mem_read(&mut self, addr: u64, width: AccessWidth) -> u32 {
+        if self.mem_allowed(addr, width) {
+            self.mmio.read(addr, width)
+        } else {
+            all_ones(width)
+        }
+    }
+
+    fn mem_write(&mut self, addr: u64, width: AccessWidth, value: u32) {
+        if self.mem_allowed(addr, width) {
+            self.mmio.write(addr, width, value);
+        }
+    }
+
+    fn intx_levels(&mut self) -> u32 {
+        if self.calls_until_refresh == 0 {
+            self.cached_levels = self.poll_intx();
+            self.calls_until_refresh = INTX_REFRESH_CALLS;
+        } else {
+            self.calls_until_refresh -= 1;
+        }
+        self.cached_levels
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::vec::Vec;
+
+    const BASE: u64 = 0xB000_0000;
+
+    /// A fake host: config spaces for a few functions behind an ECAM
+    /// window, a flat PCI memory area, and a log of every access so tests
+    /// can prove what did *not* reach "hardware".
+    #[derive(Default)]
+    struct Host {
+        config: BTreeMap<(u8, u8, u8), [u8; 4096]>,
+        mem: BTreeMap<u64, u8>,
+        log: Vec<(bool, u64, u32)>, // (is_write, addr, bytes)
+    }
+
+    impl Host {
+        fn function(&mut self, bus: u8, dev: u8, func: u8, vendor: u16, pin: u8, multi: bool) {
+            let mut c = [0u8; 4096];
+            c[0..2].copy_from_slice(&vendor.to_le_bytes());
+            c[2..4].copy_from_slice(&0x1234u16.to_le_bytes());
+            c[0x0E] = if multi { 0x80 } else { 0 };
+            c[0x3D] = pin;
+            self.config.insert((bus, dev, func), c);
+        }
+
+        fn decode(&self, addr: u64) -> Option<((u8, u8, u8), usize)> {
+            let rel = addr.checked_sub(BASE)?;
+            if rel >= 256 << 20 {
+                return None;
+            }
+            Some((
+                (
+                    (rel >> 20) as u8,
+                    ((rel >> 15) & 31) as u8,
+                    ((rel >> 12) & 7) as u8,
+                ),
+                (rel & 0xFFF) as usize,
+            ))
+        }
+    }
+
+    struct Fake(std::rc::Rc<std::cell::RefCell<Host>>);
+
+    impl Mmio for Fake {
+        fn read(&mut self, addr: u64, width: AccessWidth) -> u32 {
+            let mut h = self.0.borrow_mut();
+            h.log.push((false, addr, width.bytes()));
+            let n = width.bytes() as usize;
+            let mut v = 0u32;
+            if let Some((key, off)) = h.decode(addr) {
+                let Some(c) = h.config.get(&key) else {
+                    return all_ones(width); // absent function: master abort
+                };
+                for i in 0..n {
+                    v |= (c[off + i] as u32) << (8 * i);
+                }
+            } else {
+                for i in 0..n {
+                    v |= (*h.mem.get(&(addr + i as u64)).unwrap_or(&0xAA) as u32) << (8 * i);
+                }
+            }
+            v
+        }
+
+        fn write(&mut self, addr: u64, width: AccessWidth, value: u32) {
+            let mut h = self.0.borrow_mut();
+            h.log.push((true, addr, width.bytes()));
+            for i in 0..width.bytes() as usize {
+                let b = (value >> (8 * i)) as u8;
+                if let Some((key, off)) = h.decode(addr) {
+                    if let Some(c) = h.config.get_mut(&key) {
+                        c[off + i] = b;
+                    }
+                } else {
+                    h.mem.insert(addr + i as u64, b);
+                }
+            }
+        }
+    }
+
+    fn region() -> EcamRegion {
+        EcamRegion {
+            base: BASE,
+            segment: 0,
+            start_bus: 0,
+            end_bus: 255,
+        }
+    }
+
+    const WIN: MemWindow = MemWindow {
+        base: 0x8000_0000,
+        len: 0x1000_0000,
+    };
+
+    fn backend(host: Host) -> (EcamBackend<Fake>, std::rc::Rc<std::cell::RefCell<Host>>) {
+        let h = std::rc::Rc::new(std::cell::RefCell::new(host));
+        (EcamBackend::new(Fake(h.clone()), region(), &[WIN]), h)
+    }
+
+    fn bdf(bus: u8, device: u8, function: u8) -> Bdf {
+        Bdf {
+            bus,
+            device,
+            function,
+        }
+    }
+
+    #[test]
+    fn config_reads_and_writes_use_the_ecam_address_and_native_values() {
+        let mut host = Host::default();
+        host.function(0, 3, 0, 0x8086, 1, false);
+        let (mut b, h) = backend(host);
+        assert_eq!(
+            b.config_read(bdf(0, 3, 0), 0, AccessWidth::W32),
+            0x1234_8086
+        );
+        assert_eq!(b.config_read(bdf(0, 3, 0), 0, AccessWidth::W16), 0x8086);
+        assert_eq!(b.config_read(bdf(0, 3, 0), 3, AccessWidth::W8), 0x12);
+        b.config_write(bdf(0, 3, 0), 0x10, AccessWidth::W32, 0xFEED_0000);
+        assert_eq!(
+            b.config_read(bdf(0, 3, 0), 0x10, AccessWidth::W32),
+            0xFEED_0000
+        );
+        // the address really was base + dev<<15
+        assert!(h
+            .borrow()
+            .log
+            .iter()
+            .any(|&(w, a, _)| w && a == BASE + (3 << 15) + 0x10));
+    }
+
+    #[test]
+    fn absent_functions_read_all_ones_from_the_hardware_itself() {
+        let (mut b, _) = backend(Host::default());
+        assert_eq!(
+            b.config_read(bdf(0, 9, 0), 0, AccessWidth::W32),
+            0xFFFF_FFFF
+        );
+        assert_eq!(b.config_read(bdf(0, 9, 0), 0, AccessWidth::W16), 0xFFFF);
+    }
+
+    #[test]
+    fn nonsense_config_addresses_fail_closed_without_touching_hardware() {
+        let mut host = Host::default();
+        host.function(0, 3, 0, 0x8086, 1, false);
+        let h = std::rc::Rc::new(std::cell::RefCell::new(host));
+        let mut b = EcamBackend::new(
+            Fake(h.clone()),
+            EcamRegion {
+                base: BASE,
+                segment: 0,
+                start_bus: 4,
+                end_bus: 8,
+            },
+            &[],
+        );
+        h.borrow_mut().log.clear();
+        // bus outside the region, device/function out of range, offset past
+        // 4 KB, misaligned, straddling the end
+        for (b_, off, w) in [
+            (bdf(3, 0, 0), 0u16, AccessWidth::W32),
+            (bdf(9, 0, 0), 0, AccessWidth::W32),
+            (bdf(5, 32, 0), 0, AccessWidth::W32),
+            (bdf(5, 0, 8), 0, AccessWidth::W32),
+            (bdf(5, 0, 0), 4096, AccessWidth::W32),
+            (bdf(5, 0, 0), 2, AccessWidth::W32),
+            (bdf(5, 0, 0), 1, AccessWidth::W16),
+            (bdf(5, 0, 0), 4094, AccessWidth::W32),
+        ] {
+            assert_eq!(b.config_read(b_, off, w), all_ones(w), "{b_:?} {off} {w:?}");
+            b.config_write(b_, off, w, 0x1234_5678);
+        }
+        assert!(h.borrow().log.is_empty(), "nothing may reach the hardware");
+        // and the in-range bus is addressed relative to start_bus
+        // (the fake keys config spaces by bus relative to the window start)
+        h.borrow_mut().function(2, 1, 0, 0x1AF4, 1, false);
+        assert_eq!(b.config_read(bdf(6, 1, 0), 0, AccessWidth::W16), 0x1AF4);
+        assert!(h
+            .borrow()
+            .log
+            .iter()
+            .any(|&(w, a, _)| !w && a == BASE + (2 << 20) + (1 << 15)));
+    }
+
+    #[test]
+    fn memory_access_is_confined_to_the_allow_list() {
+        let (mut b, h) = backend(Host::default());
+        h.borrow_mut().log.clear();
+        // outside every window: RAM-ish, below, above, ECAM itself
+        for addr in [0x1000u64, 0x7FFF_FFFC, 0x9000_0000, BASE, u64::MAX - 3, 0] {
+            assert_eq!(b.mem_read(addr, AccessWidth::W32), 0xFFFF_FFFF, "{addr:#x}");
+            b.mem_write(addr, AccessWidth::W32, 0xDEAD_BEEF);
+        }
+        assert!(h.borrow().log.is_empty(), "nothing may reach the hardware");
+        // inside a window it goes through, at the natural width
+        b.mem_write(0x8000_0010, AccessWidth::W32, 0x1122_3344);
+        assert_eq!(b.mem_read(0x8000_0010, AccessWidth::W32), 0x1122_3344);
+        assert_eq!(b.mem_read(0x8000_0011, AccessWidth::W8), 0x33);
+        // a window's last byte is reachable, one past is not, and an access
+        // that would straddle the end is refused whole
+        assert_ne!(b.mem_read(0x8FFF_FFFF, AccessWidth::W8), 0xFFFF_FFFF);
+        assert_eq!(b.mem_read(0x9000_0000, AccessWidth::W8), 0xFF);
+        assert_eq!(b.mem_read(0x8FFF_FFFE, AccessWidth::W32), 0xFFFF_FFFF);
+        // misaligned accesses fail closed
+        assert_eq!(b.mem_read(0x8000_0002, AccessWidth::W32), 0xFFFF_FFFF);
+        assert_eq!(b.mem_read(0x8000_0001, AccessWidth::W16), 0xFFFF);
+    }
+
+    #[test]
+    fn degenerate_windows_are_ignored_and_the_list_is_capped() {
+        let host = std::rc::Rc::new(std::cell::RefCell::new(Host::default()));
+        let wins = [
+            MemWindow { base: 0, len: 0 },
+            MemWindow {
+                base: u64::MAX - 5,
+                len: 100, // wraps
+            },
+            MemWindow {
+                base: 0x8000_0000,
+                len: 0x100,
+            },
+        ];
+        let b = EcamBackend::new(Fake(host.clone()), region(), &wins);
+        assert_eq!(b.windows().len(), 1);
+        let many = [MemWindow {
+            base: 0x1000,
+            len: 16,
+        }; MAX_WINDOWS + 4];
+        let b = EcamBackend::new(Fake(host), region(), &many);
+        assert_eq!(b.windows().len(), MAX_WINDOWS);
+    }
+
+    #[test]
+    fn enumeration_finds_pins_including_multifunction_and_is_capped() {
+        let mut host = Host::default();
+        host.function(0, 1, 0, 0x1AF4, 1, false); // INTA
+        host.function(0, 2, 0, 0x8086, 3, true); // INTC, multifunction
+        host.function(0, 2, 1, 0x8086, 0, false); // no pin
+        host.function(0, 2, 5, 0x8086, 4, false); // INTD
+        host.function(0, 4, 0, 0x1234, 7, false); // bogus pin: ignored
+        let (b, _) = backend(host);
+        assert_eq!(b.polled_functions(), 3);
+
+        let mut many = Host::default();
+        for dev in 0..32u8 {
+            for bus in 0..4u8 {
+                many.function(bus, dev, 0, 0x1AF4, 1, false);
+            }
+        }
+        let (b, _) = backend(many);
+        assert_eq!(b.polled_functions(), MAX_FUNCTIONS);
+    }
+
+    #[test]
+    fn intx_follows_status_bit_3_masked_by_command_bit_10_and_is_cached() {
+        let mut host = Host::default();
+        host.function(0, 1, 0, 0x1AF4, 1, false);
+        host.function(0, 2, 0, 0x8086, 3, false);
+        let (mut b, h) = backend(host);
+        assert_eq!(b.intx_levels(), 0);
+
+        let set_status = |dev: u8, v: u16| {
+            let mut h = h.borrow_mut();
+            let c = h.config.get_mut(&(0, dev, 0)).unwrap();
+            c[6..8].copy_from_slice(&v.to_le_bytes());
+        };
+        set_status(1, 0x0008);
+        set_status(2, 0x0008);
+        // Not yet refreshed: the cache holds the old (idle) answer...
+        for _ in 0..INTX_REFRESH_CALLS {
+            assert_eq!(b.intx_levels(), 0);
+        }
+        // ...then the next poll sees both lines: INTA and INTC.
+        assert_eq!(b.intx_levels(), 0b0101);
+        // COMMAND.INTx-disable on function 1 masks INTA.
+        {
+            let mut h = h.borrow_mut();
+            let c = h.config.get_mut(&(0, 1, 0)).unwrap();
+            c[4..6].copy_from_slice(&0x0400u16.to_le_bytes());
+        }
+        for _ in 0..INTX_REFRESH_CALLS {
+            b.intx_levels();
+        }
+        assert_eq!(b.intx_levels(), 0b0100);
+        // Deasserting is seen after the next refresh too.
+        set_status(2, 0);
+        for _ in 0..INTX_REFRESH_CALLS {
+            b.intx_levels();
+        }
+        assert_eq!(b.intx_levels(), 0);
+    }
+
+    #[test]
+    fn a_function_that_vanishes_is_not_an_asserted_line() {
+        let mut host = Host::default();
+        host.function(0, 1, 0, 0x1AF4, 1, false);
+        let (mut b, h) = backend(host);
+        h.borrow_mut().config.clear(); // unplugged: reads all-ones
+        for _ in 0..=INTX_REFRESH_CALLS {
+            assert_eq!(b.intx_levels(), 0);
+        }
+    }
+}

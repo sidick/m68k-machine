@@ -60,6 +60,10 @@ if [[ -z "$ovmf_code" ]]; then
 fi
 
 echo "==> using firmware: $ovmf_code" >&2
+# A second AHCI controller (with a null-backed 16 MiB disk) beside q35's
+# built-in one, which UEFI itself drives for the ESP: the real-PCIe
+# milestones (docs/pcie-library.md) read it through pcibridge and, later,
+# hand it to the guest's sata.device without disturbing the firmware's.
 echo "==> launching qemu-system-x86_64 -M q35 (headless, -serial stdio)" >&2
 
 exec qemu-system-x86_64 \
@@ -70,4 +74,7 @@ exec qemu-system-x86_64 \
     -drive if=pflash,format=raw,readonly=on,file="$ovmf_code" \
     -drive format=raw,file="fat:rw:$esp_dir" \
     -net none \
+    -device ich9-ahci,id=sata1 \
+    -blockdev driver=null-co,node-name=sata0,size=16777216 \
+    -device ide-hd,drive=sata0,bus=sata1.0 \
     "$@"

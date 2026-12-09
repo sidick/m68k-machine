@@ -43,6 +43,7 @@
 // convenience and only run hosted, so `no_std` is relaxed for `cargo test`.
 #![cfg_attr(not(test), no_std)]
 
+pub mod acpi;
 pub mod autoconfig;
 pub mod blitter;
 pub mod block;
@@ -56,6 +57,7 @@ pub mod hostblk;
 pub mod input;
 pub mod mirage;
 pub mod pci;
+pub mod pci_ecam;
 pub mod pcibridge;
 pub mod pktport;
 pub mod render;

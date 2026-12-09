@@ -26,6 +26,7 @@
 extern crate alloc;
 
 mod fast_ram;
+mod pci;
 mod present;
 mod storage;
 
@@ -352,6 +353,16 @@ fn main() -> Status {
         print_line("PHASE0 BOARD-QEMU-Q35: ALL CHECKS PASSED");
     } else {
         print_line("PHASE0 BOARD-QEMU-Q35: CHECKS FAILED");
+    }
+
+    // Real PCIe (milestone 1): ECAM backend + pcibridge over whatever QEMU
+    // puts on the bus, read through the whole stack.
+    let mut pci_passed = true;
+    pci::run_check(&mut pci_passed);
+    if pci_passed {
+        print_line("PHASE4 BOARD-QEMU-Q35: PCI CHECKS PASSED");
+    } else {
+        print_line("PHASE4 BOARD-QEMU-Q35: PCI CHECKS FAILED");
     }
 
     boot_aros();

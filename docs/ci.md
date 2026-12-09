@@ -64,6 +64,16 @@ chip-memory list. Asserting all four rather than just the last means a
 regression in the bus or CPU checks cannot hide behind a successful
 boot.
 
+**q35 also proves real PCIe (Phase 4, milestone 1).** Between the Phase 0
+checks and the AROS boot, `board-qemu-q35` finds the host's ECAM window from
+ACPI `MCFG`, builds a `machine_core::pci_ecam::EcamBackend` over it, attaches
+the unchanged `pcibridge`, and reads QEMU's own AHCI controllers through the
+bridge's registers and aperture (`PHASE4 BOARD-QEMU-Q35: PCI CHECKS
+PASSED`). `scripts/run-qemu-q35.sh` adds a second `ich9-ahci` controller (with
+a null-backed disk) beside the built-in one that UEFI drives, and the job
+asserts both are seen (`2 AHCI controller(s)`). No m68k guest software runs
+for this; see `docs/pcie-library.md` §14.
+
 **Poll for the last line you intend to assert.**
 `scripts/ci-grep-serial.sh` kills QEMU the moment its marker matches, so
 waiting on an earlier line races the rest of the output. Polling

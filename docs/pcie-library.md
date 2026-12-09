@@ -750,3 +750,60 @@ What the real binary exercises that our probe did not, and what it taught:
   turns up, the answer would have to be a real mapped config window.
 - A registered AUTOCONFIG manufacturer id is still needed before
   hardware (same stand-in caveat as the other cards).
+
+## 14. Real PCIe on the QEMU/KVM boards (Phase 4)
+
+Everything above runs against the hosted runner's *virtual* bus. The
+roadmap's Phase 4 path for real devices is different and cheaper than
+modelling them: give the boards a real-ECAM `PciBackend` so whatever the
+host provides — QEMU's AHCI and NICs, a VFIO-passed-through card, a real
+root complex — appears on the guest's bus through the unchanged `pcibridge`.
+That is how a virtual SATA controller reaches `sata.device` without us
+writing an AHCI model.
+
+**Milestone 1 (done, `board-qemu-q35`)**: the backend and the path, proved
+from Rust with no 68k guest.
+
+- `machine_core::acpi` finds the ECAM window (RSDP → XSDT/RSDT → `MCFG`),
+  bounds-checked against hostile tables. On q35 under OVMF it is
+  `0xE0000000`, buses 0–255 — not the `0xB0000000` of the textbook, which
+  is why it is discovered, never assumed.
+- `machine_core::pci_ecam::EcamBackend` implements `PciBackend` over an
+  `Mmio` seam (the board supplies the volatile accesses; the backend is
+  safe code and unit-tested). Config cycles are bus/device/function/offset
+  checked before they touch hardware. **The aperture is a narrow door:**
+  memory accesses reach hardware only inside an allow-list of windows —
+  here the root bridge's firmware-assigned MMIO ranges, from
+  `EFI_PCI_ROOT_BRIDGE_IO_PROTOCOL.Configuration()` (`0x80000000`–
+  `0x81100000` on q35) — otherwise the guest-writable `APERTURE_BASE` would
+  be a window onto host RAM, the APIC and flash. **INTx needs no interrupt
+  controller:** each function with an interrupt pin is polled for config
+  STATUS bit 3 (masked by COMMAND bit 10) and ORed onto INTA–D, cached and
+  refreshed every 32 `intx_levels` calls because config reads on a real bus
+  are slow.
+- `board-qemu-q35/src/pci.rs` is the only `unsafe` (physical-memory reads
+  and volatile MMIO) and the self-check. It attaches `pcibridge`
+  (`Personality::PcieDisk`), places it with the AUTOCONFIG base writes,
+  enumerates bus 0 **through the bridge's registers**, and reads each AHCI
+  controller (class `010601`) through the aperture: `VS 0x00010000`
+  (AHCI 1.0, inside `sata.device`'s accepted range), `CAP 0xc0141f05`,
+  `PI 0x3f`, with word and long accesses agreeing and addresses outside the
+  windows reading all-ones. CI asserts `PHASE4 BOARD-QEMU-Q35: PCI CHECKS
+  PASSED` and both controllers (`scripts/run-qemu-q35.sh` adds a second
+  `ich9-ahci`, with a null-backed disk, beside the built-in one UEFI uses).
+
+What milestone 1 deliberately does **not** do, and what it showed M2 must
+solve (none of it is a surprise; the real bus just makes it concrete):
+
+- **BAR policy.** The library assigns BARs into `0x20000000..` (a PCI-space
+  constant). On q35 that range is RAM, and firmware has already assigned
+  every BAR inside the root bridge's window (the AHCI ABARs are at
+  `0x81010000`/`0x81011000`). The library must take its window from the
+  host (or keep firmware's assignments) — a `pcibridge` protocol addition.
+- **DMA addresses.** The library treats bus address = guest physical
+  address, true only in the hosted runner. Here the 68k's RAM is a host
+  buffer, so a bus-mastering device needs host addresses: the bridge must
+  publish a per-region translation and `pci_logic_to_physic_addr` must use it.
+- **Interrupt delivery** is polled status only; fine for a shared level
+  line, but its latency and storm behaviour are untested with a live device.
+- The `virt` (aarch64) board is not wired yet; the same two modules apply.

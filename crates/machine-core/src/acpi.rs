@@ -1,0 +1,384 @@
+//! Just enough ACPI to find the PCIe ECAM window: RSDP -> XSDT/RSDT -> `MCFG`.
+//!
+//! A real-ECAM [`crate::pci_ecam::EcamBackend`] needs the physical base of
+//! the host's memory-mapped configuration space, and on every platform this
+//! project's boards run on (UEFI on x86-64 q35, and later the ARM boards)
+//! that base is published in the ACPI `MCFG` table. It is never a constant
+//! (`docs/device-ledger.md`'s address rule applies to host layout as much as
+//! to guest layout: the q35 value moves with `-m`, and real boards differ).
+//!
+//! The firmware tables are untrusted bytes in physical memory. Everything
+//! here is therefore written like the rest of this crate's guest-facing
+//! parsers: every length checked before it is used, every sum computed over
+//! a bounded span, table sizes capped, arithmetic checked, and any
+//! malformed input answers `None` rather than panicking. The caller supplies
+//! the physical-memory view ([`PhysRead`]), so this module has no `unsafe`,
+//! no allocator and no knowledge of how a board maps memory, and tests can
+//! feed it synthetic tables.
+
+/// Read-only view of physical memory, supplied by the board layer.
+pub trait PhysRead {
+    /// Fill `buf` from physical address `addr`; `false` if any part is not
+    /// readable. Implementations must not panic.
+    fn read(&self, addr: u64, buf: &mut [u8]) -> bool;
+}
+
+/// One `MCFG` allocation: the ECAM window of one PCI segment group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EcamRegion {
+    /// Physical base of the window; bus `start_bus`, device 0, function 0,
+    /// offset 0 is here.
+    pub base: u64,
+    pub segment: u16,
+    pub start_bus: u8,
+    pub end_bus: u8,
+}
+
+impl EcamRegion {
+    /// Bytes the window covers: 1 MiB per bus.
+    pub fn len(&self) -> u64 {
+        (self.end_bus as u64 - self.start_bus as u64 + 1) << 20
+    }
+
+    /// Never empty (at least one bus); present for the usual pairing with
+    /// [`Self::len`].
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+/// Largest table this parser will checksum or walk (an `MCFG` is a few
+/// hundred bytes; the cap only bounds hostile `length` fields).
+const MAX_TABLE_BYTES: u32 = 1 << 20;
+/// Most `XSDT`/`RSDT` entries examined: bounds the walk over a hostile table.
+const MAX_ROOT_ENTRIES: usize = 512;
+const SDT_HEADER: usize = 36;
+const RSDP_V1_BYTES: usize = 20;
+const RSDP_V2_BYTES: usize = 36;
+const MCFG_PREAMBLE: usize = 8; // reserved bytes after the SDT header
+const MCFG_ENTRY: usize = 16;
+
+fn le16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        b.get(at..at.checked_add(2)?)?.try_into().ok()?,
+    ))
+}
+
+fn le32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        b.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+fn le64(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        b.get(at..at.checked_add(8)?)?.try_into().ok()?,
+    ))
+}
+
+/// Sum of `len` bytes at `addr`, read in small chunks (no large stack
+/// buffer, no allocation). `None` if unreadable or the span wraps.
+fn byte_sum(mem: &dyn PhysRead, addr: u64, len: u32) -> Option<u8> {
+    addr.checked_add(len as u64)?;
+    let mut sum = 0u8;
+    let mut done = 0u32;
+    let mut chunk = [0u8; 64];
+    while done < len {
+        let n = ((len - done) as usize).min(chunk.len());
+        if !mem.read(addr + done as u64, &mut chunk[..n]) {
+            return None;
+        }
+        for b in &chunk[..n] {
+            sum = sum.wrapping_add(*b);
+        }
+        done += n as u32;
+    }
+    Some(sum)
+}
+
+/// Header of the system description table at `addr`, checksum-verified:
+/// `(signature, length)`.
+fn read_sdt_header(mem: &dyn PhysRead, addr: u64) -> Option<([u8; 4], u32)> {
+    let mut h = [0u8; SDT_HEADER];
+    if !mem.read(addr, &mut h) {
+        return None;
+    }
+    let length = le32(&h, 4)?;
+    if !(SDT_HEADER as u32..=MAX_TABLE_BYTES).contains(&length) {
+        return None;
+    }
+    if byte_sum(mem, addr, length)? != 0 {
+        return None;
+    }
+    Some((h[0..4].try_into().ok()?, length))
+}
+
+/// The root table's entry addresses, as `(table_addr, entry_bytes, count)`
+/// after validating the RSDP. Prefers the XSDT (64-bit entries) when the
+/// RSDP is revision 2+ and has one, else the RSDT.
+fn root_table(mem: &dyn PhysRead, rsdp: u64) -> Option<(u64, usize)> {
+    let mut r = [0u8; RSDP_V2_BYTES];
+    if !mem.read(rsdp, &mut r[..RSDP_V1_BYTES]) {
+        return None;
+    }
+    if &r[0..8] != b"RSD PTR " || byte_sum(mem, rsdp, RSDP_V1_BYTES as u32)? != 0 {
+        return None;
+    }
+    let revision = r[15];
+    if revision >= 2 {
+        if !mem.read(rsdp, &mut r) {
+            return None;
+        }
+        let length = le32(&r, 20)?;
+        if length as usize >= RSDP_V2_BYTES && length <= 4096 && byte_sum(mem, rsdp, length)? == 0 {
+            let xsdt = le64(&r, 24)?;
+            if xsdt != 0 {
+                return Some((xsdt, 8));
+            }
+        }
+    }
+    let rsdt = le32(&r, 16)? as u64;
+    if rsdt != 0 {
+        Some((rsdt, 4))
+    } else {
+        None
+    }
+}
+
+/// Find the `MCFG` table's segment-0 ECAM allocation via the RSDP at
+/// physical address `rsdp`. `None` for anything absent or malformed.
+pub fn find_ecam(mem: &dyn PhysRead, rsdp: u64) -> Option<EcamRegion> {
+    let (root, entry_bytes) = root_table(mem, rsdp)?;
+    let (sig, length) = read_sdt_header(mem, root)?;
+    if &sig != b"XSDT" && &sig != b"RSDT" {
+        return None;
+    }
+    let count = ((length as usize - SDT_HEADER) / entry_bytes).min(MAX_ROOT_ENTRIES);
+
+    for i in 0..count {
+        let at = root + SDT_HEADER as u64 + (i * entry_bytes) as u64;
+        let mut e = [0u8; 8];
+        if !mem.read(at, &mut e[..entry_bytes]) {
+            return None;
+        }
+        let table = if entry_bytes == 8 {
+            u64::from_le_bytes(e)
+        } else {
+            u32::from_le_bytes(e[..4].try_into().ok()?) as u64
+        };
+        if table == 0 {
+            continue;
+        }
+        let Some((sig, tlen)) = read_sdt_header(mem, table) else {
+            continue; // one bad table does not hide a good MCFG
+        };
+        if &sig == b"MCFG" {
+            return parse_mcfg(mem, table, tlen);
+        }
+    }
+    None
+}
+
+fn parse_mcfg(mem: &dyn PhysRead, table: u64, length: u32) -> Option<EcamRegion> {
+    let body = (length as usize).checked_sub(SDT_HEADER + MCFG_PREAMBLE)?;
+    for i in 0..body / MCFG_ENTRY {
+        let at = table + (SDT_HEADER + MCFG_PREAMBLE + i * MCFG_ENTRY) as u64;
+        let mut e = [0u8; MCFG_ENTRY];
+        if !mem.read(at, &mut e) {
+            return None;
+        }
+        let region = EcamRegion {
+            base: le64(&e, 0)?,
+            segment: le16(&e, 8)?,
+            start_bus: e[10],
+            end_bus: e[11],
+        };
+        // Segment group 0 is the one config cycles from the bridge reach;
+        // a window must be 1 MiB-aligned, non-empty and must not wrap.
+        if region.segment == 0
+            && region.end_bus >= region.start_bus
+            && region.base != 0
+            && region.base.is_multiple_of(1 << 20)
+            && region.base.checked_add(region.len()).is_some()
+        {
+            return Some(region);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec::Vec;
+
+    /// Physical memory as a sparse list of (base, bytes) blocks.
+    struct Mem(Vec<(u64, Vec<u8>)>);
+
+    impl PhysRead for Mem {
+        fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
+            for (base, bytes) in &self.0 {
+                if addr >= *base && addr - base + buf.len() as u64 <= bytes.len() as u64 {
+                    let off = (addr - base) as usize;
+                    buf.copy_from_slice(&bytes[off..off + buf.len()]);
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    fn fix_checksum(t: &mut [u8], at: usize, span: usize) {
+        t[at] = 0;
+        let sum = t[..span].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        t[at] = 0u8.wrapping_sub(sum);
+    }
+
+    fn sdt(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut t = Vec::new();
+        t.extend_from_slice(sig);
+        t.extend_from_slice(&((SDT_HEADER + body.len()) as u32).to_le_bytes());
+        t.resize(SDT_HEADER, 0);
+        t[8] = 1;
+        t.extend_from_slice(body);
+        let n = t.len();
+        fix_checksum(&mut t, 9, n);
+        t
+    }
+
+    fn mcfg_entry(base: u64, seg: u16, start: u8, end: u8) -> Vec<u8> {
+        let mut e = Vec::new();
+        e.extend_from_slice(&base.to_le_bytes());
+        e.extend_from_slice(&seg.to_le_bytes());
+        e.push(start);
+        e.push(end);
+        e.extend_from_slice(&[0; 4]);
+        e
+    }
+
+    fn mcfg(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = vec![0u8; MCFG_PREAMBLE];
+        for e in entries {
+            body.extend_from_slice(e);
+        }
+        sdt(b"MCFG", &body)
+    }
+
+    fn rsdp(revision: u8, rsdt: u32, xsdt: u64) -> Vec<u8> {
+        let mut r = vec![0u8; RSDP_V2_BYTES];
+        r[0..8].copy_from_slice(b"RSD PTR ");
+        r[15] = revision;
+        r[16..20].copy_from_slice(&rsdt.to_le_bytes());
+        r[20..24].copy_from_slice(&(RSDP_V2_BYTES as u32).to_le_bytes());
+        r[24..32].copy_from_slice(&xsdt.to_le_bytes());
+        fix_checksum(&mut r, 8, RSDP_V1_BYTES);
+        // extended checksum at 32 over the whole structure
+        r[32] = 0;
+        let sum = r.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        r[32] = 0u8.wrapping_sub(sum);
+        r
+    }
+
+    const RSDP: u64 = 0x1000;
+    const XSDT: u64 = 0x2000;
+    const TABLE: u64 = 0x3000;
+    const OTHER: u64 = 0x4000;
+
+    fn world(entries: &[Vec<u8>]) -> Mem {
+        let other = sdt(b"APIC", &[0; 8]);
+        let mut x = Vec::new();
+        x.extend_from_slice(&OTHER.to_le_bytes());
+        x.extend_from_slice(&TABLE.to_le_bytes());
+        Mem(vec![
+            (RSDP, rsdp(2, 0, XSDT)),
+            (XSDT, sdt(b"XSDT", &x)),
+            (TABLE, mcfg(entries)),
+            (OTHER, other),
+        ])
+    }
+
+    #[test]
+    fn finds_the_ecam_window_through_the_xsdt() {
+        let mem = world(&[mcfg_entry(0xB000_0000, 0, 0, 255)]);
+        assert_eq!(
+            find_ecam(&mem, RSDP),
+            Some(EcamRegion {
+                base: 0xB000_0000,
+                segment: 0,
+                start_bus: 0,
+                end_bus: 255
+            })
+        );
+        assert_eq!(find_ecam(&mem, RSDP).unwrap().len(), 256 << 20);
+    }
+
+    #[test]
+    fn falls_back_to_the_rsdt_for_a_revision_0_rsdp() {
+        let mut r = Vec::new();
+        r.extend_from_slice(&(TABLE as u32).to_le_bytes());
+        let mut mem = world(&[mcfg_entry(0xE000_0000, 0, 0, 63)]);
+        mem.0[0] = (RSDP, rsdp(0, XSDT as u32, 0));
+        mem.0[1] = (XSDT, sdt(b"RSDT", &r));
+        assert_eq!(find_ecam(&mem, RSDP).unwrap().base, 0xE000_0000);
+    }
+
+    #[test]
+    fn skips_other_segments_and_takes_the_first_valid_segment_0_entry() {
+        let mem = world(&[
+            mcfg_entry(0x9000_0000, 1, 0, 255),
+            mcfg_entry(0xB000_0000, 0, 0, 127),
+        ]);
+        let r = find_ecam(&mem, RSDP).unwrap();
+        assert_eq!((r.base, r.end_bus), (0xB000_0000, 127));
+    }
+
+    #[test]
+    fn rejects_malformed_entries() {
+        for bad in [
+            mcfg_entry(0xB000_0000, 0, 9, 3),                // end < start
+            mcfg_entry(0, 0, 0, 255),                        // null base
+            mcfg_entry(0xB000_0001, 0, 0, 255),              // misaligned
+            mcfg_entry(u64::MAX - (1 << 20) + 1, 0, 0, 255), // wraps
+        ] {
+            assert_eq!(find_ecam(&world(&[bad]), RSDP), None);
+        }
+        assert_eq!(find_ecam(&world(&[]), RSDP), None);
+    }
+
+    #[test]
+    fn rejects_bad_checksums_signatures_and_lengths() {
+        // RSDP checksum
+        let mut mem = world(&[mcfg_entry(0xB000_0000, 0, 0, 255)]);
+        mem.0[0].1[9] ^= 1;
+        assert_eq!(find_ecam(&mem, RSDP), None);
+        // RSDP signature
+        let mut mem = world(&[mcfg_entry(0xB000_0000, 0, 0, 255)]);
+        mem.0[0].1[0] = b'X';
+        assert_eq!(find_ecam(&mem, RSDP), None);
+        // MCFG checksum: that table is skipped, so no ECAM is found
+        let mut mem = world(&[mcfg_entry(0xB000_0000, 0, 0, 255)]);
+        let n = mem.0[2].1.len();
+        mem.0[2].1[n - 1] ^= 1;
+        assert_eq!(find_ecam(&mem, RSDP), None);
+        // absurd length field
+        let mut mem = world(&[mcfg_entry(0xB000_0000, 0, 0, 255)]);
+        mem.0[2].1[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(find_ecam(&mem, RSDP), None);
+        // length shorter than the header
+        let mut mem = world(&[mcfg_entry(0xB000_0000, 0, 0, 255)]);
+        mem.0[2].1[4..8].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(find_ecam(&mem, RSDP), None);
+    }
+
+    #[test]
+    fn unreadable_memory_and_wrapping_spans_fail_closed() {
+        let empty = Mem(Vec::new());
+        assert_eq!(find_ecam(&empty, RSDP), None);
+        assert_eq!(find_ecam(&empty, u64::MAX), None);
+        // an XSDT entry pointing at unreadable memory is skipped, not fatal
+        let mut mem = world(&[mcfg_entry(0xB000_0000, 0, 0, 255)]);
+        mem.0[3].0 = 0xFFFF_0000;
+        assert!(find_ecam(&mem, RSDP).is_some());
+        assert_eq!(byte_sum(&empty, u64::MAX - 3, 8), None);
+    }
+}
