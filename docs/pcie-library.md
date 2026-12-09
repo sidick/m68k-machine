@@ -230,7 +230,10 @@ even though the bridge is not a BCM2711.
    from the policy region, `APERTURE_BASE` written once). The policy
    region constants are shared with that library's documentation, not
    re-derived; the same 8 MB region, below the Zorro III window.
-3. Enable memory decode + bus mastering after assignment.
+3. Enable memory decode + bus mastering after assignment, preserving
+   every other COMMAND bit. Only a type-0 header is probed for six
+   BARs; a type-1 (bridge) header for two, a type-2 header for none —
+   the offsets after the BARs are bus-number and window registers.
 4. Fill each `struct pci_dev`.
 
 State is built once; there is no hot-plug. A function whose BARs do not
@@ -533,9 +536,11 @@ add, remove, mask and unmask: a line's bit is set iff some registered,
 client deafens another" impossible by construction, and it is also how
 `MaskIntVector` works with a shared level-triggered line: masking
 drops the bridge-side enable, so an asserted line cannot storm.
-Limitation recorded: the mask is bridge-side only; `CheckSetINTxMask`
-additionally sets the PCI 2.3 `INTx Disable` bit in the function's own
-COMMAND register, which our virtual devices do not implement.
+`CheckSetINTxMask` masks at both places: the PCI 2.3 `INTx Disable`
+bit in the function's own COMMAND register (what real hardware needs;
+our virtual devices ignore it) **and** the bridge-side enable, so it
+cannot storm on a virtual device either; a registered client's mask is
+the same flag `MaskIntVector` sets.
 
 **Exclusivity hazard (design rule):** `INTX_ENABLE` is one register
 for the whole card. If `prometheus.library` *and* `pcie.library` were

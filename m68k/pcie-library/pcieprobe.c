@@ -514,7 +514,11 @@ int main(void)
         check((CONST_STRPTR)"dispatch after unmask (count)", 2, wait_count(2));
         check((CONST_STRPTR)"CheckSetINTxMask reports idle line", 0,
               (ULONG)CheckSetINTxMask(net, TRUE));
+        check((CONST_STRPTR)"CheckSetINTxMask(TRUE) masks at the bridge", 0,
+              *enable);
         (void)CheckSetINTxMask(net, FALSE);
+        check((CONST_STRPTR)"CheckSetINTxMask(FALSE) unmasks", PCIB_INTX_A,
+              *enable);
 
         RemIntVectorServer(net, 0, &g_intr);
         check((CONST_STRPTR)"INTX_ENABLE after RemIntVectorServer", 0,
@@ -529,6 +533,19 @@ int main(void)
         *test = PCIB_INTX_A;
         check((CONST_STRPTR)"legacy server called via INT2 (count)", 1,
               wait_count(1));
+        /* A foreign Interrupt must not tear down someone else's server. */
+        {
+            static struct Interrupt other;
+            other.is_Node.ln_Type = NT_INTERRUPT;
+            other.is_Data = (APTR)&g_intx;
+            other.is_Code = (VOID (*)())pcieprobe_int_server;
+            pci_rem_intserver(&other, net);
+        }
+        check((CONST_STRPTR)"foreign pci_rem_intserver leaves ours", PCIB_INTX_A,
+              *enable);
+        *test = PCIB_INTX_A;
+        check((CONST_STRPTR)"still dispatched after foreign remove (count)", 2,
+              wait_count(2));
         pci_rem_intserver(&g_intr, net);
         check((CONST_STRPTR)"INTX_ENABLE after pci_rem_intserver", 0,
               *enable);
