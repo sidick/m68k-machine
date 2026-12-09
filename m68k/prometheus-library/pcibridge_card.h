@@ -44,6 +44,23 @@
 #define PCIB_INTX_ENABLE   0x20 /* RW: INT2 mask for those bits */
 #define PCIB_INTX_TEST     0x24 /* RW: diagnostic line assertion, bits 0-3 */
 
+/* Host layout registers (docs/pcibridge-protocol.md section 4a). Read-only,
+ * and ZERO on a host that does not implement them -- the legacy contract
+ * prometheus.library lives in (it never reads these, VERSION stays 2). */
+#define PCIB_FEATURES      0x28 /* R:  PCIB_FEAT_* bits */
+#define PCIB_WINDOW_BASE   0x2C /* R:  PCI memory window to use for BARs */
+#define PCIB_WINDOW_LEN    0x30 /* R:  its length (base + len <= 2^32) */
+#define PCIB_DMA_COUNT     0x34 /* R:  valid PCIB_DMA_TABLE entries */
+#define PCIB_DMA_TABLE     0x40 /* R:  up to 4 x 16 bytes: guest_base, len,
+                                 *     bus_base_hi, bus_base_lo (u32 each) */
+
+#define PCIB_FEAT_HOST_WINDOW      0x01UL /* WINDOW_* are valid */
+#define PCIB_FEAT_BARS_PREASSIGNED 0x02UL /* keep the BARs firmware placed */
+#define PCIB_FEAT_DMA_MAP          0x04UL /* bus address != guest address */
+
+#define PCIB_DMA_REGIONS_MAX 4
+#define PCIB_DMA_ENTRY_BYTES 16
+
 /* CFG_OP values. */
 #define PCIB_OP_READ  0
 #define PCIB_OP_WRITE 1

@@ -456,6 +456,19 @@ pub struct Args {
     )]
     pub pcibridge: Option<PcibridgeArg>,
 
+    /// How the virtual PCI bus presents itself to the guest. `legacy` (the
+    /// default) is the contract every existing image knows: the guest
+    /// library assigns BARs from its own fixed region and bus addresses are
+    /// guest addresses. `host` makes the bus behave like a real host, the
+    /// way `board-qemu-q35` does under QEMU: firmware has already assigned
+    /// every BAR inside a PCI memory window, and devices see RAM at a bus
+    /// address that is *not* the guest's (`docs/pcie-library.md` §14). It
+    /// is how the real-Kickstart tests prove `pcie.library` against a
+    /// non-identity host. Only for the pcie personalities: the frozen
+    /// `prometheus.library` does not read the host-layout registers.
+    #[arg(long, value_enum, default_value_t = PcibridgeLayoutArg::Legacy)]
+    pub pcibridge_layout: PcibridgeLayoutArg,
+
     /// Record a `docs/cpu-core-proposal.md` §5.3 replay log of this run to
     /// `PATH` (`docs/replay-log.md`). Requires `--cpu-speed fixed` (the
     /// only mode fixed enough to apply a logged IPL/classification event
@@ -492,6 +505,22 @@ pub struct Args {
     #[arg(long)]
     pub replay: Option<PathBuf>,
 }
+
+/// `--pcibridge-layout`: see [`Args::pcibridge_layout`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum PcibridgeLayoutArg {
+    Legacy,
+    Host,
+}
+
+/// The PCI memory window `--pcibridge-layout=host` has its firmware assign
+/// BARs in, and the offset between guest and bus addresses it simulates.
+/// Arbitrary host-side choices (not guest-visible conventions: the guest
+/// reads them from the bridge's registers), picked to be unlike the legacy
+/// region (`0x20000000`) and unlike the identity.
+pub const HOST_LAYOUT_WINDOW_BASE: u64 = 0x8000_0000;
+pub const HOST_LAYOUT_WINDOW_LEN: u64 = 0x0100_0000;
+pub const HOST_LAYOUT_DMA_OFFSET: u32 = 0x1000_0000;
 
 /// CLI surface for [`machine_core::pcibridge::Personality`] (same shape
 /// as [`RtgFormatArg`]).

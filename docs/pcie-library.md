@@ -225,11 +225,22 @@ even though the bridge is not a BCM2711.
    `docs/pci-library.md` §2.2). Order is ascending (bus, device,
    function); `FindBoard`'s "previous" continuation depends on a
    stable order.
-2. Assign BARs exactly as `prometheus.library` does
-   (`docs/pci-library.md` §2.3: size-probe, ascending, size-aligned
-   from the policy region, `APERTURE_BASE` written once). The policy
-   region constants are shared with that library's documentation, not
-   re-derived; the same 8 MB region, below the Zorro III window.
+2. Place BARs under the **host's policy**, read once from the bridge
+   (`docs/pcibridge-protocol.md` §4a, `docs/pcie-library.md` §14):
+   - *Legacy host* (all the new registers read 0): exactly as
+     `prometheus.library` does (`docs/pci-library.md` §2.3: size-probe,
+     ascending, size-aligned from the fixed 8 MB region at `0x20000000`,
+     below the Zorro III window), `APERTURE_BASE` written once.
+   - *Host window, library allocates* (`HOST_WINDOW`): the same
+     allocation, but inside the host's window (the first 8 MB of it, the
+     part the aperture reaches).
+   - *BARs preassigned* (`HOST_WINDOW|BARS_PREASSIGNED`): **keep what
+     firmware assigned.** Each memory BAR is sized (decode off, original
+     restored) and recorded where it already is; one outside the window
+     or unassigned is left alone and narrated. The aperture bank is then
+     the lowest BAR the 8 MB aperture can hold, and any BAR that does not
+     fit it (or is larger, like a 16 MB VGA BAR) is left unmapped and
+     narrated, never truncated.
 3. Enable memory decode + bus mastering after assignment, preserving
    every other COMMAND bit. Only a type-0 header is probed for six
    BARs; a type-1 (bridge) header for two, a type-2 header for none —
@@ -304,7 +315,7 @@ is skipped (not counted).
 | `PRM_MemorySize0…5` | decoded BAR size in bytes |
 | `PRM_MemoryFlags0…5` | the four low BAR flag bits |
 | `PRM_ROM_Address`, `PRM_ROM_Size`, `PRM_ROM_Flags` | ROM address, size, enable bit; 0 here |
-| `PRM_PCIMemWindowLow`/`High` | bounds of the PCI memory policy window |
+| `PRM_PCIMemWindowLow`/`High` | bounds of the PCI memory window in effect: the host's, or the legacy fixed region |
 | `PRM_ConfigArea` | **not answered** on this machine (no memory-mapped config area; the reference answers it from its ECAM mapping) |
 
 **Observable shadows.** `base_size[n]` holds the BAR's *probe
@@ -439,11 +450,18 @@ the library's life.
 
 - `pci_logic_to_physic_addr(addr, dev)`: *logical → bus*. If `addr`
   falls inside one of `dev`'s BARs' logical ranges, returns the PCI bus
-  address; otherwise, if it is ordinary RAM, returns its bus address —
-  on this machine **bus address = guest physical address** for all RAM
-  (`docs/pci-library.md` §4), identity. NULL if neither.
+  address; otherwise, if it is RAM, returns the bus address a device
+  uses for it: through the host's **DMA table** when the host publishes
+  one (`DMA_MAP`; a bus address that is not the guest's — a real bus
+  addresses the 68k's RAM by its host physical address, the hosted runner
+  can simulate an offset), and **the identity** on a legacy host
+  (`docs/pci-library.md` §4: bus address = guest physical address).
+  NULL if it is neither a BAR nor mapped RAM, and — never truncated —
+  NULL if the bus address does not fit the 32 bits a driver can express.
 - `pci_physic_to_logic_addr(addr, dev)`: the inverse. BAR bus address →
-  aperture logical; RAM identity.
+  aperture logical; a bus address inside a mapped RAM region → guest
+  address (so on a mapped host the *guest* address is not a RAM bus
+  address, which the probe asserts); identity on a legacy host.
 
 This is the contract bounce-buffer drivers (and `virtionet.device`)
 use. As with Prometheus, it is deliberately *more permissive* than real
@@ -826,14 +844,24 @@ wherever its guest-written descriptors say; on real hardware that is the
 IOMMU's job (VFIO), and there is none under UEFI on q35 — the board check's
 aperture test is named for CPU accesses only.
 
-**Milestone 2 (in progress).** The three gaps below are closed in the
+**Milestone 2 (parts a and b done; part c, the q35 board, next).** The
+three gaps below are closed in the
 protocol first (`docs/pcibridge-protocol.md` §4a: `FEATURES`, `WINDOW_*`,
 `DMA_TABLE`; version unchanged, all zero on a host that says nothing),
 then in the library, then proven on the q35 board. Part (a), the host side
 and core, is in `machine-core`: `PciBackend::{host_layout, dma_mapped,
 dma_bus_base}`, `VirtualPciBus::{firmware_assign, with_dma_offset}`,
 `EcamBackend` reporting its lowest 32-bit window as the layout with
-firmware-assigned BARs and host-physical DMA.
+firmware-assigned BARs and host-physical DMA. Part (b), the library
+(§4 item 2, §7.2): it reads the policy once at init, keeps firmware's BARs,
+picks the aperture bank, and translates through the DMA table. The hosted
+runner can now present a real-host-shaped bus (`--pcibridge-layout=host`:
+BARs preassigned in `0x80000000`–`0x81000000`, RAM at bus address = guest +
+`0x10000000`), and the real-Kickstart tests run the probe and Emu68's
+unmodified `virtionet.device` against it, in both the disk and ROM forms.
+**Negative control, run:** the same library told to ignore the DMA map
+fails Emu68's driver in that layout (`io_Error 10`), so the translation is
+what carries the round trip.
 
 What milestone 1 deliberately does **not** do, and what it showed M2 must
 solve (none of it is a surprise; the real bus just makes it concrete):

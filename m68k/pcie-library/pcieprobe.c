@@ -35,8 +35,38 @@
 #define NET_DEVICE 0x1041UL
 #define NET_BAR0_SIZE 0x4000UL
 
-#define POLICY_BASE  PCIB_PCI_MEM_BASE
-#define POLICY_END   (PCIB_PCI_MEM_BASE + PCIB_PCI_MEM_BYTES)
+/* The BAR window and DMA mapping are NOT constants here: they are whatever
+ * the host says (docs/pcie-library.md section 14). The probe reads the
+ * card's raw registers itself -- out-of-band, the same labelled harness step
+ * as INTX_TEST -- and checks the library's answers against that independent
+ * reading, in whichever mode the host is in. */
+static volatile UBYTE *g_regs; /* the pcibridge board, from FindConfigDev */
+static ULONG g_features;
+static ULONG g_win_lo, g_win_hi;
+
+static ULONG rd(ULONG off)
+{
+    return *(volatile ULONG *)(g_regs + off);
+}
+
+/* The bus address the HOST's table gives RAM address `a`; 0 if it is not
+ * in any mapped region. On a legacy host (no DMA_MAP) that is `a` itself. */
+static ULONG expected_bus(ULONG a)
+{
+    ULONG n, i;
+
+    if (!(g_features & PCIB_FEAT_DMA_MAP))
+        return a;
+    n = rd(PCIB_DMA_COUNT);
+    for (i = 0; i < n && i < PCIB_DMA_REGIONS_MAX; i++) {
+        ULONG at = PCIB_DMA_TABLE + i * PCIB_DMA_ENTRY_BYTES;
+        ULONG g = rd(at), len = rd(at + 4), hi = rd(at + 8), lo = rd(at + 12);
+
+        if (len && a >= g && a - g < len && hi == 0)
+            return lo + (a - g);
+    }
+    return 0;
+}
 
 #define INTX_POLL_LIMIT 2000000UL
 #define QUIET_POLL      300000UL /* "nothing arrives" window */
@@ -122,6 +152,38 @@ int main(void)
     ULONG memaddr0 = 0, memsize0 = 0, memflags0 = 0xFF;
     ULONG pci_addr;
     struct ConfigDev *cd = NULL;
+
+    /* ---- 0: the host, read raw (harness step). --------------------- */
+    ExpansionBase = (struct ExpansionBase *)
+        OpenLibrary((CONST_STRPTR)"expansion.library", 36);
+    if (ExpansionBase)
+        cd = FindConfigDev(NULL, PCIBRIDGE_MANUFACTURER, PCIE_PRODUCT);
+    if (!cd) {
+        KPrintF((CONST_STRPTR)"PCIEPROBE host: FAIL no pcibridge ConfigDev "
+                "(manufacturer $%04lx product %ld)\n",
+                (ULONG)PCIBRIDGE_MANUFACTURER, (LONG)PCIE_PRODUCT);
+        return fail_result();
+    }
+    g_regs = (volatile UBYTE *)cd->cd_BoardAddr;
+    g_features = rd(PCIB_FEATURES);
+    if (g_features & PCIB_FEAT_HOST_WINDOW) {
+        g_win_lo = rd(PCIB_WINDOW_BASE);
+        g_win_hi = g_win_lo + rd(PCIB_WINDOW_LEN);
+        if (g_win_hi < g_win_lo)
+            g_win_hi = 0xFFFFFFFFUL;
+    } else {
+        g_win_lo = PCIB_PCI_MEM_BASE;
+        g_win_hi = PCIB_PCI_MEM_BASE + PCIB_PCI_MEM_BYTES;
+    }
+    KPrintF((CONST_STRPTR)"PCIEPROBE host: features $%02lx window "
+            "[$%08lx,$%08lx) dma regions %ld (%s)\n", g_features, g_win_lo,
+            g_win_hi, (LONG)((g_features & PCIB_FEAT_DMA_MAP) ?
+                             rd(PCIB_DMA_COUNT) : 0),
+            (g_features & PCIB_FEAT_BARS_PREASSIGNED) ?
+                (CONST_STRPTR)"BARs preassigned" :
+            (g_features & PCIB_FEAT_HOST_WINDOW) ?
+                (CONST_STRPTR)"host window, library allocates" :
+                (CONST_STRPTR)"legacy host");
 
     /* ---- 1: open both names; they share one state. ---------------- */
     PCIEBase = OpenLibrary((CONST_STRPTR)"pcie.library", 3);
@@ -268,8 +330,8 @@ int main(void)
         check((CONST_STRPTR)"bar0 memsize0", NET_BAR0_SIZE, memsize0);
         check((CONST_STRPTR)"bar0 memflags0 (32-bit, non-prefetch)", 0,
               memflags0);
-        check((CONST_STRPTR)"pci window low", POLICY_BASE, wlo);
-        check((CONST_STRPTR)"pci window high", POLICY_END, whi);
+        check((CONST_STRPTR)"pci window low (vs the host's own)", g_win_lo, wlo);
+        check((CONST_STRPTR)"pci window high (vs the host's own)", g_win_hi, whi);
         check((CONST_STRPTR)"initial owner", 0, owner);
         if (memaddr0 == 0) {
             g_all_pass = 0;
@@ -291,15 +353,15 @@ int main(void)
                 (CONST_STRPTR)cpubuf, (CONST_STRPTR)pcibuf,
                 (CONST_STRPTR)sizebuf);
     }
-    if (pci_addr >= POLICY_BASE && pci_addr < POLICY_END) {
+    if (pci_addr >= g_win_lo && pci_addr < g_win_hi) {
         KPrintF((CONST_STRPTR)"PCIEPROBE bar0 pci range: PASS $%08lx in "
-                "[$%08lx,$%08lx)\n", pci_addr, (ULONG)POLICY_BASE,
-                (ULONG)POLICY_END);
+                "[$%08lx,$%08lx)\n", pci_addr, g_win_lo,
+                g_win_hi);
     } else {
         g_all_pass = 0;
         KPrintF((CONST_STRPTR)"PCIEPROBE bar0 pci range: FAIL $%08lx not in "
-                "[$%08lx,$%08lx)\n", pci_addr, (ULONG)POLICY_BASE,
-                (ULONG)POLICY_END);
+                "[$%08lx,$%08lx)\n", pci_addr, g_win_lo,
+                g_win_hi);
     }
     check((CONST_STRPTR)"ObtainPCIRegion whole BAR", memaddr0,
           (ULONG)ObtainPCIRegion(net, pci_addr, memsize0));
@@ -366,10 +428,25 @@ int main(void)
         check((CONST_STRPTR)"dma 0-byte alloc is NULL", 0,
               (ULONG)pci_allocdma_mem(0, 0));
         if (buf) {
-            check((CONST_STRPTR)"dma logic->physic identity", (ULONG)buf,
-                  (ULONG)pci_logic_to_physic_addr(buf, net));
-            check((CONST_STRPTR)"dma physic->logic identity", (ULONG)buf,
-                  (ULONG)pci_physic_to_logic_addr(buf, net));
+            /* The library's answer against the host's own table, read raw.
+             * (Identity on a legacy host; shifted on a mapped one.) */
+            ULONG want = expected_bus((ULONG)buf);
+
+            check((CONST_STRPTR)"dma logic->physic (vs the host's table)",
+                  want, (ULONG)pci_logic_to_physic_addr(buf, net));
+            check((CONST_STRPTR)"dma physic->logic round trip", (ULONG)buf,
+                  (ULONG)pci_physic_to_logic_addr((APTR)want, net));
+            check((CONST_STRPTR)"dma last byte translates contiguously",
+                  want + 255,
+                  (ULONG)pci_logic_to_physic_addr((UBYTE *)buf + 255, net));
+            if (g_features & PCIB_FEAT_DMA_MAP) {
+                check((CONST_STRPTR)"mapped host: bus address differs from "
+                      "the guest address", 1, (ULONG)(want != (ULONG)buf));
+                check((CONST_STRPTR)"mapped host: the guest address is not "
+                      "also a bus address of RAM", 0,
+                      (ULONG)pci_physic_to_logic_addr(buf, net) ==
+                      (ULONG)buf);
+            }
             pci_freedma_mem(buf, 256);
         }
         if (buf2)
@@ -437,16 +514,7 @@ int main(void)
     check((CONST_STRPTR)"FLR notsupp", (ULONG)PCIE_ERR_NOTSUPP, (ULONG)FLR(net));
 
     /* ---- 11: interrupts. --------------------------------------------------------------- */
-    ExpansionBase = (struct ExpansionBase *)
-        OpenLibrary((CONST_STRPTR)"expansion.library", 36);
-    if (ExpansionBase)
-        cd = FindConfigDev(NULL, PCIBRIDGE_MANUFACTURER, PCIE_PRODUCT);
-    if (!cd) {
-        g_all_pass = 0;
-        KPrintF((CONST_STRPTR)"PCIEPROBE intx harness: FAIL no pcibridge "
-                "ConfigDev (manufacturer $%04lx product %ld)\n",
-                (ULONG)PCIBRIDGE_MANUFACTURER, (LONG)PCIE_PRODUCT);
-    } else {
+    {
         volatile UBYTE *regs = (volatile UBYTE *)cd->cd_BoardAddr;
         volatile ULONG *test = (volatile ULONG *)(regs + PCIB_INTX_TEST);
         volatile ULONG *enable = (volatile ULONG *)(regs + PCIB_INTX_ENABLE);

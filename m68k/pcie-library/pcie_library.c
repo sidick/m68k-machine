@@ -102,9 +102,26 @@ struct DmaNode {
     ULONG size;
 };
 
+/* One RAM region of the host's DMA map: addresses [guest, guest+len) are at
+ * bus address bus_hi:bus_lo (+ offset). Straight from PCIB_DMA_TABLE. */
+struct DmaMapEntry {
+    ULONG guest, len, bus_hi, bus_lo;
+};
+
 struct PcieShared {
     UBYTE *regs;              /* the pcibridge board (cd_BoardAddr) */
     UBYTE *aperture;          /* regs + PCIB_APERTURE_OFFSET */
+
+    /* Host policy (docs/pcie-library.md section 14), read once at init. */
+    ULONG features;           /* PCIB_FEATURES */
+    ULONG win_base, win_len;  /* the PCI memory window BARs live in */
+    ULONG win_end;            /* win_base + win_len, saturated at 2^32 - 1 */
+    ULONG bank_base;          /* PCI address the aperture's byte 0 maps to */
+    ULONG alloc_end;          /* end of the region the library may allocate BARs in */
+    BOOL  preassigned;        /* firmware placed the BARs: keep them */
+    ULONG dma_count;          /* 0 = bus address == guest address (legacy) */
+    struct DmaMapEntry dmap[PCIB_DMA_REGIONS_MAX];
+
     ULONG  ndevs;
     struct PcieDev devs[PCIE_MAX_DEVS];
 
@@ -217,6 +234,187 @@ static ULONG dev_class(const struct PcieDev *d)
     return d->pub.devclass;
 }
 
+/* ---- host policy: where BARs live, and what bus addresses RAM has ----------
+ * (docs/pcie-library.md section 14, docs/pcibridge-protocol.md section 4a).
+ * Read once at init. A host that says nothing leaves every register 0, which
+ * is the legacy contract: the library owns the fixed region and bus address
+ * == guest address. */
+static ULONG rd_reg(struct PcieShared *sh, ULONG off)
+{
+    return *(volatile ULONG *)(sh->regs + off);
+}
+
+static void read_policy(struct PcieShared *sh)
+{
+    ULONG i;
+
+    sh->features = rd_reg(sh, PCIB_FEATURES);
+    sh->win_base = PCIB_PCI_MEM_BASE;
+    sh->win_len = PCIB_PCI_MEM_BYTES;
+    sh->preassigned = FALSE;
+
+    if (sh->features & PCIB_FEAT_HOST_WINDOW) {
+        ULONG base = rd_reg(sh, PCIB_WINDOW_BASE);
+        ULONG len = rd_reg(sh, PCIB_WINDOW_LEN);
+
+        /* Hostile/garbage guard: an empty or wrapping window is no window. */
+        ULONG end = base + len;
+
+        if (len != 0 && (end >= base || end == 0 /* ends exactly at 4 GiB */)) {
+            sh->win_base = base;
+            sh->win_len = len;
+            sh->preassigned = (sh->features & PCIB_FEAT_BARS_PREASSIGNED) != 0;
+        } else {
+            dbg("pcie.library: host window $%08lx+$%08lx is malformed -- "
+                "ignored, legacy BAR region used\n", base, len);
+        }
+    }
+
+    sh->win_end = sh->win_base + sh->win_len;
+    if (sh->win_end < sh->win_base)
+        sh->win_end = 0xFFFFFFFFUL; /* a window ending exactly at 4 GiB */
+
+    /* The library may allocate BARs only inside the part of the window the
+     * 8 MB aperture can reach, starting at the window base. */
+    {
+        ULONG span = sh->win_len < PCIB_APERTURE_BYTES ? sh->win_len
+                                                       : PCIB_APERTURE_BYTES;
+        sh->alloc_end = sh->win_base + span;
+        if (sh->alloc_end < sh->win_base)
+            sh->alloc_end = 0xFFFFFFFFUL;
+    }
+
+    sh->dma_count = 0;
+    if (sh->features & PCIB_FEAT_DMA_MAP) {
+        ULONG n = rd_reg(sh, PCIB_DMA_COUNT);
+
+        if (n > PCIB_DMA_REGIONS_MAX)
+            n = PCIB_DMA_REGIONS_MAX;
+        for (i = 0; i < n; i++) {
+            ULONG at = PCIB_DMA_TABLE + i * PCIB_DMA_ENTRY_BYTES;
+            struct DmaMapEntry e;
+
+            e.guest = rd_reg(sh, at);
+            e.len = rd_reg(sh, at + 4);
+            e.bus_hi = rd_reg(sh, at + 8);
+            e.bus_lo = rd_reg(sh, at + 12);
+            if (e.len == 0)
+                continue; /* an unused/unmapped slot */
+            sh->dmap[sh->dma_count++] = e;
+        }
+    }
+
+    dbg("pcie.library: policy: %s, window $%08lx+$%08lx, DMA map %ld "
+        "region(s)\n",
+        sh->preassigned ? "BARs preassigned by the host"
+                        : (sh->features & PCIB_FEAT_HOST_WINDOW)
+                              ? "BARs allocated in the host window"
+                              : "legacy fixed BAR region",
+        sh->win_base, sh->win_len, (LONG)sh->dma_count);
+    for (i = 0; i < sh->dma_count; i++)
+        dbg("pcie.library:   RAM $%08lx+$%08lx -> bus $%08lx:%08lx\n",
+            sh->dmap[i].guest, sh->dmap[i].len, sh->dmap[i].bus_hi,
+            sh->dmap[i].bus_lo);
+}
+
+/* Guest RAM address -> the bus address a device uses, or FALSE if no device
+ * can address it (not RAM, or its bus address does not fit the 32 bits a
+ * driver can express). */
+static BOOL ram_to_bus(struct PcieShared *sh, ULONG a, ULONG *bus)
+{
+    ULONG i;
+
+    if (sh->dma_count == 0) {
+        if (!TypeOfMem((APTR)a))
+            return FALSE;
+        *bus = a; /* legacy: bus address == guest address */
+        return TRUE;
+    }
+    for (i = 0; i < sh->dma_count; i++) {
+        const struct DmaMapEntry *e = &sh->dmap[i];
+
+        if (a >= e->guest && a - e->guest < e->len) {
+            ULONG sum = e->bus_lo + (a - e->guest);
+
+            if (e->bus_hi != 0 || sum < e->bus_lo)
+                return FALSE; /* beyond 4 GiB: not expressible, not truncated */
+            *bus = sum;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* The inverse: a bus address inside a mapped RAM region -> guest address. */
+static BOOL bus_to_ram(struct PcieShared *sh, ULONG a, ULONG *ram)
+{
+    ULONG i;
+
+    if (sh->dma_count == 0) {
+        if (!TypeOfMem((APTR)a))
+            return FALSE;
+        *ram = a;
+        return TRUE;
+    }
+    for (i = 0; i < sh->dma_count; i++) {
+        const struct DmaMapEntry *e = &sh->dmap[i];
+
+        if (e->bus_hi == 0 && a >= e->bus_lo && a - e->bus_lo < e->len) {
+            *ram = e->guest + (a - e->bus_lo);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* After enumeration: pick the aperture bank (the PCI address its byte 0
+ * maps to) and compute each BAR's CPU-visible address. With the library
+ * allocating, the bank is simply the window base. With firmware's BARs it is
+ * the lowest BAR the 8 MB aperture can hold, and any BAR that does not fit
+ * the bank (or is bigger than it, a 16 MB VGA BAR) is left unmapped, said
+ * aloud, never truncated. */
+static void map_bars(struct PcieShared *sh)
+{
+    ULONG i, b, lowest = 0xFFFFFFFFUL;
+
+    if (sh->preassigned) {
+        for (i = 0; i < sh->ndevs; i++)
+            for (b = 0; b < 6; b++) {
+                struct PcieDev *d = &sh->devs[i];
+                if (d->barpci[b] && d->barlen[b] <= PCIB_APERTURE_BYTES &&
+                    d->barpci[b] < lowest)
+                    lowest = d->barpci[b];
+            }
+        sh->bank_base = lowest == 0xFFFFFFFFUL ? sh->win_base : lowest;
+    } else {
+        sh->bank_base = sh->win_base;
+    }
+
+    for (i = 0; i < sh->ndevs; i++)
+        for (b = 0; b < 6; b++) {
+            struct PcieDev *d = &sh->devs[i];
+            ULONG addr = d->barpci[b], len = d->barlen[b];
+
+            if (!addr)
+                continue;
+            if (addr < sh->bank_base ||
+                len > PCIB_APERTURE_BYTES ||
+                addr - sh->bank_base > PCIB_APERTURE_BYTES - len) {
+                dbg("pcie.library: %02lx:%02lx.%lx BAR%ld (PCI $%08lx size "
+                    "$%06lx) does not fit the aperture -- unmapped\n",
+                    (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn, (LONG)b,
+                    addr, len);
+                d->barpci[b] = 0;
+                d->barlen[b] = 0;
+                d->pub.base_size[b] = 0;
+                d->pub.base_address[b] = 0;
+                continue;
+            }
+            d->pub.base_address[b] = (ULONG)sh->aperture +
+                                     (addr - sh->bank_base);
+        }
+}
+
 /* ---- enumeration and BAR assignment (section 4) ----------------------- */
 
 static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
@@ -263,10 +461,33 @@ static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
         if (size == 0)
             continue;
 
+        if (sh->preassigned) {
+            /* Firmware placed this BAR (and decoding): keep it. We only
+             * sized it, and wrote the original back above. */
+            ULONG addr = orig & ~0xFUL;
+
+            if (addr == 0 || addr < sh->win_base ||
+                addr + size < addr ||
+                addr + size > sh->win_end) {
+                dbg("pcie.library: %02lx:%02lx.%lx BAR%ld (at $%08lx size "
+                    "$%06lx) is unassigned or outside the host window -- "
+                    "left alone\n", (ULONG)d->bus, (ULONG)d->dev,
+                    (ULONG)d->fn, (LONG)i, addr, size);
+                continue;
+            }
+            d->barpci[i] = addr;
+            d->barlen[i] = size;
+            d->pub.base_size[i] = probed;
+            dbg("pcie.library: %02lx:%02lx.%lx BAR%ld kept at PCI $%08lx "
+                "size $%06lx (firmware)\n", (ULONG)d->bus, (ULONG)d->dev,
+                (ULONG)d->fn, (LONG)i, addr, size);
+            continue;
+        }
+
         aligned = (*next_free + (size - 1UL)) & ~(size - 1UL);
         if (aligned < *next_free ||
             aligned + size < aligned ||
-            aligned + size > PCIB_PCI_MEM_BASE + PCIB_PCI_MEM_BYTES) {
+            aligned + size > sh->alloc_end) {
             dbg("pcie.library: %02lx:%02lx.%lx BAR%ld (size $%06lx) does "
                 "not fit the PCI memory region -- left unassigned\n",
                 (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn, (LONG)i, size);
@@ -275,8 +496,6 @@ static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
 
         d->barpci[i] = aligned;
         d->barlen[i] = size;
-        d->pub.base_address[i] = (ULONG)sh->aperture +
-                                 (aligned - PCIB_PCI_MEM_BASE);
         d->pub.base_size[i] = probed; /* probe read-back (section 5.2) */
         *next_free = aligned + size;
 
@@ -337,7 +556,7 @@ static BOOL record_function(struct PcieShared *sh, UBYTE bus, UBYTE dev,
  * functions 1-7 only under the multifunction header bit. */
 static void scan_bus0(struct PcieShared *sh)
 {
-    ULONG next_free = PCIB_PCI_MEM_BASE;
+    ULONG next_free = sh->win_base;
     UWORD dev;
 
     for (dev = 0; dev < 32; dev++) {
@@ -785,8 +1004,8 @@ static BOOL attr(struct PcieShared *sh, const struct PcieDev *d, ULONG tag,
         case PRM_ROM_Size:     *out = d->pub.rom_size; break;
         case PRM_ROM_Flags:    *out = 0; break;
         case PRM_BoardOwner:   *out = (ULONG)d->pub.owner; break;
-        case PRM_PCIMemWindowLow:  *out = PCIB_PCI_MEM_BASE; break;
-        case PRM_PCIMemWindowHigh: *out = PCIB_PCI_MEM_BASE + PCIB_PCI_MEM_BYTES; break;
+        case PRM_PCIMemWindowLow:  *out = sh->win_base; break;
+        case PRM_PCIMemWindowHigh: *out = sh->win_end; break;
         default:
             (void)sh;
             return FALSE; /* incl. PRM_ConfigArea: no mapped config area */
@@ -897,7 +1116,7 @@ static APTR LObtainPCIRegion(struct pci_dev *dev __asm("a0"),
         off = region - base;
         if (off > len || size > len - off)
             continue;
-        return (APTR)((ULONG)sh->aperture + (region - PCIB_PCI_MEM_BASE));
+        return (APTR)((ULONG)sh->aperture + (region - sh->bank_base));
     }
     return NULL;
 }
@@ -926,13 +1145,17 @@ static APTR Lpci_logic_to_physic(APTR addr __asm("a0"),
 
             if (!d->barpci[i])
                 continue;
-            lbase = (ULONG)sh->aperture + (d->barpci[i] - PCIB_PCI_MEM_BASE);
+            lbase = (ULONG)sh->aperture + (d->barpci[i] - sh->bank_base);
             if (a >= lbase && a - lbase < len)
                 return (APTR)(d->barpci[i] + (a - lbase));
         }
     }
-    /* RAM: bus address == guest physical address (section 7.2). */
-    return TypeOfMem(addr) ? addr : NULL;
+    /* RAM: through the host's DMA map (identity only on a legacy host). */
+    {
+        ULONG bus;
+
+        return ram_to_bus(sh, a, &bus) ? (APTR)bus : NULL;
+    }
 }
 
 static APTR Lpci_physic_to_logic(APTR addr __asm("a0"),
@@ -954,10 +1177,14 @@ static APTR Lpci_physic_to_logic(APTR addr __asm("a0"),
                 continue;
             if (a >= pbase && a - pbase < len)
                 return (APTR)((ULONG)sh->aperture +
-                              (pbase - PCIB_PCI_MEM_BASE) + (a - pbase));
+                              (pbase - sh->bank_base) + (a - pbase));
         }
     }
-    return TypeOfMem(addr) ? addr : NULL;
+    {
+        ULONG ram;
+
+        return bus_to_ram(sh, a, &ram) ? (APTR)ram : NULL;
+    }
 }
 
 static APTR dma_alloc(struct PcieShared *sh, ULONG size)
@@ -1571,8 +1798,10 @@ static struct Library *init_resident(APTR seglist __asm("a0"),
     /* Quiesce the interrupt gate before anything can be registered. */
     *(volatile ULONG *)(sh->regs + PCIB_INTX_ENABLE) = 0;
 
+    read_policy(sh);
     enumerate_bus0(sh);
-    *(volatile ULONG *)(sh->regs + PCIB_APERTURE_BASE) = PCIB_PCI_MEM_BASE;
+    map_bars(sh);
+    *(volatile ULONG *)(sh->regs + PCIB_APERTURE_BASE) = sh->bank_base;
 
     sh->ports_server.is_Node.ln_Type = NT_INTERRUPT;
     sh->ports_server.is_Node.ln_Pri = 0;

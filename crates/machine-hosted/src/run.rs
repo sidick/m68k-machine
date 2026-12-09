@@ -950,6 +950,39 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         },
     ];
     let mut pcibridge_vpci = pci::VirtualPciBus::new(&mut pcibridge_slots);
+    if args.pcibridge_layout == crate::cli::PcibridgeLayoutArg::Host {
+        // Only meaningful for the pcie personalities: prometheus.library is
+        // frozen and never reads the host-layout registers, so it would
+        // keep assigning BARs from its own region over firmware's.
+        match args.pcibridge {
+            Some(crate::cli::PcibridgeArg::Pcie | crate::cli::PcibridgeArg::PcieDisk) => {}
+            _ => {
+                return setup_error(
+                    console,
+                    "--pcibridge-layout=host needs --pcibridge=pcie or --pcibridge=pcie-disk"
+                        .to_string(),
+                );
+            }
+        }
+        pcibridge_vpci = pcibridge_vpci.with_dma_offset(crate::cli::HOST_LAYOUT_DMA_OFFSET);
+        if !pcibridge_vpci.firmware_assign(
+            crate::cli::HOST_LAYOUT_WINDOW_BASE,
+            crate::cli::HOST_LAYOUT_WINDOW_LEN,
+        ) {
+            return setup_error(
+                console,
+                "--pcibridge-layout=host: the virtual devices' BARs do not fit the window"
+                    .to_string(),
+            );
+        }
+        console.diag(&format!(
+            "pcibridge: host layout -- BARs preassigned in [{:#x}, {:#x}), RAM at bus \
+             address = guest + {:#x}",
+            crate::cli::HOST_LAYOUT_WINDOW_BASE,
+            crate::cli::HOST_LAYOUT_WINDOW_BASE + crate::cli::HOST_LAYOUT_WINDOW_LEN,
+            crate::cli::HOST_LAYOUT_DMA_OFFSET
+        ));
+    }
 
     // The recorder's device-write span log (`docs/cpu-core-proposal.md`
     // §5.3, `MachineBus::set_device_write_log`): a caller-owned slice,
