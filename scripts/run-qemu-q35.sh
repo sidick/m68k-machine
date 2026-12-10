@@ -43,6 +43,12 @@ echo "==> assembling ESP at $esp_dir" >&2
 rm -rf "$esp_dir"
 mkdir -p "$esp_dir/efi/boot"
 cp "$efi_bin" "$esp_dir/efi/boot/$boot_name"
+# M68K_CFG=path stages a board config (\M68K.CFG: interactive mode, a
+# writable disk -- crates/board-qemu-q35/src/interactive.rs).
+if [[ -n "${M68K_CFG:-}" ]]; then
+    cp "$M68K_CFG" "$esp_dir/M68K.CFG"
+    echo "==> staged $M68K_CFG as \\M68K.CFG" >&2
+fi
 # A Kickstart ROM (licensed, never in the repo) the board loads from the ESP
 # instead of booting its embedded AROS. Opt-in; CI never sets it.
 if [[ -n "${KICKSTART_ROM:-}" ]]; then

@@ -197,6 +197,12 @@ fn cfg(
     Some(get32(bus, BRIDGE_BASE + reg::CFG_DATA))
 }
 
+/// The host's ECAM window from ACPI MCFG, for other users of config space
+/// on this board (`virtio_input.rs`).
+pub fn ecam_region() -> Option<EcamRegion> {
+    find_ecam(&UefiPhys, acpi_rsdp()?)
+}
+
 /// Run the M1 check: ECAM discovery, the backend, the bridge, and QEMU's
 /// real AHCI controllers read through the whole stack.
 pub fn run_check(all_passed: &mut bool) -> Option<EcamHost> {

@@ -1531,6 +1531,13 @@ impl<'a> MachineBus<'a> {
         self.chipset.frames
     }
 
+    /// Chip RAM, read-only, for a board layer that renders the display
+    /// every frame (`Renderer::render` wants the whole slice). A shared
+    /// borrow of the bus, so nothing can write chip RAM while it is held.
+    pub fn chip_ram(&self) -> &[u8] {
+        &self.ram.chip_ram[..]
+    }
+
     /// Fast RAM's placed AUTOCONFIG base and length, clamped to whichever
     /// is shorter: the declared AUTOCONFIG window or the actual buffer a
     /// board layer supplied ([`Self::with_fast_ram`]'s own doc comment on

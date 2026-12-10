@@ -26,9 +26,11 @@
 extern crate alloc;
 
 mod fast_ram;
+mod interactive;
 mod pci;
 mod present;
 mod storage;
+mod virtio_input;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -355,17 +357,36 @@ fn main() -> Status {
         print_line("PHASE0 BOARD-QEMU-Q35: CHECKS FAILED");
     }
 
+    let cfg = interactive::Config::load();
+
     // Real PCIe (milestone 1): ECAM backend + pcibridge over whatever QEMU
-    // puts on the bus, read through the whole stack.
-    let mut pci_passed = true;
-    let ecam = pci::run_check(&mut pci_passed);
-    if pci_passed {
-        print_line("PHASE4 BOARD-QEMU-Q35: PCI CHECKS PASSED");
+    // puts on the bus, read through the whole stack. Not in interactive
+    // mode: the check reprograms an AHCI controller, and on someone's own
+    // VM that may be the controller their disk is on.
+    let ecam = if cfg.interactive {
+        None
     } else {
-        print_line("PHASE4 BOARD-QEMU-Q35: PCI CHECKS FAILED");
+        let mut pci_passed = true;
+        let ecam = pci::run_check(&mut pci_passed);
+        if pci_passed {
+            print_line("PHASE4 BOARD-QEMU-Q35: PCI CHECKS PASSED");
+        } else {
+            print_line("PHASE4 BOARD-QEMU-Q35: PCI CHECKS FAILED");
+        }
+        ecam
+    };
+
+    if cfg.interactive {
+        // Firmware arms a five-minute watchdog for a boot application;
+        // an interactive session is meant to outlive it.
+        if let Err(e) = boot::set_watchdog_timer(0, 0x10000, None) {
+            print_line(&format!(
+                "interactive: could not disable the watchdog ({e:?})"
+            ));
+        }
     }
 
-    boot_guest(load_kickstart(), ecam);
+    boot_guest(load_kickstart(), ecam, &cfg);
 
     // Nothing left to do: park the core. The CI/dev harness kills QEMU
     // once it has seen the marker line above rather than waiting for this
@@ -622,9 +643,20 @@ fn track_exception(
 /// ticking the bus in raster-line slices while the CPU is `Stopped`
 /// (`docs/phase0-findings.md`'s STOP/interrupt-resume contract) instead
 /// of freezing machine time along with the CPU.
-fn boot_guest(kickstart: Option<Vec<u8>>, mut ecam: Option<pci::EcamHost>) {
+fn boot_guest(
+    kickstart: Option<Vec<u8>>,
+    mut ecam: Option<pci::EcamHost>,
+    cfg: &interactive::Config,
+) {
     print_line("");
-    let limits = if kickstart.is_some() {
+    let limits = if cfg.interactive {
+        print_line("-- interactive: unbounded run, live display and input --");
+        RunLimits {
+            max_frames: u64::MAX,
+            max_instructions: u64::MAX,
+            tight_loop: u64::MAX,
+        }
+    } else if kickstart.is_some() {
         print_line("-- booting Kickstart (from the ESP) on a real m68k::CpuCore --");
         KICKSTART_LIMITS
     } else {
@@ -689,8 +721,12 @@ fn boot_guest(kickstart: Option<Vec<u8>>, mut ecam: Option<pci::EcamHost>) {
         // was found by scanning rather than named by the operator, so
         // the safer default carries over unchanged (`docs/storage.md`'s
         // `--hostblk` read-only-by-default reasoning).
-        machine_bus = machine_bus.with_hostblk(0, device, true);
-        print_line("hostblk: unit 0 attached (read-only)");
+        machine_bus = machine_bus.with_hostblk(0, device, !cfg.disk_writable);
+        print_line(if cfg.disk_writable {
+            "hostblk: unit 0 attached (writable, per M68K.CFG)"
+        } else {
+            "hostblk: unit 0 attached (read-only)"
+        });
     } else {
         print_line("hostblk: no drive attached");
     }
@@ -716,6 +752,11 @@ fn boot_guest(kickstart: Option<Vec<u8>>, mut ecam: Option<pci::EcamHost>) {
         print_line("dtboard: device-tree card attached");
     }
 
+    if cfg.interactive {
+        machine_bus = machine_bus.with_input();
+        print_line("input: native input card attached");
+    }
+
     let mut bus = Bus(machine_bus);
 
     let mut cpu = CpuCore::new();
@@ -738,7 +779,33 @@ fn boot_guest(kickstart: Option<Vec<u8>>, mut ecam: Option<pci::EcamHost>) {
     let mut last_exception: Option<(&'static str, u32)> = None;
     let mut exception_streak: u64 = 0;
 
+    let mut live = if cfg.interactive {
+        Some((
+            interactive::Display::open(),
+            interactive::Input::open(),
+            interactive::Pacer::new(bus.0.frames()),
+        ))
+    } else {
+        None
+    };
+    let mut shown_frame = bus.0.frames();
+    let interactive_mode = cfg.interactive;
+
     let outcome = 'outer: loop {
+        // Interactive: one display update, input poll and pacing step per
+        // emulated frame (the hook below returns at every frame boundary).
+        if let Some((display, input, pacer)) = live.as_mut() {
+            let frame = bus.0.frames();
+            if frame != shown_frame {
+                shown_frame = frame;
+                if let Some(d) = display.as_mut() {
+                    d.present(&bus.0);
+                }
+                input.poll(&mut bus.0, display.as_ref());
+                pacer.frame(frame);
+            }
+        }
+
         let mut hook_wedge = false;
         let mut hook_limit: Option<&'static str> = None;
 
@@ -767,6 +834,9 @@ fn boot_guest(kickstart: Option<Vec<u8>>, mut ecam: Option<pci::EcamHost>) {
                 }
 
                 let frames = bus.0.frames();
+                if interactive_mode && frames != shown_frame {
+                    return CycleBatchControl::Return;
+                }
                 if !overlay_was_cleared && !bus.0.overlay() {
                     overlay_was_cleared = true;
                     print_line(&format!(

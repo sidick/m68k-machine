@@ -1,0 +1,548 @@
+//! Interactive mode: the board as a machine someone sits in front of,
+//! rather than a bounded boot CI reads markers from. Opted into from the
+//! ESP (`\M68K.CFG`, [`Config`]); without that file nothing here runs and
+//! the board behaves exactly as CI asserts.
+//!
+//! What it adds to the boot loop in `main.rs`:
+//!
+//! - **Live display.** Every emulated frame, the chipset display is
+//!   rendered from chip RAM ([`MachineBus::chip_ram`]) and blitted to GOP at
+//!   the largest integer scale that fits (`present.rs`'s rule), into a
+//!   region fixed at start-up so the letterbox is painted once.
+//! - **Input.** UEFI's console input (`SimpleTextInput`: PS/2 on q35, a USB
+//!   keyboard elsewhere) and pointer protocols (`AbsolutePointer`, e.g. a
+//!   QEMU `usb-tablet`, preferred; else `SimplePointer`, e.g. `usb-mouse`)
+//!   are polled once per frame and fed to the native `input` card --
+//!   positions as absolute screen pixels, the card's own contract
+//!   (`docs/input-protocol.md` §3).
+//! - **Wall-clock pacing.** Emulated time runs on CPU cycles, so an idle
+//!   (STOPped) guest would otherwise race through frames as fast as the
+//!   host can tick them, and every guest timer with it. At each frame
+//!   boundary the loop stalls until real time has caught up with 50 Hz.
+//!   A guest busier than real time is never slowed further.
+//!
+//! UEFI gives keys as press-only strokes (no release), so each is sent to
+//! the guest as a press immediately followed by its release.
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::time::Duration;
+
+use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
+use machine_core::input::button;
+use machine_core::render::Renderer;
+use machine_core::MachineBus;
+use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
+use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput};
+use uefi::proto::console::pointer::{AbsolutePointer, Pointer};
+use uefi::proto::console::text::{Key, ScanCode};
+
+use super::print_line;
+use super::virtio_input::{Event as VirtioEvent, VirtioInput};
+
+/// What `\M68K.CFG` asked for. One `key = value` per line, `#` comments.
+#[derive(Default)]
+pub struct Config {
+    /// `interactive = yes`: run unbounded with live display and input.
+    pub interactive: bool,
+    /// `disk = writable`: attach the found RDB disk writable (default
+    /// read-only, as for the CI boot: `main.rs`'s hostblk comment).
+    pub disk_writable: bool,
+}
+
+impl Config {
+    pub fn load() -> Config {
+        use uefi::fs::FileSystem;
+        let mut cfg = Config::default();
+        let Ok(sfs) = boot::get_image_file_system(boot::image_handle()) else {
+            return cfg;
+        };
+        let mut fs = FileSystem::new(sfs);
+        let Ok(bytes) = fs.read(uefi::cstr16!("\\M68K.CFG")) else {
+            return cfg; // absent: the normal (CI) case
+        };
+        let text = core::str::from_utf8(&bytes).unwrap_or("");
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let (k, v) = (k.trim(), v.trim());
+            let yes = matches!(v, "yes" | "true" | "1" | "on");
+            match k {
+                "interactive" => cfg.interactive = yes,
+                "disk" => cfg.disk_writable = v == "writable",
+                _ => print_line(&alloc::format!("M68K.CFG: unknown key {k:?} ignored")),
+            }
+        }
+        print_line(&alloc::format!(
+            "M68K.CFG: interactive {}, disk {}",
+            cfg.interactive,
+            if cfg.disk_writable {
+                "writable"
+            } else {
+                "read-only"
+            }
+        ));
+        cfg
+    }
+}
+
+// ---- time ---------------------------------------------------------------
+
+/// A free-running counter and its rate: the TSC (calibrated against
+/// `Stall`) on x86, the generic timer's virtual count on aarch64.
+pub struct Clock {
+    ticks_per_us: u64,
+}
+
+impl Clock {
+    #[cfg(target_arch = "x86_64")]
+    fn now() -> u64 {
+        // SAFETY: `rdtsc` has no preconditions.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn now() -> u64 {
+        let v: u64;
+        // SAFETY: reading the virtual count is permitted at EL1/EL2 under
+        // UEFI.
+        unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v) };
+        v
+    }
+
+    pub fn new() -> Clock {
+        #[cfg(target_arch = "aarch64")]
+        let ticks_per_us = {
+            let f: u64;
+            // SAFETY: as for `now`.
+            unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f) };
+            (f / 1_000_000).max(1)
+        };
+        #[cfg(target_arch = "x86_64")]
+        let ticks_per_us = {
+            let t0 = Self::now();
+            boot::stall(Duration::from_millis(20));
+            ((Self::now() - t0) / 20_000).max(1)
+        };
+        Clock { ticks_per_us }
+    }
+
+    pub fn micros(&self) -> u64 {
+        Self::now() / self.ticks_per_us
+    }
+}
+
+/// One PAL frame.
+const FRAME_US: u64 = 20_000;
+
+/// Holds emulated frames to real time.
+pub struct Pacer {
+    clock: Clock,
+    start_us: u64,
+    start_frame: u64,
+}
+
+impl Pacer {
+    pub fn new(frame: u64) -> Pacer {
+        let clock = Clock::new();
+        let start_us = clock.micros();
+        Pacer {
+            clock,
+            start_us,
+            start_frame: frame,
+        }
+    }
+
+    /// Called at a frame boundary: stall while emulated time is ahead. A
+    /// guest that has fallen more than a second behind re-anchors rather
+    /// than racing to catch up.
+    pub fn frame(&mut self, frame: u64) {
+        let due = self.start_us + (frame - self.start_frame) * FRAME_US;
+        let now = self.clock.micros();
+        if due > now {
+            boot::stall(Duration::from_micros(due - now));
+        } else if now - due > 1_000_000 {
+            self.start_us = now;
+            self.start_frame = frame;
+        }
+    }
+}
+
+// ---- display ------------------------------------------------------------
+
+pub struct Display {
+    gop: ScopedProtocol<GraphicsOutput>,
+    staging: Vec<u32>,
+    blt: Vec<BltPixel>,
+    factor: usize,
+    origin: (usize, usize),
+    dims: (usize, usize),
+    host: (usize, usize),
+}
+
+impl Display {
+    pub fn open() -> Option<Display> {
+        let handle = boot::get_handle_for_protocol::<GraphicsOutput>().ok()?;
+        let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle).ok()?;
+        let (w, h) = gop.current_mode_info().resolution();
+        let factor = super::present::scale_factor(w, h, MAX_WIDTH, MAX_HEIGHT);
+        let (sw, sh) = ((MAX_WIDTH * factor).min(w), (MAX_HEIGHT * factor).min(h));
+        let origin = ((w - sw) / 2, (h - sh) / 2);
+        // The letterbox, once.
+        let _ = gop.blt(BltOp::VideoFill {
+            color: BltPixel::new(0, 0, 0),
+            dest: (0, 0),
+            dims: (w, h),
+        });
+        print_line(&alloc::format!(
+            "interactive: display {w}x{h}, canvas {MAX_WIDTH}x{MAX_HEIGHT} at {factor}x"
+        ));
+        Some(Display {
+            gop,
+            staging: vec![0u32; MAX_WIDTH * MAX_HEIGHT],
+            blt: vec![BltPixel::new(0, 0, 0); sw * sh],
+            factor,
+            origin,
+            dims: (sw, sh),
+            host: (w, h),
+        })
+    }
+
+    /// A host display pixel as a canvas pixel (`None` in the letterbox).
+    fn host_to_canvas(&self, hx: i64, hy: i64) -> Option<(i64, i64)> {
+        let (ox, oy) = (self.origin.0 as i64, self.origin.1 as i64);
+        let (cx, cy) = (
+            (hx - ox) / self.factor as i64,
+            (hy - oy) / self.factor as i64,
+        );
+        (hx >= ox && hy >= oy && cx < MAX_WIDTH as i64 && cy < MAX_HEIGHT as i64)
+            .then_some((cx, cy))
+    }
+
+    pub fn present(&mut self, bus: &MachineBus) {
+        let Some(mut fb) = Framebuffer::new(&mut self.staging, MAX_WIDTH, MAX_HEIGHT) else {
+            return;
+        };
+        Renderer::new().render(&bus.chipset, bus.chip_ram(), &mut fb);
+        let f = self.factor;
+        let (sw, sh) = self.dims;
+        for dy in 0..sh {
+            let src = &self.staging[(dy / f) * MAX_WIDTH..];
+            let row = &mut self.blt[dy * sw..dy * sw + sw];
+            for (dx, px) in row.iter_mut().enumerate() {
+                *px = BltPixel::from(src[dx / f]);
+            }
+        }
+        let _ = self.gop.blt(BltOp::BufferToVideo {
+            buffer: &self.blt,
+            src: BltRegion::Full,
+            dest: self.origin,
+            dims: (sw, sh),
+        });
+    }
+}
+
+// ---- input --------------------------------------------------------------
+
+enum PointerDev {
+    Absolute(ScopedProtocol<AbsolutePointer>),
+    Relative(ScopedProtocol<Pointer>),
+}
+
+pub struct Input {
+    /// Every pointer the firmware publishes, opened shared: EDK2's console
+    /// splitter publishes its own aggregate handle beside the real device,
+    /// and which one carries the events varies, so all are polled.
+    pointers: Vec<PointerDev>,
+    /// virtio-input devices (`virtio_input.rs`): the pointer and keyboard
+    /// path that works on QEMU's EDK2 builds, which publish no USB pointer.
+    virtio: Vec<VirtioInput>,
+    pending: Vec<VirtioEvent>,
+    x: i32,
+    y: i32,
+    buttons: [bool; 2],
+    /// Whether the first pointer/key event has been narrated (once each,
+    /// so a silent device is told apart from a working one on serial).
+    seen_pointer: bool,
+    seen_key: bool,
+}
+
+/// The guest screen's pixel size, from the display mode in BPLCON0 (HIRES
+/// bit 15, LACE bit 2): the space absolute positions are in.
+fn screen_size(bus: &MachineBus) -> (i32, i32) {
+    let b = bus.chipset.bplcon0;
+    (
+        if b & 0x8000 != 0 { 640 } else { 320 },
+        if b & 0x0004 != 0 { 512 } else { 256 },
+    )
+}
+
+/// A canvas pixel as a guest screen pixel. The renderer's canvas is
+/// lores-equivalent with one row per raster line, its display window
+/// starting at DIWSTRT (`render.rs`'s geometry: x0 = hstart rounded down
+/// to even, y0 = vstart); a hires or interlaced screen has two pixels per
+/// canvas pixel on that axis.
+fn canvas_to_screen(bus: &MachineBus, cx: i64, cy: i64) -> (i32, i32) {
+    let c = &bus.chipset;
+    let x0 = ((c.diwstrt & 0xFF) as i64 / 2) * 2;
+    let y0 = (c.diwstrt >> 8) as i64;
+    let hires = c.bplcon0 & 0x8000 != 0;
+    let lace = c.bplcon0 & 0x0004 != 0;
+    let sx = (cx - x0) * if hires { 2 } else { 1 };
+    let sy = (cy - y0) * if lace { 2 } else { 1 };
+    (
+        sx.clamp(0, i16::MAX as i64) as i32,
+        sy.clamp(0, i16::MAX as i64) as i32,
+    )
+}
+
+/// UEFI special keys -> Amiga raw key codes (NDK `devices/rawkeycodes.h`
+/// values; the ones with no Amiga key are dropped).
+fn rawkey_for_scan(scan: ScanCode) -> Option<u8> {
+    Some(match scan {
+        ScanCode::UP => 0x4C,
+        ScanCode::DOWN => 0x4D,
+        ScanCode::RIGHT => 0x4E,
+        ScanCode::LEFT => 0x4F,
+        ScanCode::ESCAPE => 0x45,
+        ScanCode::DELETE => 0x46,
+        ScanCode::FUNCTION_1 => 0x50,
+        ScanCode::FUNCTION_2 => 0x51,
+        ScanCode::FUNCTION_3 => 0x52,
+        ScanCode::FUNCTION_4 => 0x53,
+        ScanCode::FUNCTION_5 => 0x54,
+        ScanCode::FUNCTION_6 => 0x55,
+        ScanCode::FUNCTION_7 => 0x56,
+        ScanCode::FUNCTION_8 => 0x57,
+        ScanCode::FUNCTION_9 => 0x58,
+        ScanCode::FUNCTION_10 => 0x59,
+        ScanCode::FUNCTION_11 => 0x5F, // Help
+        _ => return None,
+    })
+}
+
+/// Control characters that are keys on the Amiga, not characters.
+fn rawkey_for_control(c: u16) -> Option<u8> {
+    match c {
+        0x0D => Some(0x44), // Return
+        0x08 => Some(0x41), // Backspace
+        0x09 => Some(0x42), // Tab
+        0x1B => Some(0x45), // Esc
+        _ => None,
+    }
+}
+
+impl Input {
+    pub fn open() -> Input {
+        // Firmware binds drivers only to its console-in devices (the
+        // keyboard); a USB mouse or tablet is left unconnected and only
+        // the console splitter's empty aggregate pointer exists. Connect
+        // everything (BDS's "ConnectAll") so their drivers bind.
+        if let Ok(all) = boot::locate_handle_buffer(boot::SearchType::AllHandles) {
+            for &h in all.iter() {
+                let _ = boot::connect_controller(h, &[], None, true);
+            }
+        }
+        let mut pointers = Vec::new();
+        // SAFETY (both opens): `GetProtocol` access only polls state; the
+        // firmware's own consumers of the device are left connected.
+        let shared = |handle| OpenProtocolParams {
+            handle,
+            agent: boot::image_handle(),
+            controller: None,
+        };
+        if let Ok(hs) = boot::find_handles::<AbsolutePointer>() {
+            for h in hs {
+                if let Ok(p) = unsafe {
+                    boot::open_protocol::<AbsolutePointer>(
+                        shared(h),
+                        OpenProtocolAttributes::GetProtocol,
+                    )
+                } {
+                    pointers.push(PointerDev::Absolute(p));
+                }
+            }
+        }
+        if let Ok(hs) = boot::find_handles::<Pointer>() {
+            for h in hs {
+                if let Ok(p) = unsafe {
+                    boot::open_protocol::<Pointer>(shared(h), OpenProtocolAttributes::GetProtocol)
+                } {
+                    pointers.push(PointerDev::Relative(p));
+                }
+            }
+        }
+        let abs = pointers
+            .iter()
+            .filter(|p| matches!(p, PointerDev::Absolute(_)))
+            .count();
+        print_line(&alloc::format!(
+            "interactive: {abs} absolute and {} relative pointer handle(s)",
+            pointers.len() - abs
+        ));
+        let virtio = super::virtio_input::find_all();
+        Input {
+            pointers,
+            virtio,
+            pending: Vec::new(),
+            x: 0,
+            y: 0,
+            buttons: [false; 2],
+            seen_pointer: false,
+            seen_key: false,
+        }
+    }
+
+    /// Drain what UEFI has queued into the guest's input card.
+    pub fn poll(&mut self, bus: &mut MachineBus, display: Option<&Display>) {
+        let (w, h) = screen_size(bus);
+        // Where a tablet reading lands on the guest screen, computed before
+        // the card is borrowed out of the bus.
+        let tablet_to_screen = |nx: u64, ny: u64, range: (u64, u64)| -> Option<(i32, i32)> {
+            let d = display?;
+            let hx = (nx * d.host.0 as u64 / range.0.max(1)) as i64;
+            let hy = (ny * d.host.1 as u64 / range.1.max(1)) as i64;
+            let (cx, cy) = d.host_to_canvas(hx, hy)?;
+            Some(canvas_to_screen(bus, cx, cy))
+        };
+        let mut abs_target = None;
+        let mut rel = (0i64, 0i64, None::<[bool; 2]>);
+        for dev in self.pointers.iter_mut() {
+            match dev {
+                PointerDev::Absolute(p) => {
+                    let m = *p.mode();
+                    if let Ok(Some(st)) = p.read_state() {
+                        let nx = st.current_x.saturating_sub(m.absolute_min_x);
+                        let ny = st.current_y.saturating_sub(m.absolute_min_y);
+                        let range = (
+                            m.absolute_max_x.saturating_sub(m.absolute_min_x),
+                            m.absolute_max_y.saturating_sub(m.absolute_min_y),
+                        );
+                        abs_target = Some((
+                            tablet_to_screen(nx, ny, range),
+                            [st.active_buttons & 1 != 0, st.active_buttons & 2 != 0],
+                        ));
+                    }
+                }
+                PointerDev::Relative(p) => {
+                    let (rx, ry) = (p.mode().resolution_x, p.mode().resolution_y);
+                    if let Ok(Some(st)) = p.read_state() {
+                        // Counts per mm -> roughly 4 guest pixels per mm.
+                        let scale = |d: i32, r: u64| {
+                            if r == 0 {
+                                d as i64
+                            } else {
+                                d as i64 * 4 / r as i64
+                            }
+                        };
+                        rel.0 += scale(st.relative_movement_x, rx);
+                        rel.1 += scale(st.relative_movement_y, ry);
+                        rel.2 = Some([bool::from(st.left_button), bool::from(st.right_button)]);
+                    }
+                }
+            }
+        }
+        self.pending.clear();
+        for dev in self.virtio.iter_mut() {
+            dev.poll(&mut self.pending);
+        }
+        // A virtio tablet position, mapped like a UEFI tablet's.
+        let mut virtio_pos = None;
+        for ev in &self.pending {
+            if let VirtioEvent::Position(x, y) = ev {
+                virtio_pos = Some(tablet_to_screen(*x as u64, *y as u64, (65535, 65535)));
+            }
+        }
+        let Some(card) = bus.input_mut() else {
+            return;
+        };
+        for ev in &self.pending {
+            match *ev {
+                VirtioEvent::Key(code, down) => {
+                    card.push_key(code, down, 0);
+                }
+                VirtioEvent::Button(b, down) => {
+                    card.push_button(b, down, 0);
+                    if let Some(slot) = self.buttons.get_mut(b as usize) {
+                        *slot = down;
+                    }
+                }
+                VirtioEvent::Position(..) => {}
+            }
+        }
+        if let Some(Some((x, y))) = virtio_pos {
+            self.x = x;
+            self.y = y;
+            card.push_pointer_motion(x, y, 0);
+            if !self.seen_pointer {
+                self.seen_pointer = true;
+                print_line(&alloc::format!(
+                    "interactive: first pointer event -> screen ({x}, {y})"
+                ));
+            }
+        }
+
+        // Keys: bounded per frame so a stuck stream cannot starve the CPU.
+        for _ in 0..8 {
+            let key = uefi::system::with_stdin(|i| i.read_key());
+            let Ok(Some(key)) = key else { break };
+            if !self.seen_key {
+                self.seen_key = true;
+                print_line(&alloc::format!("interactive: first key {key:?}"));
+            }
+            match key {
+                Key::Special(scan) => {
+                    if let Some(code) = rawkey_for_scan(scan) {
+                        card.push_key(code, true, 0);
+                        card.push_key(code, false, 0);
+                    }
+                }
+                Key::Printable(c) => {
+                    let c16 = u16::from(c);
+                    if let Some(code) = rawkey_for_control(c16) {
+                        card.push_key(code, true, 0);
+                        card.push_key(code, false, 0);
+                    } else if let Some(ch) = char::from_u32(c16 as u32) {
+                        card.push_char(ch, true);
+                        card.push_char(ch, false);
+                    }
+                }
+            }
+        }
+
+        let (moved, buttons) = if let Some((pos, buttons)) = abs_target {
+            // Off the canvas (letterbox): buttons still count, the pointer
+            // stays where it was.
+            if let Some((x, y)) = pos {
+                self.x = x;
+                self.y = y;
+            }
+            (pos.is_some(), buttons)
+        } else if let Some(buttons) = rel.2 {
+            self.x = (self.x as i64 + rel.0).clamp(0, w as i64 - 1) as i32;
+            self.y = (self.y as i64 + rel.1).clamp(0, h as i64 - 1) as i32;
+            (true, buttons)
+        } else {
+            (false, self.buttons)
+        };
+        if moved && !self.seen_pointer {
+            self.seen_pointer = true;
+            print_line(&alloc::format!(
+                "interactive: first pointer event -> screen ({}, {})",
+                self.x,
+                self.y
+            ));
+        }
+        if moved {
+            card.push_pointer_motion(self.x, self.y, 0);
+        }
+        for (i, id) in [button::LEFT, button::RIGHT].into_iter().enumerate() {
+            if buttons[i] != self.buttons[i] {
+                card.push_button(id, buttons[i], 0);
+                self.buttons[i] = buttons[i];
+            }
+        }
+    }
+}
