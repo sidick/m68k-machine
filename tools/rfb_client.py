@@ -6,8 +6,8 @@ watch the same display in a real VNC viewer.
 
 Provenance: copied from the project owner's BSD-2 ~/src/amirfb
 (tools/rfb_client.py, 2026-12-10), where it drives amirfb's in-guest RFB
-server. Unchanged apart from this header and `--to host:port`, which every
-command here accepts. Notes below about amirfb's server, Copperline and
+server. Changed: this header, `--to host:port` on every command, and exact
+reads in the handshake. Notes below about amirfb's server, Copperline and
 amiberry are its original context; QEMU's server follows the same RFB rules.
 
 Button bits match src/amiga/rfb_server.c's on_pointer(): bit0 (0x01) left,
@@ -83,21 +83,23 @@ class RfbProtocolError(RuntimeError):
 def _handshake(host, port):
     s = socket.create_connection((host, port), timeout=10)
     s.settimeout(10)
-    s.recv(12)  # ProtocolVersion
+    recv_exact(s, 12)  # ProtocolVersion
     s.sendall(b"RFB 003.008\n")
-    n = s.recv(1)[0]
-    types = s.recv(n)
+    n = recv_exact(s, 1)[0]
+    types = recv_exact(s, n)
     if 1 not in types:
         raise RuntimeError(f"no None auth offered: {types!r}")
     s.sendall(bytes([1]))
-    result = struct.unpack(">I", s.recv(4))[0]
+    result = struct.unpack(">I", recv_exact(s, 4))[0]
     if result != 0:
         raise RuntimeError("security handshake failed")
-    s.sendall(bytes([1]))  # ClientInit, non-shared
-    hdr = s.recv(24)
+    # ClientInit, shared: keeps other viewers connected (a person watching
+    # while this drives the same QEMU session).
+    s.sendall(bytes([1]))
+    hdr = recv_exact(s, 24)
     width, height = struct.unpack(">HH", hdr[0:4])
     namelen = struct.unpack(">I", hdr[20:24])[0]
-    name = s.recv(namelen) if namelen else b""
+    name = recv_exact(s, namelen) if namelen else b""
     # SetPixelFormat: 32bpp/depth24 truecolour, big-endian-flag=0 (little-
     # endian on the wire), R/G/B max 255, shifts 0/8/16 -- chosen so the
     # wire byte order is exactly R,G,B,pad, matching how grab() below reads

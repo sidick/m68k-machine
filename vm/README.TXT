@@ -26,11 +26,11 @@ image. To use your own:
   handled). The run scripts attach that folder as a small virtual FAT disk;
   the machine looks for \KICKSTART.ROM there and boots it instead of AROS.
 * AmigaOS disk: AMIGA_HDF=/path/to/your.hdf ./run-x86_64.sh
-* No window, display over VNC instead: VNC=:1 ./run-x86_64.sh, then connect
-  a VNC viewer to localhost:5901 (scripts can drive it the same way)
   The image must be a whole-disk Amiga RDB image (as made by WinUAE,
   FS-UAE, amitools' rdbtool, or amibake). A whole disk always wins over the
   built-in AROS partition, so nothing else needs changing.
+* No window, display over VNC instead: VNC=:1 ./run-x86_64.sh, then connect
+  a VNC viewer to localhost:5901 (scripts can drive it the same way)
 
 What it is not (yet)
 --------------------
