@@ -105,7 +105,12 @@ Not yet done:
 
 - **Any run under Linux KVM.** The image has run hardware-virtualised only under Hypervisor.framework on an Apple-silicon Mac (and TCG for x86). The run scripts select KVM when `/dev/kvm` is there; nobody has watched that happen. Cheap, and it is half of this phase's exit.
 - **RTG on the UEFI board**, and with it the plan's "resolve P96-vs-HIDD" for AROS: AROS currently draws through the chipset renderer, and whether it can drive `rtgboard` is unanswered. Two tracks are proposed and neither is started: attach `rtgboard` on the board and present its VRAM through GOP; and a P96 driver for a QEMU-modelled PCI display (Bochs DISPI first) written to the x86sume-shared rule.
-- **Network on the UEFI board:** QEMU's virtio-net-pci through `pcie.library` with the existing `virtionet.device`. Every piece exists; the combination has not been run.
+- **Network on the UEFI board:** QEMU's virtio-net-pci through `pcie.library`. Every piece exists; the combination has not been run. **Drivers to try, later (owner's pointer, 2026-12-10)** — three SANA-II drivers from AmigaPorts, all written against `pcie.library` and tested on Emu68 x86 under QEMU with sana2loop's tools and Roadshow, so they are exactly the shared-driver case:
+  - [`virtionet.device`](https://github.com/AmigaPorts/virtionet.device) — virtio-net-pci (`1af4:1041`/`1000`), modern interface only.
+  - [`intelgigabit.device`](https://github.com/AmigaPorts/intelgigabit.device) — the Intel gigabit family; QEMU's `e1000`, `e1000e` and `igb`, and one real I219 laptop.
+  - [`realteknet.device`](https://github.com/AmigaPorts/realteknet.device) — Realtek 8139/8169 family; early, QEMU's `rtl8139` only.
+
+  All three are MPL-2.0, so the firewall applies: run their built binaries as-is, read never copy. Their READMEs name the two things most likely to bite here: they use MSI-X by default with INTx as the alternative, and virtio-net's 64-bit BAR has to land where the host can map it (our aperture reaches only the lowest 32-bit window). The Intel and Realtek drivers are also the natural first cards for the VFIO step below, on real silicon.
 - **Rock 5B (ARM):** same image under KVM, storage backed by host NVMe; **first interpreter performance measurements on target silicon** — the data for the Emu68-variant question (proposal §5.3) and ADR 0001. The September measurements were on the development Mac and do not substitute for this.
 - **Any x86 desktop with an IOMMU:** VFIO passthrough, then the **PCIe-to-PCI bridge + period cards rig** (Voodoo3/RTL8139/SB128, a PCI USB (OHCI/UHCI) controller card, vs shipped P96 `.card`s and era drivers) = Prometheus API conformance for `prometheus.library`. The USB card doubles as a real-hardware precursor to Phase 6's xHCI HID work. **A prerequisite nobody has built:** the real-ECAM backend has only ever been run under the bridge's `pcie.library` personality; `prometheus.library`, which the period drivers need, has only run against the virtual bus. Putting it on real ECAM comes first, and period cards will press on two known limits of the bridge: no port I/O, and an aperture that reaches only the lowest 32-bit window.
 
@@ -152,7 +157,7 @@ In the order that closes the most for the least, with the owner's open decisions
 
 1. **Run the try-it image under KVM on a Linux x86 box** (and an ARM one if there is one). Hours, not days; turns "should work" into a proven half of Phase 4's exit, and the same box gives the owed Linux fault-cost number.
 2. **RTG on the UEFI board** (attach `rtgboard`, present through GOP), which also answers whether AROS can drive it. Closes the larger of the two gaps to "basically usable".
-3. **Network on the UEFI board** with virtio-net-pci: the project's first path to a real network. Closes the other.
+3. **Network on the UEFI board** with virtio-net-pci, then `e1000`/`rtl8139`, using the AmigaPorts `pcie.library` drivers listed under Phase 4: the project's first path to a real network. Closes the other.
 4. **Boot the image on a real PC from USB.** Phase 5's first step as a test; what breaks (input, most likely) sets Phase 5's real scope and feeds ADR 0001.
 5. **VFIO and the period-card rig** on an IOMMU-capable x86 box, after `prometheus.library` on real ECAM.
 6. **Rock 5B:** the week-one checks, the image under KVM, the image on edk2-rk3588, and the interpreter numbers.
