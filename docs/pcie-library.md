@@ -597,6 +597,97 @@ device may *offer* MSI; the library just can't deliver it. Real MSI/MSI-X
 is planned with the VFIO step, as real interrupts on the x86 UEFI board
 (`combined-roadmap.md`, Phase 4).
 
+#### 8.5.1 The behaviour to match when MSI is built
+
+Observed in x86sume's `pcie.library` and `interrupt.library` (Emu68-tools,
+as of 2026-12-10), read under §1's rule 2: these are facts a driver can
+observe, restated in our terms, so that a driver written on x86sume
+behaves the same here. How they are achieved there is not a model for
+us (below).
+
+**Selection.** `AllocIntVectors(dev, min, max, flags)` tries, in order:
+
+1. MSI-X, if the flags allow it and the function has the capability;
+2. MSI, likewise;
+3. INTx, only if the flags allow it **and `min` is 1**.
+
+So a driver passing `MSIX | INTX` gets MSI-X wherever it can be
+delivered, and INTx elsewhere — which is what our INTx-only library
+already gives it. Whichever type is granted, `GetIntVectorType`
+reports it.
+
+**Counts.**
+
+- MSI-X: up to 2048 vectors (the capability's table size), allocated one
+  at a time up to `min(max, table size)`. The call succeeds with however
+  many it got, provided that is at least `min`; otherwise everything is
+  released and it fails.
+- MSI: a power-of-two block, at most 32 and at most what the capability
+  advertises. It starts at the largest power of two not above
+  `min(max, capability)` and halves on shortage, down to `min`. The
+  message data of a block is aligned to its size, as the PCI MSI rules
+  require.
+- Success returns the count granted (≥ 1), as for INTx.
+- With no interrupt provider able to deliver messages (on x86sume,
+  `interrupt.library` older than 1.13), message types are
+  `PCIE_ERR_NOTSUPP` and the INTx step still applies.
+
+**Per-vector lifecycle.** Visible through `AddIntVectorServer`/
+`RemIntVectorServer`:
+
+- Allocation programs every message but leaves each vector **masked**;
+  unallocated MSI-X table entries stay masked too, because unmasking
+  the function as a whole would otherwise expose them.
+- Adding a server to a vector enables the capability (if not already)
+  and then unmasks that vector. A second, different server on the same
+  vector is `PCIE_ERR_BUSY`; the same server again is `PCIE_OK`, as for
+  INTx.
+- Removing a server masks its vector **before** detaching the handler.
+- Masking applies where the hardware can: always for MSI-X (the entry's
+  mask bit), and for MSI only when the capability has per-vector
+  masking.
+
+**Fail-closed rules.**
+
+- Every write to the capability or the MSI-X table is read back; a
+  mismatch is a failure (`PCIE_ERR_IO`).
+- MSI stays disabled while its address and data are only partly
+  written.
+- A function already sending messages (MSI or MSI-X enabled by someone
+  else) is not taken over, not even to give it INTx.
+- After a failed write the vectors stay allocated rather than being
+  released: a failed readback does not prove the device ignored the
+  write. Release requires the device's message mode to be verifiably
+  off.
+- An MSI-X BAR indicator that points at the upper half of a 64-bit BAR
+  is rejected, as are table and pending-bit arrays that overlap or fall
+  outside their BAR.
+
+**Delivery there, and why we differ.** On x86sume the 68k side owns
+the interrupt controller: `interrupt.library` maps the real local APIC
+and I/O APIC into 68k address space, allocates APIC vectors, and
+writes standard xAPIC messages into the device (address `0xFEE00000`
+with the target CPU's APIC ID, data = vector, edge-triggered, fixed
+delivery, physical destination). The emulator only forwards the
+hardware interrupt to the 68k as an ordinary external interrupt
+(`INTB_EXTER`, level 6) on CPU 0; a 68k server reads the APIC's
+in-service bits, runs each vector's handlers in priority order and
+writes the end-of-interrupt itself.
+
+This machine does not do that, by design: our guest runs behind the
+`pcibridge` and must not be able to aim device writes at the host's
+memory or program its interrupt controller. Here the **host** (the
+UEFI board) does what `interrupt.library` does there — owns the APIC,
+programs the device's MSI capability and table on the library's
+request, takes the interrupt, writes the end-of-interrupt — and the
+bridge carries per-vector pending bits to the guest's INT2 server.
+The library's visible behaviour above stays the same either way.
+
+A consequence for one idea in §2/`devicetree-resource.md`: running
+x86sume's own `pcie.library` here in place of ours would now also need
+its `interrupt.library`, which expects a real APIC described in the
+device tree. That is one more reason to keep our own library.
+
 ## 9. Two personalities of one card
 
 *Design — decided with the repo owner, recorded in issue #18.*
