@@ -32,7 +32,7 @@ python3 -I scripts/build-vm-image.py \
     --extra "LICENSES/LICENSE-MIT.TXT=LICENSE-MIT" \
     --extra "LICENSES/LICENSE-APACHE.TXT=LICENSE-APACHE" \
     "$OUT/m68k-machine.qcow2"
-cp vm/README.TXT vm/run-x86_64.sh vm/run-aarch64.sh "$OUT/"
+cp vm/README.TXT vm/run-x86_64.sh vm/run-aarch64.sh vm/vnc.sh "$OUT/"
 mkdir -p "$OUT/LICENSES"
 cp vm/NOTICE.TXT "$OUT/LICENSES/"; cp assets/aros/LICENSE "$OUT/LICENSES/LICENSE-AROS.TXT"
 cp LICENSE-MIT LICENSE-APACHE "$OUT/LICENSES/"

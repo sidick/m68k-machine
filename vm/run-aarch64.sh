@@ -7,7 +7,8 @@
 # Your own Kickstart ROM: put it in ./dropin/KICKSTART.ROM.
 # Your own AmigaOS disk image (an RDB .hdf): AMIGA_HDF=/path/to/disk.hdf
 # VNC=:N (e.g. VNC=:1, port 5901): no window; the display, keyboard and
-# pointer are served over VNC instead (connect with any VNC viewer).
+# pointer are served over VNC instead, with a password (printed at start;
+# VNC_PASSWORD=... to choose it). See vnc.sh.
 # See README.TXT.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -22,12 +23,12 @@ case "$(uname -s)" in
     Darwin) accel=(-accel hvf -cpu host) ;;
     *) if [ -w /dev/kvm ]; then accel=(-accel kvm -cpu host); else accel=(-cpu cortex-a76); fi ;;
 esac
-extra=()
-[ -n "${VNC:-}" ] && extra+=(-display none -vnc "$VNC")
+. "$here/vnc.sh"
+extra=(${vnc_qemu_args[@]+"${vnc_qemu_args[@]}"})
 [ -f "$here/dropin/KICKSTART.ROM" ] && extra+=(-drive "file=fat:ro:$here/dropin,format=raw,if=virtio,readonly=on")
 [ -n "${AMIGA_HDF:-}" ] && extra+=(-drive "file=$AMIGA_HDF,format=raw,if=virtio")
 exec qemu-system-aarch64 -M virt "${accel[@]}" -m 1G -bios "$fw" \
     -device ramfb \
     -drive file="$img",if=virtio \
     -device virtio-tablet-pci -device virtio-keyboard-pci \
-    "${extra[@]}" "$@"
+    ${extra[@]+"${extra[@]}"} "$@"

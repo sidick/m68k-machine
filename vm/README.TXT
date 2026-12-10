@@ -30,7 +30,12 @@ image. To use your own:
   FS-UAE, amitools' rdbtool, or amibake). A whole disk always wins over the
   built-in AROS partition, so nothing else needs changing.
 * No window, display over VNC instead: VNC=:1 ./run-x86_64.sh, then connect
-  a VNC viewer to localhost:5901 (scripts can drive it the same way)
+  a VNC viewer to localhost:5901 (scripts can drive it the same way). The
+  server has a password, made fresh each run and printed when the script
+  starts, with a ready-made command for macOS Screen Sharing:
+      open 'vnc://:PASSWORD@localhost:5901'
+  VNC_PASSWORD=yours (up to 8 characters) picks your own; VNC_PASSWORD=
+  (empty) turns it off, which macOS Screen Sharing won't connect to.
 
 What it is not (yet)
 --------------------

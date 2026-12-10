@@ -79,6 +79,20 @@ virtio keyboard as scancodes; the board's virtio-input path is the same as
 for a local window. This replaces QMP `screendump`/`input-send-event` for
 interactive work; CI stays headless.
 
+The server always has a password, because macOS Screen Sharing won't
+connect to one without (VNC Authentication, so at most 8 characters).
+`vm/vnc.sh`, sourced by all three run scripts, makes a random one each run
+(or takes `VNC_PASSWORD`; set but empty turns authentication off), hands it
+to QEMU as a `secret` object read from `$TMPDIR/m68k-machine-vnc-N.pw`
+(mode 600), and prints it with a ready `open 'vnc://:PASSWORD@localhost:590N'`
+line. `tools/rfb_client.py` answers the challenge itself (a small DES in
+the file, checked against the FIPS test vectors) and finds the password via
+`--password`, `$VNC_PASSWORD`, or that file, so scripts need no setup.
+Verified 2026-12-10 on ARM64/HVF: QEMU offers only VNC Authentication; the
+client connects with the file's password and is refused with a wrong one;
+Screen Sharing connected through the printed URL and stayed connected while
+the client took a screenshot of Wanderer on the same shared session.
+
 ## Known limits
 
 * **AROS's Wanderer crashes opening a drawer on an 8 KiB stack** -- the

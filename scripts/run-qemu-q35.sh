@@ -18,7 +18,8 @@
 # instead, with a virtio tablet and keyboard: watch it with any VNC viewer,
 # or drive it from a script (an RFB client) while a person watches. Use with
 # M68K_CFG=vm/M68K.CFG, since the board only renders and reads input in
-# interactive mode.
+# interactive mode. The server has a password (vm/vnc.sh): it is printed at
+# start, and VNC_PASSWORD=... chooses it.
 #
 # Firmware: probes a short list of known OVMF/edk2 code-pflash paths
 # (Homebrew macOS, common Linux distro paths). Override with the
@@ -129,7 +130,8 @@ else
 fi
 display=(-display none)
 if [[ -n "${VNC:-}" ]]; then
-    display=(-display none -vnc "$VNC" -device virtio-tablet-pci -device virtio-keyboard-pci)
+    . "$repo_root/vm/vnc.sh"
+    display=("${vnc_qemu_args[@]}" -device virtio-tablet-pci -device virtio-keyboard-pci)
     # ARM virt has no display device of its own; q35 has its VGA.
     [[ "$arch" == aarch64 ]] && display+=(-device ramfb)
 fi
