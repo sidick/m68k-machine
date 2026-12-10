@@ -10,9 +10,11 @@ machine core, the `m68k` crate (a pinned personal fork — by `rev`, never
 3.2 and AROS 68k. Native devices designed for this machine replace
 emulated silicon wherever bootstrapping allows. Read
 `docs/device-ledger.md` before adding or extending any guest-visible
-device — it carries the two standing rules (native-first; never hardcode
+device — it carries the standing rules (native-first; never hardcode
 AUTOCONFIG-placed addresses — ask `MachineBus`/`GuestMemory`, never
-compare against constants) and the permanent/capped/bring-up status of
+compare against constants; 68k drivers for PC/virtual hardware are
+written to run on x86sume too, through `pcie.library`/`devicetree.resource`
+only) and the permanent/capped/bring-up status of
 every device. `docs/combined-roadmap.md` has the phase plan;
 `docs/adr-000*.md` record the load-bearing decisions.
 

@@ -119,6 +119,31 @@ Where emulation is chosen anyway, it lands in the table below as
 **bring-up**, with a named successor and a retirement criterion, in the
 same change that introduces it.
 
+## The rule for drivers shared with x86sume
+
+*Set by the project owner, 2026-12-10.* x86sume (Emu68's x86 port,
+`~/src/external/emu68_86`) runs the same 68k OS over real PC hardware,
+reached only through 68k drivers on `pcie.library` and
+`devicetree.resource`. Both libraries are ABIs we implement too, and
+Emu68's `virtionet.device` and `sata.device` already run here unmodified
+(`docs/pcie-library.md` §12a). We differ on purpose: **host-side
+(native) code is welcome wherever it makes the machine faster**, so a
+native device (`rtgboard`, `hostblk`, `pktport`) stays the preferred
+path on this machine. Not every driver has to work on both machines.
+
+But when a 68k driver is written for *real or virtual PC hardware*
+(a PCI GPU, NIC, storage or audio controller) rather than for one of our
+native devices, write it so that it runs on both systems:
+- it talks to the device only through `pcie.library` (and
+  `devicetree.resource` for firmware-described hardware);
+- it maps BARs through the library rather than casting them to pointers;
+- it translates DMA addresses through the library;
+- it does no port I/O.
+
+Prefer devices QEMU models, so it can be tested on the UEFI board
+(and its x86sume counterpart) without the real card. Their driver sources
+are MPL-2.0: interface facts may be recorded, nothing copied (`CLAUDE.md`).
+
 ## The rule for addresses
 
 **Do not assume or hardcode memory locations.** AUTOCONFIG exists to
