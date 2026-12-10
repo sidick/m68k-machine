@@ -49,6 +49,13 @@ what this project ships (§2). The upstream API lineage is rondoval's
 `bcmpcie.library` (GPL) and the OpenPCI v3 interface; neither source
 is used.
 
+The MSI/MSI-X behaviour in §8.5.1 adds a second MPL-2.0 source under rule
+2: x86sume's `interrupt.library` (the message-interrupt provider its
+`pcie.library` calls), read alongside `pcie.library` itself at
+Emu68-tools revisions `pcie.library` 011ac10 (v2.0) and
+`interrupt.library` e1e742d (v1.13), 2026-12-10. Re-check against later
+revisions before relying on a detail that matters.
+
 ## 2. What the library is, on this machine
 
 *Design.* A clean-room, gcc-built Amiga library, **not** a port of the
@@ -519,7 +526,7 @@ mappings are this project's choice (*Design*).
   → `PCIE_ERR_INVAL`.
 - A function that already holds an allocation → `PCIE_ERR_BUSY`.
 - `flags` without `PCI_IRQ_INTX` (MSI/MSI-X only) → `PCIE_ERR_NOTSUPP`
-  (until a Phase 5 host with real MSI).
+  (until real MSI arrives with the Phase 4 VFIO step, §8.5).
 - `min > 1` → `PCIE_ERR_NOTSUPP`; function with INTERRUPT_PIN = 0 →
   `PCIE_ERR_NODEV`.
 - Success: allocate one vector, mask the function's `INTx` line at the
@@ -599,8 +606,8 @@ is planned with the VFIO step, as real interrupts on the x86 UEFI board
 
 #### 8.5.1 The behaviour to match when MSI is built
 
-Observed in x86sume's `pcie.library` and `interrupt.library` (Emu68-tools,
-as of 2026-12-10), read under §1's rule 2: these are facts a driver can
+Observed in x86sume's `pcie.library` and `interrupt.library` (revisions
+pinned in §1), read under §1's rule 2: these are facts a driver can
 observe, restated in our terms, so that a driver written on x86sume
 behaves the same here. How they are achieved there is not a model for
 us (below).
@@ -611,10 +618,28 @@ us (below).
 2. MSI, likewise;
 3. INTx, only if the flags allow it **and `min` is 1**.
 
+Before any step, the function's live state is read: if its MSI or MSI-X
+is already enabled (by anyone), the call is `PCIE_ERR_BUSY` — even for
+an INTx-only request — and an unreadable capability is `PCIE_ERR_IO`.
+
+A step that fails with `PCIE_ERR_NOMEM`, `PCIE_ERR_NOTSUPP` or
+`PCIE_ERR_NODEV` falls through to the next; any other error
+(`INVAL`, `BUSY`, `IO`) ends the call with that error. When no step
+grants anything, the call returns the last step's error, or
+`PCIE_ERR_NOTSUPP` if no step applied. So a driver asking for
+`MSIX | MSI` with `min` 4 on a function whose MSI-X table has 2 entries
+falls through to MSI and may be granted 4 there. MSI-X is also skipped
+(silently, as "not applicable") when the function's BARs have not been
+mapped yet, since its table lives in one.
+
 So a driver passing `MSIX | INTX` gets MSI-X wherever it can be
 delivered, and INTx elsewhere — which is what our INTx-only library
 already gives it. Whichever type is granted, `GetIntVectorType`
 reports it.
+
+One small divergence to resolve when this is built: there, `min == 0`
+is treated as 1; our §8.2 makes it `PCIE_ERR_INVAL`. Matching
+x86sume is the better choice for portability.
 
 **Counts.**
 
@@ -624,9 +649,11 @@ reports it.
   released and it fails.
 - MSI: a power-of-two block, at most 32 and at most what the capability
   advertises. It starts at the largest power of two not above
-  `min(max, capability)` and halves on shortage, down to `min`. The
-  message data of a block is aligned to its size, as the PCI MSI rules
-  require.
+  `min(max, capability)` and halves on shortage, stopping before it
+  would go below `min`. So the grant is always a power of two ≥ `min`;
+  if no such block fits (for example `min` 3 with `max` 3, whose
+  largest candidate is 2), the result is `PCIE_ERR_NOMEM`. The message
+  data of a block is aligned to its size, as the PCI MSI rules require.
 - Success returns the count granted (≥ 1), as for INTx.
 - With no interrupt provider able to deliver messages (on x86sume,
   `interrupt.library` older than 1.13), message types are
@@ -638,14 +665,22 @@ reports it.
 - Allocation programs every message but leaves each vector **masked**;
   unallocated MSI-X table entries stay masked too, because unmasking
   the function as a whole would otherwise expose them.
-- Adding a server to a vector enables the capability (if not already)
-  and then unmasks that vector. A second, different server on the same
+- Adding a server to a vector enables the capability and then unmasks
+  that vector. "Enables" is idempotent only for the library's own
+  allocation (a later vector of the same allocation finds it already
+  on); a function someone else had sending messages was refused at
+  allocation time, above, so it can never reach this step. A second, different server on the same
   vector is `PCIE_ERR_BUSY`; the same server again is `PCIE_OK`, as for
   INTx.
 - Removing a server masks its vector **before** detaching the handler.
 - Masking applies where the hardware can: always for MSI-X (the entry's
   mask bit), and for MSI only when the capability has per-vector
-  masking.
+  masking. *Design, for us:* that leaves MSI without per-vector masking
+  unable to keep the "mask before detaching" promise at the device. Here
+  the host must therefore also mask per vector **at the bridge** —
+  holding a vector's pending bit rather than forwarding it, as
+  `INTX_ENABLE` does for INTx — so the guest's INT2 server never sees a
+  vector with no handler, whatever the device supports.
 
 **Fail-closed rules.**
 
@@ -683,10 +718,29 @@ request, takes the interrupt, writes the end-of-interrupt — and the
 bridge carries per-vector pending bits to the guest's INT2 server.
 The library's visible behaviour above stays the same either way.
 
-A consequence for one idea in §2/`devicetree-resource.md`: running
-x86sume's own `pcie.library` here in place of ours would now also need
-its `interrupt.library`, which expects a real APIC described in the
-device tree. That is one more reason to keep our own library.
+That split puts three requirements on the bridge protocol, recorded now
+so they are designed in rather than discovered:
+
+- **Status back to the library.** The host does the writes and the
+  read-backs, so the protocol needs a per-request result the library
+  can turn into `PCIE_ERR_IO` (and the "keep the vectors, refuse
+  release until verifiably off" rule). A request that returns nothing
+  would be exactly the silent failure this project's rules forbid.
+- **The guest's own paths closed.** The host-programs-it rule is only
+  real if the guest cannot write the same registers another way: guest
+  config writes that touch a function's MSI or MSI-X capability
+  (address, data, control, mask) and guest writes into the MSI-X table
+  and pending-bit array through the mapped BAR must both be refused or
+  shadowed by the bridge, the way it already refuses writes to bridges
+  and absent functions.
+- **Per-vector masking at the bridge**, as in the lifecycle rules
+  above.
+
+This confirms what §2 and `devicetree-resource.md` §1 already say about
+running x86sume's own `pcie.library` here instead of ours: it needs a
+message-capable `interrupt.library`, and on PC hardware that library
+owns a real APIC described in the device tree — which this machine
+deliberately does not give the guest.
 
 ## 9. Two personalities of one card
 
