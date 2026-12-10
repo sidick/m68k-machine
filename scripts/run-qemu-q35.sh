@@ -2,7 +2,11 @@
 # Build and run the board-qemu-q35 UEFI application under QEMU's `q35`
 # machine with OVMF/edk2 firmware.
 #
-# Usage: scripts/run-qemu-q35.sh [extra qemu-system-x86_64 args...]
+# Usage: [ARCH=aarch64] scripts/run-qemu-q35.sh [extra qemu args...]
+#
+# ARCH=aarch64 runs the same crate built for aarch64-unknown-uefi under
+# QEMU's ARM `virt` machine with EDK2 (ADR 0001's SystemReady retarget): real
+# ECAM from ACPI MCFG, BARs assigned by firmware, exactly as on q35.
 #
 # Prints the guest's serial output (COM1) to stdout via `-serial stdio`,
 # which is what CI greps for the "PHASE0 BOARD-QEMU-Q35: ..." marker line.
@@ -23,16 +27,22 @@ profile="${BUILD_PROFILE:-debug}"
 case "$profile" in debug|release) ;; *) echo "error: BUILD_PROFILE must be debug or release" >&2; exit 1 ;; esac
 profile_flag=()
 [[ "$profile" == "release" ]] && profile_flag=(--release)
-efi_bin="$target_dir/x86_64-unknown-uefi/$profile/board-qemu-q35.efi"
+arch="${ARCH:-x86_64}"
+case "$arch" in
+    x86_64) triple=x86_64-unknown-uefi; boot_name=bootx64.efi ;;
+    aarch64) triple=aarch64-unknown-uefi; boot_name=bootaa64.efi ;;
+    *) echo "error: ARCH must be x86_64 or aarch64" >&2; exit 1 ;;
+esac
+efi_bin="$target_dir/$triple/$profile/board-qemu-q35.efi"
 esp_dir="$target_dir/board-qemu-q35-esp"
 
-echo "==> building board-qemu-q35 for x86_64-unknown-uefi ($profile)" >&2
-cargo build -p board-qemu-q35 --target x86_64-unknown-uefi --manifest-path "$repo_root/Cargo.toml" ${profile_flag[@]+"${profile_flag[@]}"}
+echo "==> building board-qemu-q35 for $triple ($profile)" >&2
+cargo build -p board-qemu-q35 --target "$triple" --manifest-path "$repo_root/Cargo.toml" ${profile_flag[@]+"${profile_flag[@]}"}
 
 echo "==> assembling ESP at $esp_dir" >&2
 rm -rf "$esp_dir"
 mkdir -p "$esp_dir/efi/boot"
-cp "$efi_bin" "$esp_dir/efi/boot/bootx64.efi"
+cp "$efi_bin" "$esp_dir/efi/boot/$boot_name"
 # A Kickstart ROM (licensed, never in the repo) the board loads from the ESP
 # instead of booting its embedded AROS. Opt-in; CI never sets it.
 if [[ -n "${KICKSTART_ROM:-}" ]]; then
@@ -47,6 +57,9 @@ fi
 # OVMF_CODE.fd name so a system with both prefers the one this script has
 # used historically.
 known_ovmf_paths=(
+    "/opt/homebrew/share/qemu/edk2-$arch-code.fd"
+    "/usr/share/qemu/edk2-$arch-code.fd"
+    "/usr/share/AAVMF/AAVMF_CODE.fd"
     "/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
     "/usr/share/qemu/edk2-x86_64-code.fd"
     "/usr/share/OVMF/OVMF_CODE.fd"
@@ -83,14 +96,19 @@ fi
 # built-in one, which UEFI itself drives for the ESP: the real-PCIe
 # milestones (docs/pcie-library.md) read it through pcibridge and, later,
 # hand it to the guest's sata.device without disturbing the firmware's.
-echo "==> launching qemu-system-x86_64 -M q35 (headless, -serial stdio)" >&2
+if [[ "$arch" == aarch64 ]]; then
+    # ARM virt: EDK2 as -bios (no vars store needed), a PCIe root with the
+    # same extra AHCI controller. Serial is the PL011 UEFI uses.
+    machine=(qemu-system-aarch64 -M virt -cpu cortex-a76 -bios "$ovmf_code")
+else
+    machine=(qemu-system-x86_64 -M q35 -drive if=pflash,format=raw,readonly=on,file="$ovmf_code")
+fi
+echo "==> launching ${machine[0]} ($arch, headless, -serial stdio)" >&2
 
-exec qemu-system-x86_64 \
-    -M q35 \
+exec "${machine[@]}" \
     -m 512M \
     -display none \
     -serial stdio \
-    -drive if=pflash,format=raw,readonly=on,file="$ovmf_code" \
     -drive format=raw,file="fat:rw:$esp_dir" \
     -net none \
     -device ich9-ahci,id=sata1 \

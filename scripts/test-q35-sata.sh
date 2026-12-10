@@ -19,7 +19,7 @@ ROM="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}"
 [ -f "$ROM" ] || { echo "error: Kickstart ROM $ROM not found" >&2; exit 1; }
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-q35-sata.XXXXXX")"
-trap 'rm -rf "$TMP"; pkill -f "qemu-system-x86_64.*$TMP" 2>/dev/null || true' EXIT
+trap 'rm -rf "$TMP"; pkill -f "qemu-system-.*$TMP" 2>/dev/null || true' EXIT
 
 [ -f nondistribution/emu68/sata.device ] || ./scripts/build-emu68-sata.sh
 ./scripts/build-sataprobe.sh
@@ -34,10 +34,10 @@ SATA_IMG="$TMP/sata.img" KICKSTART_ROM="$ROM" BUILD_PROFILE=release \
 QPID=$!
 ./scripts/ci-grep-serial.sh "SATAPROBE result" "$LOG" 900 "$QPID" || true
 pkill -P "$QPID" 2>/dev/null || true; kill "$QPID" 2>/dev/null || true
-pkill -f "qemu-system-x86_64.*$TMP" 2>/dev/null || true
+pkill -f "qemu-system-.*$TMP" 2>/dev/null || true
 sleep 1
 
-awk '!s[$0]++' "$LOG" | grep -E "SATAPROBE|\[sata\]" | sed 's/GUEST | //' | cut -c1-150
+awk '!s[$0]++' "$LOG" | grep -E "==> launching|SATAPROBE|\[sata\]" | sed 's/GUEST | //' | cut -c1-150
 grep -q "SATAPROBE result: ALL PASS" "$LOG" || { echo "FAIL: SataProbe did not report ALL PASS" >&2; exit 1; }
 grep -q "pcie.rom: board ROM loader: library started" "$LOG" || { echo "FAIL: pcie.library did not come from the board ROM" >&2; exit 1; }
 python3 -I scripts/make-sata-test-img.py verify "$TMP/sata.img"

@@ -909,7 +909,7 @@ solve (none of it is a surprise; the real bus just makes it concrete):
   publish a per-region translation and `pci_logic_to_physic_addr` must use it.
 - **Interrupt delivery** is polled status only; fine for a shared level
   line, but its latency and storm behaviour are untested with a live device.
-- The `virt` (aarch64) board is not wired yet; the same two modules apply.
+- ARM: see §14.2 (the UEFI board retargeted to QEMU `virt`).
 
 ### 14.1 M3: the real sata.device on the real AHCI controller
 
@@ -955,3 +955,33 @@ the host's DMA map, on a real controller, and completed through the INTx path
 M2 built. It is *one* drive on *one* controller type under QEMU's TCG, and
 the disk behind it is a plain file. It says nothing about ARM SoC
 controllers, DMA coherence, or an IOMMU (section 14, last list).
+
+### 14.2 The same board on ARM (QEMU `virt`, EDK2)
+
+ADR 0001's claim that SystemReady ARM is a retarget held for PCIe too: the
+unchanged `board-qemu-q35` crate, built for `aarch64-unknown-uefi` and run as
+`ARCH=aarch64 scripts/run-qemu-q35.sh` under QEMU `virt` + EDK2, needed **no
+source change** for ECAM. ACPI MCFG gives the window (`0x4010000000`, 256 MiB
+here), firmware assigns the BARs, the root bridge's windows come from
+`PciRootBridgeIo`. Proven on 2026-12-10:
+
+- the whole M1/M2 suite passes (enumeration, AHCI registers through the
+  aperture, host layout, DMA map, a real IDENTIFY with the completion interrupt
+  reaching `INTX_STATUS`);
+- `ARCH=aarch64 scripts/test-q35-sata.sh`: the unmodified `sata.device` on
+  Kickstart reads and writes the real AHCI disk, host-verified;
+- `ARCH=aarch64 scripts/test-q35-dt.sh`: `DTProbe` `ALL PASS` (tree matches
+  the bridge registers).
+
+What this does **not** prove, and why it is still true of real ARM hardware:
+QEMU's PCI is cache-coherent and has no IOMMU, so the DMA map is an identity
+of host physical addresses and no cache maintenance is exercised. On a real
+SoC the bus-master path needs cache clean/invalidate around DMA (or
+non-cacheable buffers), a translation through the IOMMU where one is in the
+way, and the MMIO accessors may need explicit barriers where UEFI's mapping
+is not Device-nGnRnE. EDK2 mapped the windows suitably here; that is firmware
+behaviour, not something this code guarantees. Link training and BAR
+assignment remain the firmware's.
+
+The bare-metal `board-qemu-virt` (no firmware, `-kernel`) is **not** given
+PCI: nothing there assigns BARs, and the UEFI route above is the supported one.

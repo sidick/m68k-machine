@@ -13,7 +13,7 @@ ROM="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}"
 [ -f "$ROM" ] || { echo "error: Kickstart ROM $ROM not found" >&2; exit 1; }
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-q35-dt.XXXXXX")"
-trap 'rm -rf "$TMP"; pkill -f "qemu-system-x86_64.*$TMP" 2>/dev/null || true' EXIT
+trap 'rm -rf "$TMP"; pkill -f "qemu-system-.*$TMP" 2>/dev/null || true' EXIT
 
 ./scripts/patch-dtprobe-hdf.sh nondistribution/m68k-machine.hdf "$TMP/boot.hdf" >/dev/null
 
@@ -25,9 +25,9 @@ KICKSTART_ROM="$ROM" BUILD_PROFILE=release \
 QPID=$!
 ./scripts/ci-grep-serial.sh "DTPROBE result" "$LOG" 900 "$QPID" || true
 pkill -P "$QPID" 2>/dev/null || true; kill "$QPID" 2>/dev/null || true
-pkill -f "qemu-system-x86_64.*$TMP" 2>/dev/null || true
+pkill -f "qemu-system-.*$TMP" 2>/dev/null || true
 sleep 1
 
-awk '!s[$0]++' "$LOG" | grep -E "DTPROBE|dtboard|devicetree" | sed 's/GUEST | //' | cut -c1-150
+awk '!s[$0]++' "$LOG" | grep -E "==> launching|DTPROBE|dtboard|devicetree" | sed 's/GUEST | //' | cut -c1-150
 grep -q "DTPROBE result: ALL PASS" "$LOG" || { echo "FAIL: DTProbe did not report ALL PASS" >&2; exit 1; }
 echo "ALL PASS: devicetree.resource on the q35 board, generated from the live map"

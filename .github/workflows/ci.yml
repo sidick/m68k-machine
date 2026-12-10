@@ -42,6 +42,9 @@ jobs:
       - name: cargo clippy -p board-qemu-q35 (x86_64-unknown-uefi)
         run: cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
 
+      - name: cargo clippy -p board-qemu-q35 (aarch64-unknown-uefi)
+        run: cargo clippy -p board-qemu-q35 --target aarch64-unknown-uefi -- -D warnings
+
       # NOT `cargo test --workspace`: the board crates are bare-metal-only
       # (no_std, custom target, no host runner) and would fail to build
       # for the default host target. machine-core and machine-hosted are
@@ -185,6 +188,58 @@ jobs:
         with:
           name: qemu-q35-serial-log
           path: q35-serial.log
+          if-no-files-found: ignore
+
+  # The same UEFI board retargeted to ARM (ADR 0001): aarch64-unknown-uefi
+  # under QEMU's `virt` machine with EDK2. Real ECAM from ACPI MCFG, the same
+  # PCI checks and AROS boot as q35. `virt` has no built-in AHCI controller,
+  # so there is one (the extra one), not two.
+  qemu-uefi-aarch64:
+    name: qemu-uefi (aarch64 virt, EDK2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Sync toolchain from rust-toolchain.toml
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install qemu-system-arm and EDK2 for ARM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm qemu-efi-aarch64
+
+      - name: Build board-qemu-q35 for aarch64
+        run: cargo build -p board-qemu-q35 --target aarch64-unknown-uefi
+
+      - name: Run under QEMU and wait for the AROS boot
+        run: |
+          ARCH=aarch64 ./scripts/run-qemu-q35.sh > uefi-aa64-serial.log 2>&1 &
+          qemu_pid=$!
+          ./scripts/ci-grep-serial.sh \
+            "'chip memory'" \
+            uefi-aa64-serial.log \
+            300 \
+            "$qemu_pid"
+
+      - name: Check the boot and PCI markers
+        run: |
+          ./scripts/check-serial-markers.sh uefi-aa64-serial.log \
+            "PHASE0 BOARD-QEMU-Q35: ALL CHECKS PASSED" \
+            "PHASE4 BOARD-QEMU-Q35: PCI CHECKS PASSED" \
+            "function(s), 1 AHCI controller(s)" \
+            "IDENTIFY data landed in guest RAM through the DMA table" \
+            "completion interrupt reaches INTX_STATUS" \
+            "PHASE1 BOARD-QEMU-Q35: overlay cleared" \
+            "'chip memory'"
+
+      - name: Upload serial log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-uefi-aarch64-serial-log
+          path: uefi-aa64-serial.log
           if-no-files-found: ignore
 
   # AROS 68k smoke boot: build machine-hosted, boot the vendored,
