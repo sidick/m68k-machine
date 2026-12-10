@@ -473,3 +473,20 @@ the `ffs-intl` build refuse.
 None of this is a storage defect on our side, and none of it blocks the
 boards -- but it does mean the CI-friendly AROS image is not ready to be
 a gate yet.
+
+**Resolved (2026-12-10): AROS reaches Wanderer from its own userland.**
+`scripts/make-aros-image.py` (run with amibake's venv, which carries
+amitools) takes the `output = ["dir"]` tree of the `aros68k` recipe and builds
+an RDB disk with one **`DOS\3`** (`ffs+intl`) bootable partition, skipping the
+names FFS cannot hold -- 13 of ~4,800 entries: five Fonts pairs (`Dustismo
+Roman Bold Italic`, `Open Sans Extrabold Italic`, `Spectral ExtraLight
+Italic`, `Work Sans ExtraBold Italic`, `Work Sans ExtraLight Italic`, each
+`.font` + `.otag`) and three wallpaper JPEGs. Booted over `hostblk` against the
+vendored ROM pair (`machine-hosted --rom ... --ext-rom ... --hostblk
+aros.hdf`, 3000 frames), the Startup-Sequence runs, Wanderer opens, and the
+screenshot shows its menu bar and the `RAM Disk` and `AROS` volume icons. That
+is the diagnosis above confirmed from the other side: a `DOS\3` volume with
+short names resolves, so the failure was AROS's handler and `DOS\7`, nothing of
+ours. (Metadata: protection bits and comments come from the `.uaem`
+sidecars; timestamps are zeroed.)
+

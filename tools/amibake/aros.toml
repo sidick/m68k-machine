@@ -20,7 +20,12 @@
 # comes with the base, so there is nothing to assemble by hand and
 # nothing licensed in the result.
 #
-# STATUS: builds cleanly, boots to an AROS Shell, and does NOT yet reach
+# STATUS (hdf output): builds cleanly, boots to an AROS Shell, and does NOT
+# reach Wanderer -- but scripts/make-aros-image.py turns this recipe's `dir`
+# output into a DOS\3 image that DOES (docs/storage.md, "Resolved"). The
+# original note, for the hdf output:
+#
+# builds cleanly, boots to an AROS Shell, and does NOT yet reach
 # Wanderer -- no name inside the filesystem resolves, because the image
 # must be DOS\7 (AROS ships >30-character filenames) and the ROM
 # mounting it appears not to implement long names. See `docs/storage.md`,
