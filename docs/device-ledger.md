@@ -196,7 +196,7 @@ only once `hostblk` no longer occupies one of them for the duration.
 | Planar renderer | capped | RTG | never fully; stops growing (below) |
 | Blitter | capped | RTG | never fully; stops growing (below) |
 | `hostblk` doorbell card | permanent | — | never; the machine's own storage |
-| MIRAGE block plane | **retirement candidate**, off the boot path | `hostblk` (already the storage path) | MIRAGE was dropped from this project 2026-12-10; removal awaits the owner's word |
+| MIRAGE block plane | **dormant** — kept in the tree, attached by nothing | `hostblk` (already the storage path) | not scheduled; MIRAGE was dropped from the plan 2026-12-10 and the code is kept just in case |
 | Cirrus CL-GD542x | **bring-up** | generic virtual board (ADR 0002) | demoted to compatibility tier, not removed |
 | Graffity Z2/Z3 | **bring-up** | as Cirrus | as Cirrus |
 | `input` native input card | permanent | — | never; the machine's own keyboard/mouse path |
@@ -312,9 +312,14 @@ is not going to be reversed. Should in-guest management of disk images
 ever be wanted, the stated fallback is emulating a ZuluSCSI, whose
 vendor extensions manage its SD card's contents — a bring-up-style
 emulation of existing hardware, justified because the guest-side tools
-already exist. `mirage.rs` therefore becomes a retirement candidate; it
-has not been removed, and when it is its row moves to "Retired" below
-with the commit, per the rules at the end of this file.
+already exist. The owner's call on the code is to **keep it, disabled,
+just in case**. It already is: the card exists only if a board layer
+calls `MachineBus::with_mirage`, and nothing does — not the hosted
+runner (there is no command-line flag for it), not either board crate.
+Without that call there is no AUTOCONFIG board and no register window,
+so no guest can see it. Only `machine-core`'s own unit tests construct
+it, which is what keeps it compiling and working rather than rotting.
+Do not add a caller without reopening this decision.
 *Cost of keeping:* ~1,100 lines including tests, carried without being
 on any critical path. It also carries a live cost the RFC still needs to
 close: §4.1's register sketch is under-specified for a real hardware

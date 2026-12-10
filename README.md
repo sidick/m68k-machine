@@ -42,8 +42,8 @@ The devices behind that boot, tracked device-by-device in
   (`m68k/hostblk-rom/`), verified against devsoak
   (`docs/hostblk-soak.md`) and devtest (`docs/devtest-hostblk.md`).
   Gayle IDE, its bring-up predecessor, has been retired. MIRAGE's block
-  plane (`mirage.rs`) is still in the tree, off the boot path, but
-  MIRAGE has been dropped from the plan and the file is due to retire.
+  plane (`mirage.rs`) is kept in the tree but dormant — nothing
+  attaches it — since MIRAGE has been dropped from the plan.
 - **Filesystems run on the host** (ADR 0004): a DosPacket transport
   card (`pktport`) carries AmigaDOS packets to a thin m68k handler
   stub, behind which `amiga-ffs` (host-implemented FFS, one filesystem
