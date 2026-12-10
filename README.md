@@ -25,6 +25,14 @@ shared `machine-core` end to end, which both bare-metal board layers
 embed byte-identically, but those layers' own device bring-up is Phase
 4/5 hardware work — see the annotation in `docs/combined-roadmap.md`.
 
+**Phase 4 — under way (2026-12-10).** The UEFI board (`board-qemu-q35`,
+built for x86-64 and ARM64) now has storage, input, the machine's device
+tree and real PCIe, and there is a try-it VM image that boots straight
+into AROS's Wanderer, or your own Kickstart and AmigaOS
+(`docs/vm-image.md`). Not yet: RTG or network on that board, a run under
+Linux KVM, or anything on physical hardware. `docs/combined-roadmap.md`
+has the per-phase status and what comes next.
+
 The devices behind that boot, tracked device-by-device in
 `docs/device-ledger.md`:
 
@@ -89,7 +97,7 @@ measurements as planned. Rock 5B hardware pre-checks are tracked in
 | `crates/machine-core` | `#![no_std]` library: the guest-visible address bus (`MachineBus`), chipset registers, CIAs, software blitter, the stop-gap planar renderer (§8.1), Zorro AUTOCONFIG and fast RAM, and the native `hostblk` (block storage), `pktport` (filesystem transport), `rtgboard` (RTG display) and `input` device cards. |
 | `crates/machine-hosted` | Hosted `std` runner: boots a real ROM, drives the guest under `m68k-rs`, hosts `pktvol` (the `amiga-ffs`/`amiga-rdb`-backed filesystem service behind `pktport`), and supports `--screenshot`/`--inspect` for diagnostics (`docs/screenshots.md`). |
 | `crates/board-qemu-virt` | aarch64 bare-metal board layer targeting QEMU's `virt` machine (`aarch64-unknown-none`); runs a real `CpuCore` and steps guest instructions with no host OS. |
-| `crates/board-qemu-q35` | x86-64 board layer targeting QEMU's `q35` machine. |
+| `crates/board-qemu-q35` | The UEFI board layer: QEMU's `q35` on x86-64 and `virt` on ARM64 (`x86_64-unknown-uefi`, `aarch64-unknown-uefi`), with an interactive mode used by the try-it VM image. |
 | `m68k/` | The m68k-side stack: boot ROMs and drivers that run *on* the emulated CPU, built with amiga-gcc — `hostblk-rom`, `pktport-rom` + `pktport-handler` (the DosPacket handler stub), `input-rom`, and a `hello` smoke test. Built via `scripts/build-*.sh` and amibake recipes under `tools/amibake/`. |
 | `docs/` | Design and process documents (proposal, roadmap, ADRs, protocol specs, findings, hardware checklists). |
 

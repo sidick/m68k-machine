@@ -323,7 +323,8 @@ and what it deliberately does not, is recorded as an annotation on that
 exit line in `docs/combined-roadmap.md` rather than restated here —
 read it there. The short form: the gate runs the shared `machine-core`
 through `machine-hosted` (the same core the board layers embed, byte
-for byte), while the bare-metal board crates have no storage/RTG/input/
-PCI devices wired and their device bring-up (real-ECAM `PciBackend` and
-the rest) moves explicitly to the Phase 4/5 hardware work where ADR
-0001's decision needs it.
+for byte); when it was met (2026-09-15) the bare-metal board crates had
+no storage/RTG/input/PCI devices wired, and that bring-up moved
+explicitly to Phase 4. Since 2026-12-10 the UEFI board has storage,
+input, the device tree and a real-ECAM `PciBackend`; RTG and network on
+it are still open, and `board-qemu-virt` has none of it.

@@ -213,7 +213,7 @@ healthy boot narrates anything on its own.
 
 ## The Phase 1 exit criterion
 
-`docs/combined-roadmap.md`'s Phase 1 exit criterion currently reads:
+`docs/combined-roadmap.md`'s Phase 1 exit criterion reads (the roadmap's 2026-12-10 revision keeps the wording and records beneath it how it was met in substance):
 "Kickstart 3.2 reaches the strap and idles in the boot menu on both
 harnesses, **observed via serial**". That was flagged elsewhere as
 unachievable on the grounds that retail Kickstart never writes to
