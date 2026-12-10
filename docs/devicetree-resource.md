@@ -182,9 +182,19 @@ unterminated inputs regardless.
   reader on every one, with exactly one loader outcome and no registration of
   a refused tree.
 
+* **q35 board, real ECAM (2026-12-10):** `scripts/test-q35-dt.sh` boots
+  Kickstart under QEMU/OVMF with the generated tree; `DTProbe` reports
+  `ALL PASS`, including `/pci` `ranges`/`dma-ranges` equal to the bridge's raw
+  registers (non-identity bus addresses) beside the real ECAM backend.
+  `test-q35-sata.sh` still passes with the extra card on the chain.
+
+**Firmware trees are deliberately not passed through.** The firmware's
+description (ACPI on q35, the real FDT on `virt`) describes the *host*; the
+guest sees the machine the bus builds, whose RAM, bridge window and DMA map
+the tree already generates from live state. Re-exporting host nodes would
+describe hardware the guest cannot touch. So the bare-metal boards attach the
+same generated tree: q35 does so for Kickstart boots (like the bridge it
+describes); `virt` runs AROS only and has no bridge yet, so it has no consumer.
+
 Not done: no Emu68 consumer runs against it (§1: none that we run needs it;
-building `ListDeviceTree` as an oracle remains optional); the bare-metal
-boards (`board-qemu-virt` has a real firmware FDT, `board-qemu-q35` would
-synthesise one from ACPI) do not attach the card — passing a firmware tree
-through is the next step and needs a `with_dtboard_fixed`-style path plus
-adjusting the tree for what the guest actually sees.
+building `ListDeviceTree` as an oracle remains optional).

@@ -672,6 +672,10 @@ fn boot_guest(kickstart: Option<Vec<u8>>, mut ecam: Option<pci::EcamHost>) {
         print_line(line);
     }
 
+    // The tree the dtboard card generates into (Kickstart boots only, like
+    // the pcibridge it describes).
+    let mut dt_blob = vec![0u8; machine_core::fdt::MACHINE_TREE_MAX];
+
     let mut machine_bus = MachineBus::new(&mut chip_ram, main_rom);
     if let Some(ext) = ext_rom {
         machine_bus = machine_bus.with_ext_rom(ext);
@@ -704,6 +708,12 @@ fn boot_guest(kickstart: Option<Vec<u8>>, mut ecam: Option<pci::EcamHost>) {
             }
             None => print_line("pcibridge: no ECAM bus found -- guest has no PCI"),
         }
+        // The machine's own device tree, generated from the live map after
+        // the bridge is attached so /pci is described (docs/devicetree-resource.md).
+        // The firmware's tree (ACPI here) describes the host, not the machine
+        // the guest sees, so it is deliberately not passed through.
+        machine_bus = machine_bus.with_dtboard(&mut dt_blob, "68040");
+        print_line("dtboard: device-tree card attached");
     }
 
     let mut bus = Bus(machine_bus);
