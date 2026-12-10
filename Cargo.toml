@@ -78,3 +78,12 @@ amiga-rom = "0.4.0"
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+# The UEFI board's `boot_guest` builds the ~12 KB `MachineBus` through a
+# chain of by-value `with_*()` calls. Unoptimised, every intermediate gets
+# its own stack slot: a 184 KiB frame, which overflows ArmVirtQemu's DXE
+# stack (a Data abort in __chkstk at the guard page; OVMF's x86 stack
+# happens to be big enough). opt-level 1 lets LLVM merge those slots. Debug
+# assertions and overflow checks stay on.
+[profile.dev.package.board-qemu-q35]
+opt-level = 1
