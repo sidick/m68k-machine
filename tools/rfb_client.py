@@ -7,8 +7,9 @@ watch the same display in a real VNC viewer.
 Provenance: copied from the project owner's BSD-2 ~/src/amirfb
 (tools/rfb_client.py, 2026-12-10), where it drives amirfb's in-guest RFB
 server. Changed: this header, `--to host:port` on every command, exact
-reads in the handshake, and VNC Authentication (`--password`, DES). Notes below about amirfb's server, Copperline and
-amiberry are its original context; QEMU's server follows the same RFB rules.
+reads in the handshake, and VNC Authentication (`--password`, DES). Notes
+below about amirfb's server, Copperline and amiberry are its original
+context; QEMU's server follows the same RFB rules.
 
 Button bits match src/amiga/rfb_server.c's on_pointer(): bit0 (0x01) left,
 bit1 (0x02) middle, bit2 (0x04) right/menu -- standard RFB PointerEvent
@@ -88,15 +89,19 @@ class RfbProtocolError(RuntimeError):
 PASSWORD = None
 
 
-def _password_for(port):
+def _password_for(host, port):
     if PASSWORD is not None:
         return PASSWORD
     if "VNC_PASSWORD" in os.environ:
         return os.environ["VNC_PASSWORD"]
-    path = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"m68k-machine-vnc-{port - 5900}.pw")
+    # The file only describes servers on this machine.
+    if host not in ("127.0.0.1", "localhost", "::1") or port < 5900:
+        return None
+    tmp = os.environ.get("TMPDIR") or "/tmp"
+    path = os.path.join(tmp, f"m68k-machine-vnc-{os.getuid()}-{port - 5900}.pw")
     try:
-        with open(path) as f:
-            return f.read().strip()
+        with open(path, encoding="utf-8") as f:
+            return f.read().rstrip("\n")  # vnc.sh writes none; a hand-made file may
     except OSError:
         return None
 
@@ -172,7 +177,7 @@ def des_encrypt_block(key, block):
 def vnc_auth_response(password, challenge):
     """RFB VNC Authentication: DES the 16-byte challenge with the password
     (truncated/zero-padded to 8 bytes) as key, each key byte bit-reversed."""
-    pw = password.encode("latin-1")[:8].ljust(8, b"\0")
+    pw = password.encode("utf-8")[:8].ljust(8, b"\0")  # QEMU keys on the bytes
     key = bytes(int(f"{b:08b}"[::-1], 2) for b in pw)
     return des_encrypt_block(key, challenge[:8]) + des_encrypt_block(key, challenge[8:16])
 
@@ -187,7 +192,7 @@ def _handshake(host, port):
         reason = recv_exact(s, struct.unpack(">I", recv_exact(s, 4))[0])
         raise RuntimeError(f"server refused: {reason.decode(errors='replace')}")
     types = recv_exact(s, n)
-    password = _password_for(port)
+    password = _password_for(host, port)
     if 2 in types and password:
         s.sendall(bytes([2]))
         s.sendall(vnc_auth_response(password, recv_exact(s, 16)))
@@ -592,15 +597,21 @@ if __name__ == "__main__":
     rest = argv[1:]
     if "--to" in rest:
         i = rest.index("--to")
+        if i + 1 >= len(rest):
+            raise SystemExit("--to needs a value")
         DEFAULT_HOST, DEFAULT_PORT = _parse_host_port(rest[i + 1])
         del rest[i:i + 2]
     if "--password" in rest:
         i = rest.index("--password")
+        if i + 1 >= len(rest):
+            raise SystemExit("--password needs a value")
         PASSWORD = rest[i + 1]
         del rest[i:i + 2]
     button = BUTTON_LEFT
     if "--button" in rest:
         i = rest.index("--button")
+        if i + 1 >= len(rest):
+            raise SystemExit("--button needs a value")
         button = 1 << int(rest[i + 1])
         del rest[i:i + 2]
     double = "--double" in rest

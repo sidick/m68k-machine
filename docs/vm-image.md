@@ -80,10 +80,10 @@ for a local window. This replaces QMP `screendump`/`input-send-event` for
 interactive work; CI stays headless.
 
 The server always has a password, because macOS Screen Sharing won't
-connect to one without (VNC Authentication, so at most 8 characters).
+connect to one without (VNC Authentication, so at most 8 bytes).
 `vm/vnc.sh`, sourced by all three run scripts, makes a random one each run
 (or takes `VNC_PASSWORD`; set but empty turns authentication off), hands it
-to QEMU as a `secret` object read from `$TMPDIR/m68k-machine-vnc-N.pw`
+to QEMU as a `secret` object read from `$TMPDIR/m68k-machine-vnc-UID-N.pw`
 (mode 600), and prints it with a ready `open 'vnc://:PASSWORD@localhost:590N'`
 line. `tools/rfb_client.py` answers the challenge itself (a small DES in
 the file, checked against the FIPS test vectors) and finds the password via
