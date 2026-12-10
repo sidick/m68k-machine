@@ -56,18 +56,24 @@ fi
 # still at the same /usr/share/OVMF/ directory) -- probed after the older
 # OVMF_CODE.fd name so a system with both prefers the one this script has
 # used historically.
-known_ovmf_paths=(
-    "/opt/homebrew/share/qemu/edk2-$arch-code.fd"
-    "/usr/share/qemu/edk2-$arch-code.fd"
-    "/usr/share/AAVMF/AAVMF_CODE.fd"
-    "/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
-    "/usr/share/qemu/edk2-x86_64-code.fd"
-    "/usr/share/OVMF/OVMF_CODE.fd"
-    "/usr/share/OVMF/OVMF_CODE_4M.fd"
-    "/usr/share/edk2/ovmf/OVMF_CODE.fd"
-    "/usr/share/ovmf/OVMF.fd"
-    "/usr/share/qemu/OVMF.fd"
-)
+if [[ "$arch" == aarch64 ]]; then
+    known_ovmf_paths=(
+        "/opt/homebrew/share/qemu/edk2-aarch64-code.fd"
+        "/usr/share/qemu/edk2-aarch64-code.fd"
+        "/usr/share/AAVMF/AAVMF_CODE.fd"
+        "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd"
+    )
+else
+    known_ovmf_paths=(
+        "/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
+        "/usr/share/qemu/edk2-x86_64-code.fd"
+        "/usr/share/OVMF/OVMF_CODE.fd"
+        "/usr/share/OVMF/OVMF_CODE_4M.fd"
+        "/usr/share/edk2/ovmf/OVMF_CODE.fd"
+        "/usr/share/ovmf/OVMF.fd"
+        "/usr/share/qemu/OVMF.fd"
+    )
+fi
 
 ovmf_code="${OVMF_CODE:-}"
 if [[ -z "$ovmf_code" ]]; then
