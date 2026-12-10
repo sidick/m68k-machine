@@ -593,7 +593,9 @@ the allocation is undone on failure); requires `dev->irq != 0`.
 needs it; drivers fall back to `PCI_IRQ_INTX`). `DisableMSI`,
 `MaskMSI`, `UnmaskMSI` are no-ops. If `FindCapability(dev, 5)` is
 asked it still answers truthfully for functions that have one — the
-device may *offer* MSI; the library just can't deliver it.
+device may *offer* MSI; the library just can't deliver it. Real MSI/MSI-X
+is planned with the VFIO step, as real interrupts on the x86 UEFI board
+(`combined-roadmap.md`, Phase 4).
 
 ## 9. Two personalities of one card
 
