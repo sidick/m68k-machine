@@ -24,3 +24,4 @@
 # `git add -A`, which is precisely the accident an ignore rule exists to
 # make impossible.
 /.amibake-cache/
+__pycache__/
