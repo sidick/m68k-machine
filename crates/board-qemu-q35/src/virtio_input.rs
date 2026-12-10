@@ -88,6 +88,9 @@ fn wr64(a: u64, v: u64) {
 }
 
 pub struct VirtioInput {
+    /// Ring length actually negotiated (`QUEUE_LEN` or the device's
+    /// smaller maximum): every ring index is modulo this.
+    len: u16,
     notify: u64,
     avail: u64,
     used: u64,
@@ -188,7 +191,15 @@ impl VirtioInput {
 
         // Reset, then ACK + DRIVER, accept VERSION_1 (feature bit 32) only.
         wr8(common + 20, 0);
-        while rd8(common + 20) != 0 {}
+        // Bounded: a device (or an unmapped BAR reading all-ones) that never
+        // shows the reset is refused, not waited on forever.
+        let mut spins = 0u32;
+        while rd8(common + 20) != 0 {
+            spins += 1;
+            if spins > 1_000_000 {
+                return None;
+            }
+        }
         wr8(common + 20, STATUS_ACK | STATUS_DRIVER);
         wr32(common, 1); // device_feature_select = 1 (bits 32..63)
         if rd32(common + 4) & 1 == 0 {
@@ -235,6 +246,7 @@ impl VirtioInput {
         wr16(common + 28, 1); // queue_enable
 
         let mut me = VirtioInput {
+            len: n,
             notify: notify + notify_off * mult as u64,
             avail,
             used,
@@ -283,7 +295,7 @@ impl VirtioInput {
 
     /// Drain completed events into `out`, re-posting each buffer.
     pub fn poll(&mut self, out: &mut Vec<Event>) {
-        let n = QUEUE_LEN as u64;
+        let n = self.len as u64;
         fence(Ordering::SeqCst);
         let used_idx = rd16(self.used + 2);
         let mut reposted = false;

@@ -44,7 +44,7 @@ use core::ptr::addr_of_mut;
 use m68k::{AddressBus, CpuCore, CpuType, CycleBatchControl, CycleBatchExit};
 use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::render::Renderer;
-use machine_core::{MachineBus, CHIP_RAM_BASE, CHIP_RAM_SIZE, ROM_WINDOW_SIZE};
+use machine_core::{MachineBus, CHIP_RAM_SIZE, ROM_WINDOW_SIZE};
 use uefi::boot::ScopedProtocol;
 use uefi::prelude::*;
 use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput};
@@ -433,6 +433,7 @@ fn load_kickstart() -> Option<Vec<u8>> {
     // volume (QEMU's virtual FAT over a host folder) so the image itself
     // never has to be edited.
     let own = boot::get_image_file_system(boot::image_handle()).ok();
+    let own_first = own.is_some();
     let mut volumes = Vec::new();
     if let Some(v) = own {
         volumes.push(v);
@@ -447,10 +448,18 @@ fn load_kickstart() -> Option<Vec<u8>> {
     let path = uefi::cstr16!("\\KICKSTART.ROM");
     for (i, sfs) in volumes.into_iter().enumerate() {
         let mut fs = FileSystem::new(sfs);
-        if !matches!(fs.try_exists(path), Ok(true)) {
-            continue;
+        match fs.try_exists(path) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                // Never a silent skip: a ROM may be there and unreadable.
+                print_line(&format!(
+                    "Kickstart: cannot look for \\KICKSTART.ROM on volume {i} ({e:?}) -- skipped"
+                ));
+                continue;
+            }
         }
-        let which = if i == 0 {
+        let which = if i == 0 && own_first {
             "the ESP"
         } else {
             "a drop-in volume"
@@ -669,7 +678,7 @@ fn boot_guest(
             tight_loop: u64::MAX,
         }
     } else if kickstart.is_some() {
-        print_line("-- booting Kickstart (from the ESP) on a real m68k::CpuCore --");
+        print_line("-- booting Kickstart on a real m68k::CpuCore --");
         KICKSTART_LIMITS
     } else {
         print_line("-- booting AROS 68k on a real m68k::CpuCore --");
@@ -801,6 +810,10 @@ fn boot_guest(
         None
     };
     let mut shown_frame = bus.0.frames();
+    // Interactive: the guest is someone's desktop, so no watchdog of ours
+    // ends it -- not the limits, and not the exception-storm detector (a
+    // program may legitimately take the same trap in a loop, e.g. F-line
+    // emulation). A clean halt still ends it.
     let interactive_mode = cfg.interactive;
 
     let outcome = 'outer: loop {
@@ -938,49 +951,59 @@ fn boot_guest(
             }
             CycleBatchExit::AlineTrap { opcode } => {
                 let _ = opcode;
-                if track_exception(
-                    "A-line",
-                    cpu.ppc,
-                    &mut last_exception,
-                    &mut exception_streak,
-                ) {
+                if !interactive_mode
+                    && track_exception(
+                        "A-line",
+                        cpu.ppc,
+                        &mut last_exception,
+                        &mut exception_streak,
+                    )
+                {
                     break 'outer BootOutcome::Wedged;
                 }
                 cpu.take_aline_exception(&mut bus);
             }
             CycleBatchExit::FlineTrap { opcode } => {
                 let _ = opcode;
-                if track_exception(
-                    "F-line",
-                    cpu.ppc,
-                    &mut last_exception,
-                    &mut exception_streak,
-                ) {
+                if !interactive_mode
+                    && track_exception(
+                        "F-line",
+                        cpu.ppc,
+                        &mut last_exception,
+                        &mut exception_streak,
+                    )
+                {
                     break 'outer BootOutcome::Wedged;
                 }
                 cpu.take_fline_exception(&mut bus);
             }
             CycleBatchExit::TrapInstruction { trap_num } => {
-                if track_exception("TRAP", cpu.ppc, &mut last_exception, &mut exception_streak) {
+                if !interactive_mode
+                    && track_exception("TRAP", cpu.ppc, &mut last_exception, &mut exception_streak)
+                {
                     break 'outer BootOutcome::Wedged;
                 }
                 cpu.take_trap_exception(&mut bus, trap_num);
             }
             CycleBatchExit::Breakpoint { bp_num } => {
                 let _ = bp_num;
-                if track_exception("BKPT", cpu.ppc, &mut last_exception, &mut exception_streak) {
+                if !interactive_mode
+                    && track_exception("BKPT", cpu.ppc, &mut last_exception, &mut exception_streak)
+                {
                     break 'outer BootOutcome::Wedged;
                 }
                 cpu.take_bkpt_exception(&mut bus);
             }
             CycleBatchExit::IllegalInstruction { opcode } => {
                 let _ = opcode;
-                if track_exception(
-                    "illegal",
-                    cpu.ppc,
-                    &mut last_exception,
-                    &mut exception_streak,
-                ) {
+                if !interactive_mode
+                    && track_exception(
+                        "illegal",
+                        cpu.ppc,
+                        &mut last_exception,
+                        &mut exception_streak,
+                    )
+                {
                     break 'outer BootOutcome::Wedged;
                 }
                 cpu.take_illegal_exception(&mut bus);
@@ -1026,23 +1049,6 @@ fn boot_guest(
     // land after everything CI already asserts (this project's own past
     // CI race, referenced in the task brief this was written against).
     present_to_gop(&mut bus);
-}
-
-/// Reconstruct chip RAM's contents through the bus's own bounds-checked
-/// read path. `MachineBus` borrows its backing array exclusively for its
-/// whole lifetime and exposes no direct slice accessor -- same constraint
-/// `machine-hosted`'s `screenshot.rs` documents for its identically-named
-/// function -- so reading every byte back out through `bus.0.read_byte`
-/// is what avoids aliasing the `&mut` `chip_ram` reference `bus` already
-/// holds. Heap-backed (`Vec`), unlike `board-qemu-virt`'s static-buffer
-/// equivalent: this board already uses the `uefi` crate's boot-services
-/// allocator for `chip_ram` itself (this function's caller), so a second
-/// 2 MB heap buffer costs nothing new. One-off cost, called once after
-/// the boot run ends, never per emulated frame.
-fn snapshot_chip_ram(bus: &mut Bus) -> Vec<u8> {
-    (0..CHIP_RAM_SIZE as u32)
-        .map(|offset| bus.0.read_byte(CHIP_RAM_BASE + offset))
-        .collect()
 }
 
 /// Render the boot run's final picture and present it through the UEFI
@@ -1094,11 +1100,10 @@ fn present_to_gop(bus: &mut Bus) {
         mode.pixel_format()
     ));
 
-    let chip_ram = snapshot_chip_ram(bus);
     let mut staging = vec![0u32; MAX_WIDTH * MAX_HEIGHT];
     let mut fb = Framebuffer::new(&mut staging, MAX_WIDTH, MAX_HEIGHT)
         .expect("staging is sized exactly to MAX_WIDTH * MAX_HEIGHT");
-    Renderer::new().render(&bus.0.chipset, &chip_ram, &mut fb);
+    Renderer::new().render(&bus.0.chipset, bus.0.chip_ram(), &mut fb);
 
     let mut host_pixels = vec![0xFF00_0000u32; host_w * host_h]; // opaque black letterbox
     present::blit_scaled_centered(

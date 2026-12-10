@@ -58,20 +58,47 @@ impl Config {
             return cfg;
         };
         let mut fs = FileSystem::new(sfs);
-        let Ok(bytes) = fs.read(uefi::cstr16!("\\M68K.CFG")) else {
-            return cfg; // absent: the normal (CI) case
+        let path = uefi::cstr16!("\\M68K.CFG");
+        match fs.try_exists(path) {
+            Ok(true) => {}
+            Ok(false) => return cfg, // absent: the normal (CI) case
+            Err(e) => {
+                print_line(&alloc::format!(
+                    "M68K.CFG: cannot look for it ({e:?}) -- defaults"
+                ));
+                return cfg;
+            }
+        }
+        let bytes = match fs.read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                print_line(&alloc::format!("M68K.CFG: unreadable ({e:?}) -- defaults"));
+                return cfg;
+            }
         };
-        let text = core::str::from_utf8(&bytes).unwrap_or("");
+        let Ok(text) = core::str::from_utf8(&bytes) else {
+            print_line("M68K.CFG: not UTF-8 text -- defaults");
+            return cfg;
+        };
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
-            let yes = matches!(v, "yes" | "true" | "1" | "on");
-            match k {
-                "interactive" => cfg.interactive = yes,
-                "disk" => cfg.disk_writable = v == "writable",
+            let v = v.to_ascii_lowercase();
+            let flag = match v.as_str() {
+                "yes" | "true" | "1" | "on" => Some(true),
+                "no" | "false" | "0" | "off" => Some(false),
+                _ => None,
+            };
+            match (k, v.as_str(), flag) {
+                ("interactive", _, Some(f)) => cfg.interactive = f,
+                ("disk", "writable" | "rw", _) => cfg.disk_writable = true,
+                ("disk", "read-only" | "readonly" | "ro", _) => cfg.disk_writable = false,
+                ("interactive" | "disk", _, _) => print_line(&alloc::format!(
+                    "M68K.CFG: {k} = {v:?} not understood -- ignored"
+                )),
                 _ => print_line(&alloc::format!("M68K.CFG: unknown key {k:?} ignored")),
             }
         }
@@ -336,15 +363,13 @@ fn rawkey_for_control(c: u16) -> Option<u8> {
 
 impl Input {
     pub fn open() -> Input {
-        // Firmware binds drivers only to its console-in devices (the
-        // keyboard); a USB mouse or tablet is left unconnected and only
-        // the console splitter's empty aggregate pointer exists. Connect
-        // everything (BDS's "ConnectAll") so their drivers bind.
-        if let Ok(all) = boot::locate_handle_buffer(boot::SearchType::AllHandles) {
-            for &h in all.iter() {
-                let _ = boot::connect_controller(h, &[], None, true);
-            }
-        }
+        // UEFI's own pointers are polled in case a firmware build has a
+        // working one; on QEMU's EDK2 only the console splitter's empty
+        // aggregate exists (connecting every controller does not change
+        // that -- tried), and virtio-input below is what actually works.
+        // Nothing here connects drivers: that could rebind Block I/O under
+        // the disk hostblk holds, or bind firmware to the virtio devices
+        // this board programs.
         let mut pointers = Vec::new();
         // SAFETY (both opens): `GetProtocol` access only polls state; the
         // firmware's own consumers of the device are left connected.
@@ -448,17 +473,24 @@ impl Input {
         for dev in self.virtio.iter_mut() {
             dev.poll(&mut self.pending);
         }
-        // A virtio tablet position, mapped like a UEFI tablet's.
-        let mut virtio_pos = None;
-        for ev in &self.pending {
-            if let VirtioEvent::Position(x, y) = ev {
-                virtio_pos = Some(tablet_to_screen(*x as u64, *y as u64, (65535, 65535)));
-            }
-        }
+        // A virtio tablet position, mapped like a UEFI tablet's. Mapped
+        // here, before the card is borrowed out of the bus.
+        let positions: Vec<Option<(i32, i32)>> = self
+            .pending
+            .iter()
+            .map(|ev| match ev {
+                VirtioEvent::Position(x, y) => {
+                    tablet_to_screen(*x as u64, *y as u64, (65535, 65535))
+                }
+                _ => None,
+            })
+            .collect();
         let Some(card) = bus.input_mut() else {
             return;
         };
-        for ev in &self.pending {
+        // In arrival order: a move-then-click in one frame must reach the
+        // guest as the move, then the click at the new position.
+        for (ev, pos) in self.pending.iter().zip(positions) {
             match *ev {
                 VirtioEvent::Key(code, down) => {
                     card.push_key(code, down, 0);
@@ -469,18 +501,19 @@ impl Input {
                         *slot = down;
                     }
                 }
-                VirtioEvent::Position(..) => {}
-            }
-        }
-        if let Some(Some((x, y))) = virtio_pos {
-            self.x = x;
-            self.y = y;
-            card.push_pointer_motion(x, y, 0);
-            if !self.seen_pointer {
-                self.seen_pointer = true;
-                print_line(&alloc::format!(
-                    "interactive: first pointer event -> screen ({x}, {y})"
-                ));
+                VirtioEvent::Position(..) => {
+                    if let Some((x, y)) = pos {
+                        self.x = x;
+                        self.y = y;
+                        card.push_pointer_motion(x, y, 0);
+                        if !self.seen_pointer {
+                            self.seen_pointer = true;
+                            print_line(&alloc::format!(
+                                "interactive: first pointer event -> screen ({x}, {y})"
+                            ));
+                        }
+                    }
+                }
             }
         }
 

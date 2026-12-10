@@ -271,9 +271,20 @@ this project's history of silent wrong-thing-selected failures
 handle order or size: it opens every `BlockIO` handle and scans each
 one's first 16 sectors — the documented Amiga RDB search range,
 matching `m68k/hostblk-rom/hostblk-diagrom.s`'s own mounter — for the
-`'RDSK'` signature. First positive match wins and is handed to
-`MachineBus::with_hostblk`; every handle checked, matched or not, is
-logged. Confirmed under real QEMU with an ESP (FAT, no RDB) and a
+`'RDSK'` signature. A positive match on a whole disk wins over one in a
+GPT partition (the try-it VM image keeps its AROS system in a partition, so
+a user's own disk image replaces it unconfigured, `docs/vm-image.md`); among
+equals the first wins. It is handed to `MachineBus::with_hostblk`; every
+handle checked, matched or not, is logged.
+
+**Handles are opened shared (2026-12-10), no longer exclusively.** An
+exclusive open of a whole disk makes firmware disconnect its partition
+driver, which uninstalls that disk's partition handles -- the
+`INVALID_PARAMETER` in the first log below was that, not a claimed FAT
+sub-handle as first guessed. Firmware's DiskIo stays bound above a shared
+handle but holds no cache, and nothing in firmware mounts an RDB disk, so
+the guest remains its only writer; the board also never reconnects drivers
+after the scan, which could reinstall Block I/O under the open handle. Confirmed under real QEMU with an ESP (FAT, no RDB) and a
 second `-drive ...,if=virtio` disk holding `nondistribution/
 m68k-machine.hdf`:
 
@@ -285,9 +296,9 @@ storage: no Amiga RDB disk found on any EFI_BLOCK_IO_PROTOCOL handle -- continui
 ```
 
 (no disk attached: handle 0 is the ESP, correctly passed over; handle 1
-is an empty removable-media slot; handle 2 fails to open exclusively,
-plausibly a FAT filesystem sub-handle already claimed by
-`SimpleFileSystem` — all three logged and skipped, not silently
+is an empty removable-media slot; handle 2 fails to open -- the
+destroyed-partition-handle effect described above, with the old exclusive
+opens -- all three logged and skipped, not silently
 ignored) versus, with the RDB image attached as a second drive:
 
 ```
