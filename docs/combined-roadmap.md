@@ -38,7 +38,7 @@ So the gaps between today and "basically usable (a)" are RTG on the UEFI board, 
 
 ## What changed from the plan
 
-- **Storage is `hostblk`, not MIRAGE** (ADR 0003). MIRAGE's block plane stays in the tree, off the boot path, as MIRAGE's own reference implementation.
+- **Storage is `hostblk`, not MIRAGE** (ADR 0003), **and MIRAGE is now dropped from this project altogether** (owner's decision, 2026-12-10): no MIRAGE management plane, cached mode or spec-hardening is planned here. If managing disk images from inside the running Amiga is ever wanted, the fallback is to emulate a ZuluSCSI, whose vendor extensions already manage the contents of its SD card and have existing Amiga-side tools — an existing interface rather than one of ours to design. `mirage.rs` (the block plane, off the boot path) is still in the tree; with no MIRAGE work ahead it is a candidate for retirement under the ledger's rules, not yet removed.
 - **Filesystems moved to the host** (ADR 0004: `pktport` + `pktvol`, over the published `amiga-rdb`/`amiga-ffs` crates), measured 2–7× faster than guest FFS. This was Phase 6's "host-fs bridge", pulled forward because it was the storage bottleneck. Hosted runner only so far.
 - **Display and input are native devices, not virtio ones.** The plan had virtio-gpu and virtio-input behind `pci.library`; what was built is `rtgboard` with our own P96 `.card` (ADR 0002) and the `input` card with a DiagArea driver. The native-first rule this follows is in `device-ledger.md`.
 - **There are two PCI libraries.** `prometheus.library` (the Prometheus v2/v3 API the plan named) and `pcie.library` (the OpenPCI v3 ABI Emu68's drivers use). The second was not in the plan and has turned out to be the more useful: Emu68's built `virtionet.device` and `sata.device` run unmodified on it, the latter against a real AHCI controller.
@@ -136,7 +136,7 @@ If bare metal, in order of effort and reuse (original list, annotated):
 ## Phase 6 — Comfort and depth (ongoing, by appetite)
 
 - ~~Host-fs bridge~~ — **done early** (ADR 0004), hosted runner only; bringing it to the UEFI board is open.
-- Cached backing mode (read cache → bounded write-back); RAM drive instance; management-plane UX from the running Amiga.
+- Cached backing mode (read cache → bounded write-back) and a RAM drive instance, if wanted, on `hostblk`. ~~MIRAGE management-plane UX~~ — dropped with MIRAGE (2026-12-10); a ZuluSCSI emulation is the fallback if in-guest image management is ever needed.
 - AHI, RTC doorbell cards (AHI low priority — audio is not a personal need).
 - **CPU speed:** the plan said "Cranelift trace JIT". The September work replaced that with a measured question — the fork's JIT backend exists behind `machine-hosted`'s `jit` feature and is not enough; the candidate is the purpose-built core in `cpu-core-proposal.md`. Parked (see "Speed work").
 - **P96 FakeNativeModes on `rtgboard`**, shrinking the planar renderer to the pre-RTG window; needs the board to grow an 8-bit CLUT format first (`device-ledger.md`, "Capped").

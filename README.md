@@ -42,8 +42,8 @@ The devices behind that boot, tracked device-by-device in
   (`m68k/hostblk-rom/`), verified against devsoak
   (`docs/hostblk-soak.md`) and devtest (`docs/devtest-hostblk.md`).
   Gayle IDE, its bring-up predecessor, has been retired. MIRAGE's block
-  plane (`mirage.rs`) is kept off the boot path as MIRAGE's own
-  reference implementation.
+  plane (`mirage.rs`) is still in the tree, off the boot path, but
+  MIRAGE has been dropped from the plan and the file is due to retire.
 - **Filesystems run on the host** (ADR 0004): a DosPacket transport
   card (`pktport`) carries AmigaDOS packets to a thin m68k handler
   stub, behind which `amiga-ffs` (host-implemented FFS, one filesystem
@@ -120,6 +120,5 @@ runs *on* the emulated 68k, not the Rust host) lives in this repo under
 `m68k/`, alongside the Rust host rather than in a separate repository as
 originally planned in proposal §16. `amiga-rdb` and `amiga-ffs`, the
 host-side RDB and FFS crates behind `pktport`/`pktvol`, are published
-separately on crates.io. MIRAGE's own interface and management-plane
-work, where it diverges from this machine's `hostblk`/`pktport` path,
-still lives alongside MIRAGE per proposal §16.
+separately on crates.io. MIRAGE itself is no longer part of this project's plan (2026-12-10; see
+`docs/combined-roadmap.md`).

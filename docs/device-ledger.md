@@ -196,7 +196,7 @@ only once `hostblk` no longer occupies one of them for the duration.
 | Planar renderer | capped | RTG | never fully; stops growing (below) |
 | Blitter | capped | RTG | never fully; stops growing (below) |
 | `hostblk` doorbell card | permanent | — | never; the machine's own storage |
-| MIRAGE block plane | permanent, off the boot path | — | never; kept as MIRAGE's reference implementation |
+| MIRAGE block plane | **retirement candidate**, off the boot path | `hostblk` (already the storage path) | MIRAGE was dropped from this project 2026-12-10; removal awaits the owner's word |
 | Cirrus CL-GD542x | **bring-up** | generic virtual board (ADR 0002) | demoted to compatibility tier, not removed |
 | Graffity Z2/Z3 | **bring-up** | as Cirrus | as Cirrus |
 | `input` native input card | permanent | — | never; the machine's own keyboard/mouse path |
@@ -303,6 +303,18 @@ It is kept deliberately, off the boot path, because it is MIRAGE's
 makes ADR 0003 cheap to reverse if a real MIRAGE board is ever built.
 Its register model still runs in CI. What is deferred is driver-level
 conformance, not the interface.
+
+*Status change, 2026-12-10:* the owner has decided this project skips
+MIRAGE — no management plane, no cached mode, no further spec work
+here. That removes both reasons above for keeping `mirage.rs`: nothing
+in this project will consume a reference implementation, and ADR 0003
+is not going to be reversed. Should in-guest management of disk images
+ever be wanted, the stated fallback is emulating a ZuluSCSI, whose
+vendor extensions manage its SD card's contents — a bring-up-style
+emulation of existing hardware, justified because the guest-side tools
+already exist. `mirage.rs` therefore becomes a retirement candidate; it
+has not been removed, and when it is its row moves to "Retired" below
+with the commit, per the rules at the end of this file.
 *Cost of keeping:* ~1,100 lines including tests, carried without being
 on any critical path. It also carries a live cost the RFC still needs to
 close: §4.1's register sketch is under-specified for a real hardware
