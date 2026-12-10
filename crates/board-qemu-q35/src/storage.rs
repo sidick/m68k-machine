@@ -27,7 +27,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use machine_core::block::{BlockDevice, SECTOR_BYTES};
-use uefi::boot::{self, ScopedProtocol, SearchType};
+use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol, SearchType};
 use uefi::proto::media::block::BlockIO;
 use uefi::Handle;
 
@@ -230,8 +230,11 @@ pub struct RdbScan {
 /// to attach to `MachineBus::with_hostblk`.
 ///
 /// Never guesses: a handle is accepted only on a positive `'RDSK'`
-/// match in its first [`RDB_LOCATION_LIMIT`] 512-byte sectors, in
-/// enumeration order, first match wins. Handles with no media, an
+/// match in its first [`RDB_LOCATION_LIMIT`] 512-byte sectors. A
+/// whole disk wins over a partition, then enumeration order decides: the
+/// try-it VM image carries its AROS system as an RDB inside a GPT
+/// partition, and a user who attaches their own Amiga disk image (a whole
+/// disk to UEFI) gets that one instead without configuring anything. Handles with no media, an
 /// unopenable protocol, or an untranslatable block size are logged and
 /// skipped rather than silently ignored. If nothing anywhere matches,
 /// `device` comes back `None` and the log says so plainly -- the
@@ -251,8 +254,27 @@ pub fn find_rdb_disk() -> RdbScan {
         }
     };
 
+    let mut partition_candidate: Option<EfiBlockDevice> = None;
     for (index, handle) in handles.into_iter().enumerate() {
-        let io = match boot::open_protocol_exclusive::<BlockIO>(handle) {
+        // Shared, never exclusive: an exclusive open of a whole disk makes
+        // firmware disconnect its partition driver, which destroys that
+        // disk's partition handles -- the ones still to be scanned (EDK2
+        // then refuses them as invalid handles). Nothing in firmware reads
+        // or writes an Amiga RDB disk (it has no filesystem firmware can
+        // mount), so the guest remains its only user either way.
+        //
+        // SAFETY: only this board reads or writes through it; see above.
+        let opened = unsafe {
+            boot::open_protocol::<BlockIO>(
+                OpenProtocolParams {
+                    handle,
+                    agent: boot::image_handle(),
+                    controller: None,
+                },
+                OpenProtocolAttributes::GetProtocol,
+            )
+        };
+        let io = match opened {
             Ok(io) => io,
             Err(e) => {
                 log.push(format!(
@@ -307,6 +329,23 @@ pub fn find_rdb_disk() -> RdbScan {
         }
 
         match found_at {
+            Some(lba) if is_partition => {
+                if partition_candidate.is_some() {
+                    log.push(format!(
+                        "storage: handle {index}: {kind}, 'RDSK' at sector {lba} -- \
+                         an earlier partition already holds one -- not used"
+                    ));
+                } else {
+                    log.push(format!(
+                        "storage: handle {index}: {kind}, native block size {} bytes, \
+                         {} 512-byte sectors -- 'RDSK' signature found at sector {lba} -- \
+                         kept in case no whole disk carries one",
+                        device.native_block_size(),
+                        device.sector_count(),
+                    ));
+                    partition_candidate = Some(device);
+                }
+            }
             Some(lba) => {
                 log.push(format!(
                     "storage: handle {index}: {kind}, native block size {} bytes, \
@@ -332,6 +371,15 @@ pub fn find_rdb_disk() -> RdbScan {
         }
     }
 
+    if let Some(device) = partition_candidate {
+        log.push(String::from(
+            "storage: no whole disk carries an RDB -- serving the partition kept above to hostblk",
+        ));
+        return RdbScan {
+            device: Some(device),
+            log,
+        };
+    }
     log.push(String::from(
         "storage: no Amiga RDB disk found on any EFI_BLOCK_IO_PROTOCOL handle -- \
          continuing with no drive attached",

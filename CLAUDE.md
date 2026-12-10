@@ -69,7 +69,10 @@ cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
   `--inspect` diagnostics. Its `tests/real_rom.rs` is where end-to-end
   proofs live.
 - `crates/board-qemu-virt` / `board-qemu-q35` — bare-metal board layers
-  (aarch64 / x86-64 UEFI) over the same core.
+  (aarch64 / x86-64 UEFI) over the same core. `board-qemu-q35` also builds for
+  `aarch64-unknown-uefi` (`ARCH=aarch64 scripts/run-qemu-q35.sh`) and has an
+  interactive mode (`\M68K.CFG` on the ESP) used by the try-it VM image
+  (`scripts/build-vm-image.sh`, `docs/vm-image.md`).
 - `m68k/` — the guest-side stack (MIT, own LICENSE): DiagArea boot ROMs
   in vasm (`hostblk-rom`, `input-rom`, `pktport-rom` — read
   `hostblk-diagrom.s`'s header for the two addressing regimes and the

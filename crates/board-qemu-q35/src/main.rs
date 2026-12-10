@@ -427,40 +427,52 @@ static AROS_EXT_ROM: &[u8] = include_bytes!("../../../assets/aros/aros-amiga-m68
 /// before, which is what public CI runs.
 fn load_kickstart() -> Option<Vec<u8>> {
     use uefi::fs::FileSystem;
-    let sfs = boot::get_image_file_system(boot::image_handle()).ok()?;
-    let mut fs = FileSystem::new(sfs);
+    use uefi::proto::media::fs::SimpleFileSystem;
+    // The board's own ESP first, then any other FAT volume UEFI mounted:
+    // the try-it VM image takes a user's ROM from a separate drop-in
+    // volume (QEMU's virtual FAT over a host folder) so the image itself
+    // never has to be edited.
+    let own = boot::get_image_file_system(boot::image_handle()).ok();
+    let mut volumes = Vec::new();
+    if let Some(v) = own {
+        volumes.push(v);
+    }
+    if let Ok(handles) = boot::find_handles::<SimpleFileSystem>() {
+        for h in handles {
+            if let Ok(v) = boot::open_protocol_exclusive::<SimpleFileSystem>(h) {
+                volumes.push(v);
+            }
+        }
+    }
     let path = uefi::cstr16!("\\KICKSTART.ROM");
-    match fs.try_exists(path) {
-        Ok(false) => return None, // none staged: the normal (CI) case, no noise
-        Ok(true) => {}
-        Err(e) => {
-            print_line(&format!(
-                "Kickstart: cannot look for \\KICKSTART.ROM ({e:?}) -- booting embedded AROS"
-            ));
-            return None;
+    for (i, sfs) in volumes.into_iter().enumerate() {
+        let mut fs = FileSystem::new(sfs);
+        if !matches!(fs.try_exists(path), Ok(true)) {
+            continue;
+        }
+        let which = if i == 0 {
+            "the ESP"
+        } else {
+            "a drop-in volume"
+        };
+        match fs.read(path) {
+            Ok(bytes) if !bytes.is_empty() => {
+                print_line(&format!(
+                    "Kickstart: \\KICKSTART.ROM loaded from {which} ({} bytes)",
+                    bytes.len()
+                ));
+                return Some(bytes);
+            }
+            Ok(_) => print_line(&format!(
+                "Kickstart: \\KICKSTART.ROM on {which} is empty -- ignored"
+            )),
+            // It IS there and could not be read: say so, never quietly.
+            Err(e) => print_line(&format!(
+                "Kickstart: \\KICKSTART.ROM on {which} unreadable ({e:?}) -- ignored"
+            )),
         }
     }
-    match fs.read(path) {
-        Ok(bytes) if !bytes.is_empty() => {
-            print_line(&format!(
-                "Kickstart: \\KICKSTART.ROM loaded from the ESP ({} bytes)",
-                bytes.len()
-            ));
-            Some(bytes)
-        }
-        Ok(_) => {
-            print_line("Kickstart: \\KICKSTART.ROM is empty -- booting embedded AROS");
-            None
-        }
-        Err(e) => {
-            // It IS there and could not be read: never quietly boot
-            // something else in its place.
-            print_line(&format!(
-                "Kickstart: \\KICKSTART.ROM unreadable ({e:?}) -- booting embedded AROS"
-            ));
-            None
-        }
-    }
+    None
 }
 
 /// Run limits for one boot: frames, retired instructions, and the longest

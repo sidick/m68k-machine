@@ -1,0 +1,19 @@
+Components of this image and their licences
+===========================================
+
+m68k-machine (the UEFI application, EFI/BOOT/*.EFI, and the 68k-side board
+ROM drivers it carries): MIT OR Apache-2.0.
+  Source: https://github.com/sidick/m68k-machine
+
+AROS Research Operating System -- the 68k ROM pair embedded in the
+application, and the system disk in partition 2: AROS Public License 1.1
+(LICENSE-AROS.TXT). The Source Code is available under that licence from
+https://github.com/aros-development-team/AROS and the AROS nightly build
+system at https://aros.sourceforge.io/ (ROM: nightly 2026-09-04; system
+disk: nightly 2026-09-30, Developer/ and Demos/ omitted, and 13 files whose
+names exceed FFS's 30-character limit left out). Unmodified.
+
+Rust crates linked into the application: MIT and/or Apache-2.0, except
+ucs2 0.3.3, which is MPL-2.0: its Source Code is available at
+https://crates.io/crates/ucs2 and https://github.com/rust-osdev/ucs2-rs.
+The m68k CPU core is MIT: https://github.com/sidick/m68k-rs.

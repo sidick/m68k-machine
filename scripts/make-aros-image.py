@@ -55,12 +55,32 @@ def sidecar(path: Path):
     return prot, comment
 
 
+def wanderer_stack(script: bytes, size: int) -> bytes:
+    """AROS's Wanderer detaches itself into a new process whose stack is the
+    calling CLI's default (cli_DefaultStack; CreateNewProc's 8 KiB floor
+    otherwise), and 8 KiB overflows when it opens a drawer: free memory is
+    trampled and the machine dies ("Corrupt memory list"). Reproduced on
+    Copperline and Amiberry too: AROS's bug, not ours. `Stack` sets the
+    CLI default the detached process inherits (docs/vm-image.md)."""
+    lines = script.split(b"\n")
+    hits = [i for i, l in enumerate(lines) if l.strip() == b"WANDERER:Wanderer"]
+    if len(hits) != 1:
+        sys.exit(f"--wanderer-stack: expected one WANDERER:Wanderer line, found {len(hits)}")
+    i = hits[0]
+    indent = lines[i][: len(lines[i]) - len(lines[i].lstrip())]
+    lines.insert(i, indent + b"Stack %d" % size)
+    print(f"S/Startup-Sequence: Stack {size} before WANDERER:Wanderer", file=sys.stderr)
+    return b"\n".join(lines)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("tree", type=Path)
     ap.add_argument("out", type=Path)
     ap.add_argument("--size-mb", type=int, default=0)
     ap.add_argument("--volume", default="AROS")
+    ap.add_argument("--wanderer-stack", type=int, default=0, metavar="BYTES",
+                    help="insert `Stack BYTES` before S:Startup-Sequence's WANDERER:Wanderer line")
     args = ap.parse_args()
 
     entries, skipped = [], []
@@ -94,7 +114,10 @@ def main():
         if p.is_dir():
             dirs[rel] = parent.create_dir(FSString(rel.name), meta_info=meta, update_ts=False)
         else:
-            node = parent.create_file(FSString(rel.name), p.read_bytes(), meta_info=meta, update_ts=False)
+            data = p.read_bytes()
+            if args.wanderer_stack and rel == Path("S/Startup-Sequence"):
+                data = wanderer_stack(data, args.wanderer_stack)
+            node = parent.create_file(FSString(rel.name), data, meta_info=meta, update_ts=False)
             node.flush()
     vol.close()
     pb.close()

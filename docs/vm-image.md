@@ -1,0 +1,86 @@
+# The try-it VM image
+
+**Status:** built and proven on QEMU (2026-12-10). The roadmap's Phase 4
+intermediate deliverable, taken in the UEFI-first shape the project owner
+chose: no Linux inside. The disk boots the UEFI board (`board-qemu-q35`,
+built for both `x86_64-unknown-uefi` and `aarch64-unknown-uefi`) in its
+**interactive mode**, and the 68k guest boots AROS from the same disk. A
+Linux-host image running `machine-hosted` stays a later follow-up: it needs a
+live display/input frontend `machine-hosted` does not have.
+
+## Build
+
+```sh
+scripts/build-vm-image.sh            # -> target/vm/
+```
+
+`target/vm/` then holds `m68k-machine.qcow2` (~36 MiB compressed, ~580 MiB
+virtual), `run-x86_64.sh`, `run-aarch64.sh`, `README.TXT` (the user-facing
+instructions, `vm/README.TXT`) and `LICENSES/`. Inputs: the AROS userland
+tree (`tools/amibake/aros.toml`'s `dir` output, default
+`nondistribution/aros/aros`), amibake's venv (amitools), mtools, qemu-img.
+
+## Layout
+
+One GPT disk, written by `scripts/build-vm-image.py` (pure Python, no root):
+
+| Partition | Contents |
+|---|---|
+| 1, EFI System (FAT32, 64 MiB) | `EFI/BOOT/BOOTX64.EFI`, `EFI/BOOT/BOOTAA64.EFI`, `M68K.CFG` (`interactive = yes`, `disk = writable`), `README.TXT`, `LICENSES/` |
+| 2, project type GUID | an Amiga RDB disk (512 MiB, one `DOS\3` partition, `SYS`): the AROS system, from `scripts/make-aros-image.py` |
+
+The board finds partition 2 by its `RDSK` signature, not its GPT type.
+
+## What the board does differently in interactive mode
+
+`crates/board-qemu-q35/src/interactive.rs` (module docs have the detail):
+unbounded run; the chipset display rendered to GOP every frame; frames paced
+to 50 Hz wall-clock; input from **virtio-input** (`virtio_input.rs`), because
+QEMU's EDK2 builds publish no USB pointer (only the console splitter's empty
+aggregate, even after connecting every controller -- verified on OVMF and
+ArmVirtQemu); UEFI console keys as a fallback. The PCI self-check is skipped
+(it reprograms an AHCI controller, which on a user's VM may hold their disk).
+
+Storage (`storage.rs`): every Block I/O handle is opened **shared** -- an
+exclusive open of a whole disk makes firmware disconnect its partition
+driver and destroys the partition handles still to be scanned -- and an RDB
+on a **whole disk wins over one in a partition**, so a user's own disk image
+replaces the built-in AROS system with no configuration.
+
+`\KICKSTART.ROM` is looked for on the board's ESP, then on any other FAT
+volume: the run scripts attach `./dropin/` as a read-only QEMU virtual FAT
+disk when it holds one.
+
+## Proven (2026-12-10)
+
+* ARM64 (`run-aarch64.sh`, HVF): boots to Wanderer at 50 Hz from partition
+  2, writable; tablet clicks select icons, the right-button menu opens, the
+  keyboard opens a drawer.
+* Drop-in: Kickstart 3.2.2 in `dropin/` plus the AmigaOS 3.2.2 image as
+  `AMIGA_HDF` boots to Workbench; the whole disk was chosen over the AROS
+  partition automatically.
+* x86-64 (`run-x86_64.sh`, TCG on an ARM Mac, so ~12 frames/s): the same
+  partition and virtio devices found, boots to Wanderer.
+* The default CI boot (no `M68K.CFG`) is unchanged: every asserted marker.
+
+## Known limits
+
+* **AROS's Wanderer crashes opening a drawer on an 8 KiB stack** -- the
+  detached Wanderer process overflows it into free memory ("Corrupt memory
+  list"). An AROS bug, reproduced on Copperline and Amiberry; not ours. AROS
+  facts (read, not copied): its detach code creates the process with no
+  stack size, and `CreateNewProc` then uses the calling CLI's default stack
+  if that is larger than its own 8 KiB floor. So the image's Startup-Sequence
+  gets `Stack 65536` before `WANDERER:Wanderer`
+  (`make-aros-image.py --wanderer-stack`). Verified: the task's stack goes
+  from 8 KiB to 64 KiB, and double-clicking both drive icons in the VM opens
+  both drawers with no failure, where the unpatched image crashed. Worth
+  reporting upstream (Wanderer should declare its stack).
+* The display is the stop-gap chipset renderer: lores-equivalent canvas,
+  hires decimated. RTG under AROS needs a driver this image does not have.
+* No sound, network or floppy. The AROS nightly the userland comes from
+  (2026-09-30) has been pruned from SourceForge, so a rebuild needs the
+  local tree; the 2026-12-09 nightly's Wanderer crashes at start on this
+  machine and is not used.
+* Real hardware: virtio-input and the DMA assumptions are QEMU's
+  (`docs/pcie-library.md` §14.2).
