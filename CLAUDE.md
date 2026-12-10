@@ -72,7 +72,9 @@ cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
   (aarch64 / x86-64 UEFI) over the same core. `board-qemu-q35` also builds for
   `aarch64-unknown-uefi` (`ARCH=aarch64 scripts/run-qemu-q35.sh`) and has an
   interactive mode (`\M68K.CFG` on the ESP) used by the try-it VM image
-  (`scripts/build-vm-image.sh`, `docs/vm-image.md`).
+  (`scripts/build-vm-image.sh`, `docs/vm-image.md`). `VNC=:1` on the run
+  scripts serves the display over VNC; `tools/rfb_client.py` drives it
+  (screenshot/click/menu/type) while you watch in a viewer.
 - `m68k/` — the guest-side stack (MIT, own LICENSE): DiagArea boot ROMs
   in vasm (`hostblk-rom`, `input-rom`, `pktport-rom` — read
   `hostblk-diagrom.s`'s header for the two addressing regimes and the

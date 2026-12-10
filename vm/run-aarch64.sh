@@ -6,6 +6,8 @@
 #
 # Your own Kickstart ROM: put it in ./dropin/KICKSTART.ROM.
 # Your own AmigaOS disk image (an RDB .hdf): AMIGA_HDF=/path/to/disk.hdf
+# VNC=:N (e.g. VNC=:1, port 5901): no window; the display, keyboard and
+# pointer are served over VNC instead (connect with any VNC viewer).
 # See README.TXT.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -21,6 +23,7 @@ case "$(uname -s)" in
     *) if [ -w /dev/kvm ]; then accel=(-accel kvm -cpu host); else accel=(-cpu cortex-a76); fi ;;
 esac
 extra=()
+[ -n "${VNC:-}" ] && extra+=(-display none -vnc "$VNC")
 [ -f "$here/dropin/KICKSTART.ROM" ] && extra+=(-drive "file=fat:ro:$here/dropin,format=raw,if=virtio,readonly=on")
 [ -n "${AMIGA_HDF:-}" ] && extra+=(-drive "file=$AMIGA_HDF,format=raw,if=virtio")
 exec qemu-system-aarch64 -M virt "${accel[@]}" -m 1G -bios "$fw" \

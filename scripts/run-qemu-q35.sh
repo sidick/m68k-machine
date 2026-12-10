@@ -14,6 +14,12 @@
 # calling this script is expected to kill it once the marker has been
 # seen, or after a timeout.
 #
+# VNC=:N (e.g. VNC=:1, port 5901) serves the display over QEMU's VNC server
+# instead, with a virtio tablet and keyboard: watch it with any VNC viewer,
+# or drive it from a script (an RFB client) while a person watches. Use with
+# M68K_CFG=vm/M68K.CFG, since the board only renders and reads input in
+# interactive mode.
+#
 # Firmware: probes a short list of known OVMF/edk2 code-pflash paths
 # (Homebrew macOS, common Linux distro paths). Override with the
 # OVMF_CODE environment variable if none of those match.
@@ -121,11 +127,17 @@ if [[ "$arch" == aarch64 ]]; then
 else
     machine=(qemu-system-x86_64 -M q35 -drive if=pflash,format=raw,readonly=on,file="$ovmf_code")
 fi
-echo "==> launching ${machine[0]} ($arch, headless, -serial stdio)" >&2
+display=(-display none)
+if [[ -n "${VNC:-}" ]]; then
+    display=(-display none -vnc "$VNC" -device virtio-tablet-pci -device virtio-keyboard-pci)
+    # ARM virt has no display device of its own; q35 has its VGA.
+    [[ "$arch" == aarch64 ]] && display+=(-device ramfb)
+fi
+echo "==> launching ${machine[0]} ($arch, ${VNC:+VNC $VNC, }-serial stdio)" >&2
 
 exec "${machine[@]}" \
     -m 512M \
-    -display none \
+    "${display[@]}" \
     -serial stdio \
     -drive format=raw,file="fat:rw:$esp_dir" \
     -net none \

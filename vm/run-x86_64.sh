@@ -5,6 +5,8 @@
 #
 # Your own Kickstart ROM: put it in ./dropin/KICKSTART.ROM.
 # Your own AmigaOS disk image (an RDB .hdf): AMIGA_HDF=/path/to/disk.hdf
+# VNC=:N (e.g. VNC=:1, port 5901): no window; the display, keyboard and
+# pointer are served over VNC instead (connect with any VNC viewer).
 # See README.TXT.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -17,6 +19,7 @@ done
 [ -n "$fw" ] || { echo "error: no OVMF firmware found (install ovmf / edk2)" >&2; exit 1; }
 accel=tcg; [ -w /dev/kvm ] && accel=kvm
 extra=()
+[ -n "${VNC:-}" ] && extra+=(-display none -vnc "$VNC")
 [ -f "$here/dropin/KICKSTART.ROM" ] && extra+=(-drive "file=fat:ro:$here/dropin,format=raw,if=virtio,readonly=on")
 [ -n "${AMIGA_HDF:-}" ] && extra+=(-drive "file=$AMIGA_HDF,format=raw,if=virtio")
 exec qemu-system-x86_64 -M q35 -accel "$accel" -m 1G \

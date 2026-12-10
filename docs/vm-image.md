@@ -63,6 +63,22 @@ disk when it holds one.
   partition and virtio devices found, boots to Wanderer.
 * The default CI boot (no `M68K.CFG`) is unchanged: every asserted marker.
 
+## Watching and driving it over VNC
+
+`VNC=:N` on `vm/run-*.sh` (and on `scripts/run-qemu-q35.sh`, with
+`M68K_CFG=vm/M68K.CFG`) replaces the window with QEMU's VNC server on port
+5900+N. QEMU's VNC server takes several clients on the same session, so a
+person can watch in a VNC viewer while a script drives the guest with
+`tools/rfb_client.py` (copied from the owner's BSD-2 amirfb):
+`screenshot`, `click [--double]`, `menu` (right-button gesture through
+waypoints), `type`, `key`, each with `--to host:port`. Proven 2026-12-10 on
+ARM64/HVF: double-clicking a drive opened its drawer, a menu gesture opened
+a Shell, and `echo vnc-typed` typed into it echoed back. VNC pointer events
+arrive as absolute positions through the virtio tablet, and keys reach the
+virtio keyboard as scancodes; the board's virtio-input path is the same as
+for a local window. This replaces QMP `screendump`/`input-send-event` for
+interactive work; CI stays headless.
+
 ## Known limits
 
 * **AROS's Wanderer crashes opening a drawer on an 8 KiB stack** -- the
