@@ -105,7 +105,13 @@ fi
 if [[ "$arch" == aarch64 ]]; then
     # ARM virt: EDK2 as -bios (no vars store needed), a PCIe root with the
     # same extra AHCI controller. Serial is the PL011 UEFI uses.
-    machine=(qemu-system-aarch64 -M virt -cpu cortex-a76 -bios "$ovmf_code")
+    # ACCEL=hvf (Apple silicon) runs the UEFI board natively instead of under
+    # TCG; it needs -cpu host.
+    if [[ -n "${ACCEL:-}" ]]; then
+        machine=(qemu-system-aarch64 -M virt -accel "$ACCEL" -cpu host -bios "$ovmf_code")
+    else
+        machine=(qemu-system-aarch64 -M virt -cpu cortex-a76 -bios "$ovmf_code")
+    fi
 else
     machine=(qemu-system-x86_64 -M q35 -drive if=pflash,format=raw,readonly=on,file="$ovmf_code")
 fi

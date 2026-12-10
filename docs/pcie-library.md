@@ -973,6 +973,13 @@ here), firmware assigns the BARs, the root bridge's windows come from
 - `ARCH=aarch64 scripts/test-q35-dt.sh`: `DTProbe` `ALL PASS` (tree matches
   the bridge registers).
 
+`ACCEL=hvf ARCH=aarch64` runs the same board natively under Apple's
+Hypervisor framework (`-cpu host`): identical results and instruction counts
+(200 frames, 10,016,090 instructions), and the host-verified SATA test drops
+from 13.1 s to 9.0 s. Under hvf the guest is a real ARM CPU running the
+firmware's own mappings, so it is a slightly stronger check of the MMIO
+attributes than TCG is.
+
 What this does **not** prove, and why it is still true of real ARM hardware:
 QEMU's PCI is cache-coherent and has no IOMMU, so the DMA map is an identity
 of host physical addresses and no cache maintenance is exercised. On a real
