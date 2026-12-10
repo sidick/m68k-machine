@@ -85,7 +85,8 @@ class RfbProtocolError(RuntimeError):
 
 
 # VNC password: --password, else $VNC_PASSWORD, else the file the run
-# scripts write for display N (port 5900+N), see vm/vnc.sh.
+# scripts write for display N (port 5900+N) in their private directory, see
+# vm/vnc.sh.
 PASSWORD = None
 
 
@@ -93,13 +94,13 @@ def _password_for(host, port):
     """As bytes: QEMU keys on the raw bytes, whatever their encoding."""
     if PASSWORD is not None:
         return os.fsencode(PASSWORD)
-    if b"VNC_PASSWORD" in os.environb:
+    if os.environb.get(b"VNC_PASSWORD"):
         return os.environb[b"VNC_PASSWORD"]
     # The file only describes servers on this machine.
-    if host not in ("", "127.0.0.1", "localhost", "::1") or port < 5900:
+    if host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::") or port < 5900:
         return None
-    tmp = os.environ.get("TMPDIR") or "/tmp"
-    path = os.path.join(tmp, f"m68k-machine-vnc-{os.getuid()}-{port - 5900}.pw")
+    base = os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache")
+    path = os.path.join(base, "m68k-machine", f"vnc-{port - 5900}.pw")
     try:
         with open(path, "rb") as f:
             return f.read().rstrip(b"\n")  # vnc.sh writes none; a hand-made file may
@@ -584,10 +585,16 @@ def send_key_named(name, host=DEFAULT_HOST, port=DEFAULT_PORT):
 
 
 def _parse_host_port(arg):
-    if ":" in arg:
-        host, port = arg.rsplit(":", 1)
-        return host.strip("[]") or DEFAULT_HOST, int(port)
-    return arg, DEFAULT_PORT
+    """host, host:port, :port, [v6] or [v6]:port."""
+    if arg.startswith("["):
+        host, sep, rest = arg[1:].partition("]")
+        if not sep or (rest and not rest.startswith(":")):
+            raise SystemExit(f"bad address: {arg}")
+        return host, int(rest[1:]) if rest else DEFAULT_PORT
+    if arg.count(":") == 1:
+        host, port = arg.split(":")
+        return host or DEFAULT_HOST, int(port)
+    return arg, DEFAULT_PORT  # a bare name, IPv4 or IPv6 address
 
 
 if __name__ == "__main__":

@@ -83,9 +83,11 @@ The server always has a password, because macOS Screen Sharing won't
 connect to one without (VNC Authentication, so at most 8 bytes).
 `vm/vnc.sh`, sourced by all three run scripts, makes a random one each run
 (or takes `VNC_PASSWORD`; set but empty turns authentication off), hands it
-to QEMU as a `secret` object read from `$TMPDIR/m68k-machine-vnc-UID-N.pw`
-(mode 600), and prints it with a ready `open 'vnc://:PASSWORD@localhost:590N'`
-line. `tools/rfb_client.py` answers the challenge itself (a small DES in
+to QEMU as a `secret` object read from `vnc-N.pw` in a private per-user
+directory (`$XDG_RUNTIME_DIR/m68k-machine`, else `~/.cache/m68k-machine`,
+mode 700 -- never a shared `/tmp`, where another user could plant the file
+or a FIFO first), and prints it with a ready
+`open 'vnc://:PASSWORD@localhost:590N'` line. `tools/rfb_client.py` answers the challenge itself (a small DES in
 the file, checked against the FIPS test vectors) and finds the password via
 `--password`, `$VNC_PASSWORD`, or that file, so scripts need no setup.
 Verified 2026-12-10 on ARM64/HVF: QEMU offers only VNC Authentication; the
