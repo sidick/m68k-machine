@@ -4,6 +4,8 @@
 
 Status: proposal v2, September 2026. Supersedes `emu68-machine-proposal.md` and `emu68-machine-x86-proposal.md`, which described the same machine split across an Emu68-based ARM host and an m68k-rs x86 host. This revision inverts that: **m68k-rs is the mainline CPU core on both platforms, in a single Rust host with per-platform board layers**; Emu68 is retained as interface heritage and an optional future high-performance ARM variant. Working title only; "Emu68 machine" is no longer accurate.
 
+*This is the design as proposed, kept as written. For what has been built and where it went a different way (native `hostblk`/`rtgboard`/`input` devices rather than MIRAGE and virtio ones, host-side filesystems, a second PCI library, the UEFI board on both architectures), see `combined-roadmap.md` (revised 2026-12-10) and `device-ledger.md`.*
+
 ---
 
 ## 1. Summary

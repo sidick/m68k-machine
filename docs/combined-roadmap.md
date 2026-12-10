@@ -2,79 +2,168 @@
 
 *Sequencing the unified machine (one Rust host, ARM + x86 board layers) to "basically usable". Companion to `m68k-machine-proposal.md` (v2, which supersedes the separate ARM/x86 proposals).*
 
-**Definition of "basically usable"** (per platform): boots unattended from a maintained image to Workbench on RTG, with keyboard, mouse, MIRAGE storage and network, on (a) QEMU/KVM on commodity hardware and (b) at least one bare-metal target — Kickstart 3.2 first, AROS 68k gating from Phase 4.
+*Revised 2026-12-10 against what has actually been built. The phases and their exits are the original plan's; each now carries its status, and where the work went a different way from the plan the difference is recorded rather than smoothed over ("What changed from the plan", below). Git history has the original text.*
 
-**Standing note:** there is now one host, so the old flagship/sibling split is gone; "ARM vs x86" is a board-layer question, not a fork. Where phases touch only one platform, that is stated.
+**Definition of "basically usable"** (per platform): boots unattended from a maintained image to Workbench on RTG, with keyboard, mouse, storage and network, on (a) QEMU/KVM on commodity hardware and (b) at least one bare-metal target — Kickstart 3.2 first, AROS 68k gating from Phase 4. (Storage was "MIRAGE storage" when this was written; the machine's storage is `hostblk`, ADR 0003.)
+
+**Standing note:** there is one host, so "ARM vs x86" is a board-layer question, not a fork. Since 2026-12-10 it is barely even that: the UEFI board (`board-qemu-q35`) is one crate built for both `x86_64-unknown-uefi` and `aarch64-unknown-uefi`.
 
 ---
 
-## Phase 0 — Foundations (small)
+## Where things stand (2026-12-10)
 
-- Repo layout: host repo (machine core + board layers, one Cargo workspace), `m68k-stack` (m68k drivers, boot ROMs; MIRAGE-shared pieces live with MIRAGE). Licences per proposal §16, decided now.
-- Verify m68k-rs `no_std` interpreter build (the load-bearing assumption); pin version. Skeleton `AddressBus` implementation + hello-world guest instruction under both QEMU harnesses (aarch64-virt, x86-q35).
-- Week-one Rock 5B checks (proposal §15): SPL/EL2/KVM in dmesg, VFIO/IOMMU probe, serial console (1.5 Mbaud), fixed 12 V supply.
-- CI skeleton: amiga-gcc toolchain container; both QEMU harnesses.
+| Phase | Status |
+|---|---|
+| 0 — Foundations | **Done**, except the Rock 5B week-one checks, which were never run (`rock5b-week-one.md` is still a blank form) |
+| 1 — Blind boot | **Done** |
+| 2 — Visible Workbench | **Done** |
+| 3 — The m68k stack under emulation | **Exit met 2026-09-15**, in the hosted runner |
+| (unplanned) Speed work | **Done as far as it goes**, 2026-09-26..30; the CPU-core decision it led to is parked |
+| 4 — Real hardware via KVM + AROS gate | **Under way.** The cheap half (board device bring-up, real PCIe, the try-it image, AROS to a desktop) is built; the half that needs physical machines (KVM on Linux, VFIO, the period-card rig, Rock 5B numbers) has not started |
+| 5 — Standalone machine | **Not started as a phase**, but its first step has largely been built early: the try-it image *is* a UEFI payload |
+| 6 — Comfort and depth | Two items done early (host-side filesystems; a JIT backend measured), the rest untouched |
 
-## Phase 1 — Blind boot (medium)
+Against the definition of "basically usable", per place the machine runs:
 
-One machine core, exercised on both harnesses from the start (the q35 desktop loop is the faster daily driver; virt runs in CI):
+| | Hosted runner (`machine-hosted`) | UEFI board under QEMU, x86-64 and ARM64 | Real hardware |
+|---|---|---|---|
+| Unattended boot to a desktop | Yes: Kickstart 3.2.2 to Workbench (the Phase 3 gate) | Yes: AROS to Wanderer from the try-it image; Kickstart 3.2.2 + AmigaOS 3.2.2 to Workbench through the drop-in | Not tried |
+| RTG | Yes (`rtgboard` + our P96 `.card`) | **No** — the stop-gap chipset renderer only; `rtgboard` is not attached | — |
+| Keyboard and mouse | Yes (native `input` card) | Yes: virtio-input or the firmware's console/pointer protocols, into the same `input` card | — |
+| Storage | Yes (`hostblk`, plus host-side filesystems over `pktport`) | Yes: `hostblk` over UEFI Block I/O; also a real AHCI disk through Emu68's unmodified `sata.device` on q35 | — |
+| Network | Yes: first packet round trip on the virtio-net model | **Not proven.** The guest reaches real PCIe through `pcie.library`, but no NIC has been driven there | — |
+| Hardware virtualisation | n/a | Hypervisor.framework on Apple silicon; **KVM not yet run** | — |
 
-- Chip RAM, open-bus `$FF` rule, spinning chipset registers, both CIAs (incl. keyboard path), frame clock/VERTB, A1200 ROM loading (single ROM + AROS pair), serial console trait per board layer.
-- **AROS smoke test enters CI here**: the AROS 68k ROM pair is freely redistributable, so it is the ROM public CI boots on every commit from day one — "ROM pair loads, exec starts, serial output reached". Kickstart 3.2 remains the acceptance target driving development (stricter chipset test), run on private/local runners with a user-supplied ROM. This prevents the secondary OS silently rotting before its Phase 4 gate.
-- Verify early risks: Gayle/PCMCIA probes vs open bus; m68k-rs interrupt-delivery and reset semantics against the machine's needs.
-- **Exit:** Kickstart 3.2 reaches the strap and idles in the boot menu on both harnesses, observed via serial; AROS smoke test green in CI.
+So the two gaps between today and "basically usable (a)" are RTG and network on the UEFI board, plus one run under real KVM. Everything else left is hardware reach.
 
-## Phase 2 — Visible Workbench (medium)
+## What changed from the plan
 
-- Software blitter: unit tests, then differential vs Copperline (randomised ops + recorded Workbench traces).
-- Stop-gap planar renderer to the display-surface trait (virtio-gpu/ramfb on virt; ramfb/GOP-style on q35).
-- **Exit:** native-display Workbench renders on both harnesses; blitter passes the Copperline differential.
+- **Storage is `hostblk`, not MIRAGE** (ADR 0003). MIRAGE's block plane stays in the tree, off the boot path, as MIRAGE's own reference implementation.
+- **Filesystems moved to the host** (ADR 0004: `pktport` + `pktvol`, over the published `amiga-rdb`/`amiga-ffs` crates), measured 2–7× faster than guest FFS. This was Phase 6's "host-fs bridge", pulled forward because it was the storage bottleneck. Hosted runner only so far.
+- **Display and input are native devices, not virtio ones.** The plan had virtio-gpu and virtio-input behind `pci.library`; what was built is `rtgboard` with our own P96 `.card` (ADR 0002) and the `input` card with a DiagArea driver. The native-first rule this follows is in `device-ledger.md`.
+- **There are two PCI libraries.** `prometheus.library` (the Prometheus v2/v3 API the plan named) and `pcie.library` (the OpenPCI v3 ABI Emu68's drivers use). The second was not in the plan and has turned out to be the more useful: Emu68's built `virtionet.device` and `sata.device` run unmodified on it, the latter against a real AHCI controller.
+- **Drivers are now written to be shared with x86sume** (Emu68's x86 port), which did not exist when the plan was written: a 68k driver for PC or virtual hardware uses only `pcie.library`/`devicetree.resource`, so it runs on both systems. Native host-side paths stay preferred here where they are faster. The rule is in `device-ledger.md`.
+- **The speed question did not wait for Phase 4.** The plan deferred all performance measurement to the Rock 5B. Instead a week of speed work in September made the machine wall-clock paced by default (ADR 0006), cut boot to about four seconds, and measured the CPU core as the remaining cost. See "Speed work" below.
+- **The UEFI board became the board.** ADR 0001's observation that the q35 board is really "the UEFI board" was acted on: the same crate runs on ARM `virt` under EDK2 with real ECAM, in CI. `board-qemu-virt` (freestanding aarch64, its own ramfb driver, no devices) has not grown since Phase 2.
+- **The try-it image is UEFI-first, not Linux-plus-hosted-runner**, and covers ARM64 as well as x86-64.
+- **MPL-2.0 joined the licensing firewall** (Emu68 is MPL, not MIT).
 
-## Phase 3 — The m68k stack: usable under emulation (large — the heart of the project)
+---
+
+## Phase 0 — Foundations (small) — done
+
+- Repo layout: one Cargo workspace (machine core + board layers), with the m68k stack in `m68k/` in the same repo rather than a separate one. Licences decided.
+- m68k-rs `no_std`: the published crate does not build `no_std`; the project carries a rev-pinned fork that does (`phase0-findings.md`, ADR 0001's update). Skeleton bus + hello-world guest instruction ran under both QEMU harnesses.
+- CI skeleton: both QEMU harnesses, the amiga-gcc toolchain job.
+- **Not done:** the week-one Rock 5B checks (proposal §15): SPL/EL2/KVM in dmesg, VFIO/IOMMU probe, serial console, fixed 12 V supply. They gate nothing until Phase 4's ARM half, and ADR 0001's later finding (EDK2 firmware exists for the Rock 5B) may make some of them moot.
+
+## Phase 1 — Blind boot (medium) — done
+
+- Chip RAM, open-bus rule, chipset registers, both CIAs, frame clock/VERTB, ROM loading (single ROM + AROS pair), serial console per board layer.
+- The AROS smoke test has been in public CI since this phase (`ci.md`, `aros-smoke`), with the ROM pair vendored in-repo; Kickstart 3.2 stays the local acceptance target because it is licensed media.
+- **Exit met:** Kickstart 3.2 reaches the strap; AROS boots on both bare-metal harnesses in CI.
+
+## Phase 2 — Visible Workbench (medium) — done
+
+- Software blitter, differential against Copperline (1,245 cases today). The stop-gap planar renderer presents on both boards (GOP on UEFI, ramfb on bare `virt`).
+- **Exit met.** Both renderer and blitter are now **capped** (`device-ledger.md`): new display work goes to RTG.
+
+## Phase 3 — The m68k stack: usable under emulation (large — the heart of the project) — exit met 2026-09-15
 
 Written once, byte-identical on both platforms:
 
-- Zorro III AUTOCONFIG shim + DiagArea injection (manufacturer ID allocated); `devicetree.resource` (FDT on virt; ACPI→FDT synthesis on q35) — **done in the hosted runner** (issue #19: `dtboard`, tree generated from the live map, 2026-12-09); passing the bare-metal boards' firmware FDT through is the remaining part.
-- MIRAGE block card: host backend in the machine core (file/RAM/zero backing; cached mode deferred to Phase 6), m68k driver + RDB-mounting boot ROM. Doubles as MIRAGE spec-hardening.
-- `pci.library` (Prometheus API) over each harness's ECAM; virtio-net SANA-II, virtio-input, virtio-gpu; P96 `.card` + SetSwitch.
-- amitools-built boot HD (3.2 + P96 + screenmode prefs); unattended-boot CI gate on both harnesses.
+- Zorro III AUTOCONFIG + DiagArea injection; `devicetree.resource` (issue #19: `dtboard`, a tree generated from the live map, 2026-12-09; the q35 Kickstart guest gets it too). The plan's "ACPI→FDT synthesis" and firmware-FDT pass-through were decided against: the machine describes *itself*, not its host (`devicetree-resource.md`).
+- Block storage: `hostblk` card, m68k driver, RDB-mounting boot ROM; devsoak and devtest clean.
+- PCI: `pcibridge` + `prometheus.library`, then `pcie.library`; `virtionet.device` SANA-II; `rtgboard` + P96 `.card`; native `input`.
+- amibake-built boot HD (3.2 + P96 + screenmode prefs); the unattended-boot gate.
 - **Exit:** both platforms boot unattended to Workbench on RTG with input, storage, network under QEMU. *"Basically usable (emulated)" — everything after is hardware reach.*
-  - **Met 2026-09-15, with the scope said plainly rather than reinterpreted.** The exit exists as one composed real-ROM gate — a single unattended boot of a single image proving Workbench on the rtgboard RTG screen, scripted pointer/click input, the virtio-net first-packet round trip, and a guest storage write read back out of the booted image (`kickstart_3_2_2_a1200_boots_unattended_to_rtg_workbench_with_input_storage_network` in `crates/machine-hosted/tests/real_rom.rs`; `scripts/phase3-gate.sh` is the one command; `docs/ci.md` records what runs where and why the gate is local-only — Kickstart is licensed media). Two words of this line deserve honesty rather than a quiet pass. **"Both platforms":** this phase's own preamble — "written once, byte-identical on both platforms" — is what the gate proves: the whole stack lives in the shared `machine-core`, which both board layers embed byte-identically and public CI builds, lints and boots (Phase 0/1 payloads) for both targets on every commit. What the gate does *not* prove is those board layers booting to Workbench themselves: they have no storage/RTG/input/PCI devices wired (real-ECAM `PciBackend` and the rest are recorded deferrals), and that per-board device bring-up is exactly the "hardware reach" this exit line already sends everything after it to — it moves explicitly to Phase 4 (KVM, VFIO, Prometheus conformance on real ECAM) and Phase 5's ADR-0001 fork, not silently out of Phase 3. **"Under QEMU":** the gate runs the machine core in `machine-hosted` as a host process; QEMU-hosted (and KVM) execution of the *full device set* arrives with Phase 4's "same image under KVM" work, on the same board layers. If either reading was load-bearing for a downstream consumer, Phase 4's exit is where it lands.
+  - **Met 2026-09-15, with the scope said plainly rather than reinterpreted.** The exit exists as one composed real-ROM gate — a single unattended boot of a single image proving Workbench on the rtgboard RTG screen, scripted pointer/click input, the virtio-net first-packet round trip, and a guest storage write read back out of the booted image (`kickstart_3_2_2_a1200_boots_unattended_to_rtg_workbench_with_input_storage_network` in `crates/machine-hosted/tests/real_rom.rs`; `scripts/phase3-gate.sh` is the one command; `docs/ci.md` records what runs where and why the gate is local-only — Kickstart is licensed media). **"Both platforms"** meant the shared `machine-core`, which both board layers embed; **"under QEMU"** meant the core in `machine-hosted` as a host process. What the gate did not prove — the board layers themselves booting to a desktop with devices — was sent to Phase 4, and as of 2026-12-10 most of it has landed there: storage, input, the device tree and real PCIe on the UEFI board, on both architectures. RTG and network on the board are what remain of this exit's literal reading.
 
-## Phase 4 — Real hardware via KVM + AROS gate (medium)
+## Speed work (unplanned; 2026-09-26 to 09-30) — done, with one decision parked
 
-- **Rock 5B (ARM):** same image under KVM; MIRAGE backed by host NVMe; VFIO attempt (NIC first; expect `noiommu` caveats). **First interpreter performance measurements on target silicon** — this is the data for the Emu68-variant question (proposal §5.3): decide, with numbers, whether the escape hatch ever needs building.
-- **Any x86 desktop:** same image under KVM; mature VFIO hosts the **PCIe-to-PCI bridge + period cards rig** (Voodoo3/RTL8139/SB128, a PCI USB (OHCI/UHCI) controller card vs shipped P96 `.card`s and era drivers) = Prometheus API conformance for `pci.library`. The USB card doubles as a real-hardware precursor to Phase 6's xHCI HID work (proposal's USB HID row) — worth noting whether a period PCI USB `.device` stack runs unmodified through this library before any xHCI driver of our own is written.
+Not a phase in the original plan, which put all performance questions at Phase 4. Recorded here because it changed the machine's defaults and answered part of Phase 4's question early.
 
-  **The mechanism, spelled out because it is easy to underestimate how cheap this is:** VFIO passthrough is transparent to the guest — a physical card bound to the host's `vfio-pci` driver and attached via `qemu ... -enable-kvm -device vfio-pci,host=<BDF>` just appears in the guest's normal ECAM config space and BAR windows; the host IOMMU handles isolation and DMA remapping underneath, and no VFIO-aware code is needed on the guest side, only an ordinary working PCI driver. `board-qemu-q35`/`board-qemu-virt` already boot as a QEMU guest's "kernel"; running the same payload with `-enable-kvm` (a genuine KVM guest, not bare metal) plus a `PciBackend` implementation against that board's own real ECAM window (stage 1's recorded deferral; **built for q35 as milestone 1 on 2026-12-09** — `docs/pcie-library.md` §14, proven under QEMU with its AHCI controllers; now also on ARM `virt` via the UEFI board, `docs/pcie-library.md` §14.2; not yet under `-enable-kvm` or VFIO) is what lets a VFIO-passed-through card show up on the guest's PCI bus. That makes the whole period-card conformance rig — and real driver development against physical PCIe silicon generally — reachable from an ordinary x86 dev box with an IOMMU, months before any bare-metal UEFI/bootloader bring-up is needed. Worth building this path first, specifically because it is so much cheaper than physical hardware bring-up.
-- **Intermediate deliverable — a try-it x86 VM image:** a distributable disk (qcow2 for QEMU/KVM) carrying a minimal Linux + the `machine-hosted` runner + the maintained boot image, booting straight into Workbench — someone with an x86 machine tries this project as a working Amiga without building anything. Licensing shapes it from the start: Kickstart and AmigaOS media cannot ship on it, so the disk ships AROS-bootable with a documented drop-in mechanism for the user's own Kickstart ROM and OS image (the same posture `nondistribution/README.md` takes for the test fixtures). A deliverable marker, not a design. **Built 2026-12-10, UEFI-first** (owner's call: no Linux inside; a Linux-host variant waits on a live `machine-hosted` frontend): `scripts/build-vm-image.sh` makes one qcow2 that boots the UEFI board's interactive mode on x86-64 or ARM64 QEMU/KVM straight into AROS's Wanderer, with Kickstart/AmigaOS drop-in — `docs/vm-image.md`.
-- **AROS 68k** ROM pair on both; resolve P96-vs-HIDD; AROS joins the CI gate.
+- Bus fast path, lazy CIA/beam ticking, per-line device batching, fat LTO (`bus-fast-path-plan.md`).
+- **ADR 0006:** wall-clock-paced `max` mode is what users get; `fixed` mode is the reproducible one, with record/replay (`replay-log.md`) and a wedge detector (`wedge-detection.md`). Boot to Workbench is about four seconds and frame-paced, not CPU-bound.
+- Direct guest-memory mapping (`direct-mapping.md`), about +12% busy throughput.
+- **The CPU core is where the remaining time goes** (C0: m68k-rs is 66–81% of CPU-busy host time). A prototype purpose-built core (`m68k-vp`) measured 3–7× the fork's interpreter on clean kernels (`cpu-core-poc-results.md`). The fork's own batch and JIT backends were measured too and are not the route to the 150–200 M instr/s floor the experience goal wants.
+- **Parked 2026-09-30, owner's decision pending:** whether to accept `cpu-core-proposal.md` and start C2 (decoder + IR + interpreter). Not to be started unasked. One measurement is still owed either way: the Linux fault cost for direct mapping (needs a Linux host).
+
+## Phase 4 — Real hardware via KVM + AROS gate (medium) — under way
+
+Built (all 2026-12-09/10, all under QEMU):
+
+- **Real PCIe behind the unchanged `pcibridge`:** an ECAM `PciBackend` on q35, then on ARM `virt` (`pcie-library.md` §14); the host's BAR window and a DMA map published to the guest; Emu68's unmodified `sata.device` reading and writing a real AHCI disk. This is the path a VFIO-passed-through card would appear on.
+- **The UEFI board has devices and an interactive mode:** `hostblk` over UEFI Block I/O, the `input` card fed from virtio-input or firmware protocols, live display, `\M68K.CFG` on the ESP.
+- **The try-it VM image** (`scripts/build-vm-image.sh`, `vm-image.md`): one qcow2, UEFI-first, booting on x86-64 or ARM64 QEMU straight into AROS's Wanderer, with a drop-in for the user's own Kickstart ROM and AmigaOS disk. Kickstart 3.2.2 + AmigaOS 3.2.2 boots to Workbench through it. Display and input also over QEMU's VNC server, with `tools/rfb_client.py` to drive it from scripts.
+- **AROS boots to a desktop** from its own userland, on both architectures. The AROS ROM pair has been a CI gate since Phase 1.
+
+Not yet done:
+
+- **Any run under Linux KVM.** The image has run hardware-virtualised only under Hypervisor.framework on an Apple-silicon Mac (and TCG for x86). The run scripts select KVM when `/dev/kvm` is there; nobody has watched that happen. Cheap, and it is half of this phase's exit.
+- **RTG on the UEFI board**, and with it the plan's "resolve P96-vs-HIDD" for AROS: AROS currently draws through the chipset renderer, and whether it can drive `rtgboard` is unanswered. Two tracks are proposed and neither is started: attach `rtgboard` on the board and present its VRAM through GOP; and a P96 driver for a QEMU-modelled PCI display (Bochs DISPI first) written to the x86sume-shared rule.
+- **Network on the UEFI board:** QEMU's virtio-net-pci through `pcie.library` with the existing `virtionet.device`. Every piece exists; the combination has not been run.
+- **Rock 5B (ARM):** same image under KVM; **first interpreter performance measurements on target silicon** — the data for the Emu68-variant question (proposal §5.3) and ADR 0001. The September measurements were on the development Mac and do not substitute for this.
+- **Any x86 desktop with an IOMMU:** VFIO passthrough, then the **PCIe-to-PCI bridge + period cards rig** (Voodoo3/RTL8139/SB128, a PCI USB (OHCI/UHCI) controller card, vs shipped P96 `.card`s and era drivers) = Prometheus API conformance. The USB card doubles as a real-hardware precursor to Phase 6's xHCI HID work. Two known limits to design around: our `pcie.library` does no port I/O, and the aperture reaches only the lowest 32-bit window.
+
+  **The mechanism, spelled out because it is easy to underestimate how cheap this is:** VFIO passthrough is transparent to the guest — a physical card bound to the host's `vfio-pci` driver and attached via `qemu ... -enable-kvm -device vfio-pci,host=<BDF>` just appears in the guest's normal ECAM config space and BAR windows; the host IOMMU handles isolation and DMA remapping underneath, and no VFIO-aware code is needed on the guest side, only an ordinary working PCI driver. The UEFI board already finds that ECAM window and those BARs. That makes the whole period-card rig — and real driver development against physical PCIe silicon generally — reachable from an ordinary x86 dev box with an IOMMU, before any real-hardware boot of our own.
+- **AROS joins the gate properly:** today's CI asserts the AROS ROM boot; "reaches Wanderer from the image" is proven by hand and by VNC, not gated. Known AROS-side issues to carry: Wanderer's 8 KiB stack (worked around in the image; worth reporting upstream), and the 2026-12-09 nightly's Wanderer crashing at start here (uninvestigated; the image pins the 2026-09-30 userland).
+- **A Linux-host variant of the try-it image** (minimal Linux + `machine-hosted`): waits on `machine-hosted` growing a live frontend. It is also what option B of ADR 0001 would look like, so it is worth more than its size.
 - **Exit:** both platforms usable as KVM guests on real hardware; `pci.library` validated against physical devices; AROS boots.
 
-## Phase 5 — Standalone machine (large)
+## Phase 5 — Standalone machine (large) — first step largely built early
 
-**Fork in the road, decided at entry — see `adr-0001-bare-metal-vs-linux-host.md`.** This phase was originally specified as bare metal on the assumption that the CPU core would build `no_std`. Phase 0 found the published crate does not, and sized the gap at roughly a day or two of mechanical work rather than a wall. **That work has since been done** — the project now uses a `no_std` fork and has run a guest instruction on bare metal — so the CPU-core blocker is gone and what remains of the bare-metal option is the per-board driver work. So the phase opens with a choice between owning the board's drivers (bare metal, below) and borrowing them (a minimal Linux as the hardware layer, the Amithlon model, which deletes most of this phase and collapses Phase 4's KVM stage). The Phase 4 measurements decide it, alongside the Emu68-variant question. Everything in Phases 0–4 is identical either way.
+**Fork in the road, decided at entry — see `adr-0001-bare-metal-vs-linux-host.md`** (still open). The choice is between owning the board's drivers (bare metal) and borrowing them (a minimal Linux as the hardware layer, the Amithlon model). The Phase 4 measurements decide it, alongside the Emu68-variant and CPU-core questions.
 
-If bare metal, in order of effort and reuse:
+What has shifted since this phase was written:
 
-1. **x86 UEFI payload** — smallest step (GOP free, ACPI parsing, NVMe + xHCI from the Redox quarry); proves the whole stack on metal; the target most people can try. *"Basically usable" met for x86.*
-2. **RK3588 (the Rock 5B)** — U-Boot-derived UART/MMC/GIC/PCIe-RC bring-up; virtio-compatible host backends first, native after. *"Basically usable" met for ARM.*
-3. **Pi 5** — mostly glue by design (70–80 % shared with RK3588 per proposal §13); the community target.
+- **There is a third position, and the project is standing on it:** a UEFI application that stays in boot services and borrows the *firmware's* drivers — GOP, Block I/O, console and pointer input. That is what the try-it image is. It is neither a host OS nor hand-written board drivers, it already works on both architectures under QEMU, and ADR 0001 records EDK2 firmware for the Rock 5B that would give it the same surface there.
+- So step 1 below is no longer a build, it is a **test**: write the image to a USB stick and boot a real PC. What that will expose is known in outline — firmware-input quality on real machines, Block I/O speed, no network without a driver of ours or the firmware's, and the DMA/identity-mapping assumptions that are QEMU's today (`pcie-library.md` §14.2).
+- A netboot loop for real-hardware iteration (UEFI PXE/HTTP, after x86sume's) is noted and parked until this phase.
+
+If bare metal, in order of effort and reuse (original list, annotated):
+
+1. **x86 UEFI payload** — smallest step; proves the whole stack on metal; the target most people can try. *Built for QEMU; untested on real hardware.* Leaving boot services (own NVMe + xHCI) is the later, optional part.
+2. **RK3588 (the Rock 5B)** — originally U-Boot-derived UART/MMC/GIC/PCIe-RC bring-up. *Now try the same UEFI image on edk2-rk3588 first;* a native RK3588 layer is only worth weighing if that fails.
+3. **Pi 5** — the community target. Unchanged, and further off: no SystemReady-class firmware assumption has been checked for it.
+
+`board-qemu-virt`, the freestanding aarch64 board, belongs to the pre-UEFI reading of this phase. It still earns its CI job as proof the core runs with no firmware and no allocator; whether it ever grows devices is a question for this phase's entry, not before.
 
 ## Phase 6 — Comfort and depth (ongoing, by appetite)
 
-- Cached backing mode (read cache → bounded write-back); RAM drive instance; MIRAGE management-plane UX from the running Amiga.
-- AHI, host-fs bridge, RTC doorbell cards (AHI low priority — audio is not a personal need).
-- **Cranelift trace JIT**: hosted/KVM first, then bare-metal (alloc + W^X plumbing in board layers) — one upgrade, both ISAs.
-- PCI GPU stage 2 (m68k modesetting on Radeon/Voodoo); USB HID via xHCI on ARM bare metal; further boards by demand (Pi 4 as an ordinary port, Allwinner as the abstraction proof).
-- Docs + first public release: README answering "why not WinUAE" (instant boot, no host OS, real-hardware drivers, open stack, no games by design), supported-hardware list, image downloads.
+- ~~Host-fs bridge~~ — **done early** (ADR 0004), hosted runner only; bringing it to the UEFI board is open.
+- Cached backing mode (read cache → bounded write-back); RAM drive instance; management-plane UX from the running Amiga.
+- AHI, RTC doorbell cards (AHI low priority — audio is not a personal need).
+- **CPU speed:** the plan said "Cranelift trace JIT". The September work replaced that with a measured question — the fork's JIT backend exists behind `machine-hosted`'s `jit` feature and is not enough; the candidate is the purpose-built core in `cpu-core-proposal.md`. Parked (see "Speed work").
+- **P96 FakeNativeModes on `rtgboard`**, shrinking the planar renderer to the pre-RTG window; needs the board to grow an 8-bit CLUT format first (`device-ledger.md`, "Capped").
+- PCI GPU stage 2 (m68k modesetting on Radeon/Voodoo), now under the x86sume-shared rule; USB HID via xHCI on ARM bare metal; further boards by demand.
+- Recorded deferrals from Phase 3: a tap/socket `NetBackend` for the hosted runner, SANA-II multicast.
+- Docs + first public release: README answering "why not WinUAE" (instant boot, no host OS, real-hardware drivers, open stack, no games by design), supported-hardware list, image downloads. The try-it image is the first artefact of this; it is built locally and not yet published anywhere.
 
 ---
 
+## What to do next
+
+In the order that closes the most for the least, with the owner's open decisions kept separate:
+
+1. **Run the try-it image under KVM on a Linux x86 box** (and an ARM one if there is one). Hours, not days; turns "should work" into a proven half of Phase 4's exit, and the same box gives the owed Linux fault-cost number.
+2. **RTG on the UEFI board** (attach `rtgboard`, present through GOP), which also answers whether AROS can drive it. Closes the larger of the two gaps to "basically usable".
+3. **Network on the UEFI board** with virtio-net-pci. Closes the other.
+4. **Boot the image on a real PC from USB.** Phase 5's first step as a test; what breaks sets Phase 5's real scope and feeds ADR 0001.
+5. **VFIO and the period-card rig** on an IOMMU-capable x86 box.
+6. **Rock 5B:** the week-one checks, the image under KVM, the image on edk2-rk3588, and the interpreter numbers.
+
+Decisions that are the owner's and are waiting, none of them blocking 1–4:
+
+- CPU core: accept `cpu-core-proposal.md` and start C2, or stay on the fork.
+- ADR 0001: bare metal, Linux host, or the UEFI-application middle that now exists. Wants item 4 and item 6's evidence.
+- The fate of `board-qemu-virt`.
+- Whether the cross-system P96 driver (Bochs DISPI / virtio-gpu) is worth doing now or after RTG is on the board natively.
+
 ## Why this order
 
-- One host means Phases 1–3 are ~100 % shared minus two thin harness layers; both platforms advance in lockstep for the cost of one.
-- Hardware risk is front-loaded where cheap (Phase 0 checks, Phase 4 KVM) and deferred where expensive (bare metal last, after every driver already works under KVM) — late enough that Phase 5 can still choose not to own the board drivers at all.
-- The performance question that motivated the old two-host design is answered with measurements at Phase 4, not assumptions at Phase 0 — the Emu68 variant is built only if the numbers demand it.
+- One host means Phases 1–3 were ~100 % shared minus two thin harness layers; that held, and the UEFI retarget extended it to the board layer itself.
+- Hardware risk is front-loaded where cheap (Phase 4 KVM, VFIO into a guest) and deferred where expensive (real-hardware boot last, after every driver already works under QEMU/KVM) — late enough that Phase 5 can still choose not to own the board drivers at all. Staying in UEFI boot services has made "not owning them" available without a host OS.
+- The performance question is answered with measurements, not assumptions. The development-machine half is in (`cpu-core-c0-profile.md`); the target-silicon half still waits on Phase 4.
 - The Prometheus conformance rig lands on x86/KVM before any bare metal, so real-Amiga-usable PCI drivers don't wait on either port.
-- Every phase exit is a CI-checkable state; Copperline (chipset/blitter) and Emu68-based systems (independent CPU) remain the two oracles.
+- Every phase exit is a CI-checkable state where licensing allows, and a one-command local gate where it does not; Copperline (chipset/blitter) and Emu68-based systems (independent CPU, and now a second home for our drivers) remain the oracles.
