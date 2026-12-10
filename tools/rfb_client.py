@@ -90,18 +90,19 @@ PASSWORD = None
 
 
 def _password_for(host, port):
+    """As bytes: QEMU keys on the raw bytes, whatever their encoding."""
     if PASSWORD is not None:
-        return PASSWORD
-    if "VNC_PASSWORD" in os.environ:
-        return os.environ["VNC_PASSWORD"]
+        return os.fsencode(PASSWORD)
+    if b"VNC_PASSWORD" in os.environb:
+        return os.environb[b"VNC_PASSWORD"]
     # The file only describes servers on this machine.
-    if host not in ("127.0.0.1", "localhost", "::1") or port < 5900:
+    if host not in ("", "127.0.0.1", "localhost", "::1") or port < 5900:
         return None
     tmp = os.environ.get("TMPDIR") or "/tmp"
     path = os.path.join(tmp, f"m68k-machine-vnc-{os.getuid()}-{port - 5900}.pw")
     try:
-        with open(path, encoding="utf-8") as f:
-            return f.read().rstrip("\n")  # vnc.sh writes none; a hand-made file may
+        with open(path, "rb") as f:
+            return f.read().rstrip(b"\n")  # vnc.sh writes none; a hand-made file may
     except OSError:
         return None
 
@@ -177,7 +178,7 @@ def des_encrypt_block(key, block):
 def vnc_auth_response(password, challenge):
     """RFB VNC Authentication: DES the 16-byte challenge with the password
     (truncated/zero-padded to 8 bytes) as key, each key byte bit-reversed."""
-    pw = password.encode("utf-8")[:8].ljust(8, b"\0")  # QEMU keys on the bytes
+    pw = password[:8].ljust(8, b"\0")
     key = bytes(int(f"{b:08b}"[::-1], 2) for b in pw)
     return des_encrypt_block(key, challenge[:8]) + des_encrypt_block(key, challenge[8:16])
 
@@ -584,8 +585,8 @@ def send_key_named(name, host=DEFAULT_HOST, port=DEFAULT_PORT):
 
 def _parse_host_port(arg):
     if ":" in arg:
-        host, port = arg.split(":", 1)
-        return host, int(port)
+        host, port = arg.rsplit(":", 1)
+        return host.strip("[]") or DEFAULT_HOST, int(port)
     return arg, DEFAULT_PORT
 
 

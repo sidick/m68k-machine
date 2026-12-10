@@ -34,7 +34,7 @@ image. To use your own:
   server has a password, made fresh each run and printed when the script
   starts, with a ready-made command for macOS Screen Sharing:
       open 'vnc://:PASSWORD@localhost:5901'
-  VNC_PASSWORD=yours (up to 8 characters) picks your own; VNC_PASSWORD=
+  VNC_PASSWORD=yours (up to 8 bytes) picks your own; VNC_PASSWORD=
   (empty) turns it off, which macOS Screen Sharing won't connect to.
 
 What it is not (yet)

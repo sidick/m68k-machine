@@ -25,25 +25,32 @@ vnc_qemu_args=()
 if [ -n "${VNC:-}" ]; then
     vnc_addr="${VNC%%,*}"
     vnc_host="${vnc_addr%:*}"; vnc_disp="${vnc_addr##*:}"
+    case "$vnc_addr" in unix:?*) vnc_host=unix ;; esac
     case "$vnc_host" in
-        unix) vnc_disp=unix; vnc_where="${vnc_addr#unix:}" ;;
         "$vnc_addr") echo "error: VNC must be :N or host:N (e.g. VNC=:1)" >&2; exit 1 ;;
+        unix) vnc_disp=unix; vnc_where="${vnc_addr#unix:}" ;;
         *)  case "$vnc_disp" in ''|*[!0-9]*) echo "error: VNC must be :N or host:N (e.g. VNC=:1)" >&2; exit 1 ;; esac
             case "$vnc_host" in ''|0.0.0.0|'[::]') vnc_where=localhost ;; *) vnc_where="$vnc_host" ;; esac
             vnc_where="$vnc_where:$((5900 + vnc_disp))" ;;
     esac
     vnc_pwfile="${TMPDIR:-/tmp}"; vnc_pwfile="${vnc_pwfile%/}/m68k-machine-vnc-$(id -u)-$vnc_disp.pw"
-    rm -f "$vnc_pwfile"
+    rm -f "$vnc_pwfile" 2>/dev/null || true
+    vnc_opts=""; [ "$vnc_addr" = "$VNC" ] || vnc_opts=",${VNC#*,}"
     if [ -n "${VNC_PASSWORD+set}" ]; then
         vnc_pw="$VNC_PASSWORD"
     else
         vnc_pw="$(head -c 6 /dev/urandom | base64 | tr '+/' 'xy')"
     fi
     if [ -n "$vnc_pw" ]; then
+        printf '%s' "$vnc_pw" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 ||
+            { echo "error: VNC_PASSWORD must be UTF-8 (QEMU rejects anything else)" >&2; exit 1; }
         vnc_bytes="$(LC_ALL=C; echo "${#vnc_pw}")"
         [ "$vnc_bytes" -le 8 ] || echo "warning: VNC uses only the first 8 bytes of VNC_PASSWORD" >&2
-        (umask 077; printf '%s' "$vnc_pw" > "$vnc_pwfile")
-        vnc_opts=""; [ "$vnc_addr" = "$VNC" ] || vnc_opts=",${VNC#*,}"
+        case "$vnc_opts" in *,password*) echo "error: VNC sets its own password options; use VNC_PASSWORD" >&2; exit 1 ;; esac
+        # noclobber: a file left by someone else (a shared /tmp, whose
+        # sticky bit made the rm fail) must not receive the password.
+        (set -C; umask 077; printf '%s' "$vnc_pw" > "$vnc_pwfile") 2>/dev/null ||
+            { echo "error: can't create $vnc_pwfile afresh (someone else's file?)" >&2; exit 1; }
         vnc_qemu_args=(-object "secret,id=vncpw,file=$vnc_pwfile" -display none
                        -vnc "$vnc_addr,password-secret=vncpw$vnc_opts")
         vnc_url_pw="$(vnc_urlencode "$vnc_pw")"
