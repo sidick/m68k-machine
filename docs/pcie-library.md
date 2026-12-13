@@ -1192,7 +1192,9 @@ and the driver declines, as it should.
 try-it VM, `\M68K.CFG` `interactive`) gave the guest no PCI, because the
 host itself drives some functions there: the disk `hostblk` serves through
 firmware's Block I/O, the ESP, the GOP display it presents on, the
-virtio input devices it reads. `pci::hand_over` now splits the bus:
+virtio input devices it reads. `pci::hand_over` now splits bus 0, the one
+this library enumerates (functions on other buses are left to firmware,
+untouched):
 
 - The PCI function behind each handle the board uses (found through its
   device path and `EFI_PCI_IO_PROTOCOL.GetLocation`): the disk, the ESP,
@@ -1203,9 +1205,15 @@ virtio input devices it reads. `pci::hand_over` now splits the bus:
   `EcamBackend::hide`: its config space reads all-ones to the guest, its
   config writes are dropped and counted, it is not polled for INTx. The
   host's own config accesses (`host_config_read`) are unaffected.
-- A device whose function 0 is kept is kept whole: a guest scan that finds
-  function 0 absent never looks at functions 1–7.
-- Bridges stay visible and read-only, as always.
+- A device whose function 0 ends up hidden, because it is kept or because
+  its firmware driver will not let go, is hidden whole, with no sibling
+  disconnected: a guest scan that finds function 0 absent never looks at
+  functions 1–7. Function 0 is disconnected first so that this can be
+  decided before the siblings are touched.
+- Bridges are never kept or hidden. They stay visible and read-only, as
+  always: an ISA serial port's or PS/2 keyboard's handle leads to q35's LPC
+  bridge at `00:1f.0`, and keeping it whole would take the AHCI controller
+  and SMBus beside it away from the guest.
 - Every other function is the guest's, and **firmware's driver is
   disconnected from it first** (`DisconnectController`): QEMU's trace shows
   `VirtioGpuDxe` resetting the GPU (`set_scanout res 0`, `res_unref`)
@@ -1214,8 +1222,9 @@ virtio input devices it reads. `pci::hand_over` now splits the bus:
   instead.
 - Everything the host keeps is hidden before any driver is disconnected. If
   one cannot be hidden (the list is capped at 16), the guest gets no PCI at
-  all, and no firmware driver has been touched. The serial log lists every
-  function and its fate.
+  all, and no firmware driver has been touched. A full list met later, at a
+  refusing driver, also ends with no PCI, and stops before any further
+  disconnect. The serial log lists every function and its fate.
 
 **Not confined by hiding:** a hidden function's BARs are still inside the
 aperture allow-list, so a guest that already knew their addresses could

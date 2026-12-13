@@ -705,10 +705,9 @@ fn boot_guest(
     // its host physical address, which a PCI driver can only express in 32
     // bits (`fast_ram` module docs). Anywhere is the fallback, said so.
     let chip_ram: &'static mut [u8; CHIP_RAM_SIZE] = {
-        let mem = fast_ram::pages(CHIP_RAM_SIZE, true)
-            .or_else(|| fast_ram::pages(CHIP_RAM_SIZE, false))
+        let (mem, low) = fast_ram::pages_prefer_low(CHIP_RAM_SIZE)
             .expect("boot services cannot spare 2 MB for chip RAM");
-        if !fast_ram::below_4g(mem) {
+        if !low {
             print_line("chip RAM: NOT below 4 GiB -- not DMA-reachable by PCI drivers");
         }
         let len = mem.len();
@@ -813,9 +812,7 @@ fn boot_guest(
             }
             in_use.extend(shown);
             if !pci::hand_over(host, &in_use) {
-                print_line(
-                    "PCI: a function the host uses could not be hidden -- guest gets no PCI",
-                );
+                print_line("PCI: the bus could not be split safely (above) -- guest gets no PCI");
                 ecam = None;
             }
         }

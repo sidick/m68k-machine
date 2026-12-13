@@ -118,6 +118,14 @@ pub fn below_4g(mem: &[u8]) -> bool {
     mem.as_ptr() as u64 + mem.len() as u64 <= 1 << 32
 }
 
+/// [`pages`] below 4 GiB if boot services have them, anywhere otherwise;
+/// the flag says which (true: DMA-reachable).
+pub fn pages_prefer_low(bytes: usize) -> Option<(&'static mut [u8], bool)> {
+    let mem = pages(bytes, true).or_else(|| pages(bytes, false))?;
+    let low = below_4g(mem);
+    Some((mem, low))
+}
+
 /// Try to allocate [`PREFERRED_MB`] of fast RAM from UEFI boot services,
 /// halving on failure down to [`FLOOR_MB`]: every size below 4 GiB first
 /// (module docs -- smaller DMA-reachable RAM beats larger RAM a driver
