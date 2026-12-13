@@ -935,7 +935,13 @@ fn advance_plane_ptr(ptr: u32, words: u32, modulo: i16) -> u32 {
 /// [`Geometry::decode_band`]'s doc comment for the model and the
 /// left-edge artefact that assuming "fetched bit 0 is displayed bit 0"
 /// produced.
-fn draw_bitplanes(state: &CopperState, ram: &[u8], bands: &Bands, fb: &mut Framebuffer) {
+/// The canvas rows bitplanes are painted into: `(y0, y1, lace)`, the
+/// union of every band's vertical display window and whether any band is
+/// interlaced (which weaves both fields into the canvas as alternate
+/// rows). `None` when no band opens a window. Shared by
+/// [`draw_bitplanes`] and [`display_mode_at_row`], so the paint and the
+/// pointer's inverse mapping cannot disagree on layout.
+fn window_rows(bands: &Bands) -> Option<(u32, u32, bool)> {
     let mut y0 = u32::MAX;
     let mut y1 = 0u32;
     let mut lace = false;
@@ -947,9 +953,71 @@ fn draw_bitplanes(state: &CopperState, ram: &[u8], bands: &Bands, fb: &mut Frame
         }
         lace |= g.lace;
     }
-    if y0 >= y1 {
-        return; // no band ever established a non-empty display window
+    (y0 < y1).then_some((y0, y1, lace))
+}
+
+/// The beam line canvas row `row` was painted from, per [`draw_bitplanes`]'s
+/// interleave: one line per row, or two rows per line when interlaced.
+fn band_line_for_row(row: u32, y0: u32, lace: bool) -> u32 {
+    match row.checked_sub(y0) {
+        Some(r) if lace => y0 + r / 2,
+        Some(r) => y0 + r,
+        None => row,
     }
+}
+
+/// The canvas rows beam line `line` occupies: the inverse of
+/// [`band_line_for_row`]. Interlaced, a line at or below the window top
+/// spans two woven rows (one per field); otherwise it is one row.
+fn rows_for_line(line: u32, window: Option<(u32, u32, bool)>) -> (u32, u32) {
+    match window {
+        Some((y0, _, true)) if line >= y0 => (y0 + (line - y0) * 2, 2),
+        _ => (line, 1),
+    }
+}
+
+/// The display mode a canvas row shows, for mapping a host pointer onto
+/// the guest screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowMode {
+    /// `BPLCON0` HIRES (bit 15) in force for that row: a canvas pixel is
+    /// two screen pixels (see [`Geometry::bits_per_output_px`]).
+    pub hires: bool,
+    /// Whether the canvas is interlaced: from [`RowMode::window_top`] down
+    /// its rows are then screen rows of the laced screen, both fields
+    /// woven together; above it, still one row per raster line.
+    pub lace: bool,
+    /// The first canvas row bitplanes are painted into (the topmost
+    /// band's vertical window start), where interlaced weaving begins.
+    /// `0` when no band opens a window.
+    pub window_top: u32,
+}
+
+/// The display mode canvas row `row` shows, from the same copper walk
+/// [`Renderer::render`] does. The chipset's own `BPLCON0` is only what the
+/// CPU last wrote: an OS screen sets its mode through its copper list,
+/// which this renderer replays without touching the chipset, so a host
+/// reading `chipset.bplcon0` sees a stale (usually lores) value.
+pub fn display_mode_at_row(chipset: &Chipset, chip_ram: &[u8], row: u32) -> RowMode {
+    let mut state = CopperState::from_chipset(chipset);
+    let mut bands = Bands::new();
+    run_copper(chipset.cop1lc, chip_ram, &mut state, &mut bands);
+    let (line, lace, window_top) = match window_rows(&bands) {
+        Some((y0, _, lace)) => (band_line_for_row(row, y0, lace), lace, y0),
+        None => (row, false, 0),
+    };
+    let b = &bands.state[bands.band_index_for_line(line)];
+    RowMode {
+        hires: b.bplcon0 & 0x8000 != 0,
+        lace,
+        window_top,
+    }
+}
+
+fn draw_bitplanes(state: &CopperState, ram: &[u8], bands: &Bands, fb: &mut Framebuffer) {
+    let Some((y0, y1, lace)) = window_rows(bands) else {
+        return; // no band ever established a non-empty display window
+    };
 
     let field_rows = y1 - y0;
     let total_rows = if lace {
@@ -981,9 +1049,8 @@ fn draw_bitplanes(state: &CopperState, ram: &[u8], bands: &Bands, fb: &mut Frame
         // and `field_line` is just `row`, identical to the pre-interlace
         // behaviour.
         let field = if lace { (row & 1) as usize } else { 0 };
-        let field_line = if lace { row / 2 } else { row };
-        let band_line = y0 + field_line;
         let y = y0 + row;
+        let band_line = band_line_for_row(y, y0, lace);
 
         let bidx = bands.band_index_for_line(band_line);
         let bstate = &bands.state[bidx];
@@ -1140,9 +1207,12 @@ fn draw_sprite0(state: &CopperState, ram: &[u8], bands: &Bands, fb: &mut Framebu
     // one output pixel, in every screen mode -- no per-resolution
     // scaling needed here at all any more.
     let step = (geom.px_per_cck / 2).max(1);
+    // Sprite lines are raster lines; on an interlaced canvas each covers
+    // two woven rows, the same layout draw_bitplanes paints.
+    let window = window_rows(bands);
 
     for line in 0..height {
-        let y = vstart + line;
+        let (y, rows) = rows_for_line(vstart + line, window);
         let addr = state
             .spr0pt
             .wrapping_add(4)
@@ -1160,7 +1230,9 @@ fn draw_sprite0(state: &CopperState, ram: &[u8], bands: &Bands, fb: &mut Framebu
             }
             let x = x0 + bit * step;
             let argb = argb_from_amiga(bstate.color[16 + value as usize]);
-            fb.put(x as usize, y as usize, argb);
+            for r in 0..rows {
+                fb.put(x as usize, (y + r) as usize, argb);
+            }
         }
     }
 }
@@ -1568,6 +1640,87 @@ mod tests {
         assert_eq!(bands.state[1].color[0], 0x0222);
         assert_eq!(bands.start_line[2], 0x80);
         assert_eq!(bands.state[2].color[0], 0x0333);
+    }
+
+    /// An OS screen sets its mode through its copper list, which never
+    /// reaches the chipset's own registers: the row's mode must come from
+    /// the copper walk, not `chipset.bplcon0` (which caught the board
+    /// mapping a hires Workbench's pointer at half its X).
+    #[test]
+    fn a_rows_mode_comes_from_the_copper_not_the_chipset() {
+        let mut ram = ram_with(64);
+        write_instrs(
+            &mut ram,
+            0,
+            &[
+                move_instr(reg::DIWSTRT, 0x2C81),
+                move_instr(reg::DIWSTOP, 0x2CC1),
+                move_instr(reg::BPLCON0, 0x9000), // hires, 1 plane
+                wait_v(0x80, 0xFF),
+                move_instr(reg::BPLCON0, 0x1000), // lores below line $80
+                end_instr(),
+            ],
+        );
+        let chipset = Chipset::new();
+        assert_eq!(chipset.bplcon0 & 0x8000, 0, "the chipset itself says lores");
+        let at = |row| display_mode_at_row(&chipset, &ram, row);
+        assert_eq!(
+            at(0x40),
+            RowMode {
+                hires: true,
+                lace: false,
+                window_top: 0x2C,
+            }
+        );
+        assert_eq!(
+            at(0x90),
+            RowMode {
+                hires: false,
+                lace: false,
+                window_top: 0x2C,
+            }
+        );
+    }
+
+    /// Interlaced rows are woven two per beam line from the window's top,
+    /// so the band a row shows is found at half its distance from there --
+    /// the same interleave `draw_bitplanes` paints with.
+    #[test]
+    fn an_interlaced_rows_mode_is_found_at_its_own_beam_line() {
+        let mut ram = ram_with(64);
+        write_instrs(
+            &mut ram,
+            0,
+            &[
+                move_instr(reg::DIWSTRT, 0x2C81),
+                move_instr(reg::DIWSTOP, 0x2CC1),
+                move_instr(reg::BPLCON0, 0x9004), // hires, laced
+                wait_v(0x60, 0xFF),
+                move_instr(reg::BPLCON0, 0x1004), // lores, laced
+                end_instr(),
+            ],
+        );
+        let chipset = Chipset::new();
+        // Canvas row $2C + $50 is beam line $2C + $28 = $54: still hires.
+        // Read as one row per line it would be line $7C, past the split.
+        let m = display_mode_at_row(&chipset, &ram, 0x2C + 0x50);
+        assert_eq!(
+            m,
+            RowMode {
+                hires: true,
+                lace: true,
+                window_top: 0x2C,
+            }
+        );
+        let m = display_mode_at_row(&chipset, &ram, 0x2C + 0x80);
+        assert_eq!(
+            m,
+            RowMode {
+                hires: false,
+                lace: true,
+                window_top: 0x2C,
+            }
+        );
     }
 
     /// `MOVE`s before the first `WAIT` must be visible from line 0 --
@@ -2355,6 +2508,45 @@ mod tests {
             argb_from_amiga(0x0FFF),
             "line 1's lit pixel must have been fetched from the mod-advanced address"
         );
+    }
+
+    #[test]
+    fn sprite0_on_an_interlaced_canvas_follows_the_weave() {
+        // A sprite line is a raster line; on an interlaced canvas, woven two
+        // rows per line from the window top, it must land on that line's two
+        // rows -- drawn at canvas row = line, a laced Workbench's pointer
+        // showed well above where Intuition had it.
+        let mut ram = ram_with(4096);
+        write_instrs(
+            &mut ram,
+            0x100,
+            &[
+                move_instr(reg::DIWSTRT, 0x2C81),
+                move_instr(reg::DIWSTOP, 0x2CC1),
+                move_instr(reg::BPLCON0, 0x1004), // 1 plane, laced
+                end_instr(),
+            ],
+        );
+        let sprpt = 0x0300u32;
+        write_word(&mut ram, sprpt, 0x4000); // vstart $40
+        write_word(&mut ram, sprpt + 2, 0x4100); // vstop $41: one line
+        write_word(&mut ram, sprpt + 4, 0x8000);
+        write_word(&mut ram, sprpt + 6, 0x8000);
+
+        let mut chipset = Chipset::new();
+        chipset.cop1lc = 0x100;
+        chipset.spr0pt = sprpt;
+        chipset.color[19] = 0x00F0;
+
+        let mut pixels = std::vec![0u32; 16 * 128];
+        let mut fb = Framebuffer::new(&mut pixels, 16, 128).unwrap();
+        Renderer::new().render(&chipset, &ram, &mut fb);
+
+        let green = argb_from_amiga(0x00F0);
+        let row = 0x2C + (0x40 - 0x2C) * 2;
+        assert_eq!(fb.pixels[row * 16], green, "first woven row of line $40");
+        assert_eq!(fb.pixels[(row + 1) * 16], green, "and the second");
+        assert_ne!(fb.pixels[0x40 * 16], green, "not at canvas row = line");
     }
 
     #[test]

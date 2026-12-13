@@ -834,6 +834,23 @@ correction).
 The scripted real-ROM tests, including the hosted `rtgboard` RTG screen
 (`--input-script`, pixels, no fraction), pass unchanged.
 
+**The board's pixel mapping** (`board-qemu-q35` interactive mode,
+`canvas_to_screen`) turns a host pixel into these display coordinates by
+inverting the chipset renderer's canvas layout. It takes each row's mode
+from the renderer's own copper walk (`render::display_mode_at_row`), not
+from the chipset's `BPLCON0`. The chipset has no live copper, so its
+`BPLCON0` is only what the CPU last wrote, while an OS screen sets its
+mode through its copper list. Reading it gave a hires Workbench's
+pointer half its X: aimed at the Tools menu, a click opened Window.
+Fixed 2026-12-13, together with interlace. A laced picture is woven two
+canvas rows per line from the window top, so the whole lines between
+the View's origin and a laced screen opened lower count double; and the
+renderer drew the pointer sprite at canvas row = line, above where
+Intuition had it. Verified the same way on a PAL hires laced Workbench
+(`ScreenMode.prefs` on a scratch image). The pointer is drawn where
+aimed, a Tools menu item chosen by row runs, and a double-click opens
+SYS. On the plain hires Workbench, a click aimed at Tools opens Tools.
+
 **Why `VERSION` stayed 1:** the driver ships in the card's own ROM, so a
 card and its driver are always the same build, and no other driver reads
 these registers. The encoding changed once on the day it was added (none
