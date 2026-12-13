@@ -40,6 +40,12 @@ QEMU's EDK2 builds publish no USB pointer (only the console splitter's empty
 aggregate, even after connecting every controller -- verified on OVMF and
 ArmVirtQemu); UEFI console keys as a fallback. The PCI self-check is skipped
 (it reprograms an AHCI controller, which on a user's VM may hold their disk).
+Instead the bus is **shared** (`pci::hand_over`, `docs/pcie-library.md`
+§14.3): the functions behind the board's own disk, ESP and display, and the
+virtio input devices, are hidden from the guest; every other function has
+firmware's driver disconnected and is the guest's. So a device added to the
+VM, such as `-device virtio-gpu-pci`, reaches Kickstart's `pcie.library`
+drivers. The serial log lists each function and its fate.
 
 Storage (`storage.rs`): every Block I/O handle is opened **shared** -- an
 exclusive open of a whole disk makes firmware disconnect its partition
@@ -110,6 +116,10 @@ the client took a screenshot of Wanderer on the same shared session.
   reporting upstream (Wanderer should declare its stack).
 * The display is the stop-gap chipset renderer: lores-equivalent canvas,
   hires decimated. RTG under AROS needs a driver this image does not have.
+  Under Kickstart 3.2, `virtiogfx.card` gives a real RTG Workbench on a
+  `virtio-gpu-pci` (`scripts/patch-virtiogfx-hdf.sh`), but on the GPU's
+  own QEMU console, not in this window, with the pointer scaled to the
+  chipset canvas (`docs/pcie-library.md` §14.3).
 * No sound, network or floppy. The AROS nightly the userland comes from
   (2026-09-30) has been pruned from SourceForge, so a rebuild needs the
   local tree; the 2026-12-09 nightly's Wanderer crashes at start on this

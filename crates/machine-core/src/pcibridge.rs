@@ -45,6 +45,9 @@
 //! | `0x1C` | [`reg::INTX_STATUS`] | u32 | R |
 //! | `0x20` | [`reg::INTX_ENABLE`] | u32 | RW (bits 0-3 only) |
 //! | `0x24` | [`reg::INTX_TEST`] | u32 | RW (bits 0-3 only) |
+//! | `0x28`..`0x80` | host layout and DMA map ([`reg::FEATURES`] on) | u32 | R |
+//! | `0x80`..`0x88` | [`reg::SLICE_CONTROL`], [`reg::SLICE_COUNT`] | u32 | RW, R |
+//! | `0x100`..`0x180` | [`reg::SLICE_TABLE`] | 16 × two u32 | RW |
 //! | [`APERTURE_BASE_OFFSET`]`..`[`super::pcibridge::WINDOW_BYTES`] | BAR aperture | byte, word, long | RW |
 //!
 //! [`reg::CFG_ADDR`] is ECAM-style: bits `[27:20]` are the target bus,
@@ -99,6 +102,24 @@
 //! takes effect on the very next aperture access (no commit step,
 //! unlike config cycles), because sliding a window has no invalid state
 //! to guard against the way a config op's malformed address/width does.
+//!
+//! # Aperture slices (`docs/pcibridge-protocol.md` §5a)
+//!
+//! One bank cannot reach BARs that firmware spread out: on q35 a modern
+//! virtio device's register BAR is 64-bit and above 4 GiB
+//! (`0xC0_0000_0000`) while its other BARs sit near `0x8100_0000`. With
+//! [`reg::SLICE_CONTROL`] bit 0 set, the aperture is instead
+//! [`SLICE_COUNT`] slices of [`SLICE_BYTES`] each, slice `i` mapping
+//! aperture offsets `[i * SLICE_BYTES, (i + 1) * SLICE_BYTES)` to the
+//! 64-bit PCI address in [`reg::SLICE_TABLE`] entry `i`, any address at
+//! all. A slice whose base plus offset would pass `u64::MAX` maps nothing:
+//! reads all-ones, writes discarded, the backend never asked. A naturally
+//! aligned access of at most 4 bytes cannot straddle two slices (slices
+//! are 512 KB-aligned within the aperture), so the sized path needs no
+//! split. Off (the reset state, and what `prometheus.library` leaves it),
+//! [`reg::APERTURE_BASE`] alone applies, unchanged. The slices are this
+//! card's own machinery, not a host decision, so [`features::SLICES`] is
+//! set whatever the backend.
 //!
 //! # `INTx` routing onto `INT2` (stage 2)
 //!
@@ -240,7 +261,7 @@
 //! this guest-visible register file, not blocked on it changing shape.
 
 use crate::autoconfig::{BoardSpec, ERTF_DIAGVALID, ERT_ZORROIII};
-use crate::pci::{AccessWidth, Bdf, HostLayout, PciBackend};
+use crate::pci::{all_ones, AccessWidth, Bdf, HostLayout, PciBackend};
 
 /// Reuses `hostblk`/`rtgboard`'s reserved manufacturer ID rather than
 /// minting a new placeholder — the same NDK 3.2 `libraries/configregs.h`
@@ -410,6 +431,17 @@ pub mod reg {
     /// guest_base + len` is at bus address `bus_base + (a - guest_base)`.
     /// Read-only.
     pub const DMA_TABLE: u32 = 0x40;
+    /// Bit 0: the aperture is split into slices ([`SLICE_TABLE`]) instead
+    /// of banked by [`APERTURE_BASE`]. Other bits read `0` and discard
+    /// writes. `0` at reset (module docs, "Aperture slices").
+    pub const SLICE_CONTROL: u32 = 0x80;
+    /// How many slices there are ([`super::SLICE_COUNT`]). Read-only. The
+    /// slice size is the aperture's 8 MB divided by this.
+    pub const SLICE_COUNT: u32 = 0x84;
+    /// [`super::SLICE_COUNT`] eight-byte entries, each two big-endian-lane
+    /// `u32`s: the PCI address slice `i` maps to, high then low. Plain
+    /// scratch, like [`APERTURE_BASE`].
+    pub const SLICE_TABLE: u32 = 0x100;
 }
 
 /// [`reg::FEATURES`] bits.
@@ -423,7 +455,18 @@ pub mod features {
     /// Bus addresses differ from guest physical addresses; translate RAM
     /// through [`super::reg::DMA_TABLE`] before giving it to a device.
     pub const DMA_MAP: u32 = 1 << 2;
+    /// The aperture can be split into [`super::SLICE_COUNT`] independently
+    /// based slices ([`super::reg::SLICE_CONTROL`]; module docs, "Aperture
+    /// slices"). A property of this card, set on every backend.
+    pub const SLICES: u32 = 1 << 3;
 }
+
+/// Number of aperture slices ([`reg::SLICE_TABLE`]).
+pub const SLICE_COUNT: usize = 16;
+
+/// Bytes each aperture slice covers: the 8 MB aperture split
+/// [`SLICE_COUNT`] ways.
+pub const SLICE_BYTES: u32 = (WINDOW_BYTES - APERTURE_BASE_OFFSET) / SLICE_COUNT as u32;
 
 /// RAM regions the [`reg::DMA_TABLE`] can describe (chip RAM and fast RAM
 /// today, with room for the machine to grow).
@@ -474,6 +517,10 @@ pub struct PciBridge<'a> {
     intx_test: u8,
     ram_regions: [RamRegion; MAX_DMA_REGIONS],
     ram_region_count: usize,
+    /// [`reg::SLICE_CONTROL`] bit 0.
+    slices_on: bool,
+    /// [`reg::SLICE_TABLE`]: each slice's PCI base address.
+    slice_base: [u64; SLICE_COUNT],
 }
 
 impl<'a> PciBridge<'a> {
@@ -498,6 +545,8 @@ impl<'a> PciBridge<'a> {
             intx_test: 0,
             ram_regions: [RamRegion::default(); MAX_DMA_REGIONS],
             ram_region_count: 0,
+            slices_on: false,
+            slice_base: [0; SLICE_COUNT],
         }
     }
 
@@ -592,7 +641,7 @@ impl<'a> PciBridge<'a> {
         if self.backend.dma_mapped() {
             word |= features::DMA_MAP;
         }
-        word
+        word | features::SLICES
     }
 
     /// The `index`-th RAM region the backend can map, with its bus base:
@@ -692,21 +741,35 @@ impl<'a> PciBridge<'a> {
         self.cfg_status = status::COMPLETED;
     }
 
-    /// Read a byte of the BAR aperture: window offset
-    /// [`APERTURE_BASE_OFFSET`]`+ k` reaches the backend's PCI memory
-    /// space at `(aperture_base as u64) + (k as u64)` — infallible `u64`
-    /// addition of two zero-extended `u32`s (module docs, "The BAR
-    /// aperture").
+    /// The PCI memory-space address aperture offset `k` reaches, or `None`
+    /// if it reaches nothing. Banked (slices off): `aperture_base + k`,
+    /// infallible `u64` addition of two zero-extended `u32`s (module docs,
+    /// "The BAR aperture"). Sliced: the base of slice `k / SLICE_BYTES`
+    /// plus the offset within it, `None` if that passes `u64::MAX` (module
+    /// docs, "Aperture slices").
+    fn aperture_addr(&self, k: u32) -> Option<u64> {
+        if !self.slices_on {
+            return Some(self.aperture_base as u64 + k as u64);
+        }
+        let base = *self.slice_base.get((k / SLICE_BYTES) as usize)?;
+        base.checked_add((k % SLICE_BYTES) as u64)
+    }
+
+    /// Read a byte of the BAR aperture at window offset
+    /// [`APERTURE_BASE_OFFSET`]`+ k` ([`Self::aperture_addr`]).
     fn read_aperture(&mut self, k: u32) -> u8 {
-        let addr = self.aperture_base as u64 + k as u64;
-        self.backend.mem_read(addr, AccessWidth::W8) as u8
+        match self.aperture_addr(k) {
+            Some(addr) => self.backend.mem_read(addr, AccessWidth::W8) as u8,
+            None => 0xFF,
+        }
     }
 
     /// Write a byte of the BAR aperture, same addressing as
     /// [`Self::read_aperture`].
     fn write_aperture(&mut self, k: u32, value: u8) {
-        let addr = self.aperture_base as u64 + k as u64;
-        self.backend.mem_write(addr, AccessWidth::W8, value as u32);
+        if let Some(addr) = self.aperture_addr(k) {
+            self.backend.mem_write(addr, AccessWidth::W8, value as u32);
+        }
     }
 
     /// Perform ONE backend access of `width` into the BAR aperture at
@@ -717,17 +780,33 @@ impl<'a> PciBridge<'a> {
     /// other case keeps decomposing into [`Self::read_aperture`] byte
     /// calls unchanged.
     pub fn read_aperture_sized(&mut self, k: u32, width: AccessWidth) -> u32 {
-        let addr = self.aperture_base as u64 + k as u64;
-        swap_lanes(self.backend.mem_read(addr, width), width)
+        // An aligned access of at most 4 bytes never straddles two slices
+        // (module docs, "Aperture slices"), so one address serves it all.
+        match self.aperture_addr(k) {
+            Some(addr) => swap_lanes(self.backend.mem_read(addr, width), width),
+            None => all_ones(width),
+        }
     }
 
     /// Write ONE backend access of `width` into the BAR aperture, same
     /// addressing and swap as [`Self::read_aperture_sized`] (symmetric:
     /// swap first, then hand the backend its little-endian value).
     pub fn write_aperture_sized(&mut self, k: u32, width: AccessWidth, value: u32) {
-        let addr = self.aperture_base as u64 + k as u64;
-        self.backend
-            .mem_write(addr, width, swap_lanes(value, width));
+        if let Some(addr) = self.aperture_addr(k) {
+            self.backend
+                .mem_write(addr, width, swap_lanes(value, width));
+        }
+    }
+
+    /// One `u32` half of a [`reg::SLICE_TABLE`] entry, as the register
+    /// presents it: `rel` is the byte offset into the table.
+    fn slice_half(&self, rel: u32) -> u32 {
+        let base = self.slice_base[(rel / 8) as usize];
+        if rel % 8 < 4 {
+            (base >> 32) as u32
+        } else {
+            base as u32
+        }
     }
 
     /// [`reg::INTX_STATUS`]'s live value: the backend's own asserted
@@ -834,6 +913,14 @@ impl<'a> PciBridge<'a> {
                 let v = self.dma_field((rel / 16) as usize, ((rel % 16) / 4) as usize);
                 byte_of(v, rel % 4)
             }
+            o if in_slot(o, reg::SLICE_CONTROL) => {
+                low_byte(o, reg::SLICE_CONTROL, self.slices_on as u8)
+            }
+            o if in_slot(o, reg::SLICE_COUNT) => byte_of(SLICE_COUNT as u32, o - reg::SLICE_COUNT),
+            o if (reg::SLICE_TABLE..reg::SLICE_TABLE + 8 * SLICE_COUNT as u32).contains(&o) => {
+                let rel = o - reg::SLICE_TABLE;
+                byte_of(self.slice_half(rel), rel % 4)
+            }
             o if self.personality.has_rom()
                 && (ROM_BASE..ROM_BASE + DIAG_ROM.len() as u32).contains(&o) =>
             {
@@ -886,6 +973,21 @@ impl<'a> PciBridge<'a> {
                 self.intx_test = value & 0x0F;
             }
             o if in_slot(o, reg::INTX_TEST) => {}
+            o if in_slot(o, reg::SLICE_CONTROL) && o - reg::SLICE_CONTROL == 3 => {
+                self.slices_on = value & 1 != 0;
+            }
+            o if in_slot(o, reg::SLICE_CONTROL) => {}
+            o if (reg::SLICE_TABLE..reg::SLICE_TABLE + 8 * SLICE_COUNT as u32).contains(&o) => {
+                let rel = o - reg::SLICE_TABLE;
+                let mut half = self.slice_half(rel);
+                set_byte_of(&mut half, rel % 4, value);
+                let slot = &mut self.slice_base[(rel / 8) as usize];
+                *slot = if rel % 8 < 4 {
+                    (*slot & 0xFFFF_FFFF) | (half as u64) << 32
+                } else {
+                    (*slot & !0xFFFF_FFFF) | half as u64
+                };
+            }
             o if (APERTURE_BASE_OFFSET..WINDOW_BYTES).contains(&o) => {
                 self.write_aperture(o - APERTURE_BASE_OFFSET, value)
             }
@@ -1921,6 +2023,126 @@ mod tests {
             (!self.map_only_nonzero_bases || guest_base != 0)
                 .then_some(0x1_0000_0000 + guest_base as u64)
         }
+    }
+
+    /// A backend that records every memory access and answers a read
+    /// with the low bits of the address it was asked for, so a test can
+    /// see exactly which PCI address an aperture access reached.
+    #[derive(Default)]
+    struct Recorder {
+        reads: std::vec::Vec<(u64, AccessWidth)>,
+        writes: std::vec::Vec<(u64, AccessWidth, u32)>,
+    }
+
+    impl PciBackend for Recorder {
+        fn config_read(&mut self, _: Bdf, _: u16, _: AccessWidth) -> u32 {
+            u32::MAX
+        }
+        fn config_write(&mut self, _: Bdf, _: u16, _: AccessWidth, _: u32) {}
+        fn mem_read(&mut self, addr: u64, width: AccessWidth) -> u32 {
+            self.reads.push((addr, width));
+            addr as u32
+        }
+        fn mem_write(&mut self, addr: u64, width: AccessWidth, value: u32) {
+            self.writes.push((addr, width, value));
+        }
+    }
+
+    fn set_slice(dev: &mut PciBridge, i: u32, base: u64) {
+        write_u32(dev, reg::SLICE_TABLE + 8 * i, (base >> 32) as u32);
+        write_u32(dev, reg::SLICE_TABLE + 8 * i + 4, base as u32);
+    }
+
+    #[test]
+    fn the_card_offers_sixteen_slices_of_half_a_megabyte_whatever_the_backend() {
+        let mut r = Recorder::default();
+        let mut dev = PciBridge::new(&mut r);
+        assert_eq!(SLICE_BYTES, 0x8_0000);
+        assert_eq!(
+            SLICE_BYTES * SLICE_COUNT as u32,
+            WINDOW_BYTES - APERTURE_BASE_OFFSET
+        );
+        assert_eq!(rd32(&mut dev, reg::FEATURES), features::SLICES);
+        assert_eq!(rd32(&mut dev, reg::SLICE_COUNT), SLICE_COUNT as u32);
+        write_u32(&mut dev, reg::SLICE_COUNT, 3); // read-only
+        assert_eq!(rd32(&mut dev, reg::SLICE_COUNT), SLICE_COUNT as u32);
+        assert_eq!(rd32(&mut dev, reg::SLICE_CONTROL), 0, "off at reset");
+        write_u32(&mut dev, reg::SLICE_CONTROL, 0xFFFF_FFFF);
+        assert_eq!(rd32(&mut dev, reg::SLICE_CONTROL), 1, "only bit 0 exists");
+    }
+
+    #[test]
+    fn slice_table_entries_read_back_as_written_byte_by_byte() {
+        let mut r = Recorder::default();
+        let mut dev = PciBridge::new(&mut r);
+        set_slice(&mut dev, 0, 0x0000_00C0_0000_0000);
+        set_slice(&mut dev, 15, 0x1234_5678_9ABC_DEF0);
+        dev.write(reg::SLICE_TABLE + 8 * 15 + 7, 0x01); // one byte of the low half
+        assert_eq!(rd32(&mut dev, reg::SLICE_TABLE), 0xC0);
+        assert_eq!(rd32(&mut dev, reg::SLICE_TABLE + 4), 0);
+        assert_eq!(rd32(&mut dev, reg::SLICE_TABLE + 8 * 15), 0x1234_5678);
+        assert_eq!(rd32(&mut dev, reg::SLICE_TABLE + 8 * 15 + 4), 0x9ABC_DE01);
+        assert_eq!(rd32(&mut dev, reg::SLICE_TABLE + 8), 0, "untouched entry");
+    }
+
+    #[test]
+    fn with_slices_on_each_slice_reaches_its_own_64_bit_base() {
+        let mut r = Recorder::default();
+        {
+            let mut dev = PciBridge::new(&mut r);
+            write_u32(&mut dev, reg::APERTURE_BASE, 0x8000_0000);
+            set_slice(&mut dev, 0, 0x8101_0000);
+            set_slice(&mut dev, 3, 0xC0_0000_0000);
+            dev.write(reg::SLICE_CONTROL + 3, 1);
+
+            dev.read(APERTURE_BASE_OFFSET + 0x10); // slice 0
+            dev.write(APERTURE_BASE_OFFSET + 3 * SLICE_BYTES + 0x14, 0x5A); // slice 3
+            dev.read_aperture_sized(3 * SLICE_BYTES + 0x4000, AccessWidth::W32);
+            dev.write_aperture_sized(SLICE_BYTES - 2, AccessWidth::W16, 0x1234); // end of slice 0
+
+            // Off again: the one bank is back, untouched by the slices.
+            dev.write(reg::SLICE_CONTROL + 3, 0);
+            dev.read(APERTURE_BASE_OFFSET + 3 * SLICE_BYTES);
+        }
+        assert_eq!(
+            r.reads,
+            [
+                (0x8101_0010, AccessWidth::W8),
+                (0xC0_0000_4000, AccessWidth::W32),
+                (0x8000_0000 + 3 * SLICE_BYTES as u64, AccessWidth::W8),
+            ]
+        );
+        assert_eq!(
+            r.writes,
+            [
+                (0xC0_0000_0014, AccessWidth::W8, 0x5A),
+                (
+                    0x8101_0000 + SLICE_BYTES as u64 - 2,
+                    AccessWidth::W16,
+                    0x3412
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_slice_that_would_pass_the_top_of_64_bit_space_reaches_nothing() {
+        let mut r = Recorder::default();
+        {
+            let mut dev = PciBridge::new(&mut r);
+            set_slice(&mut dev, 1, u64::MAX - 0xF);
+            dev.write(reg::SLICE_CONTROL + 3, 1);
+            let k = SLICE_BYTES + 0x10; // base + 0x10 overflows
+            assert_eq!(dev.read(APERTURE_BASE_OFFSET + k), 0xFF);
+            assert_eq!(dev.read_aperture_sized(k, AccessWidth::W16), 0xFFFF);
+            assert_eq!(dev.read_aperture_sized(k, AccessWidth::W32), 0xFFFF_FFFF);
+            dev.write(APERTURE_BASE_OFFSET + k, 1);
+            dev.write_aperture_sized(k, AccessWidth::W32, 1);
+            // The last addressable byte of that slice still works.
+            dev.read(APERTURE_BASE_OFFSET + SLICE_BYTES + 0xF);
+        }
+        assert_eq!(r.reads, [(u64::MAX, AccessWidth::W8)]);
+        assert!(r.writes.is_empty(), "the backend never asked");
     }
 
     fn rd32(dev: &mut PciBridge, off: u32) -> u32 {

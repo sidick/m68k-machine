@@ -21,14 +21,12 @@
 # Requires xdftool (amitools) and python3.
 #
 # IMAGE LAYOUT (recorded here, not assumed): nondistribution/
-# m68k-machine.hdf, as built by amibake, is a PLAIN FFS HDF with NO
-# Rigid Disk Block partitioning -- one volume named "SYS"
-# (DOS3:ffs+intl), verified with `xdftool m68k-machine.hdf list` against
-# the real file. Paths inside it are therefore used directly (Devs/...,
-# Libs/Picasso96/...), with none of an RDB image's `open part=<name>`
-# indirection. If a future image gains RDB partitioning, the xdftool
-# invocations below need an `open part=<volume>` prefix -- this script
-# does not attempt to detect that automatically.
+# m68k-machine.hdf, as built by amibake, is an RDB disk with one FFS
+# partition, DH0, volume "SYS" (DOS3:ffs+intl) -- `rdbtool <hdf> info`
+# shows it. xdftool opens an RDB image's first partition by itself, so the
+# paths below (Devs/..., Libs/Picasso96/...) are used directly, with no
+# `open part=<name>` prefix; an image with several partitions would need
+# one. (An earlier note here called the image plain FFS; it is not.)
 
 set -euo pipefail
 

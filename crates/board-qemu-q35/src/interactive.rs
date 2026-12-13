@@ -210,8 +210,14 @@ pub struct Display {
 }
 
 impl Display {
+    /// The GOP handle [`Self::open`] presents on: in interactive mode the
+    /// PCI function behind it stays the host's (`pci::hand_over`).
+    pub fn handle() -> Option<uefi::Handle> {
+        boot::get_handle_for_protocol::<GraphicsOutput>().ok()
+    }
+
     pub fn open() -> Option<Display> {
-        let handle = boot::get_handle_for_protocol::<GraphicsOutput>().ok()?;
+        let handle = Self::handle()?;
         let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle).ok()?;
         let (w, h) = gop.current_mode_info().resolution();
         let factor = super::present::scale_factor(w, h, MAX_WIDTH, MAX_HEIGHT);

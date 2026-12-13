@@ -901,7 +901,7 @@ impl ConfigSpace {
 /// set", not "every bit of a `u32` regardless of what width was asked
 /// for" (module docs on [`PciBackend`], "the register VALUE ... W8/W16 in
 /// the low bits, high bits zero").
-fn all_ones(width: AccessWidth) -> u32 {
+pub(crate) fn all_ones(width: AccessWidth) -> u32 {
     match width {
         AccessWidth::W8 => 0xFF,
         AccessWidth::W16 => 0xFFFF,

@@ -456,6 +456,16 @@ region). All zero on a host that says nothing, so `VERSION` stays 2 and
 `prometheus.library` is unaffected; see `docs/pcibridge-protocol.md` §4a and
 `docs/pcie-library.md` §14.
 
+**Aperture slices (2026-12-13).** `FEATURES` bit 3 `SLICES`: with
+`SLICE_CONTROL` set, the 8 MB aperture becomes 16 slices of 512 KB, each
+mapping to its own 64-bit PCI address (`SLICE_TABLE` at `0x100`), so a
+guest library keeps every firmware-placed BAR, including 64-bit BARs above
+4 GiB. Off at reset; the card advertises it whatever the backend.
+`pcie.library` uses it; `prometheus.library` never sets it. See
+`docs/pcibridge-protocol.md` §5a. In interactive mode the UEFI board hides
+the functions it uses from the guest (`EcamBackend::hide`,
+`docs/pcie-library.md` §14.3).
+
 **Second personality (2026-12-09, host half of `docs/pcie-library.md`
 step 2).** The same card can present as AUTOCONFIG product `7`
 (`--pcibridge=pcie`) for the planned `pcie.library`; product `6`

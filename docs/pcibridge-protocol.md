@@ -177,11 +177,14 @@ Anything not listed reads `0` and discards writes.
 | `0x1C` | `INTX_STATUS` | u32 | R | live `INTA`–`INTD` line levels (bits 0–3) ORed with `INTX_TEST`'s own bits, recomputed on every read — never stored, never latched (§8). Writes discarded |
 | `0x20` | `INTX_ENABLE` | u32 | RW | mask of which `INTX_STATUS` bits assert `INT2`; only bits 0–3 are writable, the rest always read `0` and discard writes (§8) |
 | `0x24` | `INTX_TEST` | u32 | RW | diagnostic line assertion ORed straight into `INTX_STATUS`, so the `INTx`-to-`INT2` routing is provable before any device has real function logic; only bits 0–3 are writable (§8) |
-| `0x28` | `FEATURES` | u32 | R | what the host has decided about PCI memory and DMA — bit 0 `HOST_WINDOW`, bit 1 `BARS_PREASSIGNED`, bit 2 `DMA_MAP` (§4a). **Reads `0` on a card or host that does not implement it**, which is the legacy contract |
+| `0x28` | `FEATURES` | u32 | R | what the host has decided about PCI memory and DMA — bit 0 `HOST_WINDOW`, bit 1 `BARS_PREASSIGNED`, bit 2 `DMA_MAP` (§4a); bit 3 `SLICES`, which this card always sets (§5a). **Reads `0` on a card or host that does not implement it**, which is the legacy contract |
 | `0x2C` | `WINDOW_BASE` | u32 | R | base of the PCI memory window the guest may use (valid with `HOST_WINDOW`) |
 | `0x30` | `WINDOW_LEN` | u32 | R | its length, clipped so `base + len <= 2^32` |
 | `0x34` | `DMA_COUNT` | u32 | R | number of valid `DMA_TABLE` entries (`0` unless `DMA_MAP`) |
 | `0x40`–`0x7F` | `DMA_TABLE` | 4 × 16 B | R | per RAM region: `guest_base`, `len`, `bus_base_hi`, `bus_base_lo` (u32 each, big-endian lanes) |
+| `0x80` | `SLICE_CONTROL` | byte | RW | bit 0: the aperture is sliced (§5a). `0` at reset — the banked aperture of §5. Other bits read `0` |
+| `0x84` | `SLICE_COUNT` | u32 | R | number of slices, `16` (each `0x80000` bytes, 512 KB) |
+| `0x100`–`0x17F` | `SLICE_TABLE` | 16 × 8 B | RW | per slice: `base_hi`, `base_lo` (u32 each, big-endian lanes), the 64-bit PCI address the slice starts at. Byte-writable; takes effect on the next aperture access |
 | `0x800000`–`0xFFFFFF` | BAR aperture | — | RW (byte, word, long — §5) | 8 MB banked window into PCI memory space (§5) |
 
 Driver-side (stage 2) config-cycle shape:
@@ -220,9 +223,13 @@ that never looks (`prometheus.library`) is unaffected.
   real ECAM bus returns the buffer's host physical address, a virtual one
   whatever it simulates (`VirtualPciBus::with_dma_offset`).
 
-The aperture is still one 8 MB bank (`APERTURE_BASE`): BARs outside the
-bank, or bigger than it (a 16 MB VGA BAR), cannot be mapped and the guest
-leaves them unassigned.
+With one bank (`APERTURE_BASE`, §5) every BAR the guest maps must sit in
+one 8 MB stretch of 32-bit PCI space. A real bus does not oblige: firmware
+spreads BARs over its window and puts 64-bit prefetchable BARs above
+4 GiB (QEMU's virtio devices: their register BAR at `0x80_0000_0000` on
+ARM, `0xC0_0000_0000` on q35). The slices of §5a answer that. BARs bigger
+than a slice run, or bigger than the aperture (a 16 MB VGA BAR), still
+cannot be mapped and the guest leaves them alone.
 
 ## 5. The BAR aperture: banked, address-invariant, byte-granular
 
@@ -261,6 +268,35 @@ Nothing in this increment allocates BAR addresses. Stage 2's library
 owns BAR assignment (proposal §10.1: 32-bit BARs, host assigner
 allocating below the Zorro III window); this increment only proves the
 probe-and-size machinery it will use.
+
+## 5a. Aperture slices
+
+With bit 0 of `SLICE_CONTROL` set, the aperture is `SLICE_COUNT` equal
+slices of `SLICE_BYTES = 0x80000` (512 KB) instead of one bank: aperture
+offset `k` reaches PCI address `SLICE_TABLE[k / SLICE_BYTES] + k %
+SLICE_BYTES`, where the table entry is the full 64-bit `base_hi:base_lo`.
+`APERTURE_BASE` is ignored while slicing is on, and keeps its value for
+when it goes off. The sum is checked: an access whose address would pass
+`2^64 - 1` reaches nothing — reads return all-ones at the access width,
+writes are discarded. Everything else in §5 holds per slice: address
+invariance, byte lanes, natural-width sized accesses (a sized access lies
+in one slice, since slices are a multiple of every access width).
+
+What the guest does with it (`docs/pcie-library.md` §14.3): each BAR the
+library maps gets a run of consecutive slices whose bases are consecutive
+512 KB steps from the BAR's address rounded down, so a BAR anywhere in
+64-bit space, and BARs scattered across firmware's window, are all
+reachable at once. The CPU address of BAR byte `b` is then aperture base +
+`slice * SLICE_BYTES + (bar_address % SLICE_BYTES) + b`.
+
+The card advertises `SLICES` whatever the backend: slicing is the card's
+own address decoding, not a statement about the bus behind it, and on a
+backend whose memory space is all 32-bit it is merely a more flexible
+bank. A library that never sets `SLICE_CONTROL` (`prometheus.library`, or
+`pcie.library` on a card without the bit) sees exactly §5.
+
+The register file now runs to `0x17F`; everything up to the aperture at
+`0x800000` that is not listed in §4 still reads `0` and discards writes.
 
 ## 6. Config cycles: what `CFG_OP` checks, in order
 

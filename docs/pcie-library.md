@@ -1,7 +1,8 @@
 # `pcie.library` — the OpenPCI v3 / bcmpcie-compatible bus library
 
 **Status:** specification, written 2026-12-09 as step 1 of GitHub issue
-#18. **No implementation exists yet.** Per the licensing firewall
+#18; built since (`m68k/pcie-library/`) and proven against unmodified
+Emu68 and AmigaPorts drivers (§12a, §14.1, §14.3). Per the licensing firewall
 (`CLAUDE.md`) this document is the thing the implementation is written
 *from*: every ABI fact it needs is recorded here in this project's own
 words, and the m68k code must be written against this file, not against
@@ -244,10 +245,19 @@ even though the bridge is not a BCM2711.
    - *BARs preassigned* (`HOST_WINDOW|BARS_PREASSIGNED`): **keep what
      firmware assigned.** Each memory BAR is sized (decode off, original
      restored) and recorded where it already is; one outside the window
-     or unassigned is left alone and narrated. The aperture bank is then
-     the lowest BAR the 8 MB aperture can hold, and any BAR that does not
-     fit it (or is larger, like a 16 MB VGA BAR) is left unmapped and
-     narrated, never truncated.
+     or unassigned is left alone and narrated. On a card with `SLICES`
+     (§14.3) every kept BAR gets its own run of aperture slices, wherever
+     it is; a 64-bit BAR above 4 GiB is kept only then. Without slices the
+     aperture bank is the lowest BAR the 8 MB aperture can hold, and any
+     BAR that does not fit it (or is larger, like a 16 MB VGA BAR) is left
+     unmapped and narrated, never truncated.
+   - *64-bit memory BARs* (type `10b`) are sized across both halves (a BAR
+     of 4 GiB or more is skipped and narrated) and occupy two BAR slots.
+     The library assigning them places them below 4 GiB and writes the
+     upper half `0`. `base_address[]` is always the CPU (aperture) address;
+     the PCI address a 64-bit BAR really has need not fit a `ULONG`, so the
+     32-bit translation calls (§7.2) and `ObtainPCIRegion` decline BARs
+     above 4 GiB rather than truncate.
 3. Enable memory decode + bus mastering after assignment, preserving
    every other COMMAND bit. Only a type-0 header is probed for six
    BARs; a type-1 (bridge) header for two, a type-2 header for none —
@@ -465,6 +475,8 @@ the library's life.
   (`docs/pci-library.md` §4: bus address = guest physical address).
   NULL if it is neither a BAR nor mapped RAM, and — never truncated —
   NULL if the bus address does not fit the 32 bits a driver can express.
+  A BAR above 4 GiB (§14.3) is never matched: its bus address is not a
+  32-bit value.
 - `pci_physic_to_logic_addr(addr, dev)`: the inverse. BAR bus address →
   aperture logical; a bus address inside a mapped RAM region → guest
   address (so on a mapped host the *guest* address is not a RAM bus
@@ -1139,3 +1151,73 @@ assignment remain the firmware's.
 
 The bare-metal `board-qemu-virt` (no firmware, `-kernel`) is **not** given
 PCI: nothing there assigns BARs, and the UEFI route above is the supported one.
+
+### 14.3 Every BAR reachable, and the bus shared in interactive mode
+
+**Proven 2026-12-13:** AmigaPorts' unmodified `virtiogfx.card` (MPL-2.0,
+built by `scripts/build-virtiogfx-card.sh`, installed by
+`scripts/patch-virtiogfx-hdf.sh`) drives QEMU's `virtio-gpu-pci` through this
+library on the UEFI board: Kickstart 3.2 cold-boots straight into a
+1280×800×32 Workbench on the GPU's head, on ARM (`ACCEL=hvf`) and on q35
+(TCG), interactive mode, no host change beyond what is below. It was the
+first client that needed all three of these.
+
+**64-bit BARs above 4 GiB, through aperture slices.** Firmware puts virtio's
+64-bit prefetchable register BAR at `0x80_0000_8000` (ARM) or
+`0xC0_0000_8000` (q35), far from its 32-bit BARs at `0x1000_2000` /
+`0x8101_2000`. One 8 MB bank cannot hold both, and a 32-bit `APERTURE_BASE`
+cannot reach the first at all. The card now offers 16 slices of 512 KB, each
+with its own 64-bit base (`docs/pcibridge-protocol.md` §5a). With slices
+the library keeps every firmware BAR: each gets a run of consecutive slices
+starting at its address rounded down to 512 KB (BARs sharing a run reuse
+it), and `base_address[]` is the aperture address of its first byte. Serial
+narrates the table: `aperture slice 1 -> PCI $00000080:00000000`. A BAR that
+finds no free run, or is larger than the aperture, is unmapped and narrated.
+Without `SLICES` the library falls back to the single bank, exactly as
+before.
+
+**Fast RAM must be DMA-reachable.** The card allocates one
+`width*height*8` block of DMA memory and hands the GPU its 32-bit bus
+address. The DMA table already maps fast RAM (`MachineBus::dma_regions`),
+but its bus address is the host physical address of the board's buffer,
+which UEFI is free to place above 4 GiB. `board-qemu-q35/src/fast_ram.rs`
+now asks for the buffer below 4 GiB first (`AllocateType::MaxAddress`) and
+says on serial whether it got it: `fast RAM ... at 0x4be42000 (below
+4 GiB: DMA-reachable)`. Above 4 GiB, translation refuses rather than
+truncates and the driver declines, as it should.
+
+**Interactive mode shares the bus.** Before this, interactive mode (the
+try-it VM, `\M68K.CFG` `interactive`) gave the guest no PCI, because the
+host itself drives some functions there: the disk `hostblk` serves through
+firmware's Block I/O, the ESP, the GOP display it presents on, the
+virtio input devices it reads. `pci::hand_over` now splits the bus:
+
+- The PCI function behind each handle the board uses (found through its
+  device path and `EFI_PCI_IO_PROTOCOL.GetLocation`), and every virtio
+  input device (`1af4:1052`), is **hidden** with
+  `EcamBackend::hide`: its config space reads all-ones to the guest, its
+  config writes are dropped and counted, it is not polled for INTx. The
+  host's own config accesses (`host_config_read`) are unaffected.
+- Bridges stay visible and read-only, as always.
+- Every other function is the guest's, and **firmware's driver is
+  disconnected from it first** (`DisconnectController`): QEMU's trace shows
+  `VirtioGpuDxe` resetting the GPU (`set_scanout res 0`, `res_unref`)
+  before the guest library ever touches it, so firmware and the guest never
+  drive one device.
+- If a function the host uses cannot be hidden (the list is capped at 16),
+  the guest gets no PCI at all rather than a bus with the host's devices
+  on it. The serial log lists every function and its fate.
+
+**Not confined by hiding:** a hidden function's BARs are still inside the
+aperture allow-list, so a guest that already knew their addresses could
+reach them through a slice. Nothing on the guest side learns them (config
+space reads all-ones), so this guards against accidents, not a hostile
+guest. The DMA caveat of §14 stands.
+
+**Known limits, for the next step:** the board still presents on firmware's
+GOP (QEMU's `ramfb` on ARM, the VGA on q35), so the RTG screen is on the
+GPU's own QEMU console (`screendump device=gpu0`, or a second QEMU display
+head), not in the board's window. And the board scales absolute pointer
+positions to the 752×576 chipset canvas, so on a 1280×800 RTG screen the
+pointer covers only the top-left part. Clicks land; positions are scaled
+wrong.

@@ -23,6 +23,14 @@
 //! was never mandatory to begin with (`MachineBus::with_fast_ram`'s own
 //! doc comment: omitting it just means the chain and its address space
 //! go untouched).
+//!
+//! **Below 4 GiB when it can be.** Fast RAM is where a PCI driver's DMA
+//! buffers land (a framebuffer for `virtiogfx.card` is several MB, more
+//! than chip RAM), and the bridge's DMA table hands drivers its *host
+//! physical* address (`docs/pcibridge-protocol.md` §4a). A driver can
+//! only express 32 bits, so [`allocate`] asks for pages below 4 GiB first
+//! and takes them anywhere only when that fails, saying so: the RAM still
+//! works, but `pcie.library` refuses to translate it for DMA.
 
 use alloc::string::String;
 
@@ -46,21 +54,32 @@ pub struct FastRam {
     pub mem: Option<&'static mut [u8]>,
     pub requested_mb: u32,
     pub got_mb: u32,
+    /// Whether the whole buffer lies below 4 GiB, so a 32-bit DMA
+    /// address can name every byte of it.
+    pub below_4g: bool,
 }
 
 impl FastRam {
     pub fn describe(&self) -> String {
-        if self.mem.is_some() {
-            if self.got_mb == self.requested_mb {
-                alloc::format!("fast RAM: {} MB allocated from boot services", self.got_mb)
+        if let Some(mem) = &self.mem {
+            let size = if self.got_mb == self.requested_mb {
+                alloc::format!("{} MB", self.got_mb)
             } else {
                 alloc::format!(
-                    "fast RAM: {} MB allocated from boot services (wanted {} MB; \
-                     halved down until an allocation succeeded)",
+                    "{} MB (wanted {} MB; halved down until an allocation succeeded)",
                     self.got_mb,
                     self.requested_mb
                 )
-            }
+            };
+            let reach = if self.below_4g {
+                "below 4 GiB, so 32-bit DMA reaches it"
+            } else {
+                "NOT below 4 GiB, so pcie.library will refuse it for DMA"
+            };
+            alloc::format!(
+                "fast RAM: {size} allocated from boot services at {:#x}, {reach}",
+                mem.as_ptr() as usize
+            )
         } else {
             alloc::format!(
                 "fast RAM: none -- boot services could not satisfy even a {FLOOR_MB} MB \
@@ -71,14 +90,24 @@ impl FastRam {
 }
 
 /// Try to allocate [`PREFERRED_MB`] of fast RAM from UEFI boot services,
-/// halving on failure down to [`FLOOR_MB`]. Returns the largest size
+/// below 4 GiB if possible (module docs), halving on failure down to
+/// [`FLOOR_MB`]. Returns the largest size
 /// that succeeded, or `None` if even the floor size failed.
 pub fn allocate() -> FastRam {
     let mut size_mb = PREFERRED_MB;
     loop {
         let bytes = (size_mb as usize) * 1024 * 1024;
         let pages = bytes.div_ceil(uefi::boot::PAGE_SIZE);
-        match boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages) {
+        // MaxAddress names the highest address the allocation may END at.
+        let low = boot::allocate_pages(
+            AllocateType::MaxAddress(0xFFFF_FFFF),
+            MemoryType::LOADER_DATA,
+            pages,
+        );
+        let got = low.or_else(|_| {
+            boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
+        });
+        match got {
             Ok(ptr) => {
                 let len = pages * uefi::boot::PAGE_SIZE;
                 // SAFETY: `allocate_pages` just returned this pointer as
@@ -91,10 +120,12 @@ pub fn allocate() -> FastRam {
                 let mem: &'static mut [u8] =
                     unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
                 mem.fill(0);
+                let end = ptr.as_ptr() as u64 + len as u64;
                 return FastRam {
                     mem: Some(mem),
                     requested_mb: PREFERRED_MB,
                     got_mb: size_mb,
+                    below_4g: end <= 1 << 32,
                 };
             }
             Err(_) if size_mb > FLOOR_MB => {
@@ -105,6 +136,7 @@ pub fn allocate() -> FastRam {
                     mem: None,
                     requested_mb: PREFERRED_MB,
                     got_mb: 0,
+                    below_4g: false,
                 };
             }
         }

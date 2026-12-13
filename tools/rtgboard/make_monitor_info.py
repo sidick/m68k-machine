@@ -21,7 +21,13 @@ Classic .info (icon.library GetDiskObject) on-disk format, big-endian:
     Image(20) + planar image data   (Gadget.GadgetRender)
     ToolTypes block                 (DiskObject.ToolTypes)
 
-Usage: make_monitor_info.py <output-path.info>
+Usage: make_monitor_info.py <output-path.info> [boardtype]
+
+boardtype (default rtgboard) replaces the BOARDTYPE= value, so the same
+icon serves another board's driver: scripts/patch-virtiogfx-hdf.sh passes
+virtiogfx for AmigaPorts' virtiogfx.card. The other ToolTypes are
+harmless for such a board (SettingsFile names a file it has no entries
+in; the rest are inactive).
 """
 import struct
 import sys
@@ -161,8 +167,10 @@ def build():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3):
         raise SystemExit(__doc__)
+    if len(sys.argv) == 3:
+        TOOLTYPES[0] = f"BOARDTYPE={sys.argv[2]}"
     data = build()
     with open(sys.argv[1], "wb") as f:
         f.write(data)

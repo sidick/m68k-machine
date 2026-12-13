@@ -4188,6 +4188,7 @@ mod tests {
             pcibridge::features::HOST_WINDOW
                 | pcibridge::features::BARS_PREASSIGNED
                 | pcibridge::features::DMA_MAP
+                | pcibridge::features::SLICES
         );
         assert_eq!(r(&mut bus, pcibridge::reg::WINDOW_BASE), 0x8000_0000);
         assert_eq!(r(&mut bus, pcibridge::reg::WINDOW_LEN), 0x0100_0000);
@@ -4214,7 +4215,9 @@ mod tests {
     }
 
     /// The legacy contract is what an old card (and `Prometheus`) shows:
-    /// every new register reads zero.
+    /// every host-layout register reads zero. `FEATURES` carries only
+    /// `SLICES`, the card's own aperture machinery, which no library is
+    /// obliged to use.
     #[test]
     fn pcibridge_without_a_host_layout_reads_zero_in_every_new_register() {
         let mut ram = boxed_chip_ram();
@@ -4232,7 +4235,11 @@ mod tests {
         let mut bus = new_bus(&mut ram, &rom).with_pcibridge(&mut vpci);
         configure_zorro_iii(&mut bus, 0x9000_0000);
         let base = bus.pcibridge_board_base().unwrap();
-        for off in (pcibridge::reg::FEATURES..pcibridge::reg::DMA_TABLE + 64).step_by(4) {
+        assert_eq!(
+            pcibridge_read_u32(&mut bus, base + pcibridge::reg::FEATURES),
+            pcibridge::features::SLICES
+        );
+        for off in (pcibridge::reg::WINDOW_BASE..pcibridge::reg::DMA_TABLE + 64).step_by(4) {
             assert_eq!(
                 pcibridge_read_u32(&mut bus, base + off),
                 0,

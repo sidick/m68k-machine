@@ -363,8 +363,10 @@ fn main() -> Status {
     // puts on the bus, read through the whole stack. Not in interactive
     // mode: the check reprograms an AHCI controller, and on someone's own
     // VM that may be the controller their disk is on.
+    // In interactive mode the bus is shared instead: `boot_guest` hands the
+    // guest every function the host is not using (`pci::hand_over`).
     let ecam = if cfg.interactive {
-        None
+        pci::guest_bus()
     } else {
         let mut pci_passed = true;
         let ecam = pci::run_check(&mut pci_passed);
@@ -756,6 +758,39 @@ fn boot_guest(
     // bus -- only for a Kickstart boot, so the AROS run CI asserts is
     // byte-for-byte what it was. The guest's pcie.library comes out of the
     // card's own board ROM; nothing is installed on the disk for it.
+    // Interactive: the guest gets only what the host is not using. Every
+    // GOP handle is logged with the PCI function behind it, since which
+    // display the board presents on decides what the guest may have.
+    if cfg.interactive && kickstart.is_some() {
+        if let Some(host) = ecam.as_mut() {
+            let mut in_use: Vec<uefi::Handle> = Vec::new();
+            in_use.extend(rdb_scan.handle);
+            if let Ok(image) = boot::open_protocol_exclusive::<uefi::proto::loaded_image::LoadedImage>(
+                boot::image_handle(),
+            ) {
+                in_use.extend(image.device()); // the ESP's disk
+            }
+            let shown = interactive::Display::handle();
+            for h in boot::find_handles::<GraphicsOutput>().unwrap_or_default() {
+                print_line(&format!(
+                    "display: GOP on {}{}",
+                    pci::describe_location(h),
+                    if Some(h) == shown {
+                        " -- the board presents here"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            in_use.extend(shown);
+            if !pci::hand_over(host, &in_use) {
+                print_line(
+                    "PCI: a function the host uses could not be hidden -- guest gets no PCI",
+                );
+                ecam = None;
+            }
+        }
+    }
     if kickstart.is_some() {
         match ecam.as_mut() {
             Some(host) => {

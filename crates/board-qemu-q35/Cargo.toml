@@ -28,6 +28,11 @@ machine-core = { path = "../machine-core" }
 # regardless (see `docs/phase0-findings.md` / the workspace `Cargo.toml`'s
 # `m68k` doc comment).
 uefi = { version = "0.42", features = ["panic_handler", "alloc", "global_allocator"] }
+# The raw EFI_PCI_IO_PROTOCOL definition (`uefi` 0.42 has no safe wrapper):
+# `pci.rs` asks it which bus/device/function a handle the board uses sits
+# on, to keep that function off the guest's bus. The version `uefi` itself
+# uses, so the lock file carries one copy.
+uefi-raw = "0.18"
 
 # The no_std fork (see the root Cargo.toml's [workspace.dependencies] doc
 # comment and docs/phase0-findings.md): this board can now link a real

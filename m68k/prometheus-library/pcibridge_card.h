@@ -57,9 +57,19 @@
 #define PCIB_FEAT_HOST_WINDOW      0x01UL /* WINDOW_* are valid */
 #define PCIB_FEAT_BARS_PREASSIGNED 0x02UL /* keep the BARs firmware placed */
 #define PCIB_FEAT_DMA_MAP          0x04UL /* bus address != guest address */
+#define PCIB_FEAT_SLICES           0x08UL /* the aperture can be sliced */
 
 #define PCIB_DMA_REGIONS_MAX 4
 #define PCIB_DMA_ENTRY_BYTES 16
+
+/* Aperture slices (docs/pcibridge-protocol.md section 5a): with bit 0 of
+ * SLICE_CONTROL set, the aperture is SLICE_COUNT equal slices, slice i
+ * mapping to the 64-bit PCI address in SLICE_TABLE entry i (hi, then lo). */
+#define PCIB_SLICE_CONTROL 0x80  /* RW byte (+3): bit 0 = sliced */
+#define PCIB_SLICE_COUNT   0x84  /* R:  number of slices */
+#define PCIB_SLICE_TABLE   0x100 /* RW: SLICE_COUNT x 8 bytes: base_hi, base_lo */
+#define PCIB_SLICE_ENTRY_BYTES 8
+#define PCIB_SLICES_MAX    16    /* the most this library will use */
 
 /* CFG_OP values. */
 #define PCIB_OP_READ  0

@@ -28,14 +28,16 @@ use alloc::vec::Vec;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 
 use machine_core::acpi::{find_ecam, EcamRegion, PhysRead};
-use machine_core::pci::AccessWidth;
+use machine_core::pci::{AccessWidth, Bdf};
 use machine_core::pci_ecam::{EcamBackend, MemWindow, Mmio};
 use machine_core::pcibridge::{reg, status, Personality};
 use machine_core::{MachineBus, CHIP_RAM_SIZE, ROM_WINDOW_SIZE};
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams};
+use uefi::proto::device_path::DevicePath;
 use uefi::proto::pci::configuration::ResourceRangeType;
 use uefi::proto::pci::root_bridge::PciRootBridgeIo;
 use uefi::table::cfg::ConfigTableEntry;
+use uefi::Handle;
 
 use super::{print_line, report_check, CHIP_RAM};
 
@@ -201,6 +203,171 @@ fn cfg(
 /// on this board (`virtio_input.rs`).
 pub fn ecam_region() -> Option<EcamRegion> {
     find_ecam(&UefiPhys, acpi_rsdp()?)
+}
+
+// ---- interactive mode: sharing the bus with the guest -------------------
+
+/// `EFI_PCI_IO_PROTOCOL`, only for `GetLocation`.
+#[repr(transparent)]
+#[uefi::proto::unsafe_protocol(uefi_raw::protocol::pci::io::PciIoProtocol::GUID)]
+struct PciIo(uefi_raw::protocol::pci::io::PciIoProtocol);
+
+const VENDOR_VIRTIO: u32 = 0x1AF4;
+const DEVICE_VIRTIO_INPUT: u32 = 0x1052;
+
+/// Where a PCI I/O handle's function sits on the bus.
+fn pci_location(handle: Handle) -> Option<Bdf> {
+    // SAFETY: `GetProtocol` (firmware's own driver may hold the protocol
+    // BY_DRIVER); used only for the read-only `GetLocation` in this scope.
+    let mut io = unsafe {
+        boot::open_protocol::<PciIo>(
+            OpenProtocolParams {
+                handle,
+                agent: boot::image_handle(),
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }
+    .ok()?;
+    let (mut seg, mut bus, mut dev, mut func) = (0usize, 0usize, 0usize, 0usize);
+    let this: *mut uefi_raw::protocol::pci::io::PciIoProtocol = &mut io.0;
+    // SAFETY: a valid protocol instance from firmware; `GetLocation` only
+    // writes the four out-parameters.
+    let st = unsafe { ((*this).get_location)(this, &mut seg, &mut bus, &mut dev, &mut func) };
+    (st.is_success() && seg == 0 && bus < 256 && dev < 32 && func < 8).then_some(Bdf {
+        bus: bus as u8,
+        device: dev as u8,
+        function: func as u8,
+    })
+}
+
+/// The PCI function `handle`'s device sits behind (a disk's controller, a
+/// GOP's display device), or `None` if it is not on PCI (QEMU's `ramfb`).
+fn pci_function_behind(handle: Handle) -> Option<Bdf> {
+    // SAFETY: `GetProtocol`, read-only use of the device path in this scope.
+    let path = unsafe {
+        boot::open_protocol::<DevicePath>(
+            OpenProtocolParams {
+                handle,
+                agent: boot::image_handle(),
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }
+    .ok()?;
+    let mut rest: &DevicePath = &path;
+    pci_location(boot::locate_device_path::<PciIo>(&mut rest).ok()?)
+}
+
+/// Where `handle`'s device sits, for the log: `PCI bb:dd.f`, or `not on
+/// PCI`.
+pub fn describe_location(handle: Handle) -> String {
+    match pci_function_behind(handle) {
+        Some(b) => format!("PCI {:02x}:{:02x}.{}", b.bus, b.device, b.function),
+        None => String::from("not on PCI"),
+    }
+}
+
+/// The real ECAM bus for an interactive session: the same backend the
+/// self-check builds, without the self-check (which reprograms an AHCI
+/// controller that may carry the user's disk).
+pub fn guest_bus() -> Option<EcamHost> {
+    let region = ecam_region()?;
+    let windows = root_bridge_windows();
+    let host = EcamBackend::new(VolatileMmio, region, &windows);
+    if host.windows_truncated() || host.functions_truncated() {
+        print_line("PCI: the bus does not fit the backend's tables -- guest gets no PCI");
+        return None;
+    }
+    Some(host)
+}
+
+/// Split the bus between the host and the guest for an interactive
+/// session (`docs/pcie-library.md` §14.3). The host keeps every function
+/// behind a handle in `in_use` (the hostblk disk, the ESP, the display it
+/// presents on) and every virtio input device (`virtio_input.rs` drives
+/// them): those are hidden from the guest. Every other function goes to
+/// the guest, after firmware's driver is disconnected from it, so firmware
+/// and the guest never drive one device. Bridges stay visible, read-only
+/// as always. Returns `false` if a function the host keeps could not be
+/// hidden; the caller must then not attach the bus.
+pub fn hand_over(host: &mut EcamHost, in_use: &[Handle]) -> bool {
+    let mut keep: Vec<Bdf> = in_use
+        .iter()
+        .filter_map(|&h| pci_function_behind(h))
+        .collect();
+    let pci_handles: Vec<(Bdf, Handle)> = boot::find_handles::<PciIo>()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|h| Some((pci_location(h)?, h)))
+        .collect();
+
+    let region = host.region();
+    let mut ok = true;
+    for bus in region.start_bus..=region.end_bus {
+        for device in 0u8..32 {
+            for function in 0u8..8 {
+                let bdf = Bdf {
+                    bus,
+                    device,
+                    function,
+                };
+                let id = host.host_config_read(bdf, 0, AccessWidth::W32);
+                if id & 0xFFFF == 0xFFFF {
+                    if function == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let class = host.host_config_read(bdf, 0x0B, AccessWidth::W8);
+                let header = host.host_config_read(bdf, 0x0E, AccessWidth::W8);
+                let name = format!(
+                    "{:02x}:{:02x}.{} {:04x}:{:04x} class {class:02x}",
+                    bus,
+                    device,
+                    function,
+                    id & 0xFFFF,
+                    id >> 16
+                );
+                if id & 0xFFFF == VENDOR_VIRTIO && id >> 16 == DEVICE_VIRTIO_INPUT {
+                    keep.push(bdf);
+                }
+                if keep.contains(&bdf) {
+                    if host.hide(bdf) {
+                        print_line(&format!(
+                            "PCI: {name}: the host keeps it (hidden from the guest)"
+                        ));
+                    } else {
+                        print_line(&format!(
+                            "PCI: {name}: the host uses it but it could NOT be hidden"
+                        ));
+                        ok = false;
+                    }
+                } else if class == 0x06 || matches!(header & 0x7F, 1 | 2) {
+                    print_line(&format!("PCI: {name}: bridge, visible read-only"));
+                } else {
+                    let what = match pci_handles.iter().find(|(b, _)| *b == bdf) {
+                        Some((_, h)) => match boot::disconnect_controller(*h, None, None) {
+                            Ok(()) => "firmware's driver disconnected",
+                            Err(e) if e.status() == uefi::Status::NOT_FOUND => "no firmware driver",
+                            Err(_) => "firmware's driver would NOT disconnect",
+                        },
+                        None => "no firmware handle",
+                    };
+                    print_line(&format!("PCI: {name}: the guest's ({what})"));
+                }
+                if function == 0 && header & 0x80 == 0 {
+                    break; // single-function device
+                }
+            }
+        }
+        if bus == 255 {
+            break;
+        }
+    }
+    ok
 }
 
 /// Run the M1 check: ECAM discovery, the backend, the bridge, and QEMU's
@@ -524,9 +691,10 @@ fn check_host_layout(
     ));
     let want = machine_core::pcibridge::features::HOST_WINDOW
         | machine_core::pcibridge::features::BARS_PREASSIGNED
-        | machine_core::pcibridge::features::DMA_MAP;
+        | machine_core::pcibridge::features::DMA_MAP
+        | machine_core::pcibridge::features::SLICES;
     report_check(
-        "PCI: the bridge advertises a host window, preassigned BARs and a DMA map",
+        "PCI: the bridge advertises a host window, preassigned BARs, a DMA map and aperture slices",
         feat == want,
         all_passed,
     );

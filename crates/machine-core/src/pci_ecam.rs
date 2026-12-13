@@ -64,6 +64,22 @@
 //! not an untrusted tenant, so this milestone records the limit instead of
 //! hiding it.
 //!
+//! # Functions the host keeps
+//!
+//! When the board runs as a desktop (interactive mode) the host itself is
+//! using some functions: firmware's disk controller under `hostblk`, the
+//! display it presents on, the virtio input devices it reads. A guest
+//! library enumerating, sizing BARs and toggling decode on those would pull
+//! them out from under the host. [`EcamBackend::hide`] takes such a
+//! function off the guest's bus: its config space reads all-ones (absent)
+//! through [`PciBackend::config_read`], its config writes are dropped and
+//! counted ([`EcamBackend::refused_hidden_writes`]), and it is not polled
+//! for INTx. The host's own [`EcamBackend`] users are unaffected (they do
+//! not go through the guest's trait). **What this does not stop:** the
+//! function's BARs stay inside the aperture allow-list, so a guest that
+//! already knows their addresses can still reach them through the
+//! aperture; nothing on the guest's side learns them from config space.
+//!
 //! # INTx without an interrupt controller
 //!
 //! PCI 2.3 functions report "my INTx line is asserted" in config STATUS
@@ -106,6 +122,8 @@ pub struct MemWindow {
 pub const MAX_WINDOWS: usize = 8;
 /// Capacity of the INTx-polling table.
 pub const MAX_FUNCTIONS: usize = 64;
+/// Capacity of the hidden-function list ([`EcamBackend::hide`]).
+pub const MAX_HIDDEN: usize = 16;
 /// `intx_levels` calls between hardware refreshes (see the module docs).
 pub const INTX_REFRESH_CALLS: u32 = 32;
 
@@ -148,6 +166,9 @@ pub struct EcamBackend<M: Mmio> {
     functions_truncated: bool,
     refused_bridge_writes: u32,
     refused_absent_writes: u32,
+    refused_hidden_writes: u32,
+    hidden: [Bdf; MAX_HIDDEN],
+    hidden_count: usize,
     layout: Option<HostLayout>,
 }
 
@@ -178,6 +199,9 @@ impl<M: Mmio> EcamBackend<M> {
             functions_truncated: false,
             refused_bridge_writes: 0,
             refused_absent_writes: 0,
+            refused_hidden_writes: 0,
+            hidden: [NO_FUNCTION.bdf; MAX_HIDDEN],
+            hidden_count: 0,
             layout: None,
         };
         for w in windows {
@@ -242,6 +266,47 @@ impl<M: Mmio> EcamBackend<M> {
     /// attempt.
     pub fn refused_absent_writes(&self) -> u32 {
         self.refused_absent_writes
+    }
+
+    /// Take `bdf` off the guest's bus (module docs, "Functions the host
+    /// keeps"). Returns `false`, hiding nothing, if the list is full -- the
+    /// board must then not hand the guest the bus, since a function it is
+    /// using would stay visible.
+    pub fn hide(&mut self, bdf: Bdf) -> bool {
+        if self.is_hidden(bdf) {
+            return true;
+        }
+        if self.hidden_count == MAX_HIDDEN {
+            return false;
+        }
+        self.hidden[self.hidden_count] = bdf;
+        self.hidden_count += 1;
+        // Stop polling it: its line is the host's business now.
+        let mut kept = 0;
+        for i in 0..self.function_count {
+            if self.functions[i].bdf != bdf {
+                self.functions[kept] = self.functions[i];
+                kept += 1;
+            }
+        }
+        self.function_count = kept;
+        true
+    }
+
+    /// Whether [`Self::hide`] has taken `bdf` off the guest's bus.
+    pub fn is_hidden(&self, bdf: Bdf) -> bool {
+        self.hidden[..self.hidden_count].contains(&bdf)
+    }
+
+    /// Guest config writes dropped because the function is hidden.
+    pub fn refused_hidden_writes(&self) -> u32 {
+        self.refused_hidden_writes
+    }
+
+    /// A config read as the host sees it, hidden or not: for the board's
+    /// own use (deciding what to hide), never reachable by the guest.
+    pub fn host_config_read(&mut self, bdf: Bdf, offset: u16, width: AccessWidth) -> u32 {
+        self.cfg_read(bdf, offset, width)
     }
 
     /// The ECAM region in use.
@@ -432,10 +497,17 @@ impl<M: Mmio> EcamBackend<M> {
 
 impl<M: Mmio> PciBackend for EcamBackend<M> {
     fn config_read(&mut self, bdf: Bdf, offset: u16, width: AccessWidth) -> u32 {
+        if self.is_hidden(bdf) {
+            return all_ones(width);
+        }
         self.cfg_read(bdf, offset, width)
     }
 
     fn config_write(&mut self, bdf: Bdf, offset: u16, width: AccessWidth, value: u32) {
+        if self.is_hidden(bdf) {
+            self.refused_hidden_writes = self.refused_hidden_writes.saturating_add(1);
+            return;
+        }
         self.cfg_write(bdf, offset, width, value);
     }
 
@@ -716,6 +788,50 @@ mod tests {
         }; MAX_WINDOWS + 4];
         let b = EcamBackend::new(Fake(host), region(), &many);
         assert_eq!(b.windows().len(), MAX_WINDOWS);
+    }
+
+    #[test]
+    fn a_hidden_function_is_absent_to_the_guest_but_not_to_the_host() {
+        let mut host = Host::default();
+        host.function(0, 1, 0, 0x1AF4, 1, false); // INTA, host-owned
+        host.function(0, 2, 0, 0x1AF4, 2, false); // INTB, the guest's
+        let (mut b, h) = backend(host);
+        assert_eq!(b.polled_functions(), 2);
+        assert!(b.hide(bdf(0, 1, 0)));
+        assert!(b.hide(bdf(0, 1, 0)), "hiding twice is fine");
+        assert!(b.is_hidden(bdf(0, 1, 0)) && !b.is_hidden(bdf(0, 2, 0)));
+        assert_eq!(b.polled_functions(), 1, "no longer polled for INTx");
+
+        assert_eq!(b.config_read(bdf(0, 1, 0), 0, AccessWidth::W32), u32::MAX);
+        assert_eq!(b.config_read(bdf(0, 1, 0), 0, AccessWidth::W16), 0xFFFF);
+        assert_eq!(b.config_read(bdf(0, 2, 0), 0, AccessWidth::W16), 0x1AF4);
+        assert_eq!(
+            b.host_config_read(bdf(0, 1, 0), 0, AccessWidth::W16),
+            0x1AF4
+        );
+
+        b.config_write(bdf(0, 1, 0), 0x60, AccessWidth::W32, 7);
+        assert_eq!(
+            h.borrow().config[&(0, 1, 0)][0x60],
+            0,
+            "never reached the device"
+        );
+        assert_eq!(b.refused_hidden_writes(), 1);
+        assert_eq!(b.refused_bridge_writes() + b.refused_absent_writes(), 0);
+
+        // Its INTx line is the host's: asserted, it does not reach the guest.
+        h.borrow_mut().config.get_mut(&(0, 1, 0)).unwrap()[0x06] = 0x08;
+        assert_eq!(b.intx_levels(), 0);
+    }
+
+    #[test]
+    fn the_hidden_list_is_capped_and_says_so() {
+        let (mut b, _) = backend(Host::default());
+        for dev in 0..MAX_HIDDEN as u8 {
+            assert!(b.hide(bdf(0, dev, 0)));
+        }
+        assert!(!b.hide(bdf(1, 0, 0)), "full: refused, not silently dropped");
+        assert!(!b.is_hidden(bdf(1, 0, 0)));
     }
 
     #[test]

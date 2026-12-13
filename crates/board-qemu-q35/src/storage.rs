@@ -222,6 +222,9 @@ impl BlockDevice for EfiBlockDevice {
 /// and no explanation.
 pub struct RdbScan {
     pub device: Option<EfiBlockDevice>,
+    /// The Block I/O handle `device` came from: in interactive mode the
+    /// PCI function behind it stays the host's (`pci::hand_over`).
+    pub handle: Option<Handle>,
     pub log: Vec<String>,
 }
 
@@ -250,11 +253,15 @@ pub fn find_rdb_disk() -> RdbScan {
             log.push(format!(
                 "storage: no EFI_BLOCK_IO_PROTOCOL handles found at all ({e:?})"
             ));
-            return RdbScan { device: None, log };
+            return RdbScan {
+                device: None,
+                handle: None,
+                log,
+            };
         }
     };
 
-    let mut partition_candidate: Option<EfiBlockDevice> = None;
+    let mut partition_candidate: Option<(EfiBlockDevice, Handle)> = None;
     for (index, handle) in handles.into_iter().enumerate() {
         // Shared, never exclusive: an exclusive open of a whole disk makes
         // firmware disconnect its partition driver, which destroys that
@@ -343,7 +350,7 @@ pub fn find_rdb_disk() -> RdbScan {
                         device.native_block_size(),
                         device.sector_count(),
                     ));
-                    partition_candidate = Some(device);
+                    partition_candidate = Some((device, handle));
                 }
             }
             Some(lba) => {
@@ -356,6 +363,7 @@ pub fn find_rdb_disk() -> RdbScan {
                 ));
                 return RdbScan {
                     device: Some(device),
+                    handle: Some(handle),
                     log,
                 };
             }
@@ -371,12 +379,13 @@ pub fn find_rdb_disk() -> RdbScan {
         }
     }
 
-    if let Some(device) = partition_candidate {
+    if let Some((device, handle)) = partition_candidate {
         log.push(String::from(
             "storage: no whole disk carries an RDB -- serving the partition kept above to hostblk",
         ));
         return RdbScan {
             device: Some(device),
+            handle: Some(handle),
             log,
         };
     }
@@ -384,5 +393,9 @@ pub fn find_rdb_disk() -> RdbScan {
         "storage: no Amiga RDB disk found on any EFI_BLOCK_IO_PROTOCOL handle -- \
          continuing with no drive attached",
     ));
-    RdbScan { device: None, log }
+    RdbScan {
+        device: None,
+        handle: None,
+        log,
+    }
 }

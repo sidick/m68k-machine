@@ -89,8 +89,10 @@ struct PcieDev {
     UBYTE  bus, dev, fn, intpin;
     UBYTE  revision, header;
     UWORD  subvendor, subdevice;
-    ULONG  barpci[6];         /* PCI bus address; 0 = unassigned */
-    ULONG  barlen[6];
+    ULONG  barpci[6];         /* PCI bus address, low 32 bits */
+    ULONG  barhi[6];          /* its high 32 bits (a 64-bit BAR above 4 GiB) */
+    ULONG  barlen[6];         /* 0 = unassigned (barpci may be 0 when set:
+                               * 0xC0_0000_0000 has a zero low half) */
     struct Interrupt *client; /* the registered server, or NULL */
     UBYTE  vec_alloc;         /* AllocIntVectors held */
     UBYTE  masked;            /* MaskIntVector in force */
@@ -120,6 +122,16 @@ struct PcieShared {
     BOOL  no_placement;       /* the host's window is malformed: place nothing */
     BOOL  dma_mapped;         /* DMA_MAP advertised: the table is authoritative */
     ULONG bank_base;          /* PCI address the aperture's byte 0 maps to */
+    /* Aperture slices (docs/pcibridge-protocol.md section 5a), when the
+     * bridge has them: slice s maps aperture [s*slice_bytes, +slice_bytes)
+     * to PCI slice_hi[s]:slice_lo[s]. A run of slices programmed back to back
+     * ends (exclusive) at slice_end[s]; 0 = the slice is free. (ULONG, not
+     * UBYTE: gcc turns a byte-fill loop into a memset call, and there is no
+     * libc here.) */
+    BOOL  sliced;
+    ULONG nslices, slice_shift, slice_bytes;
+    ULONG slice_hi[PCIB_SLICES_MAX], slice_lo[PCIB_SLICES_MAX];
+    ULONG slice_end[PCIB_SLICES_MAX];
     ULONG alloc_end;          /* end of the region the library may allocate BARs in */
     BOOL  preassigned;        /* firmware placed the BARs: keep them */
     ULONG dma_count;          /* 0 = bus address == guest address (legacy) */
@@ -296,6 +308,28 @@ static void read_policy(struct PcieShared *sh)
             sh->alloc_end = 0xFFFFFFFFUL;
     }
 
+    /* Slices: a power-of-two count up to what this library tracks, so the
+     * slice size is a shift of the aperture (no division on the 68k). */
+    sh->sliced = FALSE;
+    if (sh->features & PCIB_FEAT_SLICES) {
+        ULONG n = rd_reg(sh, PCIB_SLICE_COUNT), shift = 0;
+
+        while (shift < 5 && (1UL << shift) < n)
+            shift++;
+        if (n != 0 && n == (1UL << shift) && n <= PCIB_SLICES_MAX) {
+            sh->sliced = TRUE;
+            sh->nslices = n;
+            sh->slice_bytes = PCIB_APERTURE_BYTES >> shift;
+            for (sh->slice_shift = 0;
+                 (1UL << sh->slice_shift) < sh->slice_bytes; sh->slice_shift++)
+                ;
+        } else {
+            dbg("pcie.library: the bridge offers %ld aperture slices -- not "
+                "a power of two up to %ld, so not used\n", (LONG)n,
+                (LONG)PCIB_SLICES_MAX);
+        }
+    }
+
     sh->dma_count = 0;
     sh->dma_mapped = (sh->features & PCIB_FEAT_DMA_MAP) != 0;
     if (sh->dma_mapped) {
@@ -322,7 +356,8 @@ static void read_policy(struct PcieShared *sh)
     }
 
     dbg("pcie.library: policy: %s, window $%08lx+$%08lx, DMA map %ld "
-        "region(s)\n", policy, sh->win_base, sh->win_len, (LONG)sh->dma_count);
+        "region(s), aperture %s\n", policy, sh->win_base, sh->win_len,
+        (LONG)sh->dma_count, sh->sliced ? "sliced" : "one bank");
     for (i = 0; i < sh->dma_count; i++)
         dbg("pcie.library:   RAM $%08lx+$%08lx -> bus $%08lx:%08lx\n",
             sh->dmap[i].guest, sh->dmap[i].len, sh->dmap[i].bus_hi,
@@ -397,7 +432,16 @@ static BOOL bus_to_ram(struct PcieShared *sh, ULONG a, ULONG *ram)
  * the lowest BAR the 8 MB aperture can hold, and any BAR that does not fit
  * the bank (or is bigger than it, a 16 MB VGA BAR) is left unmapped, said
  * aloud, never truncated. */
-static void map_bars(struct PcieShared *sh)
+static void unmap_bar(struct PcieDev *d, ULONG b)
+{
+    d->barpci[b] = 0;
+    d->barhi[b] = 0;
+    d->barlen[b] = 0;
+    d->pub.base_size[b] = 0;
+    d->pub.base_address[b] = 0;
+}
+
+static void map_bars_banked(struct PcieShared *sh)
 {
     ULONG i, b, best_count = 0, best_size = 0;
 
@@ -412,14 +456,15 @@ static void map_bars(struct PcieShared *sh)
                 ULONG cand = sh->devs[i].barpci[b], count = 0, size = 0;
                 ULONG j, c;
 
-                if (!cand || sh->devs[i].barlen[b] > PCIB_APERTURE_BYTES)
+                if (!sh->devs[i].barlen[b] ||
+                    sh->devs[i].barlen[b] > PCIB_APERTURE_BYTES)
                     continue;
                 for (j = 0; j < sh->ndevs; j++)
                     for (c = 0; c < 6; c++) {
                         ULONG a2 = sh->devs[j].barpci[c];
                         ULONG l2 = sh->devs[j].barlen[c];
 
-                        if (a2 && l2 <= PCIB_APERTURE_BYTES && a2 >= cand &&
+                        if (l2 && l2 <= PCIB_APERTURE_BYTES && a2 >= cand &&
                             a2 - cand <= PCIB_APERTURE_BYTES - l2) {
                             count++;
                             size += l2;
@@ -440,7 +485,7 @@ static void map_bars(struct PcieShared *sh)
             struct PcieDev *d = &sh->devs[i];
             ULONG addr = d->barpci[b], len = d->barlen[b];
 
-            if (!addr)
+            if (!len)
                 continue;
             if (addr < sh->bank_base ||
                 len > PCIB_APERTURE_BYTES ||
@@ -449,15 +494,103 @@ static void map_bars(struct PcieShared *sh)
                     "$%06lx) does not fit the aperture -- unmapped\n",
                     (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn, (LONG)b,
                     addr, len);
-                d->barpci[b] = 0;
-                d->barlen[b] = 0;
-                d->pub.base_size[b] = 0;
-                d->pub.base_address[b] = 0;
+                unmap_bar(d, b);
                 continue;
             }
             d->pub.base_address[b] = (ULONG)sh->aperture +
                                      (addr - sh->bank_base);
         }
+    *(volatile ULONG *)(sh->regs + PCIB_APERTURE_BASE) = sh->bank_base;
+}
+
+/* Sliced aperture: each BAR goes through a slice (or a run of them) whose
+ * base is the BAR's address rounded down to the slice size, so BARs firmware
+ * packed together share one, and a BAR anywhere in 64-bit PCI space is
+ * reachable. A BAR that no free run can take is left unmapped, said aloud. */
+static void map_bars_sliced(struct PcieShared *sh)
+{
+    ULONG i, b, s, m;
+    ULONG sb = sh->slice_bytes;
+
+    for (i = 0; i < sh->ndevs; i++)
+        for (b = 0; b < 6; b++) {
+            struct PcieDev *d = &sh->devs[i];
+            ULONG lo = d->barpci[b], hi = d->barhi[b], len = d->barlen[b];
+            ULONG base, n, run;
+            BOOL done = FALSE;
+
+            if (!len)
+                continue;
+            if (len > PCIB_APERTURE_BYTES) {
+                dbg("pcie.library: %02lx:%02lx.%lx BAR%ld (size $%08lx) is "
+                    "bigger than the aperture -- unmapped\n", (ULONG)d->bus,
+                    (ULONG)d->dev, (ULONG)d->fn, (LONG)b, len);
+                unmap_bar(d, b);
+                continue;
+            }
+            /* Already covered by a slice run? (Differences, never ends: an
+             * end can be exactly 2^32.) */
+            for (s = 0; s < sh->nslices && !done; s++) {
+                ULONG room;
+
+                if (!sh->slice_end[s] || sh->slice_hi[s] != hi ||
+                    lo < sh->slice_lo[s])
+                    continue;
+                room = (sh->slice_end[s] - s) << sh->slice_shift;
+                if (len <= room && lo - sh->slice_lo[s] <= room - len) {
+                    d->pub.base_address[b] = (ULONG)sh->aperture +
+                        (s << sh->slice_shift) + (lo - sh->slice_lo[s]);
+                    done = TRUE;
+                }
+            }
+            if (done)
+                continue;
+            /* A new run: n slices from base, which is lo rounded down. */
+            base = lo & ~(sb - 1UL);
+            n = ((lo - base) + len + (sb - 1UL)) >> sh->slice_shift;
+            for (s = 0; s + n <= sh->nslices && !done; s++) {
+                for (run = 0; run < n && !sh->slice_end[s + run]; run++)
+                    ;
+                if (run < n)
+                    continue;
+                for (m = 0; m < n; m++) {
+                    ULONG mlo = base + (m << sh->slice_shift);
+
+                    sh->slice_end[s + m] = s + n;
+                    sh->slice_lo[s + m] = mlo;
+                    sh->slice_hi[s + m] = hi + (mlo < base ? 1UL : 0UL);
+                }
+                d->pub.base_address[b] = (ULONG)sh->aperture +
+                                         (s << sh->slice_shift) + (lo - base);
+                done = TRUE;
+            }
+            if (!done) {
+                dbg("pcie.library: %02lx:%02lx.%lx BAR%ld (PCI $%08lx:%08lx "
+                    "size $%06lx): no free aperture slice -- unmapped\n",
+                    (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn, (LONG)b, hi,
+                    lo, len);
+                unmap_bar(d, b);
+            }
+        }
+
+    for (s = 0; s < sh->nslices; s++) {
+        *(volatile ULONG *)(sh->regs + PCIB_SLICE_TABLE +
+                            s * PCIB_SLICE_ENTRY_BYTES) = sh->slice_hi[s];
+        *(volatile ULONG *)(sh->regs + PCIB_SLICE_TABLE +
+                            s * PCIB_SLICE_ENTRY_BYTES + 4) = sh->slice_lo[s];
+        if (sh->slice_end[s])
+            dbg("pcie.library: aperture slice %ld -> PCI $%08lx:%08lx\n",
+                (LONG)s, sh->slice_hi[s], sh->slice_lo[s]);
+    }
+    *(volatile ULONG *)(sh->regs + PCIB_SLICE_CONTROL) = 1;
+}
+
+static void map_bars(struct PcieShared *sh)
+{
+    if (sh->sliced)
+        map_bars_sliced(sh);
+    else
+        map_bars_banked(sh);
 }
 
 /* ---- enumeration and BAR assignment (section 4) ----------------------- */
@@ -485,28 +618,46 @@ static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
 
     for (i = 0; i < nbars; i++) {
         ULONG off = CFG_BAR0 + (ULONG)i * 4;
-        ULONG orig, probed, mask, size, aligned;
+        ULONG orig, orig_hi = 0, probed, probed_hi = 0xFFFFFFFFUL;
+        ULONG mask, size, aligned;
+        int at = i;
+        BOOL is64;
 
         orig = dev_cfg(sh, d, off, 4);
 
         if (orig & 1UL)
             continue; /* I/O BAR: not assigned (no I/O aperture) */
 
-        if (((orig >> 1) & 3UL) == 2UL) {
-            dbg("pcie.library: %02lx:%02lx.%lx BAR%ld is 64-bit -- left "
-                "unassigned\n", (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn,
-                (LONG)i);
-            i++;
+        is64 = ((orig >> 1) & 3UL) == 2UL;
+        if (is64 && i + 1 >= nbars) {
+            dbg("pcie.library: %02lx:%02lx.%lx BAR%ld claims 64 bits with no "
+                "upper half -- ignored\n", (ULONG)d->bus, (ULONG)d->dev,
+                (ULONG)d->fn, (LONG)i);
             continue;
         }
 
         dev_cfg_w(sh, d, off, 4, 0xFFFFFFFFUL);
         probed = dev_cfg(sh, d, off, 4);
         dev_cfg_w(sh, d, off, 4, orig);
+        if (is64) {
+            /* The upper half sizes the same way, and is not a BAR of its
+             * own: the loop skips it. */
+            orig_hi = dev_cfg(sh, d, off + 4, 4);
+            dev_cfg_w(sh, d, off + 4, 4, 0xFFFFFFFFUL);
+            probed_hi = dev_cfg(sh, d, off + 4, 4);
+            dev_cfg_w(sh, d, off + 4, 4, orig_hi);
+            i++;
+        }
 
         mask = probed & ~0xFUL;
         if (mask == 0)
             continue; /* unimplemented */
+        if (probed_hi != 0xFFFFFFFFUL) {
+            dbg("pcie.library: %02lx:%02lx.%lx BAR%ld is 4 GiB or larger -- "
+                "left alone\n", (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn,
+                (LONG)at);
+            continue;
+        }
 
         size = (~mask) + 1UL;
         if (size == 0)
@@ -517,24 +668,40 @@ static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
              * sized it, and wrote the original back above. */
             ULONG addr = orig & ~0xFUL;
 
-            /* Inclusive-last comparison (a window may end exactly at 4 GiB):
-             * reject a BAR below OR above the window BEFORE subtracting, or
-             * win_last - addr wraps and an above-window BAR looks inside. */
-            if (addr == 0 || addr < sh->win_base || addr > sh->win_last ||
-                size - 1UL > sh->win_last - addr) {
+            if (orig_hi != 0) {
+                /* Above 4 GiB, so outside the 32-bit window by definition:
+                 * only an aperture slice reaches it. Refuse one that would
+                 * run past the top of 64-bit space. */
+                if (!sh->sliced ||
+                    (orig_hi == 0xFFFFFFFFUL && size - 1UL > ~addr)) {
+                    dbg("pcie.library: %02lx:%02lx.%lx BAR%ld (at "
+                        "$%08lx:%08lx) is above 4 GiB and %s -- left alone\n",
+                        (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn,
+                        (LONG)at, orig_hi, addr,
+                        sh->sliced ? "wraps" : "the bridge has no slices");
+                    continue;
+                }
+            } else if (addr == 0 || addr < sh->win_base ||
+                       addr > sh->win_last ||
+                       size - 1UL > sh->win_last - addr) {
+                /* Inclusive-last comparison (a window may end exactly at
+                 * 4 GiB): reject a BAR below OR above the window BEFORE
+                 * subtracting, or win_last - addr wraps and an above-window
+                 * BAR looks inside. */
                 dbg("pcie.library: %02lx:%02lx.%lx BAR%ld (at $%08lx size "
                     "$%06lx) is unassigned or outside the host window -- "
                     "left alone\n", (ULONG)d->bus, (ULONG)d->dev,
-                    (ULONG)d->fn, (LONG)i, addr, size);
+                    (ULONG)d->fn, (LONG)at, addr, size);
                 continue;
             }
-            d->barpci[i] = addr;
-            d->barlen[i] = size;
-            d->pub.base_size[i] = probed;
+            d->barpci[at] = addr;
+            d->barhi[at] = orig_hi;
+            d->barlen[at] = size;
+            d->pub.base_size[at] = probed;
             placed = TRUE;
-            dbg("pcie.library: %02lx:%02lx.%lx BAR%ld kept at PCI $%08lx "
-                "size $%06lx (firmware)\n", (ULONG)d->bus, (ULONG)d->dev,
-                (ULONG)d->fn, (LONG)i, addr, size);
+            dbg("pcie.library: %02lx:%02lx.%lx BAR%ld kept at PCI "
+                "$%08lx:%08lx size $%06lx (firmware)\n", (ULONG)d->bus,
+                (ULONG)d->dev, (ULONG)d->fn, (LONG)at, orig_hi, addr, size);
             continue;
         }
 
@@ -544,21 +711,24 @@ static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
             aligned + size > sh->alloc_end) { /* alloc_end <= 2^32-1: allocation stays below 4 GiB */
             dbg("pcie.library: %02lx:%02lx.%lx BAR%ld (size $%06lx) does "
                 "not fit the PCI memory region -- left unassigned\n",
-                (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn, (LONG)i, size);
+                (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn, (LONG)at, size);
             continue;
         }
 
-        d->barpci[i] = aligned;
-        d->barlen[i] = size;
-        d->pub.base_size[i] = probed; /* probe read-back (section 5.2) */
+        d->barpci[at] = aligned;
+        d->barhi[at] = 0;
+        d->barlen[at] = size;
+        d->pub.base_size[at] = probed; /* probe read-back (section 5.2) */
         placed = TRUE;
         *next_free = aligned + size;
 
         dev_cfg_w(sh, d, off, 4, aligned);
+        if (is64)
+            dev_cfg_w(sh, d, off + 4, 4, 0); /* below 4 GiB */
 
         dbg("pcie.library: %02lx:%02lx.%lx BAR%ld -> PCI $%08lx size "
             "$%06lx\n", (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn,
-            (LONG)i, aligned, size);
+            (LONG)at, aligned, size);
     }
 
     /* Bus master always (docs/pcie-library.md section 4.3); memory decode
@@ -1170,12 +1340,13 @@ static APTR LObtainPCIRegion(struct pci_dev *dev __asm("a0"),
     for (i = 0; i < 6; i++) {
         ULONG base = d->barpci[i], len = d->barlen[i], off;
 
-        if (!base || region < base)
+        /* A BAR above 4 GiB has no 32-bit PCI address to ask for. */
+        if (!len || d->barhi[i] || region < base)
             continue;
         off = region - base;
         if (off > len || size > len - off)
             continue;
-        return (APTR)((ULONG)sh->aperture + (region - sh->bank_base));
+        return (APTR)(d->pub.base_address[i] + off);
     }
     return NULL;
 }
@@ -1200,13 +1371,12 @@ static APTR Lpci_logic_to_physic(APTR addr __asm("a0"),
         return NULL;
     if (d) {
         for (i = 0; i < 6; i++) {
-            ULONG lbase, len = d->barlen[i];
+            ULONG lbase = d->pub.base_address[i], len = d->barlen[i];
 
-            if (!d->barpci[i])
+            if (!len)
                 continue;
-            lbase = (ULONG)sh->aperture + (d->barpci[i] - sh->bank_base);
-            if (a >= lbase && a - lbase < len)
-                return (APTR)(d->barpci[i] + (a - lbase));
+            if (a >= lbase && a - lbase < len) /* not expressible above 4 GiB */
+                return d->barhi[i] ? NULL : (APTR)(d->barpci[i] + (a - lbase));
         }
     }
     /* RAM: through the host's DMA map (identity only on a legacy host). */
@@ -1232,11 +1402,10 @@ static APTR Lpci_physic_to_logic(APTR addr __asm("a0"),
         for (i = 0; i < 6; i++) {
             ULONG pbase = d->barpci[i], len = d->barlen[i];
 
-            if (!pbase)
+            if (!len || d->barhi[i])
                 continue;
             if (a >= pbase && a - pbase < len)
-                return (APTR)((ULONG)sh->aperture +
-                              (pbase - sh->bank_base) + (a - pbase));
+                return (APTR)(d->pub.base_address[i] + (a - pbase));
         }
     }
     {
@@ -1860,7 +2029,6 @@ static struct Library *init_resident(APTR seglist __asm("a0"),
     read_policy(sh);
     enumerate_bus0(sh);
     map_bars(sh);
-    *(volatile ULONG *)(sh->regs + PCIB_APERTURE_BASE) = sh->bank_base;
 
     sh->ports_server.is_Node.ln_Type = NT_INTERRUPT;
     sh->ports_server.is_Node.ln_Pri = 0;

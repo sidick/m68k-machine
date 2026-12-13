@@ -2052,10 +2052,11 @@ fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layout: &s
     // evidence of WHICH policy was applied).
     if host {
         for marker in [
-            "PCIEPROBE host: features $07 window [$80000000,$81000000) dma regions 2 (BARs preassigned)",
-            "pcie.library: policy: BARs preassigned by the host, window $80000000+$01000000, DMA map 2 region(s)",
+            "PCIEPROBE host: features $0F window [$80000000,$81000000) dma regions 2 (BARs preassigned)",
+            "pcie.library: policy: BARs preassigned by the host, window $80000000+$01000000, DMA map 2 region(s), aperture sliced",
             "pcie.library:   RAM $00000000+$00200000 -> bus $00000000:10000000",
-            "pcie.library: 00:01.0 BAR0 kept at PCI $80000000 size $004000 (firmware)",
+            "pcie.library: 00:01.0 BAR0 kept at PCI $00000000:80000000 size $004000 (firmware)",
+            "pcie.library: aperture slice 0 -> PCI $00000000:80000000",
             "PCIEPROBE mapped host: bus address differs from the guest address: expected $00000001 got $00000001 PASS",
             "PCIEPROBE mapped host: the guest address is not also a bus address of RAM: expected $00000000 got $00000000 PASS",
         ] {
@@ -2066,9 +2067,10 @@ fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layout: &s
         }
     } else {
         for marker in [
-            "PCIEPROBE host: features $00 window [$20000000,$20800000) dma regions 0 (legacy host)",
-            "pcie.library: policy: legacy fixed BAR region, window $20000000+$00800000, DMA map 0 region(s)",
+            "PCIEPROBE host: features $08 window [$20000000,$20800000) dma regions 0 (legacy host)",
+            "pcie.library: policy: legacy fixed BAR region, window $20000000+$00800000, DMA map 0 region(s), aperture sliced",
             "pcie.library: 00:01.0 BAR0 -> PCI $20000000 size $004000",
+            "pcie.library: aperture slice 0 -> PCI $00000000:20000000",
         ] {
             assert!(
                 serial_log.contains(marker),
