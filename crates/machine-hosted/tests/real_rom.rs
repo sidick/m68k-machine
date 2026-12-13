@@ -5344,7 +5344,9 @@ fn kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource() {
             "legacy",
             vec!["--dtboard", "--pcibridge=pcie"],
             7,
-            vec!["DTPROBE bridge: features $00, 0 DMA region(s)"],
+            // SLICES ($08) is always set: slicing is the card's own machinery
+            // (pcibridge-protocol.md §5a), not a host decision.
+            vec!["DTPROBE bridge: features $08, 0 DMA region(s)"],
         ),
         (
             "host",
@@ -5355,7 +5357,7 @@ fn kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource() {
             ],
             7,
             vec![
-                "DTPROBE bridge: features $07, 2 DMA region(s)",
+                "DTPROBE bridge: features $0F, 2 DMA region(s)",
                 "DTPROBE /pci ranges window base == WINDOW_BASE: expected $80000000 got $80000000 PASS",
                 "DTPROBE dma-ranges bus address (low): expected $10000000 got $10000000 PASS",
             ],
