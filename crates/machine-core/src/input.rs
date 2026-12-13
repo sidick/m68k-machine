@@ -295,7 +295,7 @@
 //!   why a key/button flood can never be crowded out by motion the way it
 //!   could with a single undifferentiated queue.
 //! - **A key/button/character push that finds the queue full evicts the
-//!   queued motion entry first**, if there is one
+//!   queued motion entry first**, if there is one other than the head
 //!   ([`NativeInput::push_discrete`]): freeing a slot by discarding
 //!   already-stale, about-to-be-superseded position data costs nothing
 //!   the guest can observe, and it is strictly better than losing a
@@ -687,7 +687,7 @@ impl EventQueue {
         (last > 0 && self.buf[self.physical(last)].ty == ev::POINTER_MOTION).then_some(last)
     }
 
-    /// Logical index of the oldest queued motion, for *eviction* when a
+    /// Logical index of the oldest queued motion after the head, for *eviction* when a
     /// discrete event would otherwise be dropped.
     ///
     /// Note the asymmetry with [`Self::tail_motion_index`], which is

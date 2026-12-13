@@ -294,7 +294,8 @@ This card acts on that asymmetry structurally:
   rewritten too; the display fraction's four registers made the torn
   read worth closing.)
 - **A key/button/character push that finds the queue full evicts the
-  queued motion entry first**, if there is one: freeing a slot by
+  queued motion entry first**, if there is one other than the head (the
+  head may be mid-read, the same reason coalescing spares it): freeing a slot by
   discarding already-stale, about-to-be-superseded position data costs
   nothing the guest can observe, and is strictly better than losing a
   key-up. `CHAR_DOWN`/`CHAR_UP` (§15) are discrete events exactly like a
@@ -344,8 +345,13 @@ that is where all the real coalescing pressure is anyway, since motion
 arrives in runs.
 
 Eviction is deliberately asymmetric with this. When the queue is
-genuinely full of undrained discrete events, *any* queued motion may be
-evicted to make room, accepting a possible mispositioned click. That is
+genuinely full of undrained discrete events, any queued motion but the
+head may be evicted to make room, accepting a possible mispositioned
+click. (The head is spared because the driver may be part-way through
+reading it. The cost: a driver that stalls with a motion at the head and
+then sees 15 discrete events drops the 16th. A latched copy of the head,
+served until `EVENT_ADVANCE`, would let even the head be evicted; worth
+building if that case ever shows up.) That is
 the lesser harm: a dropped key-**up** leaves a key stuck down in the
 guest indefinitely and corrupts every input after it, where a
 mispositioned click is a single wrong action. Coalescing happens
@@ -791,7 +797,8 @@ coordinates. `IEPointerPixel` wants coordinates *in* a screen
 (`devices/inputevent.h`), so the driver then walks down from the front
 screen to the first whose `TopEdge` is at or above the point (a front
 screen dragged down shows the ones behind above it) and subtracts that
-screen's `LeftEdge`/`TopEdge`. All of this runs under `LockIBase()` so no
+screen's `LeftEdge`/`TopEdge`. The walk never crosses from chipset
+screens to RTG ones or back, since those are on different displays. All of this runs under `LockIBase()` so no
 screen closes mid-read. The lock is released before the event goes to
 `input.device`, since Intuition takes the same lock to act on it, so the
 screen named in the event can still close before Intuition handles it;
@@ -834,5 +841,11 @@ was all-ones at first); that first form lived one commit.
 
 **Limits:** `sc_Width`/`sc_Height` is the screen, so a screen larger than
 its display (autoscroll) maps the display's fraction over the whole
-screen. A foreign board that neither sets `DIPF_IS_FOREIGN` nor numbers
+screen. The walk compares the point with each screen's `TopEdge` in
+that screen's own units, while the host's coordinates follow the
+display mode it last saw, so screens of different resolutions stacked on
+one display can be picked or offset wrongly near their boundary. The
+walk tells displays apart by display ID alone. A relative mouse posts
+its chipset-space position as a fraction too, so it spans an RTG screen,
+coarsely. A foreign board that neither sets `DIPF_IS_FOREIGN` nor numbers
 its modes at or above `$00100000` would get the pixel path.

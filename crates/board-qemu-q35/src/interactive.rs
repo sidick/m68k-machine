@@ -305,8 +305,6 @@ pub struct Input {
     seen_key: bool,
 }
 
-/// The guest screen's pixel size, from the display mode in BPLCON0 (HIRES
-/// bit 15, LACE bit 2): the space absolute positions are in.
 /// A tablet reading `n` in `0..=range` scaled to `0..=size`: one formula
 /// for the pixel mapping and the display fraction, in u128 because the
 /// firmware's range is any u64.
@@ -314,6 +312,8 @@ fn scale_reading(n: u64, size: u128, range: u64) -> u128 {
     u128::from(n.min(range)) * size / u128::from(range.max(1))
 }
 
+/// The guest screen's pixel size, from the display mode in BPLCON0 (HIRES
+/// bit 15, LACE bit 2): the space absolute positions are in.
 fn screen_size(bus: &MachineBus) -> (i32, i32) {
     let b = bus.chipset.bplcon0;
     (
@@ -603,6 +603,10 @@ impl Input {
             self.last_frac = None;
             self.x = (self.x as i64 + rel.0).clamp(0, w as i64 - 1) as i32;
             self.y = (self.y as i64 + rel.1).clamp(0, h as i64 - 1) as i32;
+            // The same position as a fraction of the chipset space, so the
+            // pointer also spans an RTG screen (coarser there).
+            let f = |v: i32, size: i32| scale_reading(v as u64, 65535, (size - 1).max(1) as u64);
+            frac = Some((f(self.x, w) as u16, f(self.y, h) as u16));
             (true, buttons)
         } else {
             (false, self.buttons)

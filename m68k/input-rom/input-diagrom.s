@@ -1223,13 +1223,25 @@ dispatch_one:
         ; screen ("pixel coordinates in iepp_Screen", devices/
         ; inputevent.h). Find the screen the point is on -- a front screen
         ; dragged down shows the ones behind above it -- and make them
-        ; relative to it. A point above every screen stays on the last.
+        ; relative to it. The walk stays on the front screen's display:
+        ; an RTG screen behind a chipset one (or the reverse) is not what
+        ; shows above it. A point above every such screen stays on the
+        ; last one passed.
+        move.l  a2,a0
+        bsr     screen_class
+        move.b  d0,d3                    ; d3 = the front screen's display
 .which:
         cmp.w   SC_TOPEDGE(a2),d6
         bge.s   .this_one
         move.l  SC_NEXTSCREEN(a2),d0
         beq.s   .this_one
-        move.l  d0,a2
+        move.l  d0,-(sp)
+        move.l  d0,a0
+        bsr     screen_class
+        move.l  (sp)+,a0
+        cmp.b   d0,d3
+        bne.s   .this_one                ; on the other display: stop here
+        move.l  a0,a2
         bra.s   .which
 .this_one:
         sub.w   SC_LEFTEDGE(a2),d5
@@ -1261,6 +1273,28 @@ dispatch_one:
         clr.l   IE_TIMESTAMP+4(a0)
         bra     write_event
 .no_screen:
+        rts
+
+*-----------------------------------------------------------------------------
+* screen_class -- which display a screen is on, for the screen walk: in
+* a0=Screen, a3=state; out d0.b = $ff for an RTG display ID (at or above
+* RTG_MODEID_MIN), 0 otherwise. Clobbers d1/a0-a1. By the ID alone, so a
+* board below RTG_MODEID_MIN that only sets DIPF_IS_FOREIGN looks native
+* here (docs/input-protocol.md sec 16, Limits).
+*-----------------------------------------------------------------------------
+screen_class:
+        move.l  a6,-(sp)
+        move.l  ST_GFXBASE(a3),a6
+        lea     SC_VIEWPORT(a0),a0
+        jsr     _LVOGetVPModeID(a6)
+        move.l  (sp)+,a6
+        cmp.l   #-1,d0
+        beq.s   .native
+        cmp.l   #RTG_MODEID_MIN,d0
+        scc     d0                       ; carry clear: at or above
+        rts
+.native:
+        moveq   #0,d0
         rts
 
 *-----------------------------------------------------------------------------
@@ -1299,16 +1333,16 @@ rtg_scale:
         bne.s   .foreign
         bra.s   .native
 .lookup:
-        move.l  d2,ST_CACHED_MODEID(a3)
-        st      ST_MODE_CACHED(a3)
-        clr.b   ST_CACHED_FOREIGN(a3)
         suba.l  a0,a0                    ; no handle: look up by ID (d2)
         lea     ST_DISPINFO(a3),a1
         moveq   #DIS_SIZEOF,d0
         move.l  #DTAG_DISP,d1
         jsr     _LVOGetDisplayInfoData(a6)
         tst.l   d0
-        beq.s   .native
+        beq.s   .native                  ; failed: not cached, asked again
+        move.l  d2,ST_CACHED_MODEID(a3)  ; (d2 survives the call)
+        st      ST_MODE_CACHED(a3)
+        clr.b   ST_CACHED_FOREIGN(a3)
         tst.l   ST_DISPINFO+DIS_PROPERTYFLAGS(a3)
         bpl.s   .native                  ; DIPF_IS_FOREIGN is bit 31
         st      ST_CACHED_FOREIGN(a3)
