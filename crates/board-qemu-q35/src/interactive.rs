@@ -299,6 +299,9 @@ pub struct Input {
     /// Whether the first pointer/key event has been narrated (once each,
     /// so a silent device is told apart from a working one on serial).
     seen_pointer: bool,
+    /// The display fraction last pushed, so a reading off the chipset
+    /// canvas is pushed only when it moved the pointer.
+    last_frac: Option<(u16, u16)>,
     seen_key: bool,
 }
 
@@ -422,6 +425,7 @@ impl Input {
             y: 0,
             buttons: [false; 2],
             seen_pointer: false,
+            last_frac: None,
             seen_key: false,
         }
     }
@@ -433,15 +437,21 @@ impl Input {
         // the card is borrowed out of the bus.
         let tablet_to_screen = |nx: u64, ny: u64, range: (u64, u64)| -> Option<(i32, i32)> {
             let d = display?;
-            let hx = (nx * d.host.0 as u64 / range.0.max(1)) as i64;
-            let hy = (ny * d.host.1 as u64 / range.1.max(1)) as i64;
+            // u128: the firmware's range is any u64.
+            let scale = |n: u64, size: usize, r: u64| {
+                (u128::from(n.min(r)) * size as u128 / u128::from(r.max(1))) as i64
+            };
+            let hx = scale(nx, d.host.0, range.0);
+            let hy = scale(ny, d.host.1, range.1);
             let (cx, cy) = d.host_to_canvas(hx, hy)?;
             Some(canvas_to_screen(bus, cx, cy))
         };
         // The same reading as a fraction of the display the user is looking
         // at: what the guest driver scales to an RTG screen, whose size only
         // it knows (`docs/input-protocol.md` §16).
-        let fraction = |n: u64, range: u64| (n.min(range) * 65535 / range.max(1)) as u16;
+        let fraction = |n: u64, range: u64| {
+            (u128::from(n.min(range)) * 65535 / u128::from(range.max(1))) as u16
+        };
         let mut abs_target = None;
         let mut rel = (0i64, 0i64, None::<[bool; 2]>);
         for dev in self.pointers.iter_mut() {
@@ -491,9 +501,11 @@ impl Input {
             .pending
             .iter()
             .map(|ev| match ev {
+                // virtio_input already normalises to 0..=65535: the
+                // position is its own fraction.
                 VirtioEvent::Position(x, y) => Some((
                     tablet_to_screen(*x as u64, *y as u64, (65535, 65535)),
-                    (fraction(*x as u64, 65535), fraction(*y as u64, 65535)),
+                    (*x as u16, *y as u16),
                 )),
                 _ => None,
             })
@@ -522,7 +534,10 @@ impl Input {
                         if let Some((x, y)) = pixels {
                             self.x = x;
                             self.y = y;
+                        } else if self.last_frac == Some(frac) {
+                            continue;
                         }
+                        self.last_frac = Some(frac);
                         let (x, y) = (self.x, self.y);
                         card.push_pointer_position(x, y, Some(frac), 0);
                         if !self.seen_pointer {
@@ -568,12 +583,19 @@ impl Input {
         let (moved, buttons) = if let Some((pos, f, buttons)) = abs_target {
             // Off the canvas (letterbox): the pixel position stays where it
             // was, the fraction still counts (RTG), and so do the buttons.
-            if let Some((x, y)) = pos {
-                self.x = x;
-                self.y = y;
+            let moved = match pos {
+                Some((x, y)) => {
+                    self.x = x;
+                    self.y = y;
+                    true
+                }
+                None => self.last_frac != Some(f),
+            };
+            if moved {
+                self.last_frac = Some(f);
+                frac = Some(f);
             }
-            frac = Some(f);
-            (true, buttons)
+            (moved, buttons)
         } else if let Some(buttons) = rel.2 {
             self.x = (self.x as i64 + rel.0).clamp(0, w as i64 - 1) as i32;
             self.y = (self.y as i64 + rel.1).clamp(0, h as i64 - 1) as i32;

@@ -99,7 +99,7 @@ this machine. Anything not listed reads `0` and discards writes.
 | `0x24` | `INT_ENABLE` | byte | RW | `1` lets `INT_STATUS` reach INT2; `0` (reset value) masks it |
 | `0x28` | `CAPACITY` | u32 | R | queue depth in events -- **read this, do not hardcode it**, same reasoning as `hostblk::reg::SUBMIT_CAPACITY` |
 | `0x2C` | `VERSION` | u32 | R | protocol version; `1` for this document |
-| `0x30` | `EVENT_FRAC_X` | u32 | R | `POINTER_MOTION` only: X as a fraction of the display the user sees, `0..65535`; `$FFFFFFFF` when the event carries none (§16) |
+| `0x30` | `EVENT_FRAC_X` | u32 | R | `POINTER_MOTION` only: `$0001xxxx`, xxxx = X as a fraction of the display the user sees (`0..65535`); `0` when the event carries none (§16) |
 | `0x34` | `EVENT_FRAC_Y` | u32 | R | the same for Y |
 
 Driver-side drain loop, the same shape `hostblk-protocol.md` §5
@@ -283,11 +283,15 @@ it.
 
 This card acts on that asymmetry structurally:
 
-- **Pointer motion never grows the queue past one entry.** A new motion
-  push overwrites an already-queued motion entry in place rather than
-  appending a second one. At most one is ever in flight, so a flood of
-  mouse movement between two driver polls costs one queue slot, not one
-  per movement.
+- **A run of pointer motion costs at most two queue slots.** A new motion
+  push overwrites the newest queued entry in place when that is a motion,
+  rather than appending, unless it is the head: the driver reads the
+  head's registers one access at a time, so rewriting it could hand the
+  driver X from one motion and Y (or a fraction, §16) from the next. A
+  flood of mouse movement between two driver polls costs the head plus
+  one slot, not one per movement. (Until 2026-12-13 the head was
+  rewritten too; the display fraction's four registers made the torn
+  read worth closing.)
 - **A key/button/character push that finds the queue full evicts the
   queued motion entry first**, if there is one: freeing a slot by
   discarding already-stale, about-to-be-superseded position data costs
@@ -768,21 +772,34 @@ corner.
 So a pointer motion from an **absolute** device (a tablet, UEFI's
 `AbsolutePointer`, virtio-input's tablet) also carries where the pointer
 is as a fraction of the display the user is looking at: `EVENT_FRAC_X`/
-`EVENT_FRAC_Y`, `0..65535` each (`NativeInput::push_pointer_position`).
-Every other event, a relative mouse's motion and `--input-script`'s
-`MOVE` read `$FFFFFFFF`, never a valid fraction. A later motion supersedes
-a queued one, fraction included (§9).
+`EVENT_FRAC_Y`, each `$0001xxxx` with xxxx the fraction `0..65535`
+(`NativeInput::push_pointer_position`). Every other event, a relative
+mouse's motion and `--input-script`'s `MOVE` read `0`. Bit 16 marks a
+valid fraction so that `0` can mean none: a card without these registers
+reads `0` there too (§5, unlisted offsets), so a driver on one fails
+closed to the pixel path rather than pinning the pointer to a corner. A
+later motion supersedes a queued one, fraction included (§9).
 
 **Who decides is the guest**, because only it knows which screen is in
-front. The driver (`m68k/input-rom/input-diagrom.s`, `.motion`) asks
-`GetVPModeID()` for the active screen's display ID. Every native monitor
-ID in `graphics/modeid.h` (DEFAULT through `DBLPAL_MONITOR_ID`,
-`$000A1000`) is below `$00100000`; at or above it the mode belongs to a
-foreign board (Picasso96 numbers its virtio-gpu mode `$50001303` here). On
-such a screen, when the event carries a fraction, the driver posts
-`fraction × sc_Width / 65536` (and the same for height) instead of
-`EVENT_X`/`EVENT_Y`. On a native screen, or with no fraction, nothing
-changes.
+front. The driver (`m68k/input-rom/input-diagrom.s`, `.motion` and
+`rtg_scale`) takes Intuition's frontmost screen, `IntuitionBase->
+FirstScreen`: the one shown, so the one the host's position is on. (Not
+`ActiveScreen`, the screen holding the active window, which can sit
+behind.) It reads the screen under `LockIBase()` so it cannot close
+mid-read, and releases the lock before handing the event to
+`input.device`, since Intuition takes the same lock to act on it.
+
+The screen is RTG when its display mode is foreign. The driver asks
+`GetVPModeID()` for the display ID, then `GetDisplayInfoData(DTAG_DISP)`
+for that mode's `DisplayInfo`, whose `PropertyFlags` carry
+`DIPF_IS_FOREIGN` ("non-amiga mode", `graphics/displayinfo.h`). As a
+fallback for a board that does not set the flag, an ID at or above
+`$00100000` also counts: every native monitor ID in `graphics/modeid.h`
+(DEFAULT through `DBLPAL_MONITOR_ID`, `$000A1000`) is below it, and
+Picasso96 numbers its virtio-gpu mode `$50001303` here. On a foreign
+screen, when the event carries a fraction, the driver posts `fraction ×
+sc_Width / 65536` (and the same for height) instead of `EVENT_X`/
+`EVENT_Y`. On a native screen, or with no fraction, nothing changes.
 
 Why the fraction is right on an RTG screen: when an RTG screen is in
 front, the user is looking at the RTG display (under QEMU, the GPU's own
@@ -791,15 +808,14 @@ is shown on. The virtio-gpu scanout fills that display, so the fraction
 of the display is the fraction of the screen.
 
 **Verified 2026-12-13** on the UEFI board (ARM, hvf, interactive): over
-VNC on the 800×600 head, a move to its centre puts the pointer at
+VNC on the board's 800×600 head (the framebuffer size the VNC server reports), a move to its centre puts the pointer at
 (640, 400) on the 1280×800 virtio-gpu Workbench, a move to (760, 560)
 puts it at about (1216, 746), and a double-click on the SYS icon opens its
-drawer. A chipset Workbench still hits menu items exactly where aimed.
+drawer. A chipset Workbench still hits menu items exactly where aimed. Re-verified the same way after the front-screen, `LockIBase` and `DIPF_IS_FOREIGN` rework.
 The scripted real-ROM tests, including the hosted `rtgboard` RTG screen
 (`--input-script`, pixels, no fraction), pass unchanged.
 
 **Limits:** `sc_Width`/`sc_Height` is the screen, so a screen larger than
 its display (autoscroll) maps the display's fraction over the whole
-screen. The `$00100000` boundary is a reading of the native IDs, not an
-OS promise; a foreign board numbering its modes lower would get the pixel
-path.
+screen. A foreign board that neither sets `DIPF_IS_FOREIGN` nor numbers
+its modes at or above `$00100000` would get the pixel path.

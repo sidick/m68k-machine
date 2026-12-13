@@ -175,7 +175,7 @@ INP_INT_STATUS          equ     $20     ; RW byte
 INP_INT_ENABLE          equ     $24     ; RW byte
 INP_CAPACITY            equ     $28     ; R  u32 -- read it, never hardcode
 INP_VERSION             equ     $2c     ; R  u32
-INP_EVENT_FRAC_X        equ     $30     ; R  u32, 0..65535 or -1 (none)
+INP_EVENT_FRAC_X        equ     $30     ; R  u32, $0001xxxx = fraction, 0 = none
 INP_EVENT_FRAC_Y        equ     $34     ; R  u32, same
 
 * crate::input's `ev` module -- crates/machine-core/src/input.rs.
@@ -351,6 +351,7 @@ IEQUALIFIER_RELATIVEMOUSE equ   $8000
 * only ActiveScreen is used here (MouseX/MouseY are read from the host
 * side, `machine-hosted`'s --inspect, not from this driver).
 IB_ACTIVESCREEN equ     56
+IB_FIRSTSCREEN  equ     60      ; the frontmost screen, the one shown
 
 * intuition/screens.i (NDK 3.2): struct Screen -- NextScreen(4),
 * FirstWindow(4), LeftEdge(2), TopEdge(2), Width(2), Height(2), MouseY(2),
@@ -365,6 +366,18 @@ SC_VIEWPORT     equ     44
 * A display ID at or above it is a foreign (RTG) board's -- Picasso96
 * numbers its modes from $50000000 here (docs/input-protocol.md sec 16).
 RTG_MODEID_MIN  equ     $00100000
+
+* graphics/displayinfo.i (NDK 3.2): DisplayInfo -- QueryHeader(16),
+* NotAvailable(2), PropertyFlags(4), ...; 56 bytes in all. DIPF_IS_FOREIGN
+* is bit 31 of PropertyFlags ("non-amiga mode").
+DTAG_DISP       equ     $80000000
+DIS_PROPERTYFLAGS equ   18
+DIS_SIZEOF      equ     56
+
+* The input card's display-fraction encoding (docs/input-protocol.md sec
+* 16): $0001xxxx is the fraction xxxx; anything else (0 from a card
+* without the registers) is none.
+FRAC_VALID      equ     $0001
 
 * exec/memory.h.
 MEMF_PUBLIC     equ     (1<<0)
@@ -400,6 +413,9 @@ _LVOInitResident equ    -102
 _LVOWaitTOF     equ     -270    ; graphics.library
 _LVOGetVPModeID equ     -792    ; graphics.library (V36),
                                 ; Include_I/lvo/graphics_lib.i
+_LVOGetDisplayInfoData equ -756 ; graphics.library (V36)
+_LVOLockIBase   equ     -414    ; intuition.library, lvo/intuition_lib.i
+_LVOUnlockIBase equ     -420
 
 * Include_I/lvo/keymap_lib.i: keymap.library's own LVO table.
 _LVOMapANSI     equ     -48
@@ -413,7 +429,7 @@ _LVOMapANSI     equ     -48
 * disclaimer).
 ST_SYSBASE          equ     0       ; APTR
 ST_BOARDBASE        equ     4       ; APTR
-ST_GFXBASE          equ     8       ; APTR (graphics.library, retry-yield only)
+ST_GFXBASE          equ     8       ; APTR (graphics.library: retry-yield, RTG mode test)
 ST_INPUTBASE        equ     12      ; APTR (input.device base, post-OpenDevice)
 ST_INTUITIONBASE    equ     16      ; APTR (intuition.library base)
 ST_SIG_EVENT_MASK   equ     20      ; ULONG, the ISR-wakes-task signal mask
@@ -513,12 +529,14 @@ ST_STACKPTR         equ     ST_HELD_TABLE+HELD_TABLE_SIZE           ; 2460 -- al
 
 * Display fractions (docs/input-protocol.md sec 16): a ring parallel to
 * ST_RING_BUF, entry i holding EVENT_FRAC_X/EVENT_FRAC_Y as read with ring
-* entry i (raw longwords, -1 = none), and the dispatched event's pair.
+* entry i (raw longwords, $0001xxxx = fraction xxxx), and the dispatched
+* event's pair; ST_DISPINFO is GetDisplayInfoData()'s buffer (rtg_scale).
 ST_FRAC_RING        equ     ST_STACKPTR+4                           ; 2464
 FRAC_SIZE           equ     8
 ST_CUR_FRAC_X       equ     ST_FRAC_RING+(RING_CAPACITY*FRAC_SIZE)  ; 2592, ULONG
 ST_CUR_FRAC_Y       equ     ST_CUR_FRAC_X+4                         ; 2596, ULONG
-ST_SIZE             equ     ST_CUR_FRAC_Y+4                         ; 2600
+ST_DISPINFO         equ     ST_CUR_FRAC_Y+4                         ; 2600, DIS_SIZEOF bytes
+ST_SIZE             equ     ST_DISPINFO+DIS_SIZEOF                  ; 2656
 
 STACK_SIZE          equ     4096    ; generous headroom for a small
                                      ; polling task that only ever calls
@@ -822,8 +840,8 @@ TaskEntry:
         move.b  d0,ST_REPLY_SIGBIT(a3)
 
         ; graphics.library: guaranteed available this early (file header)
-        ; -- used only for WaitTOF's cheap yield-and-retry below, never
-        ; for anything Intuition-shaped.
+        ; -- used for WaitTOF's cheap yield-and-retry below, and later for
+        ; the front screen's display mode (rtg_scale).
         lea     GfxName(pc),a1
         moveq   #0,d0
         jsr     _LVOOpenLibrary(a6)
@@ -1179,46 +1197,29 @@ dispatch_one:
 
 .motion:
         move.w  ST_HELD_QUALIFIER(a3),d7
-        move.l  ST_INTUITIONBASE(a3),a1
-        move.l  IB_ACTIVESCREEN(a1),d0
-        beq     .no_screen               ; no screen open yet -- nothing to
-                                          ; aim an absolute position at; drop
-                                          ; this motion event (harmless --
-                                          ; §9's own "a later motion event
-                                          ; completely supersedes it" logic
-                                          ; already assumes drops like this
-                                          ; are fine)
-        move.l  d0,a2                    ; a2 = Screen*
-
-        ; An RTG front screen: d5/d6 are pixels on the chipset screen the
-        ; host renders, which is not what the user sees -- scale the
-        ; display fraction to this screen's own size instead
-        ; (docs/input-protocol.md sec 16).
-        move.l  ST_CUR_FRAC_X(a3),d0
-        cmp.l   #$ffff,d0
-        bhi.s   .pixel                   ; -1: no fraction with this event
-        move.l  ST_CUR_FRAC_Y(a3),d1
-        cmp.l   #$ffff,d1
-        bhi.s   .pixel
-        tst.l   ST_GFXBASE(a3)
-        beq.s   .pixel
-        movem.l d0-d1/a6,-(sp)
-        move.l  ST_GFXBASE(a3),a6
-        lea     SC_VIEWPORT(a2),a0
-        jsr     _LVOGetVPModeID(a6)      ; d0 = display ID, ~0 if none
-        move.l  d0,d2                    ; d2 (event type) is dead here
-        movem.l (sp)+,d0-d1/a6
-        cmp.l   #-1,d2
-        beq.s   .pixel
-        cmp.l   #RTG_MODEID_MIN,d2
-        blo.s   .pixel
-        mulu.w  SC_WIDTH(a2),d0          ; fraction * width / 65536:
-        swap    d0                       ; always < width
-        move.w  d0,d5
-        mulu.w  SC_HEIGHT(a2),d1
-        swap    d1
-        move.w  d1,d6
-.pixel:
+        ; The front screen -- the one shown, so the one the host's
+        ; position is on -- read under LockIBase so it cannot close
+        ; mid-read. The lock is released before write_event: input.device
+        ; hands the event to Intuition, which takes the same lock.
+        move.l  a6,-(sp)                 ; SysBase
+        move.l  ST_INTUITIONBASE(a3),a6
+        moveq   #0,d0
+        jsr     _LVOLockIBase(a6)
+        move.l  d0,d4                    ; d4 = lock (free on this path)
+        move.l  IB_FIRSTSCREEN(a6),a2
+        move.l  a2,d0
+        beq.s   .unlock                  ; no screen open yet
+        bsr     rtg_scale                ; d5/d6 scaled on an RTG screen
+.unlock:
+        move.l  d4,a0
+        jsr     _LVOUnlockIBase(a6)
+        move.l  (sp)+,a6
+        move.l  a2,d0
+        beq     .no_screen               ; nothing to aim an absolute
+                                          ; position at; drop this motion
+                                          ; (harmless -- sec 9's "a later
+                                          ; motion completely supersedes
+                                          ; it" already assumes drops)
         lea     ST_PIXBUF(a3),a0
         move.l  a2,IEPP_SCREEN(a0)
         move.w  d5,IEPP_X(a0)
@@ -1236,6 +1237,57 @@ dispatch_one:
         clr.l   IE_TIMESTAMP+4(a0)
         bra     write_event
 .no_screen:
+        rts
+
+*-----------------------------------------------------------------------------
+* rtg_scale -- on an RTG front screen, replace d5/d6 (pixels on the chipset
+* screen the host renders, not what the user sees) with the event's display
+* fraction scaled to the screen's own size (docs/input-protocol.md sec 16).
+* In: a2=Screen (IBase locked), a3=state. Out: d5.w/d6.w. Clobbers d0-d3,
+* a0-a1. Foreign = DIPF_IS_FOREIGN in the mode's DisplayInfo, or, should a
+* board not set it, a display ID at or above RTG_MODEID_MIN.
+*-----------------------------------------------------------------------------
+rtg_scale:
+        move.l  ST_CUR_FRAC_X(a3),d0
+        move.l  d0,d2
+        swap    d2
+        cmp.w   #FRAC_VALID,d2
+        bne.s   .out                     ; no fraction with this event
+        move.l  ST_CUR_FRAC_Y(a3),d1
+        move.l  d1,d2
+        swap    d2
+        cmp.w   #FRAC_VALID,d2
+        bne.s   .out
+        movem.l d0-d1/a6,-(sp)
+        move.l  ST_GFXBASE(a3),a6
+        lea     SC_VIEWPORT(a2),a0
+        jsr     _LVOGetVPModeID(a6)      ; d0 = display ID, ~0 if none
+        move.l  d0,d2
+        cmp.l   #-1,d0
+        beq.s   .native
+        cmp.l   #RTG_MODEID_MIN,d0
+        bhs.s   .foreign
+        suba.l  a0,a0                    ; no handle: look up by ID (d2)
+        lea     ST_DISPINFO(a3),a1
+        moveq   #DIS_SIZEOF,d0
+        move.l  #DTAG_DISP,d1
+        jsr     _LVOGetDisplayInfoData(a6)
+        tst.l   d0
+        beq.s   .native
+        tst.l   ST_DISPINFO+DIS_PROPERTYFLAGS(a3)
+        bmi.s   .foreign                 ; DIPF_IS_FOREIGN, bit 31
+.native:
+        movem.l (sp)+,d0-d1/a6
+.out:
+        rts
+.foreign:
+        movem.l (sp)+,d0-d1/a6
+        mulu.w  SC_WIDTH(a2),d0          ; low word (the fraction) * width
+        swap    d0                       ; / 65536: always < width
+        move.w  d0,d5
+        mulu.w  SC_HEIGHT(a2),d1
+        swap    d1
+        move.w  d1,d6
         rts
 
 *-----------------------------------------------------------------------------

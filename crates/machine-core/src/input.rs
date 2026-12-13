@@ -176,7 +176,7 @@
 //! | `0x24` | [`reg::INT_ENABLE`] | byte | RW | `1` lets [`reg::INT_STATUS`] reach INT2; `0` (reset value) masks it |
 //! | `0x28` | [`reg::CAPACITY`] | u32 | R | queue depth in events -- **read this, do not hardcode it**, same reasoning as `hostblk::reg::SUBMIT_CAPACITY` |
 //! | `0x2C` | [`reg::VERSION`] | u32 | R | protocol version; `1` for this document |
-//! | `0x30` | [`reg::EVENT_FRAC_X`] | u32 | R | pointer motion only: X as a fraction of the display, `0..=65535`, or [`NO_FRACTION`] (see "Display fraction") |
+//! | `0x30` | [`reg::EVENT_FRAC_X`] | u32 | R | pointer motion only: [`FRACTION_VALID`] \| X as a fraction of the display, `0..=65535`; or [`NO_FRACTION`] (see "Display fraction") |
 //! | `0x34` | [`reg::EVENT_FRAC_Y`] | u32 | R | the same for Y |
 //!
 //! # Display fraction
@@ -188,7 +188,9 @@
 //! device also carries where the pointer is as a fraction of the display the
 //! user is looking at ([`NativeInput::push_pointer_position`]); a driver
 //! whose front screen is RTG scales that to the screen's own size instead.
-//! [`NO_FRACTION`] (all-ones, never a valid fraction) when there is none --
+//! A valid fraction reads [`FRACTION_VALID`] (bit 16) ORed with it, and
+//! [`NO_FRACTION`] (`0`) means none -- what a card without these registers
+//! reads too, so a driver on one fails closed --
 //! a relative mouse, `--input-script`, a non-motion event, an empty queue.
 //! The driver that reads them ships in this card's own boot ROM
 //! (`m68k/input-rom`), so card and driver never disagree, and
@@ -281,16 +283,17 @@
 //! This module acts on that asymmetry structurally, not just by
 //! documenting a promise:
 //!
-//! - **Pointer motion never grows the queue past one entry.**
-//!   [`NativeInput::push_pointer_motion`] scans the queue
-//!   ([`EventQueue::motion_index`]) for an already-queued
-//!   [`ev::POINTER_MOTION`] entry and overwrites it in place
-//!   ([`EventQueue::overwrite`]) rather than appending a second one. At
-//!   most one motion event is ever in flight, so a flood of mouse
-//!   movement between two driver polls costs one queue slot, not one
-//!   slot per movement -- which is also why a key/button flood can never
-//!   be crowded out by motion the way it could with a single undifferentiated
-//!   queue.
+//! - **A run of pointer motion costs at most two queue slots.**
+//!   [`NativeInput::push_pointer_position`] overwrites the newest queued
+//!   entry in place ([`EventQueue::overwrite`]) when it is a
+//!   [`ev::POINTER_MOTION`] other than the head
+//!   ([`EventQueue::tail_motion_index`]), rather than appending. The head
+//!   is never rewritten, because the driver reads its registers one bus
+//!   access at a time and could otherwise get X from one motion and Y from
+//!   the next. So a flood of mouse movement between two driver polls costs
+//!   the head plus one slot, not one slot per movement -- which is also
+//!   why a key/button flood can never be crowded out by motion the way it
+//!   could with a single undifferentiated queue.
 //! - **A key/button/character push that finds the queue full evicts the
 //!   queued motion entry first**, if there is one
 //!   ([`NativeInput::push_discrete`]): freeing a slot by discarding
@@ -581,8 +584,12 @@ pub mod reg {
 }
 
 /// What [`reg::EVENT_FRAC_X`]/[`reg::EVENT_FRAC_Y`] read when the head
-/// event carries no display fraction (module docs, "Display fraction").
-pub const NO_FRACTION: u32 = 0xFFFF_FFFF;
+/// event carries no display fraction (module docs, "Display fraction"):
+/// `0`, what a card without these registers reads too, so a driver fails
+/// closed on one.
+pub const NO_FRACTION: u32 = 0;
+/// Marks a valid fraction: the registers read `FRACTION_VALID | f`.
+pub const FRACTION_VALID: u32 = 0x0001_0000;
 
 /// One queued event, in the shape the register file reads it back in --
 /// not `InputEvent` itself (this module carries no notion of
@@ -595,7 +602,8 @@ struct QueuedEvent {
     qualifier: u16,
     x: i32,
     y: i32,
-    /// Display fraction (0..=65535 each), or [`NO_FRACTION`].
+    /// Display fraction as the registers read it: [`FRACTION_VALID`] |
+    /// `0..=65535`, or [`NO_FRACTION`].
     frac_x: u32,
     frac_y: u32,
 }
@@ -669,9 +677,14 @@ impl EventQueue {
     /// each other -- nothing observes the intermediate position -- which
     /// is where all the real coalescing pressure is anyway, since motion
     /// arrives in runs.
+    ///
+    /// Never the head: the driver reads the head's registers one bus access
+    /// at a time, and the host may push between two of them, so rewriting
+    /// the head could hand it X from one motion and Y from the next. A new
+    /// motion behind a head motion is appended instead.
     fn tail_motion_index(&self) -> Option<usize> {
         let last = self.len.checked_sub(1)?;
-        (self.buf[self.physical(last)].ty == ev::POINTER_MOTION).then_some(last)
+        (last > 0 && self.buf[self.physical(last)].ty == ev::POINTER_MOTION).then_some(last)
     }
 
     /// Logical index of the oldest queued motion, for *eviction* when a
@@ -855,7 +868,10 @@ impl NativeInput {
             return false;
         }
         let (frac_x, frac_y) = match fraction {
-            Some((fx, fy)) => (u32::from(fx), u32::from(fy)),
+            Some((fx, fy)) => (
+                FRACTION_VALID | u32::from(fx),
+                FRACTION_VALID | u32::from(fy),
+            ),
             None => (NO_FRACTION, NO_FRACTION),
         };
         let event = QueuedEvent {
@@ -1136,13 +1152,18 @@ mod tests {
         assert!(dev.push_pointer_motion(1, 1, 0));
         assert!(dev.push_pointer_motion(2, 2, 0));
         assert!(dev.push_pointer_motion(3, 3, 0));
+        assert!(dev.push_pointer_motion(4, 4, 0));
+        // The head (which the driver may be part-way through reading) is
+        // never rewritten; everything after it coalesces into one slot.
         assert_eq!(
             read_u32(&dev, reg::EVENT_COUNT),
-            1,
-            "repeated motion must not grow the queue"
+            2,
+            "repeated motion must not grow the queue past head + one"
         );
-        assert_eq!(read_u32(&dev, reg::EVENT_X), 3);
-        assert_eq!(read_u32(&dev, reg::EVENT_Y), 3);
+        assert_eq!(read_u32(&dev, reg::EVENT_X), 1);
+        advance(&mut dev);
+        assert_eq!(read_u32(&dev, reg::EVENT_X), 4);
+        assert_eq!(read_u32(&dev, reg::EVENT_Y), 4);
     }
 
     /// Motion separated by a discrete event must *not* collapse: each
@@ -1175,7 +1196,8 @@ mod tests {
         assert!(dev.push_pointer_motion(10, 10, 0));
         assert!(dev.push_pointer_motion(20, 20, 0));
         assert!(dev.push_pointer_motion(30, 30, 0));
-        assert_eq!(read_u32(&dev, reg::EVENT_COUNT), 1);
+        assert_eq!(read_u32(&dev, reg::EVENT_COUNT), 2);
+        advance(&mut dev);
         assert_eq!(read_u32(&dev, reg::EVENT_X), 30);
     }
 
@@ -1533,17 +1555,22 @@ mod tests {
         );
         assert!(dev.push_pointer_position(100, 50, Some((0x8000, 0xFFFF)), 0));
         assert_eq!(read_u32(&dev, reg::EVENT_X), 100);
-        assert_eq!(read_u32(&dev, reg::EVENT_FRAC_X), 0x8000);
-        assert_eq!(read_u32(&dev, reg::EVENT_FRAC_Y), 0xFFFF);
-        // A later motion supersedes the queued one, fraction and all.
+        assert_eq!(read_u32(&dev, reg::EVENT_FRAC_X), FRACTION_VALID | 0x8000);
+        assert_eq!(read_u32(&dev, reg::EVENT_FRAC_Y), FRACTION_VALID | 0xFFFF);
+        // The head is never rewritten (the driver may be mid-read): a
+        // second motion queues behind it...
         assert!(dev.push_pointer_motion(7, 8, 0));
-        assert_eq!(read_u32(&dev, reg::EVENT_COUNT), 1);
-        assert_eq!(read_u32(&dev, reg::EVENT_FRAC_X), NO_FRACTION);
+        assert_eq!(read_u32(&dev, reg::EVENT_COUNT), 2);
+        assert_eq!(read_u32(&dev, reg::EVENT_FRAC_X), FRACTION_VALID | 0x8000);
+        // ...and a third supersedes the second, fraction and all.
         assert!(dev.push_pointer_position(1, 2, Some((0, 0)), 0));
+        assert_eq!(read_u32(&dev, reg::EVENT_COUNT), 2);
+        dev.write(reg::EVENT_ADVANCE + 3, 0);
+        assert_eq!(read_u32(&dev, reg::EVENT_X), 1);
         assert_eq!(
             read_u32(&dev, reg::EVENT_FRAC_X),
-            0,
-            "zero is a real fraction"
+            FRACTION_VALID,
+            "zero is a real fraction, told apart from none"
         );
         assert!(dev.push_button(0, true, 0));
         dev.write(reg::EVENT_ADVANCE + 3, 0);
