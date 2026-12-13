@@ -30,7 +30,7 @@ use core::time::Duration;
 
 use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::input::button;
-use machine_core::render::{display_mode_at_row, Renderer, RowMode};
+use machine_core::render::{DisplayLayout, Renderer, RowMode};
 use machine_core::MachineBus;
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
 use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput};
@@ -313,19 +313,19 @@ fn scale_reading(n: u64, size: u128, range: u64) -> u128 {
 }
 
 /// The display mode canvas row `cy` shows, from the renderer's copper
-/// walk. Not `bus.chipset.bplcon0`: that is only what the CPU last wrote,
-/// while an OS screen sets its mode through its copper list, which the
-/// renderer replays without touching the chipset -- reading it mapped a
-/// hires Workbench's pointer at half its X.
-fn row_mode(bus: &MachineBus, cy: i64) -> RowMode {
-    let row = u32::try_from(cy.max(0)).unwrap_or(u32::MAX);
-    display_mode_at_row(&bus.chipset, bus.chip_ram(), row)
+/// walk (`layout`, built once per poll). Not `bus.chipset.bplcon0`: that is
+/// only what the CPU last wrote, while an OS screen sets its mode through
+/// its copper list, which the renderer replays without touching the
+/// chipset -- reading it mapped a hires Workbench's pointer at half its X.
+fn row_mode(layout: &DisplayLayout, cy: i64) -> RowMode {
+    layout.mode_at_row(u32::try_from(cy.max(0)).unwrap_or(u32::MAX))
 }
 
 /// The guest screen's pixel size, from the display mode at the top of the
-/// display window: the space absolute positions are in.
-fn screen_size(bus: &MachineBus) -> (i32, i32) {
-    let m = row_mode(bus, (bus.chipset.diwstrt >> 8) as i64);
+/// painted window: the space absolute positions are in.
+fn screen_size(layout: &DisplayLayout) -> (i32, i32) {
+    let m = row_mode(layout, 0);
+    let m = row_mode(layout, m.window_top as i64);
     (
         if m.hires { 640 } else { 320 },
         if m.lace { 512 } else { 256 },
@@ -337,25 +337,30 @@ fn screen_size(bus: &MachineBus) -> (i32, i32) {
 /// before it subtracts a screen's `LeftEdge`/`TopEdge`
 /// (`docs/input-protocol.md` §16).
 ///
-/// The origin is the chipset's own DIWSTRT (what the CPU set up for the
-/// View; `render.rs`'s geometry: x0 = hstart rounded down to even, y0 =
-/// vstart). The renderer's canvas is lores-equivalent horizontally, so a
-/// hires row has two display pixels per canvas pixel. Vertically it is one
-/// row per raster line, except that from the painted window's top an
-/// interlaced picture is woven two rows per line, each a laced row. So for
-/// a laced screen opened lower than the origin (Intuition does this), the
-/// whole lines above the window count double and the woven rows once.
-fn canvas_to_screen(bus: &MachineBus, cx: i64, cy: i64) -> (i32, i32) {
+/// The origin is the chipset's own DIWSTRT: what the CPU set up for the
+/// View, which Intuition measures screen positions from (`render.rs`'s
+/// geometry: x0 = hstart rounded down to even, y0 = vstart). The
+/// renderer's canvas is lores-equivalent horizontally, so a hires row has
+/// two display pixels per canvas pixel. Vertically it is one row per
+/// raster line, except that from the painted window's top an interlaced
+/// picture is woven two rows per line, each a laced row. On a laced
+/// display every whole line above the window (a laced screen opened lower
+/// than the origin, as Intuition opens one) therefore counts double, and
+/// the woven rows once.
+///
+/// The layout is the live one at poll time, not the frame last presented;
+/// they differ for at most a frame while a screen changes.
+fn canvas_to_screen(bus: &MachineBus, layout: &DisplayLayout, cx: i64, cy: i64) -> (i32, i32) {
     let c = &bus.chipset;
     let x0 = ((c.diwstrt & 0xFF) as i64 / 2) * 2;
     let y0 = (c.diwstrt >> 8) as i64;
-    let m = row_mode(bus, cy);
+    let m = row_mode(layout, cy);
     let top = m.window_top as i64;
     let sx = (cx - x0) * if m.hires { 2 } else { 1 };
-    let sy = if m.lace && cy >= top {
-        (top - y0) * 2 + (cy - top)
-    } else {
-        cy - y0
+    let sy = match (m.lace, cy >= top) {
+        (true, true) => (top - y0) * 2 + (cy - top),
+        (true, false) => (cy - y0) * 2,
+        (false, _) => cy - y0,
     };
     (
         sx.clamp(0, i16::MAX as i64) as i32,
@@ -461,7 +466,9 @@ impl Input {
 
     /// Drain what UEFI has queued into the guest's input card.
     pub fn poll(&mut self, bus: &mut MachineBus, display: Option<&Display>) {
-        let (w, h) = screen_size(bus);
+        // One copper walk per poll, shared by every reading mapped below.
+        let layout = DisplayLayout::new(&bus.chipset, bus.chip_ram());
+        let (w, h) = screen_size(&layout);
         // Where a tablet reading lands on the guest screen, computed before
         // the card is borrowed out of the bus.
         let tablet_to_screen = |nx: u64, ny: u64, range: (u64, u64)| -> Option<(i32, i32)> {
@@ -469,7 +476,7 @@ impl Input {
             let hx = scale_reading(nx, d.host.0 as u128, range.0) as i64;
             let hy = scale_reading(ny, d.host.1 as u128, range.1) as i64;
             let (cx, cy) = d.host_to_canvas(hx, hy)?;
-            Some(canvas_to_screen(bus, cx, cy))
+            Some(canvas_to_screen(bus, &layout, cx, cy))
         };
         // The same reading as a fraction of the display the user is looking
         // at: what the guest driver scales to an RTG screen, whose size only

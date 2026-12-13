@@ -846,6 +846,114 @@ fn advance_plane_ptr(ptr: u32, words: u32, modulo: i16) -> u32 {
         .wrapping_add(modulo as i32 as u32)
 }
 
+/// The canvas rows bitplanes are painted into: `(y0, y1, lace)`, the
+/// union of every band's vertical display window and whether any band
+/// that opens one is interlaced (which weaves both fields into the canvas
+/// as alternate rows). `None` when no band opens a window. Shared by
+/// [`draw_bitplanes`], [`draw_sprite0`] and [`DisplayLayout`], so the
+/// paint and the pointer's inverse mapping cannot disagree on layout.
+fn window_rows(bands: &Bands) -> Option<(u32, u32, bool)> {
+    let mut y0 = u32::MAX;
+    let mut y1 = 0u32;
+    let mut lace = false;
+    for band_state in &bands.state[..bands.count] {
+        let g = Geometry::decode_band(band_state);
+        if g.diw_y1 > g.diw_y0 {
+            y0 = y0.min(g.diw_y0);
+            y1 = y1.max(g.diw_y1);
+            lace |= g.lace;
+        }
+    }
+    (y0 < y1).then_some((y0, y1, lace))
+}
+
+/// The beam line canvas row `row` was painted from, per [`draw_bitplanes`]'s
+/// interleave: one line per row, or two rows per line when interlaced.
+fn band_line_for_row(row: u32, y0: u32, lace: bool) -> u32 {
+    match row.checked_sub(y0) {
+        Some(r) if lace => y0 + r / 2,
+        Some(r) => y0 + r,
+        None => row,
+    }
+}
+
+/// The canvas rows beam line `line` occupies: the inverse of
+/// [`band_line_for_row`]. Interlaced, a line at or below the window top
+/// spans two woven rows (one per field); otherwise it is one row.
+fn rows_for_line(line: u32, window: Option<(u32, u32, bool)>) -> (u32, u32) {
+    match window {
+        Some((y0, _, true)) if line >= y0 => (y0 + (line - y0) * 2, 2),
+        _ => (line, 1),
+    }
+}
+
+/// The display mode a canvas row shows, for mapping a host pointer onto
+/// the guest screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowMode {
+    /// `BPLCON0` HIRES (bit 15) in force for that row: a canvas pixel is
+    /// two screen pixels (see [`Geometry::bits_per_output_px`]).
+    pub hires: bool,
+    /// Whether the canvas is interlaced: from [`RowMode::window_top`] down
+    /// its rows are then screen rows of the laced screen, both fields
+    /// woven together; above it, still one row per raster line.
+    pub lace: bool,
+    /// The first canvas row bitplanes are painted into (the topmost
+    /// band's vertical window start), where interlaced weaving begins.
+    /// `0` when no band opens a window.
+    pub window_top: u32,
+}
+
+/// One frame's copper walk: the display registers as the list leaves them
+/// and their [`Bands`]. Shared by [`Renderer::render`] and
+/// [`DisplayLayout::new`], so the paint and the pointer mapping walk the
+/// same way.
+fn walk(chipset: &Chipset, chip_ram: &[u8]) -> (CopperState, Bands) {
+    let mut state = CopperState::from_chipset(chipset);
+    let mut bands = Bands::new();
+    run_copper(chipset.cop1lc, chip_ram, &mut state, &mut bands);
+    (state, bands)
+}
+
+/// A frame's display layout, for mapping a host pointer onto the guest
+/// screen: built once from the copper walk, then asked per row.
+///
+/// The chipset's own `BPLCON0` is only what the CPU last wrote: an OS
+/// screen sets its mode through its copper list, which this renderer
+/// replays without touching the chipset, so a host reading
+/// `chipset.bplcon0` sees a stale (usually lores) value.
+pub struct DisplayLayout {
+    bands: Bands,
+    window: Option<(u32, u32, bool)>,
+}
+
+impl DisplayLayout {
+    pub fn new(chipset: &Chipset, chip_ram: &[u8]) -> Self {
+        let (_, bands) = walk(chipset, chip_ram);
+        let window = window_rows(&bands);
+        Self { bands, window }
+    }
+
+    /// The display mode canvas row `row` shows.
+    pub fn mode_at_row(&self, row: u32) -> RowMode {
+        let (line, lace, window_top) = match self.window {
+            Some((y0, _, lace)) => (band_line_for_row(row, y0, lace), lace, y0),
+            None => (row, false, 0),
+        };
+        let b = &self.bands.state[self.bands.band_index_for_line(line)];
+        RowMode {
+            hires: b.bplcon0 & 0x8000 != 0,
+            lace,
+            window_top,
+        }
+    }
+}
+
+/// [`DisplayLayout::mode_at_row`] for a single row.
+pub fn display_mode_at_row(chipset: &Chipset, chip_ram: &[u8], row: u32) -> RowMode {
+    DisplayLayout::new(chipset, chip_ram).mode_at_row(row)
+}
+
 /// Paint the bitplanes into `fb`, one output row at a time, using
 /// whichever [`BandState`] in `bands` is in force at each row's vertical
 /// position (see [`Bands`]'s doc comment for why that can differ from row
@@ -935,85 +1043,6 @@ fn advance_plane_ptr(ptr: u32, words: u32, modulo: i16) -> u32 {
 /// [`Geometry::decode_band`]'s doc comment for the model and the
 /// left-edge artefact that assuming "fetched bit 0 is displayed bit 0"
 /// produced.
-/// The canvas rows bitplanes are painted into: `(y0, y1, lace)`, the
-/// union of every band's vertical display window and whether any band is
-/// interlaced (which weaves both fields into the canvas as alternate
-/// rows). `None` when no band opens a window. Shared by
-/// [`draw_bitplanes`] and [`display_mode_at_row`], so the paint and the
-/// pointer's inverse mapping cannot disagree on layout.
-fn window_rows(bands: &Bands) -> Option<(u32, u32, bool)> {
-    let mut y0 = u32::MAX;
-    let mut y1 = 0u32;
-    let mut lace = false;
-    for band_state in &bands.state[..bands.count] {
-        let g = Geometry::decode_band(band_state);
-        if g.diw_y1 > g.diw_y0 {
-            y0 = y0.min(g.diw_y0);
-            y1 = y1.max(g.diw_y1);
-        }
-        lace |= g.lace;
-    }
-    (y0 < y1).then_some((y0, y1, lace))
-}
-
-/// The beam line canvas row `row` was painted from, per [`draw_bitplanes`]'s
-/// interleave: one line per row, or two rows per line when interlaced.
-fn band_line_for_row(row: u32, y0: u32, lace: bool) -> u32 {
-    match row.checked_sub(y0) {
-        Some(r) if lace => y0 + r / 2,
-        Some(r) => y0 + r,
-        None => row,
-    }
-}
-
-/// The canvas rows beam line `line` occupies: the inverse of
-/// [`band_line_for_row`]. Interlaced, a line at or below the window top
-/// spans two woven rows (one per field); otherwise it is one row.
-fn rows_for_line(line: u32, window: Option<(u32, u32, bool)>) -> (u32, u32) {
-    match window {
-        Some((y0, _, true)) if line >= y0 => (y0 + (line - y0) * 2, 2),
-        _ => (line, 1),
-    }
-}
-
-/// The display mode a canvas row shows, for mapping a host pointer onto
-/// the guest screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RowMode {
-    /// `BPLCON0` HIRES (bit 15) in force for that row: a canvas pixel is
-    /// two screen pixels (see [`Geometry::bits_per_output_px`]).
-    pub hires: bool,
-    /// Whether the canvas is interlaced: from [`RowMode::window_top`] down
-    /// its rows are then screen rows of the laced screen, both fields
-    /// woven together; above it, still one row per raster line.
-    pub lace: bool,
-    /// The first canvas row bitplanes are painted into (the topmost
-    /// band's vertical window start), where interlaced weaving begins.
-    /// `0` when no band opens a window.
-    pub window_top: u32,
-}
-
-/// The display mode canvas row `row` shows, from the same copper walk
-/// [`Renderer::render`] does. The chipset's own `BPLCON0` is only what the
-/// CPU last wrote: an OS screen sets its mode through its copper list,
-/// which this renderer replays without touching the chipset, so a host
-/// reading `chipset.bplcon0` sees a stale (usually lores) value.
-pub fn display_mode_at_row(chipset: &Chipset, chip_ram: &[u8], row: u32) -> RowMode {
-    let mut state = CopperState::from_chipset(chipset);
-    let mut bands = Bands::new();
-    run_copper(chipset.cop1lc, chip_ram, &mut state, &mut bands);
-    let (line, lace, window_top) = match window_rows(&bands) {
-        Some((y0, _, lace)) => (band_line_for_row(row, y0, lace), lace, y0),
-        None => (row, false, 0),
-    };
-    let b = &bands.state[bands.band_index_for_line(line)];
-    RowMode {
-        hires: b.bplcon0 & 0x8000 != 0,
-        lace,
-        window_top,
-    }
-}
-
 fn draw_bitplanes(state: &CopperState, ram: &[u8], bands: &Bands, fb: &mut Framebuffer) {
     let Some((y0, y1, lace)) = window_rows(bands) else {
         return; // no band ever established a non-empty display window
@@ -1371,9 +1400,7 @@ impl Renderer {
     /// safe as the real thing, just more likely to show a wild-pointer's
     /// garbage.
     pub fn render(&mut self, chipset: &Chipset, chip_ram: &[u8], fb: &mut Framebuffer) {
-        let mut state = CopperState::from_chipset(chipset);
-        let mut bands = Bands::new();
-        run_copper(chipset.cop1lc, chip_ram, &mut state, &mut bands);
+        let (state, bands) = walk(chipset, chip_ram);
 
         // Background: band 0's COLOR00, the state in force from line 0.
         // draw_bitplanes additionally repaints any row whose own band has
@@ -1680,6 +1707,33 @@ mod tests {
                 window_top: 0x2C,
             }
         );
+    }
+
+    /// Only a band that opens a display window can make the canvas
+    /// interlaced: a laced `BPLCON0` left in a band with no window paints
+    /// nothing, so it must not halve the rows of a non-laced picture.
+    #[test]
+    fn a_laced_band_without_a_window_does_not_weave_the_canvas() {
+        let mut ram = ram_with(64);
+        write_instrs(
+            &mut ram,
+            0,
+            &[
+                // Empty window: VSTART $F0 after VSTOP $80 (a VSTOP byte
+                // below $80 would mean line $1xx, Geometry::decode_band).
+                move_instr(reg::DIWSTRT, 0xF081),
+                move_instr(reg::DIWSTOP, 0x80C1),
+                move_instr(reg::BPLCON0, 0x9004), // laced, but shows nothing
+                wait_v(0x20, 0xFF),
+                move_instr(reg::DIWSTRT, 0x2C81),
+                move_instr(reg::DIWSTOP, 0x2CC1),
+                move_instr(reg::BPLCON0, 0x9000), // the real, non-laced screen
+                end_instr(),
+            ],
+        );
+        let m = display_mode_at_row(&Chipset::new(), &ram, 0x80);
+        assert!(m.hires);
+        assert!(!m.lace, "the windowless laced band must not count");
     }
 
     /// Interlaced rows are woven two per beam line from the window's top,
