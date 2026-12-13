@@ -307,6 +307,13 @@ pub struct Input {
 
 /// The guest screen's pixel size, from the display mode in BPLCON0 (HIRES
 /// bit 15, LACE bit 2): the space absolute positions are in.
+/// A tablet reading `n` in `0..=range` scaled to `0..=size`: one formula
+/// for the pixel mapping and the display fraction, in u128 because the
+/// firmware's range is any u64.
+fn scale_reading(n: u64, size: u128, range: u64) -> u128 {
+    u128::from(n.min(range)) * size / u128::from(range.max(1))
+}
+
 fn screen_size(bus: &MachineBus) -> (i32, i32) {
     let b = bus.chipset.bplcon0;
     (
@@ -437,21 +444,15 @@ impl Input {
         // the card is borrowed out of the bus.
         let tablet_to_screen = |nx: u64, ny: u64, range: (u64, u64)| -> Option<(i32, i32)> {
             let d = display?;
-            // u128: the firmware's range is any u64.
-            let scale = |n: u64, size: usize, r: u64| {
-                (u128::from(n.min(r)) * size as u128 / u128::from(r.max(1))) as i64
-            };
-            let hx = scale(nx, d.host.0, range.0);
-            let hy = scale(ny, d.host.1, range.1);
+            let hx = scale_reading(nx, d.host.0 as u128, range.0) as i64;
+            let hy = scale_reading(ny, d.host.1 as u128, range.1) as i64;
             let (cx, cy) = d.host_to_canvas(hx, hy)?;
             Some(canvas_to_screen(bus, cx, cy))
         };
         // The same reading as a fraction of the display the user is looking
         // at: what the guest driver scales to an RTG screen, whose size only
         // it knows (`docs/input-protocol.md` §16).
-        let fraction = |n: u64, range: u64| {
-            (u128::from(n.min(range)) * 65535 / u128::from(range.max(1))) as u16
-        };
+        let fraction = |n: u64, range: u64| scale_reading(n, 65535, range) as u16;
         let mut abs_target = None;
         let mut rel = (0i64, 0i64, None::<[bool; 2]>);
         for dev in self.pointers.iter_mut() {
@@ -597,6 +598,9 @@ impl Input {
             }
             (moved, buttons)
         } else if let Some(buttons) = rel.2 {
+            // A relative move leaves the guest pointer away from wherever
+            // the tablet last was, so the next tablet reading counts.
+            self.last_frac = None;
             self.x = (self.x as i64 + rel.0).clamp(0, w as i64 - 1) as i32;
             self.y = (self.y as i64 + rel.1).clamp(0, h as i64 - 1) as i32;
             (true, buttons)

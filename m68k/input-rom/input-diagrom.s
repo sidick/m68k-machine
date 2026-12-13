@@ -105,12 +105,12 @@
 *     constants -- the same header docs/input-protocol.md sec 6-7 already
 *     cites for this card's design, now actually consumed by code.
 *   - intuition/intuitionbase.h, graphics/view.h (NDK 3.2): struct
-*     IntuitionBase (ActiveScreen, MouseX/MouseY), struct View (sized to
+*     IntuitionBase (FirstScreen, MouseX/MouseY), struct View (sized to
 *     compute IntuitionBase's own field offsets, since IntuitionBase
 *     embeds one by value, not by pointer).
-*   - intuition/screens.h (NDK 3.2): struct Screen -- only enough of its
-*     leading fields to confirm this file never needs more than the bare
-*     Screen* IEPointerPixel wants.
+*   - intuition/screens.h (NDK 3.2): struct Screen -- NextScreen,
+*     LeftEdge/TopEdge (which screen a point is on, sec 16 of the
+*     protocol doc), Width/Height and the ViewPort (RTG scaling).
 *   - devices/timer.h (NDK 3.2): struct timeval, sized (2 ULONGs) to
 *     confirm InputEvent's embedded TimeVal_Type is 8 bytes -- needed only
 *     to get ie_TimeStamp's *offset* right; its bytes are always zeroed
@@ -348,15 +348,19 @@ IEQUALIFIER_RELATIVEMOUSE equ   $8000
 * Modes(2)), Window *ActiveWindow(4), Screen *ActiveScreen(4), Screen
 * *FirstScreen(4), ULONG Flags(4), WORD MouseY(2), WORD MouseX(2), ULONG
 * Seconds(4), ULONG Micros(4). Offsets by hand-summing in field order;
-* only ActiveScreen is used here (MouseX/MouseY are read from the host
-* side, `machine-hosted`'s --inspect, not from this driver).
-IB_ACTIVESCREEN equ     56
+* only FirstScreen is used here (MouseX/MouseY are read from the host
+* side, `machine-hosted`'s --inspect, not from this driver). It was
+* ActiveScreen until 2026-12-13: the screen with the active window, which
+* need not be the one shown (docs/input-protocol.md sec 16).
 IB_FIRSTSCREEN  equ     60      ; the frontmost screen, the one shown
 
 * intuition/screens.i (NDK 3.2): struct Screen -- NextScreen(4),
 * FirstWindow(4), LeftEdge(2), TopEdge(2), Width(2), Height(2), MouseY(2),
 * MouseX(2), Flags(2), Title(4), DefaultTitle(4), nine BYTE bar/border
 * sizes and one fill byte (10), Font(4), then the ViewPort.
+SC_NEXTSCREEN   equ     0
+SC_LEFTEDGE     equ     8
+SC_TOPEDGE      equ     10
 SC_WIDTH        equ     12
 SC_HEIGHT       equ     14
 SC_VIEWPORT     equ     44
@@ -530,13 +534,17 @@ ST_STACKPTR         equ     ST_HELD_TABLE+HELD_TABLE_SIZE           ; 2460 -- al
 * Display fractions (docs/input-protocol.md sec 16): a ring parallel to
 * ST_RING_BUF, entry i holding EVENT_FRAC_X/EVENT_FRAC_Y as read with ring
 * entry i (raw longwords, $0001xxxx = fraction xxxx), and the dispatched
-* event's pair; ST_DISPINFO is GetDisplayInfoData()'s buffer (rtg_scale).
+* event's pair; ST_DISPINFO is GetDisplayInfoData()'s buffer, and
+* ST_CACHED_* its last answer, so it runs once per display ID (rtg_scale).
 ST_FRAC_RING        equ     ST_STACKPTR+4                           ; 2464
 FRAC_SIZE           equ     8
 ST_CUR_FRAC_X       equ     ST_FRAC_RING+(RING_CAPACITY*FRAC_SIZE)  ; 2592, ULONG
 ST_CUR_FRAC_Y       equ     ST_CUR_FRAC_X+4                         ; 2596, ULONG
 ST_DISPINFO         equ     ST_CUR_FRAC_Y+4                         ; 2600, DIS_SIZEOF bytes
-ST_SIZE             equ     ST_DISPINFO+DIS_SIZEOF                  ; 2656
+ST_CACHED_MODEID    equ     ST_DISPINFO+DIS_SIZEOF                  ; 2656, ULONG
+ST_MODE_CACHED      equ     ST_CACHED_MODEID+4                      ; 2660, UBYTE: 0 = nothing yet
+ST_CACHED_FOREIGN   equ     ST_MODE_CACHED+1                        ; 2661, UBYTE
+ST_SIZE             equ     ST_CACHED_FOREIGN+1                     ; 2662
 
 STACK_SIZE          equ     4096    ; generous headroom for a small
                                      ; polling task that only ever calls
@@ -1197,19 +1205,35 @@ dispatch_one:
 
 .motion:
         move.w  ST_HELD_QUALIFIER(a3),d7
-        ; The front screen -- the one shown, so the one the host's
-        ; position is on -- read under LockIBase so it cannot close
-        ; mid-read. The lock is released before write_event: input.device
-        ; hands the event to Intuition, which takes the same lock.
+        ; The screens, read under LockIBase so none closes mid-read. The
+        ; lock is released before write_event: input.device hands the
+        ; event to Intuition, which takes the same lock -- so the Screen
+        ; named in the event can still close before Intuition acts on it,
+        ; the same exposure every NEWPOINTERPOS sender has.
         move.l  a6,-(sp)                 ; SysBase
         move.l  ST_INTUITIONBASE(a3),a6
         moveq   #0,d0
         jsr     _LVOLockIBase(a6)
         move.l  d0,d4                    ; d4 = lock (free on this path)
-        move.l  IB_FIRSTSCREEN(a6),a2
+        move.l  IB_FIRSTSCREEN(a6),a2    ; the front screen, the one shown
         move.l  a2,d0
         beq.s   .unlock                  ; no screen open yet
         bsr     rtg_scale                ; d5/d6 scaled on an RTG screen
+        ; d5/d6 are display coordinates; IEPointerPixel wants them in a
+        ; screen ("pixel coordinates in iepp_Screen", devices/
+        ; inputevent.h). Find the screen the point is on -- a front screen
+        ; dragged down shows the ones behind above it -- and make them
+        ; relative to it. A point above every screen stays on the last.
+.which:
+        cmp.w   SC_TOPEDGE(a2),d6
+        bge.s   .this_one
+        move.l  SC_NEXTSCREEN(a2),d0
+        beq.s   .this_one
+        move.l  d0,a2
+        bra.s   .which
+.this_one:
+        sub.w   SC_LEFTEDGE(a2),d5
+        sub.w   SC_TOPEDGE(a2),d6
 .unlock:
         move.l  d4,a0
         jsr     _LVOUnlockIBase(a6)
@@ -1267,6 +1291,17 @@ rtg_scale:
         beq.s   .native
         cmp.l   #RTG_MODEID_MIN,d0
         bhs.s   .foreign
+        tst.b   ST_MODE_CACHED(a3)       ; asked about this ID already?
+        beq.s   .lookup
+        cmp.l   ST_CACHED_MODEID(a3),d2
+        bne.s   .lookup
+        tst.b   ST_CACHED_FOREIGN(a3)
+        bne.s   .foreign
+        bra.s   .native
+.lookup:
+        move.l  d2,ST_CACHED_MODEID(a3)
+        st      ST_MODE_CACHED(a3)
+        clr.b   ST_CACHED_FOREIGN(a3)
         suba.l  a0,a0                    ; no handle: look up by ID (d2)
         lea     ST_DISPINFO(a3),a1
         moveq   #DIS_SIZEOF,d0
@@ -1275,7 +1310,9 @@ rtg_scale:
         tst.l   d0
         beq.s   .native
         tst.l   ST_DISPINFO+DIS_PROPERTYFLAGS(a3)
-        bmi.s   .foreign                 ; DIPF_IS_FOREIGN, bit 31
+        bpl.s   .native                  ; DIPF_IS_FOREIGN is bit 31
+        st      ST_CACHED_FOREIGN(a3)
+        bra.s   .foreign
 .native:
         movem.l (sp)+,d0-d1/a6
 .out:

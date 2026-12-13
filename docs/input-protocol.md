@@ -180,9 +180,10 @@ not a bare X/Y pair. This card's own `EVENT_X`/`EVENT_Y` registers stay
 exactly what they were designed to be -- absolute pixel coordinates,
 chosen by the host, immune to the drift problem relative deltas have --
 but a driver turning them into a real `InputEvent` must first **resolve
-which screen** they are relative to (almost certainly
-`IntuitionBase->ActiveScreen`, or the front public screen if there is a
-reason to prefer that) before it can build the `IEPointerPixel`. That
+which screen** they are relative to (the driver walks Intuition's screens
+from `IntuitionBase->FirstScreen` to the one the point is on, §16; it
+used `ActiveScreen` at first, which can be a screen behind) before it can
+build the `IEPointerPixel`. That
 resolution is 68k driver work with no host-side equivalent: this
 increment has no notion of Intuition state at all, and could not
 validate a screen pointer even if this card's protocol tried to carry
@@ -785,9 +786,16 @@ front. The driver (`m68k/input-rom/input-diagrom.s`, `.motion` and
 `rtg_scale`) takes Intuition's frontmost screen, `IntuitionBase->
 FirstScreen`: the one shown, so the one the host's position is on. (Not
 `ActiveScreen`, the screen holding the active window, which can sit
-behind.) It reads the screen under `LockIBase()` so it cannot close
-mid-read, and releases the lock before handing the event to
-`input.device`, since Intuition takes the same lock to act on it.
+behind.) It decides RTG-or-not by that screen, which gives display
+coordinates. `IEPointerPixel` wants coordinates *in* a screen
+(`devices/inputevent.h`), so the driver then walks down from the front
+screen to the first whose `TopEdge` is at or above the point (a front
+screen dragged down shows the ones behind above it) and subtracts that
+screen's `LeftEdge`/`TopEdge`. All of this runs under `LockIBase()` so no
+screen closes mid-read. The lock is released before the event goes to
+`input.device`, since Intuition takes the same lock to act on it, so the
+screen named in the event can still close before Intuition handles it;
+every `NEWPOINTERPOS` sender has that exposure.
 
 The screen is RTG when its display mode is foreign. The driver asks
 `GetVPModeID()` for the display ID, then `GetDisplayInfoData(DTAG_DISP)`
@@ -796,7 +804,9 @@ for that mode's `DisplayInfo`, whose `PropertyFlags` carry
 fallback for a board that does not set the flag, an ID at or above
 `$00100000` also counts: every native monitor ID in `graphics/modeid.h`
 (DEFAULT through `DBLPAL_MONITOR_ID`, `$000A1000`) is below it, and
-Picasso96 numbers its virtio-gpu mode `$50001303` here. On a foreign
+Picasso96 numbers its virtio-gpu mode `$50001303` here. The flag lookup's
+answer is cached per display ID, so it runs once per mode rather than
+per motion. On a foreign
 screen, when the event carries a fraction, the driver posts `fraction ×
 sc_Width / 65536` (and the same for height) instead of `EVENT_X`/
 `EVENT_Y`. On a native screen, or with no fraction, nothing changes.
@@ -811,9 +821,16 @@ of the display is the fraction of the screen.
 VNC on the board's 800×600 head (the framebuffer size the VNC server reports), a move to its centre puts the pointer at
 (640, 400) on the 1280×800 virtio-gpu Workbench, a move to (760, 560)
 puts it at about (1216, 746), and a double-click on the SYS icon opens its
-drawer. A chipset Workbench still hits menu items exactly where aimed. Re-verified the same way after the front-screen, `LockIBase` and `DIPF_IS_FOREIGN` rework.
+drawer. A chipset Workbench still hits menu items exactly where aimed. Re-verified the same way after the front-screen, `LockIBase` and `DIPF_IS_FOREIGN` rework. With the chipset Workbench screen dragged 100 lines down, a menu opened
+on it lands on the item aimed at (the screen walk and `TopEdge`
+correction).
 The scripted real-ROM tests, including the hosted `rtgboard` RTG screen
 (`--input-script`, pixels, no fraction), pass unchanged.
+
+**Why `VERSION` stayed 1:** the driver ships in the card's own ROM, so a
+card and its driver are always the same build, and no other driver reads
+these registers. The encoding changed once on the day it was added (none
+was all-ones at first); that first form lived one commit.
 
 **Limits:** `sc_Width`/`sc_Height` is the screen, so a screen larger than
 its display (autoscroll) maps the display's fraction over the whole

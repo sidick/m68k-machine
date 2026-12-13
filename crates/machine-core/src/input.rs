@@ -70,8 +70,8 @@
 //! **screen-relative** and needs a genuine `struct Screen *`, not a
 //! bare X/Y pair -- something this card's own register file (a `u32`
 //! pair, no notion of a Screen) cannot carry, and was never going to:
-//! resolving *which* screen (the active one, almost certainly --
-//! `IntuitionBase->ActiveScreen`, or the front public screen) is 68k
+//! resolving *which* screen (the one the point is on, walking down from
+//! `IntuitionBase->FirstScreen`; `docs/input-protocol.md` §16) is 68k
 //! driver work with no host-side equivalent, since this increment has
 //! no notion of Intuition state at all. [`reg::EVENT_X`]/[`reg::EVENT_Y`]
 //! still carry the design brief's original intent -- absolute pixel
@@ -699,8 +699,13 @@ impl EventQueue {
     /// guest indefinitely, corrupting every input after it, where a
     /// mispositioned click is one wrong action. So under real pressure
     /// this accepts the lesser harm rather than preserving order.
+    ///
+    /// Never the head, for the reason [`Self::tail_motion_index`] gives:
+    /// removing it mid-read would have the driver read part of the next
+    /// event and then advance past it unread -- and if that is a key-up,
+    /// leave the key stuck, the harm eviction exists to prevent.
     fn motion_index(&self) -> Option<usize> {
-        (0..self.len).find(|&i| self.buf[self.physical(i)].ty == ev::POINTER_MOTION)
+        (1..self.len).find(|&i| self.buf[self.physical(i)].ty == ev::POINTER_MOTION)
     }
 
     fn overwrite(&mut self, logical: usize, event: QueuedEvent) {
@@ -1343,6 +1348,23 @@ mod tests {
         assert!(dev.push_key(MAX_RAW_KEYCODE, true, 0));
         assert_eq!(read_u32(&dev, reg::EVENT_OVERFLOW), 0);
         assert_eq!(read_u32(&dev, reg::EVENT_COUNT), QUEUE_CAPACITY as u32);
+    }
+
+    /// The head is the event the driver may be part-way through reading:
+    /// evicting it would have the driver read half of the next event and
+    /// advance past it unread. A motion at the head is never evicted, so
+    /// with nothing else to evict the key is dropped and counted.
+    #[test]
+    fn a_motion_at_the_head_is_never_evicted() {
+        let mut dev = NativeInput::new();
+        assert!(dev.push_pointer_motion(5, 6, 0));
+        for i in 0..(QUEUE_CAPACITY as u8 - 1) {
+            assert!(dev.push_key(i, true, 0));
+        }
+        assert!(!dev.push_key(MAX_RAW_KEYCODE, false, 0));
+        assert_eq!(read_u32(&dev, reg::EVENT_OVERFLOW), 1);
+        assert_eq!(dev.read(reg::EVENT_TYPE + 3), ev::POINTER_MOTION);
+        assert_eq!(read_u32(&dev, reg::EVENT_Y), 6);
     }
 
     #[test]
