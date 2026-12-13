@@ -6,6 +6,8 @@
 
 **Definition of "basically usable"** (per platform): boots unattended from a maintained image to Workbench on RTG, with keyboard, mouse, storage and network, on (a) QEMU/KVM on commodity hardware and (b) at least one bare-metal target — Kickstart 3.2 first, AROS 68k gating from Phase 4. (Storage was "MIRAGE storage" when this was written; the machine's storage is `hostblk`, ADR 0003.)
 
+**AROS is handy, not a gate (owner, 2026-12-13).** "AROS 68k gating from Phase 4" above and "AROS gate" in Phase 4's title are kept as written, but superseded: AROS is useful (freely redistributable, so it carries CI and the try-it image), and nothing waits on it. Kickstart 3.2 is the target; an AROS-only gap or bug is recorded and worked around where cheap, never a reason to hold back a step. The AROS ROM smoke test stays in CI as a cheap regression check on the core.
+
 **Standing note:** there is one host, so "ARM vs x86" is a board-layer question, not a fork. Since 2026-12-10 it is barely even that: the UEFI board (`board-qemu-q35`) is one crate built for both `x86_64-unknown-uefi` and `aarch64-unknown-uefi`.
 
 ---
@@ -104,7 +106,10 @@ Built (all 2026-12-09/10, all under QEMU):
 Not yet done:
 
 - **Any run under Linux KVM.** The image has run hardware-virtualised only under Hypervisor.framework on an Apple-silicon Mac (and TCG for x86). The run scripts select KVM when `/dev/kvm` is there; nobody has watched that happen. Cheap, and it is half of this phase's exit.
-- **RTG on the UEFI board**, and with it the plan's "resolve P96-vs-HIDD" for AROS: AROS currently draws through the chipset renderer, and whether it can drive `rtgboard` is unanswered. Two tracks are proposed and neither is started: attach `rtgboard` on the board and present its VRAM through GOP; and a P96 driver for a QEMU-modelled PCI display (Bochs DISPI first) written to the x86sume-shared rule.
+- **RTG on the UEFI board.** Two tracks, neither started:
+  - **Native:** attach `rtgboard` on the board and present its VRAM through GOP. The only one that reaches bare metal.
+  - **A shared driver for a QEMU-modelled PCI display.** No longer ours to write: AmigaPorts' [`virtiogfx.card`](https://github.com/AmigaPorts/virtiogfx.card) (MPL-2.0; owner's pointer, 2026-12-13) is a P96 card driver for `virtio-vga`/`virtio-gpu-pci` on `pcie.library` ≥ 2.0, tested on AmigaOS 3.x under QEMU. Run as a built binary, like `sata.device` before it (`pcie-library.md` §14). It needs no interrupts (it polls), so INTx-only is no obstacle. **Prerequisite:** it allocates width × height × 8 bytes of DMA memory in one block (≈ 2.4 MiB at 640×480) and needs a 32-bit bus address for it, but the board's DMA table maps only chip RAM (2 MiB); fast RAM must be published as a second region (one contiguous host buffer below 4 GiB). The network drivers benefit too. Under QEMU it appears as a second display head beside the one the board draws to.
+  - AROS: whether it can drive either (the plan's "resolve P96-vs-HIDD") is unanswered and, per the note at the top, not a gate.
 - **Network on the UEFI board:** QEMU's virtio-net-pci through `pcie.library`. Every piece exists; the combination has not been run. **Drivers to try, later (owner's pointer, 2026-12-10)** — three SANA-II drivers from AmigaPorts, all written against `pcie.library` and tested on Emu68 x86 under QEMU with sana2loop's tools and Roadshow, so they are exactly the shared-driver case:
   - [`virtionet.device`](https://github.com/AmigaPorts/virtionet.device) — virtio-net-pci (`1af4:1041`/`1000`), modern interface only.
   - [`intelgigabit.device`](https://github.com/AmigaPorts/intelgigabit.device) — the Intel gigabit family; QEMU's `e1000`, `e1000e` and `igb`, and one real I219 laptop.
@@ -122,10 +127,10 @@ Not yet done:
   - **ARM stays on INTx** until ARM hardware needs MSI: delivery there means programming the GIC's v2m frame or v3 ITS, which is substantial.
 
   **The mechanism, spelled out because it is easy to underestimate how cheap this is:** VFIO passthrough is transparent to the guest — a physical card bound to the host's `vfio-pci` driver and attached via `qemu ... -enable-kvm -device vfio-pci,host=<BDF>` just appears in the guest's normal ECAM config space and BAR windows; the host IOMMU handles isolation and DMA remapping underneath, and no VFIO-aware code is needed on the guest side, only an ordinary working PCI driver. The UEFI board already finds that ECAM window and those BARs. That makes the whole period-card rig — and real driver development against physical PCIe silicon generally — reachable from an ordinary x86 dev box with an IOMMU, before any real-hardware boot of our own.
-- **AROS joins the gate properly:** today's CI asserts the AROS ROM boot; "reaches Wanderer from the image" is proven by hand and by VNC, not gated. Known AROS-side issues to carry: Wanderer's 8 KiB stack (worked around in the image; worth reporting upstream), and the 2026-12-09 nightly's Wanderer crashing at start here (uninvestigated; the image pins the 2026-09-30 userland).
+- **AROS joins the gate properly** (superseded 2026-12-13: AROS is not a gate, see the note at the top; kept as a nice-to-have): today's CI asserts the AROS ROM boot; "reaches Wanderer from the image" is proven by hand and by VNC, not gated. Known AROS-side issues to carry: Wanderer's 8 KiB stack (worked around in the image; worth reporting upstream), and the 2026-12-09 nightly's Wanderer crashing at start here (uninvestigated; the image pins the 2026-09-30 userland).
 - **A Linux-host variant of the try-it image** (minimal Linux + `machine-hosted`): waits on `machine-hosted` growing a live frontend. It is also what option B of ADR 0001 would look like, so it is worth more than its size.
 - **Exit:** both platforms usable as KVM guests on real hardware; `pci.library` validated against physical devices; AROS boots.
-  - "`pci.library`" now names two libraries. Read it as: `pcie.library` driving at least one physical device through VFIO with an unmodified driver, *and* `prometheus.library` passing the period-card rig. "AROS boots" is already true; the gate for it is what is missing.
+  - "`pci.library`" now names two libraries. Read it as: `pcie.library` driving at least one physical device through VFIO with an unmodified driver, *and* `prometheus.library` passing the period-card rig. "AROS boots" is already true, and since 2026-12-13 nothing further is owed on it (AROS is not a gate).
 
 ## Phase 5 — Standalone machine (large) — first step largely built early
 
@@ -163,7 +168,7 @@ If bare metal, in order of effort and reuse (original list, annotated):
 In the order that closes the most for the least, with the owner's open decisions kept separate:
 
 1. **Run the try-it image under KVM on a Linux x86 box** (and an ARM one if there is one). Hours, not days; turns "should work" into a proven half of Phase 4's exit, and the same box gives the owed Linux fault-cost number.
-2. **RTG on the UEFI board** (attach `rtgboard`, present through GOP), which also answers whether AROS can drive it. Closes the larger of the two gaps to "basically usable".
+2. **RTG on the UEFI board.** Quickest under QEMU: publish fast RAM in the DMA table, then boot Kickstart 3.2 + P96 with `virtiogfx.card` on `virtio-gpu-pci`. Then the native track (attach `rtgboard`, present through GOP), which is what bare metal needs. Closes the larger of the two gaps to "basically usable".
 3. **Network on the UEFI board** with virtio-net-pci, then `e1000`/`rtl8139`, using the AmigaPorts `pcie.library` drivers listed under Phase 4: the project's first path to a real network. Closes the other.
 4. **Boot the image on a real PC from USB.** Phase 5's first step as a test; what breaks (input, most likely) sets Phase 5's real scope and feeds ADR 0001.
 5. **VFIO and the period-card rig** on an IOMMU-capable x86 box, after `prometheus.library` on real ECAM, with MSI/MSI-X delivered as real interrupts on the x86 UEFI board.
@@ -174,7 +179,6 @@ Decisions that are the owner's and are waiting, none of them blocking 1–4:
 - CPU core: accept `cpu-core-proposal.md` and start C2, or stay on the fork.
 - ADR 0001: bare metal, Linux host, or the UEFI-application middle that now exists. Wants item 4 and item 6's evidence.
 - The fate of `board-qemu-virt`.
-- Whether the cross-system P96 driver (Bochs DISPI / virtio-gpu) is worth doing now or after RTG is on the board natively.
 
 ## Why this order
 
