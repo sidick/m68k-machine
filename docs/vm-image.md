@@ -118,8 +118,7 @@ the client took a screenshot of Wanderer on the same shared session.
   hires decimated. RTG under AROS needs a driver this image does not have.
   Under Kickstart 3.2, `virtiogfx.card` gives a real RTG Workbench on a
   `virtio-gpu-pci` (`scripts/patch-virtiogfx-hdf.sh`), but on the GPU's
-  own QEMU console, not in this window, with the pointer scaled to the
-  chipset canvas (`docs/pcie-library.md` §14.3).
+  own QEMU console, not in this window (`docs/pcie-library.md` §14.3).
 * No sound, network or floppy. The AROS nightly the userland comes from
   (2026-09-30) has been pruned from SourceForge, so a rebuild needs the
   local tree; the 2026-12-09 nightly's Wanderer crashes at start on this

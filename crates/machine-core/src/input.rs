@@ -176,6 +176,23 @@
 //! | `0x24` | [`reg::INT_ENABLE`] | byte | RW | `1` lets [`reg::INT_STATUS`] reach INT2; `0` (reset value) masks it |
 //! | `0x28` | [`reg::CAPACITY`] | u32 | R | queue depth in events -- **read this, do not hardcode it**, same reasoning as `hostblk::reg::SUBMIT_CAPACITY` |
 //! | `0x2C` | [`reg::VERSION`] | u32 | R | protocol version; `1` for this document |
+//! | `0x30` | [`reg::EVENT_FRAC_X`] | u32 | R | pointer motion only: X as a fraction of the display, `0..=65535`, or [`NO_FRACTION`] (see "Display fraction") |
+//! | `0x34` | [`reg::EVENT_FRAC_Y`] | u32 | R | the same for Y |
+//!
+//! # Display fraction
+//!
+//! [`reg::EVENT_X`]/[`reg::EVENT_Y`] are pixels on the guest screen *as the
+//! host computes it*: the chipset screen, whose geometry the host renders
+//! and so knows exactly. An RTG screen is a different size on a different
+//! display, known only to the guest. So a pointer motion from an absolute
+//! device also carries where the pointer is as a fraction of the display the
+//! user is looking at ([`NativeInput::push_pointer_position`]); a driver
+//! whose front screen is RTG scales that to the screen's own size instead.
+//! [`NO_FRACTION`] (all-ones, never a valid fraction) when there is none --
+//! a relative mouse, `--input-script`, a non-motion event, an empty queue.
+//! The driver that reads them ships in this card's own boot ROM
+//! (`m68k/input-rom`), so card and driver never disagree, and
+//! [`reg::VERSION`] stays `1`.
 //!
 //! # Character events: what `docs/input-protocol.md` §15 asked for
 //!
@@ -559,7 +576,13 @@ pub mod reg {
     pub const INT_ENABLE: u32 = 0x24;
     pub const CAPACITY: u32 = 0x28;
     pub const VERSION: u32 = 0x2C;
+    pub const EVENT_FRAC_X: u32 = 0x30;
+    pub const EVENT_FRAC_Y: u32 = 0x34;
 }
+
+/// What [`reg::EVENT_FRAC_X`]/[`reg::EVENT_FRAC_Y`] read when the head
+/// event carries no display fraction (module docs, "Display fraction").
+pub const NO_FRACTION: u32 = 0xFFFF_FFFF;
 
 /// One queued event, in the shape the register file reads it back in --
 /// not `InputEvent` itself (this module carries no notion of
@@ -572,6 +595,9 @@ struct QueuedEvent {
     qualifier: u16,
     x: i32,
     y: i32,
+    /// Display fraction (0..=65535 each), or [`NO_FRACTION`].
+    frac_x: u32,
+    frac_y: u32,
 }
 
 /// A fixed-capacity FIFO with two extra operations plain `Ring` (as
@@ -745,6 +771,8 @@ impl NativeInput {
             qualifier,
             x: 0,
             y: 0,
+            frac_x: NO_FRACTION,
+            frac_y: NO_FRACTION,
         })
     }
 
@@ -762,6 +790,8 @@ impl NativeInput {
             qualifier,
             x: 0,
             y: 0,
+            frac_x: NO_FRACTION,
+            frac_y: NO_FRACTION,
         })
     }
 
@@ -796,6 +826,8 @@ impl NativeInput {
             qualifier: 0,
             x: 0,
             y: 0,
+            frac_x: NO_FRACTION,
+            frac_y: NO_FRACTION,
         })
     }
 
@@ -803,16 +835,37 @@ impl NativeInput {
     /// `i16::MIN..=i16::MAX` (module docs' `InputEvent::ie_X`/`ie_Y` are
     /// `WORD` finding) by returning `false` and touching nothing else.
     pub fn push_pointer_motion(&mut self, x: i32, y: i32, qualifier: u16) -> bool {
+        self.push_pointer_position(x, y, None, qualifier)
+    }
+
+    /// [`push_pointer_motion`](Self::push_pointer_motion), also carrying
+    /// where the pointer is as a fraction of the display the user is
+    /// looking at, `0..=65535` on each axis (module docs, "Display
+    /// fraction"): what a driver scales to an RTG screen, whose geometry
+    /// only the guest knows.
+    pub fn push_pointer_position(
+        &mut self,
+        x: i32,
+        y: i32,
+        fraction: Option<(u16, u16)>,
+        qualifier: u16,
+    ) -> bool {
         if x < i16::MIN as i32 || x > i16::MAX as i32 || y < i16::MIN as i32 || y > i16::MAX as i32
         {
             return false;
         }
+        let (frac_x, frac_y) = match fraction {
+            Some((fx, fy)) => (u32::from(fx), u32::from(fy)),
+            None => (NO_FRACTION, NO_FRACTION),
+        };
         let event = QueuedEvent {
             ty: ev::POINTER_MOTION,
             code: 0,
             qualifier,
             x,
             y,
+            frac_x,
+            frac_y,
         };
         if let Some(idx) = self.queue.tail_motion_index() {
             self.queue.overwrite(idx, event);
@@ -870,6 +923,14 @@ impl NativeInput {
             o if in_slot(o, reg::EVENT_Y) => {
                 byte_of(head.map(|e| e.y).unwrap_or(0) as u32, o - reg::EVENT_Y)
             }
+            o if in_slot(o, reg::EVENT_FRAC_X) => byte_of(
+                head.map(|e| e.frac_x).unwrap_or(NO_FRACTION),
+                o - reg::EVENT_FRAC_X,
+            ),
+            o if in_slot(o, reg::EVENT_FRAC_Y) => byte_of(
+                head.map(|e| e.frac_y).unwrap_or(NO_FRACTION),
+                o - reg::EVENT_FRAC_Y,
+            ),
             o if in_slot(o, reg::EVENT_COUNT) => {
                 byte_of(self.queue.len() as u32, o - reg::EVENT_COUNT)
             }
@@ -1460,5 +1521,37 @@ mod tests {
              input-diagrom.s also places the never-called BootStub between \
              the marker and DiagEntry, unlike hostblk's tighter layout"
         );
+    }
+
+    #[test]
+    fn a_pointer_motion_can_carry_its_display_fraction_and_others_say_none() {
+        let mut dev = NativeInput::new();
+        assert_eq!(
+            read_u32(&dev, reg::EVENT_FRAC_X),
+            NO_FRACTION,
+            "empty queue"
+        );
+        assert!(dev.push_pointer_position(100, 50, Some((0x8000, 0xFFFF)), 0));
+        assert_eq!(read_u32(&dev, reg::EVENT_X), 100);
+        assert_eq!(read_u32(&dev, reg::EVENT_FRAC_X), 0x8000);
+        assert_eq!(read_u32(&dev, reg::EVENT_FRAC_Y), 0xFFFF);
+        // A later motion supersedes the queued one, fraction and all.
+        assert!(dev.push_pointer_motion(7, 8, 0));
+        assert_eq!(read_u32(&dev, reg::EVENT_COUNT), 1);
+        assert_eq!(read_u32(&dev, reg::EVENT_FRAC_X), NO_FRACTION);
+        assert!(dev.push_pointer_position(1, 2, Some((0, 0)), 0));
+        assert_eq!(
+            read_u32(&dev, reg::EVENT_FRAC_X),
+            0,
+            "zero is a real fraction"
+        );
+        assert!(dev.push_button(0, true, 0));
+        dev.write(reg::EVENT_ADVANCE + 3, 0);
+        assert_eq!(
+            read_u32(&dev, reg::EVENT_TYPE) & 0xFF,
+            ev::BUTTON_DOWN as u32
+        );
+        assert_eq!(read_u32(&dev, reg::EVENT_FRAC_X), NO_FRACTION);
+        assert_eq!(read_u32(&dev, reg::EVENT_FRAC_Y), NO_FRACTION);
     }
 }

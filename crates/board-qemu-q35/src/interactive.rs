@@ -438,6 +438,10 @@ impl Input {
             let (cx, cy) = d.host_to_canvas(hx, hy)?;
             Some(canvas_to_screen(bus, cx, cy))
         };
+        // The same reading as a fraction of the display the user is looking
+        // at: what the guest driver scales to an RTG screen, whose size only
+        // it knows (`docs/input-protocol.md` §16).
+        let fraction = |n: u64, range: u64| (n.min(range) * 65535 / range.max(1)) as u16;
         let mut abs_target = None;
         let mut rel = (0i64, 0i64, None::<[bool; 2]>);
         for dev in self.pointers.iter_mut() {
@@ -453,6 +457,7 @@ impl Input {
                         );
                         abs_target = Some((
                             tablet_to_screen(nx, ny, range),
+                            (fraction(nx, range.0), fraction(ny, range.1)),
                             [st.active_buttons & 1 != 0, st.active_buttons & 2 != 0],
                         ));
                     }
@@ -481,13 +486,15 @@ impl Input {
         }
         // A virtio tablet position, mapped like a UEFI tablet's. Mapped
         // here, before the card is borrowed out of the bus.
-        let positions: Vec<Option<(i32, i32)>> = self
+        type Mapped = (Option<(i32, i32)>, (u16, u16));
+        let positions: Vec<Option<Mapped>> = self
             .pending
             .iter()
             .map(|ev| match ev {
-                VirtioEvent::Position(x, y) => {
-                    tablet_to_screen(*x as u64, *y as u64, (65535, 65535))
-                }
+                VirtioEvent::Position(x, y) => Some((
+                    tablet_to_screen(*x as u64, *y as u64, (65535, 65535)),
+                    (fraction(*x as u64, 65535), fraction(*y as u64, 65535)),
+                )),
                 _ => None,
             })
             .collect();
@@ -508,10 +515,16 @@ impl Input {
                     }
                 }
                 VirtioEvent::Position(..) => {
-                    if let Some((x, y)) = pos {
-                        self.x = x;
-                        self.y = y;
-                        card.push_pointer_motion(x, y, 0);
+                    // Off the chipset canvas (the letterbox) the pixel
+                    // position stays put, but the fraction still moves the
+                    // pointer on an RTG screen.
+                    if let Some((pixels, frac)) = pos {
+                        if let Some((x, y)) = pixels {
+                            self.x = x;
+                            self.y = y;
+                        }
+                        let (x, y) = (self.x, self.y);
+                        card.push_pointer_position(x, y, Some(frac), 0);
                         if !self.seen_pointer {
                             self.seen_pointer = true;
                             print_line(&alloc::format!(
@@ -551,14 +564,16 @@ impl Input {
             }
         }
 
-        let (moved, buttons) = if let Some((pos, buttons)) = abs_target {
-            // Off the canvas (letterbox): buttons still count, the pointer
-            // stays where it was.
+        let mut frac = None;
+        let (moved, buttons) = if let Some((pos, f, buttons)) = abs_target {
+            // Off the canvas (letterbox): the pixel position stays where it
+            // was, the fraction still counts (RTG), and so do the buttons.
             if let Some((x, y)) = pos {
                 self.x = x;
                 self.y = y;
             }
-            (pos.is_some(), buttons)
+            frac = Some(f);
+            (true, buttons)
         } else if let Some(buttons) = rel.2 {
             self.x = (self.x as i64 + rel.0).clamp(0, w as i64 - 1) as i32;
             self.y = (self.y as i64 + rel.1).clamp(0, h as i64 - 1) as i32;
@@ -575,7 +590,7 @@ impl Input {
             ));
         }
         if moved {
-            card.push_pointer_motion(self.x, self.y, 0);
+            card.push_pointer_position(self.x, self.y, frac, 0);
         }
         for (i, id) in [button::LEFT, button::RIGHT].into_iter().enumerate() {
             if buttons[i] != self.buttons[i] {

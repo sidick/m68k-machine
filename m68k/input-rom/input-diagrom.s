@@ -175,6 +175,8 @@ INP_INT_STATUS          equ     $20     ; RW byte
 INP_INT_ENABLE          equ     $24     ; RW byte
 INP_CAPACITY            equ     $28     ; R  u32 -- read it, never hardcode
 INP_VERSION             equ     $2c     ; R  u32
+INP_EVENT_FRAC_X        equ     $30     ; R  u32, 0..65535 or -1 (none)
+INP_EVENT_FRAC_Y        equ     $34     ; R  u32, same
 
 * crate::input's `ev` module -- crates/machine-core/src/input.rs.
 EV_NONE                 equ     0
@@ -350,6 +352,20 @@ IEQUALIFIER_RELATIVEMOUSE equ   $8000
 * side, `machine-hosted`'s --inspect, not from this driver).
 IB_ACTIVESCREEN equ     56
 
+* intuition/screens.i (NDK 3.2): struct Screen -- NextScreen(4),
+* FirstWindow(4), LeftEdge(2), TopEdge(2), Width(2), Height(2), MouseY(2),
+* MouseX(2), Flags(2), Title(4), DefaultTitle(4), nine BYTE bar/border
+* sizes and one fill byte (10), Font(4), then the ViewPort.
+SC_WIDTH        equ     12
+SC_HEIGHT       equ     14
+SC_VIEWPORT     equ     44
+
+* graphics/modeid.h (NDK 3.2): INVALID_ID is ~0, and every native monitor
+* ID (DEFAULT through DBLPAL_MONITOR_ID $000a1000) lies below $00100000.
+* A display ID at or above it is a foreign (RTG) board's -- Picasso96
+* numbers its modes from $50000000 here (docs/input-protocol.md sec 16).
+RTG_MODEID_MIN  equ     $00100000
+
 * exec/memory.h.
 MEMF_PUBLIC     equ     (1<<0)
 MEMF_CLEAR      equ     (1<<16)
@@ -382,6 +398,8 @@ _LVOFindResident equ    -96
 _LVOInitResident equ    -102
 
 _LVOWaitTOF     equ     -270    ; graphics.library
+_LVOGetVPModeID equ     -792    ; graphics.library (V36),
+                                ; Include_I/lvo/graphics_lib.i
 
 * Include_I/lvo/keymap_lib.i: keymap.library's own LVO table.
 _LVOMapANSI     equ     -48
@@ -492,7 +510,15 @@ HK_QUALS            equ     4        ; UBYTE[NUM_MAP_PAIRS] (MapANSI's own
                                       ; keymap.doc's own SYNOPSIS)
 
 ST_STACKPTR         equ     ST_HELD_TABLE+HELD_TABLE_SIZE           ; 2460 -- already even, no pad needed
-ST_SIZE             equ     ST_STACKPTR+4                           ; 2464
+
+* Display fractions (docs/input-protocol.md sec 16): a ring parallel to
+* ST_RING_BUF, entry i holding EVENT_FRAC_X/EVENT_FRAC_Y as read with ring
+* entry i (raw longwords, -1 = none), and the dispatched event's pair.
+ST_FRAC_RING        equ     ST_STACKPTR+4                           ; 2464
+FRAC_SIZE           equ     8
+ST_CUR_FRAC_X       equ     ST_FRAC_RING+(RING_CAPACITY*FRAC_SIZE)  ; 2592, ULONG
+ST_CUR_FRAC_Y       equ     ST_CUR_FRAC_X+4                         ; 2596, ULONG
+ST_SIZE             equ     ST_CUR_FRAC_Y+4                         ; 2600
 
 STACK_SIZE          equ     4096    ; generous headroom for a small
                                      ; polling task that only ever calls
@@ -952,6 +978,12 @@ IntHandler:
         move.b  d2,RE_CODE(a0)
         move.w  d3,RE_X(a0)
         move.w  d4,RE_Y(a0)
+        move.l  ST_RING_TAIL(a3),d5      ; the matching display fractions
+        lsl.l   #3,d5                    ; * FRAC_SIZE
+        lea     ST_FRAC_RING(a3),a0
+        adda.l  d5,a0
+        move.l  (INP_EVENT_FRAC_X)(a5),(a0)+
+        move.l  (INP_EVENT_FRAC_Y)(a5),(a0)
 
         addq.l  #1,ST_RING_TAIL(a3)
         move.l  ST_RING_TAIL(a3),d5
@@ -1011,6 +1043,12 @@ drain_and_dispatch:
         move.b  RE_CODE(a0),d3
         move.w  RE_X(a0),d5
         move.w  RE_Y(a0),d6
+        move.l  ST_RING_HEAD(a3),d0      ; and its display fractions
+        lsl.l   #3,d0                    ; * FRAC_SIZE
+        lea     ST_FRAC_RING(a3),a0
+        adda.l  d0,a0
+        move.l  (a0)+,ST_CUR_FRAC_X(a3)
+        move.l  (a0),ST_CUR_FRAC_Y(a3)
 
         addq.l  #1,ST_RING_HEAD(a3)
         move.l  ST_RING_HEAD(a3),d0
@@ -1151,6 +1189,36 @@ dispatch_one:
                                           ; already assumes drops like this
                                           ; are fine)
         move.l  d0,a2                    ; a2 = Screen*
+
+        ; An RTG front screen: d5/d6 are pixels on the chipset screen the
+        ; host renders, which is not what the user sees -- scale the
+        ; display fraction to this screen's own size instead
+        ; (docs/input-protocol.md sec 16).
+        move.l  ST_CUR_FRAC_X(a3),d0
+        cmp.l   #$ffff,d0
+        bhi.s   .pixel                   ; -1: no fraction with this event
+        move.l  ST_CUR_FRAC_Y(a3),d1
+        cmp.l   #$ffff,d1
+        bhi.s   .pixel
+        tst.l   ST_GFXBASE(a3)
+        beq.s   .pixel
+        movem.l d0-d1/a6,-(sp)
+        move.l  ST_GFXBASE(a3),a6
+        lea     SC_VIEWPORT(a2),a0
+        jsr     _LVOGetVPModeID(a6)      ; d0 = display ID, ~0 if none
+        move.l  d0,d2                    ; d2 (event type) is dead here
+        movem.l (sp)+,d0-d1/a6
+        cmp.l   #-1,d2
+        beq.s   .pixel
+        cmp.l   #RTG_MODEID_MIN,d2
+        blo.s   .pixel
+        mulu.w  SC_WIDTH(a2),d0          ; fraction * width / 65536:
+        swap    d0                       ; always < width
+        move.w  d0,d5
+        mulu.w  SC_HEIGHT(a2),d1
+        swap    d1
+        move.w  d1,d6
+.pixel:
         lea     ST_PIXBUF(a3),a0
         move.l  a2,IEPP_SCREEN(a0)
         move.w  d5,IEPP_X(a0)

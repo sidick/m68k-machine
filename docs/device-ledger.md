@@ -348,7 +348,8 @@ the guest — the "needs a file on disk" objection does not apply here.
 *Built, both halves:* host side, a Zorro III AUTOCONFIG board, a
 bounded host-to-guest event queue (key down/up, button down/up,
 absolute pointer motion, character events), the register interface
-(`docs/input-protocol.md`), an overflow policy that coalesces pointer
+(`docs/input-protocol.md`; pointer motion also carries a display
+fraction the driver scales to an RTG screen, §16), an overflow policy that coalesces pointer
 motion so it can never crowd out a key/button event (a stuck-down key
 from a dropped key-up is far worse than a dropped keystroke), and the
 `machine-hosted --input-script` CLI flag for driving it

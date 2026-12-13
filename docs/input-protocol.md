@@ -99,6 +99,8 @@ this machine. Anything not listed reads `0` and discards writes.
 | `0x24` | `INT_ENABLE` | byte | RW | `1` lets `INT_STATUS` reach INT2; `0` (reset value) masks it |
 | `0x28` | `CAPACITY` | u32 | R | queue depth in events -- **read this, do not hardcode it**, same reasoning as `hostblk::reg::SUBMIT_CAPACITY` |
 | `0x2C` | `VERSION` | u32 | R | protocol version; `1` for this document |
+| `0x30` | `EVENT_FRAC_X` | u32 | R | `POINTER_MOTION` only: X as a fraction of the display the user sees, `0..65535`; `$FFFFFFFF` when the event carries none (§16) |
+| `0x34` | `EVENT_FRAC_Y` | u32 | R | the same for Y |
 
 Driver-side drain loop, the same shape `hostblk-protocol.md` §5
 sketches:
@@ -751,3 +753,53 @@ AmiRFB's press/hold/repeat/release-with-refcounted-qualifiers scheme
 described above when building the resulting `IECLASS_RAWKEY`
 `InputEvent`s — verified end-to-end against a real Kickstart 3.2.2 boot,
 not just assembled and trusted (§13).
+
+## 16. Display fraction: pointer positions on an RTG screen
+
+**Added 2026-12-13**, for the UEFI board's virtio-gpu Workbench
+(`docs/pcie-library.md` §14.3). `EVENT_X`/`EVENT_Y` are pixels on the
+guest screen as the host computes it: the chipset screen, whose geometry
+(display window, hires, interlace, the letterbox the board presents it in)
+the host renders and so knows exactly. An RTG screen is a different size,
+on a different display, chosen by the guest. Scaling the host's chipset
+mapping onto it confined a 1280×800 screen's pointer to its top-left
+corner.
+
+So a pointer motion from an **absolute** device (a tablet, UEFI's
+`AbsolutePointer`, virtio-input's tablet) also carries where the pointer
+is as a fraction of the display the user is looking at: `EVENT_FRAC_X`/
+`EVENT_FRAC_Y`, `0..65535` each (`NativeInput::push_pointer_position`).
+Every other event, a relative mouse's motion and `--input-script`'s
+`MOVE` read `$FFFFFFFF`, never a valid fraction. A later motion supersedes
+a queued one, fraction included (§9).
+
+**Who decides is the guest**, because only it knows which screen is in
+front. The driver (`m68k/input-rom/input-diagrom.s`, `.motion`) asks
+`GetVPModeID()` for the active screen's display ID. Every native monitor
+ID in `graphics/modeid.h` (DEFAULT through `DBLPAL_MONITOR_ID`,
+`$000A1000`) is below `$00100000`; at or above it the mode belongs to a
+foreign board (Picasso96 numbers its virtio-gpu mode `$50001303` here). On
+such a screen, when the event carries a fraction, the driver posts
+`fraction × sc_Width / 65536` (and the same for height) instead of
+`EVENT_X`/`EVENT_Y`. On a native screen, or with no fraction, nothing
+changes.
+
+Why the fraction is right on an RTG screen: when an RTG screen is in
+front, the user is looking at the RTG display (under QEMU, the GPU's own
+head), and the absolute device reports positions across the display it
+is shown on. The virtio-gpu scanout fills that display, so the fraction
+of the display is the fraction of the screen.
+
+**Verified 2026-12-13** on the UEFI board (ARM, hvf, interactive): over
+VNC on the 800×600 head, a move to its centre puts the pointer at
+(640, 400) on the 1280×800 virtio-gpu Workbench, a move to (760, 560)
+puts it at about (1216, 746), and a double-click on the SYS icon opens its
+drawer. A chipset Workbench still hits menu items exactly where aimed.
+The scripted real-ROM tests, including the hosted `rtgboard` RTG screen
+(`--input-script`, pixels, no fraction), pass unchanged.
+
+**Limits:** `sc_Width`/`sc_Height` is the screen, so a screen larger than
+its display (autoscroll) maps the display's fraction over the whole
+screen. The `$00100000` boundary is a reading of the native IDs, not an
+OS promise; a foreign board numbering its modes lower would get the pixel
+path.

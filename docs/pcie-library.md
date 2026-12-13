@@ -1239,10 +1239,9 @@ guest. The DMA caveat of §14 stands.
 **Known limits, for the next step:** the board still presents on firmware's
 GOP (QEMU's `ramfb` on ARM, the VGA on q35), so the RTG screen is on the
 GPU's own QEMU console (`screendump device=gpu0`, or a second QEMU display
-head), not in the board's window. And the board scales absolute pointer
-positions to the 752×576 chipset canvas, so on a 1280×800 RTG screen the
-pointer covers only the top-left part. Clicks land; positions are scaled
-wrong. Which display the board presents on is firmware's first GOP handle:
+head), not in the board's window. (Absolute pointer positions were scaled
+to the chipset canvas at first, which left the pointer in the RTG screen's
+top-left corner. Fixed the same day: `docs/input-protocol.md` §16.) Which display the board presents on is firmware's first GOP handle:
 in both runs it was not on PCI (ARM's `ramfb`, or firmware's console
 splitter), or the VGA on q35, so the GPU went to the guest. A firmware that
 listed the GPU first would make the board keep it, and say so in the log.
