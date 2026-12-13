@@ -846,16 +846,23 @@ fn advance_plane_ptr(ptr: u32, words: u32, modulo: i16) -> u32 {
         .wrapping_add(modulo as i32 as u32)
 }
 
-/// Whether a band paints bitplanes at all: planes, a fetch, a non-empty
-/// window both ways and bitplane DMA on -- the same test
-/// [`draw_bitplanes`] uses to paint a row or only its background.
+/// Whether a band with geometry `g` paints bitplanes: planes, a fetch, a
+/// horizontal window and bitplane DMA on. The one test [`draw_bitplanes`]
+/// paints a row (or only its background) by, and what decides interlace
+/// and the screen's mode ([`window_rows`], [`DisplayLayout::screen_mode`]).
+fn paints(g: &Geometry, dmacon: u16) -> bool {
+    g.planes > 0 && g.ddf_words > 0 && g.diw_x1 > g.diw_x0 && bitplane_dma_enabled(dmacon)
+}
+
+/// [`paints`] for a band, decoding its geometry.
 fn band_paints(b: &BandState) -> bool {
-    let g = Geometry::decode_band(b);
-    g.planes > 0
-        && g.ddf_words > 0
-        && g.diw_x1 > g.diw_x0
-        && g.diw_y1 > g.diw_y0
-        && bitplane_dma_enabled(b.dmacon)
+    paints(&Geometry::decode_band(b), b.dmacon)
+}
+
+/// The first band that paints: the screen being shown, rather than band
+/// 0's leftover CPU-written registers.
+fn first_painting_band(bands: &Bands) -> Option<&BandState> {
+    bands.state[..bands.count].iter().find(|b| band_paints(b))
 }
 
 /// The canvas rows bitplanes are painted into: `(y0, y1, lace)`, the
@@ -876,7 +883,7 @@ fn window_rows(bands: &Bands) -> Option<(u32, u32, bool)> {
             y0 = y0.min(g.diw_y0);
             y1 = y1.max(g.diw_y1);
         }
-        lace |= g.lace && band_paints(band_state);
+        lace |= g.lace && paints(&g, band_state.dmacon);
     }
     (y0 < y1).then_some((y0, y1, lace))
 }
@@ -943,6 +950,10 @@ fn walk(chipset: &Chipset, chip_ram: &[u8]) -> (CopperState, Bands) {
 pub struct DisplayLayout {
     bands: Bands,
     window: Option<(u32, u32, bool)>,
+    /// The View's origin, the chipset's own `DIWSTRT` at the walk: part of
+    /// the same snapshot, so a later CPU write cannot shift a mapping made
+    /// by an older frame.
+    view_diwstrt: u16,
 }
 
 impl DisplayLayout {
@@ -950,12 +961,16 @@ impl DisplayLayout {
     /// RAM: one full walk per call, so build it once and ask it per row.
     pub fn new(chipset: &Chipset, chip_ram: &[u8]) -> Self {
         let (_, bands) = walk(chipset, chip_ram);
-        Self::from_bands(bands)
+        Self::from_bands(bands, chipset.diwstrt)
     }
 
-    fn from_bands(bands: Bands) -> Self {
+    fn from_bands(bands: Bands, view_diwstrt: u16) -> Self {
         let window = window_rows(&bands);
-        Self { bands, window }
+        Self {
+            bands,
+            window,
+            view_diwstrt,
+        }
     }
 
     /// The mode of the screen being shown: the first band that paints
@@ -964,10 +979,7 @@ impl DisplayLayout {
     /// row at the window's top when nothing paints.
     pub fn screen_mode(&self) -> RowMode {
         let window_top = self.window.map_or(0, |(y0, _, _)| y0);
-        let painting = self.bands.state[..self.bands.count]
-            .iter()
-            .find(|b| band_paints(b));
-        match painting {
+        match first_painting_band(&self.bands) {
             Some(b) => RowMode {
                 hires: b.bplcon0 & 0x8000 != 0,
                 lace: self.window.is_some_and(|(_, _, lace)| lace),
@@ -978,8 +990,8 @@ impl DisplayLayout {
     }
 
     /// A canvas pixel as a guest display pixel: in the row's own
-    /// resolution, measured from the View's origin `view_diwstrt` (the
-    /// chipset's own `DIWSTRT`, what the CPU set up for the View and what
+    /// resolution, measured from the View's origin (the chipset's own
+    /// `DIWSTRT` at the walk, what the CPU set up for the View and what
     /// Intuition measures screen positions from; x0 = hstart rounded down
     /// to even, y0 = vstart, as [`Geometry::decode_band`] places it).
     ///
@@ -990,9 +1002,9 @@ impl DisplayLayout {
     /// whole line above the window (a laced screen opened lower than the
     /// origin, as Intuition opens one) therefore counts double, and the
     /// woven rows once. Clamped to `0..=i16::MAX`, the input card's range.
-    pub fn canvas_to_display(&self, view_diwstrt: u16, cx: i64, cy: i64) -> (i32, i32) {
-        let x0 = ((view_diwstrt & 0xFF) as i64 / 2) * 2;
-        let y0 = (view_diwstrt >> 8) as i64;
+    pub fn canvas_to_display(&self, cx: i64, cy: i64) -> (i32, i32) {
+        let x0 = ((self.view_diwstrt & 0xFF) as i64 / 2) * 2;
+        let y0 = (self.view_diwstrt >> 8) as i64;
         let m = self.mode_at_row(u32::try_from(cy.max(0)).unwrap_or(u32::MAX));
         let top = m.window_top as i64;
         let sx = (cx - x0) * if m.hires { 2 } else { 1 };
@@ -1139,8 +1151,13 @@ fn draw_bitplanes(state: &CopperState, ram: &[u8], bands: &Bands, fb: &mut Frame
     // costs nothing when `lace` is false.
     let mut bplpt = [state.bplpt, state.bplpt];
     if lace {
-        let top_band = bands.band_index_for_line(y0);
-        let top_geom = Geometry::decode_band(&bands.state[top_band]);
+        // From the band at the window top, deliberately not the first band
+        // that paints: tried 2026-12-13 on a PAL hires laced Workbench, that
+        // drew the second field ~23 canvas pixels left of the first. This
+        // renderer synthesizes the other field from one copper list, so
+        // "the screen's band" is not automatically the right fetch width.
+        let top_band = &bands.state[bands.band_index_for_line(y0)];
+        let top_geom = Geometry::decode_band(top_band);
         bplpt[1] = odd_field_bplpt(state.bplpt, top_geom.ddf_words);
     }
     let mut words = [[0u16; MAX_DDF_WORDS as usize]; MAX_PLANES];
@@ -1159,11 +1176,7 @@ fn draw_bitplanes(state: &CopperState, ram: &[u8], bands: &Bands, fb: &mut Frame
         let bstate = &bands.state[bidx];
         let geom = Geometry::decode_band(bstate);
 
-        if geom.planes == 0
-            || geom.ddf_words == 0
-            || geom.diw_x1 <= geom.diw_x0
-            || !bitplane_dma_enabled(bstate.dmacon)
-        {
+        if !paints(&geom, bstate.dmacon) {
             // This row's band has no bitplane DMA in effect -- paint its
             // own background across the whole row (see this fn's doc
             // comment) and do not advance this field's bplpt: real fetch
@@ -1474,7 +1487,7 @@ impl Renderer {
     /// safe as the real thing, just more likely to show a wild-pointer's
     /// garbage.
     pub fn render(&mut self, chipset: &Chipset, chip_ram: &[u8], fb: &mut Framebuffer) {
-        self.render_with_layout(chipset, chip_ram, fb);
+        paint(chipset, chip_ram, fb);
     }
 
     /// [`Renderer::render`], also returning the [`DisplayLayout`] of the
@@ -1486,19 +1499,25 @@ impl Renderer {
         chip_ram: &[u8],
         fb: &mut Framebuffer,
     ) -> DisplayLayout {
-        let (state, bands) = walk(chipset, chip_ram);
-
-        // Background: band 0's COLOR00, the state in force from line 0.
-        // draw_bitplanes additionally repaints any row whose own band has
-        // no bitplane DMA with that band's own COLOR00 (see its doc
-        // comment), so a later band's background still shows correctly
-        // even though this upfront fill only covers band 0's.
-        fb.fill(argb_from_amiga(bands.state[0].color[0]));
-
-        draw_bitplanes(&state, chip_ram, &bands, fb);
-        draw_sprite0(&state, chip_ram, &bands, fb);
-        DisplayLayout::from_bands(bands)
+        DisplayLayout::from_bands(paint(chipset, chip_ram, fb), chipset.diwstrt)
     }
+}
+
+/// [`Renderer::render`]'s body: walk, paint, and hand back the bands the
+/// frame was painted from.
+fn paint(chipset: &Chipset, chip_ram: &[u8], fb: &mut Framebuffer) -> Bands {
+    let (state, bands) = walk(chipset, chip_ram);
+
+    // Background: band 0's COLOR00, the state in force from line 0.
+    // draw_bitplanes additionally repaints any row whose own band has
+    // no bitplane DMA with that band's own COLOR00 (see its doc
+    // comment), so a later band's background still shows correctly
+    // even though this upfront fill only covers band 0's.
+    fb.fill(argb_from_amiga(bands.state[0].color[0]));
+
+    draw_bitplanes(&state, chip_ram, &bands, fb);
+    draw_sprite0(&state, chip_ram, &bands, fb);
+    bands
 }
 
 #[cfg(test)]
@@ -1867,32 +1886,43 @@ mod tests {
     fn canvas_to_display_doubles_hires_columns() {
         let (chipset, ram) = screen_below(0x2C, 0x2C81, 0x9000);
         let l = DisplayLayout::new(&chipset, &ram);
-        assert_eq!(l.canvas_to_display(0x2C81, 0x80 + 10, 0x2C + 7), (20, 7));
+        assert_eq!(l.canvas_to_display(0x80 + 10, 0x2C + 7), (20, 7));
     }
 
-    /// A laced screen opened lower than the View origin (Intuition opens
-    /// one 16 lines down): whole lines above the woven window count double,
-    /// woven rows once, with no jump at the window's top.
+    /// A laced screen opened lower than the View origin, the shape a real
+    /// PAL hires laced Workbench has: graphics' copper list sets the
+    /// screen's `DIWSTRT` ($3C81, 16 lines down) before its first `WAIT`,
+    /// so band 0 *is* the screen and the weave starts at $3C, while the
+    /// View origin -- the chipset's own `DIWSTRT`, what the CPU set up --
+    /// stays $2C81. Whole lines between them count double, woven rows
+    /// once, with no jump at the window's top.
     #[test]
     fn canvas_to_display_counts_lines_above_a_laced_window_double() {
-        let (mut chipset, ram) = screen_below(0x3C, 0x3C81, 0x9004);
-        // No window above the screen's own, so the weave starts at $3C.
-        // (With band 0's window open from $2C, the renderer weaves from
-        // there instead, and every row below it is a woven row.)
-        chipset.diwstrt = 0xF081;
-        chipset.diwstop = 0x80C1;
+        let mut ram = ram_with(64);
+        write_instrs(
+            &mut ram,
+            0,
+            &[
+                move_instr(reg::DIWSTRT, 0x3C81),
+                move_instr(reg::DIWSTOP, 0x2CC1),
+                move_instr(reg::DDFSTRT, 0x003C),
+                move_instr(reg::DDFSTOP, 0x00D4),
+                move_instr(reg::DMACON, 0x8300),
+                move_instr(reg::BPLCON0, 0x9004), // hires, laced
+                end_instr(),
+            ],
+        );
+        let mut chipset = Chipset::new();
+        chipset.diwstrt = 0x2C81;
         let l = DisplayLayout::new(&chipset, &ram);
         assert_eq!(l.mode_at_row(0x3C).window_top, 0x3C);
-        let y = |cy| l.canvas_to_display(0x2C81, 0x80, cy).1;
+        let y = |cy| l.canvas_to_display(0x80, cy).1;
         assert_eq!(y(0x34), 16, "8 lines above the window, 2 rows each");
         assert_eq!(y(0x3B), 30);
         assert_eq!(y(0x3C), 32, "the window top: 16 lines from the origin");
         assert_eq!(y(0x3C + 10), 42, "woven rows count once");
     }
 
-    /// Interlaced rows are woven two per beam line from the window's top,
-    /// so the band a row shows is found at half its distance from there --
-    /// the same interleave `draw_bitplanes` paints with.
     #[test]
     fn an_interlaced_rows_mode_is_found_at_its_own_beam_line() {
         let mut ram = ram_with(64);

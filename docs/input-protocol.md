@@ -835,11 +835,12 @@ The scripted real-ROM tests, including the hosted `rtgboard` RTG screen
 (`--input-script`, pixels, no fraction), pass unchanged.
 
 **The board's pixel mapping** (`board-qemu-q35` interactive mode,
-`canvas_to_screen`) turns a host pixel into these display coordinates by
+`Input::poll`) turns a host pixel into these display coordinates by
 inverting the chipset renderer's canvas layout
 (`render::DisplayLayout::canvas_to_display`, unit-tested in
 `machine-core`). The layout is the one the renderer returned for the
-frame last presented (`Renderer::render_with_layout`), so a click is
+frame last presented (`Renderer::render_with_layout`), View origin
+included, so a click is
 mapped by the picture it was aimed at. Each row's mode comes from that
 copper walk, not from the chipset's `BPLCON0`, and the screen's size
 from the first band that actually paints. Only a band that paints
@@ -861,6 +862,10 @@ SYS. On the plain hires Workbench, a click aimed at Tools opens Tools.
 card and its driver are always the same build, and no other driver reads
 these registers. The encoding changed once on the day it was added (none
 was all-ones at first); that first form lived one commit.
+
+A relative mouse's range is the shown screen's size (the first band that
+paints), so with two screens of different modes on one display it is the
+upper screen's.
 
 **Limits:** `sc_Width`/`sc_Height` is the screen, so a screen larger than
 its display (autoscroll) maps the display's fraction over the whole

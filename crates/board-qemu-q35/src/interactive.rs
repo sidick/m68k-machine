@@ -447,8 +447,8 @@ impl Input {
             let hy = scale_reading(ny, d.host.1 as u128, range.1) as i64;
             let (cx, cy) = d.host_to_canvas(hx, hy)?;
             // Display coordinates from the View's origin, the chipset's own
-            // DIWSTRT (docs/input-protocol.md §16).
-            Some(layout.canvas_to_display(bus.chipset.diwstrt, cx, cy))
+            // DIWSTRT, held in the layout (docs/input-protocol.md §16).
+            Some(layout.canvas_to_display(cx, cy))
         };
         // The same reading as a fraction of the display the user is looking
         // at: what the guest driver scales to an RTG screen, whose size only
