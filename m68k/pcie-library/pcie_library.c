@@ -654,8 +654,8 @@ static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
         }
 
         mask = probed & ~0xFUL;
-        if (mask == 0 && !is64)
-            continue; /* unimplemented */
+        if (mask == 0 && (!is64 || probed_hi == 0))
+            continue; /* unimplemented: no writable address bit */
         /* Before the size: a 64-bit BAR of 4 GiB or more has its whole
          * low half (mask 0) as size, and must be said, not skipped. */
         if (is64 && (mask == 0 || probed_hi != 0xFFFFFFFFUL)) {

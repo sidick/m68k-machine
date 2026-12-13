@@ -285,20 +285,21 @@ pub fn guest_bus() -> Option<EcamHost> {
 }
 
 /// Split the bus between the host and the guest for an interactive
-/// session (`docs/pcie-library.md` §14.3). Only the start bus is split:
-/// it is all `pcie.library` enumerates, so functions on other buses are
-/// left to firmware, untouched.
+/// session (`docs/pcie-library.md` §14.3).
 ///
-/// - The host keeps every function behind a handle in `in_use` (the
-///   hostblk disk, the ESP, the display it presents on, its console input
-///   and serial devices) and every virtio input device (`virtio_input.rs`
-///   drives them): those are hidden from the guest.
+/// - The guest is confined to bus 0, the only bus `pcie.library`
+///   enumerates ([`EcamBackend::confine_guest_to_bus`]): everything behind
+///   a root port stays the host's, hidden, with its firmware driver.
+/// - On bus 0 the host keeps every function behind a handle in `in_use`
+///   (the hostblk disk, the ESP, the display it presents on, its console
+///   input and serial devices) and every virtio input device
+///   (`virtio_input.rs` drives them): those are hidden from the guest.
 /// - Bridges are never kept or hidden: they stay visible, read-only as
 ///   always (an ISA serial port's handle leads to q35's LPC bridge).
 /// - A device whose function 0 ends up hidden -- kept, or its firmware
-///   driver will not let go -- is hidden whole, siblings untouched by
-///   firmware disconnects, since a guest scan that finds function 0 absent
-///   looks no further.
+///   driver will not let go -- has all its functions hidden, none of them
+///   disconnected, since a guest scan that finds function 0 absent looks
+///   no further.
 /// - Every other function goes to the guest after firmware's driver is
 ///   disconnected from it, so firmware and the guest never drive one
 ///   device; one whose driver will not let go is hidden instead.
@@ -306,34 +307,45 @@ pub fn guest_bus() -> Option<EcamHost> {
 /// Returns `false` if something that must be hidden could not be (the
 /// list is full), having said why; the caller must then not attach the
 /// bus. Everything the host keeps is hidden before any driver is
-/// disconnected, so in that case nothing has been disconnected; a full
-/// list met later, at a refusing driver, stops before any further
-/// disconnect.
+/// disconnected, and a full list met later, at a refusing driver, stops
+/// before any further disconnect.
 pub fn hand_over(host: &mut EcamHost, in_use: &[Handle]) -> bool {
+    const GUEST_BUS: u8 = 0;
+    host.confine_guest_to_bus(GUEST_BUS);
     let wanted: Vec<Bdf> = in_use
         .iter()
         .filter_map(|&h| pci_function_behind(h))
         .collect();
+    for b in wanted.iter().filter(|b| b.bus != GUEST_BUS) {
+        print_line(&format!(
+            "PCI: {:02x}:{:02x}.{}: the host uses it; off the guest's bus, so hidden with the rest",
+            b.bus, b.device, b.function
+        ));
+    }
+    let region = host.region();
+    if !(region.start_bus..=region.end_bus).contains(&GUEST_BUS) {
+        print_line("PCI: the ECAM window does not cover bus 0 -- the guest gets no functions");
+        return true;
+    }
     let pci_handles: Vec<(Bdf, Handle)> = boot::find_handles::<PciIo>()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|h| Some((pci_location(h)?, h)))
         .collect();
 
-    // Pass 1: every present function on the start bus, grouped by device.
+    // Pass 1: every present function on the guest's bus, by device.
     struct Function {
         bdf: Bdf,
         name: String,
         bridge: bool,
         kept: bool,
     }
-    let bus = host.region().start_bus;
     let mut devices: Vec<Vec<Function>> = Vec::new();
     for device in 0u8..32 {
         let mut functions = Vec::new();
         for function in 0u8..8 {
             let bdf = Bdf {
-                bus,
+                bus: GUEST_BUS,
                 device,
                 function,
             };
@@ -352,7 +364,7 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle]) -> bool {
                 bdf,
                 name: format!(
                     "{:02x}:{:02x}.{} {:04x}:{:04x} class {class:02x}",
-                    bus,
+                    GUEST_BUS,
                     device,
                     function,
                     id & 0xFFFF,
@@ -370,18 +382,21 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle]) -> bool {
         }
     }
 
-    let refuse = |name: &str| {
-        print_line(&format!(
-            "PCI: {name}: must be hidden but the list is full (MAX_HIDDEN)"
-        ));
-        false
-    };
-    let hide_device = |host: &mut EcamHost, fs: &[Function], why: &str| -> bool {
+    // Hide `fs`, bridges excepted, saying `why`; `false` once the list is
+    // full.
+    let hide = |host: &mut EcamHost, fs: &[Function], why: &str| -> bool {
         for f in fs {
-            if !host.hide(f.bdf) {
-                return refuse(&f.name);
+            if f.bridge {
+                print_line(&format!("PCI: {}: bridge, visible read-only", f.name));
+            } else if host.hide(f.bdf) {
+                print_line(&format!("PCI: {}: {why} (hidden from the guest)", f.name));
+            } else {
+                print_line(&format!(
+                    "PCI: {}: must be hidden but the list is full (MAX_HIDDEN)",
+                    f.name
+                ));
+                return false;
             }
-            print_line(&format!("PCI: {}: {why} (hidden from the guest)", f.name));
         }
         true
     };
@@ -389,20 +404,15 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle]) -> bool {
     // Pass 2: hide what the host keeps -- whole devices when function 0 is
     // kept -- before touching any firmware driver.
     for fs in &devices {
-        if fs[0].kept {
-            if !hide_device(host, fs, "the host keeps it") {
-                return false;
-            }
+        let ok = if fs[0].kept {
+            hide(host, fs, "the host keeps it")
         } else {
-            for f in fs.iter().filter(|f| f.kept) {
-                if !host.hide(f.bdf) {
-                    return refuse(&f.name);
-                }
-                print_line(&format!(
-                    "PCI: {}: the host keeps it (hidden from the guest)",
-                    f.name
-                ));
-            }
+            fs.iter()
+                .filter(|f| f.kept)
+                .all(|f| hide(host, core::slice::from_ref(f), "the host keeps it"))
+        };
+        if !ok {
+            return false;
         }
     }
 
@@ -416,6 +426,7 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle]) -> bool {
         },
         None => Some("no firmware handle"),
     };
+    const REFUSED: &str = "firmware's driver would not disconnect";
     for fs in devices.iter().filter(|fs| !fs[0].kept) {
         for (n, f) in fs.iter().enumerate() {
             if f.kept {
@@ -428,20 +439,19 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle]) -> bool {
             match disconnect(f.bdf) {
                 Some(what) => print_line(&format!("PCI: {}: the guest's ({what})", f.name)),
                 None if n == 0 => {
-                    // The whole device: no sibling has been disconnected.
-                    if !hide_device(host, fs, "firmware's driver would not disconnect") {
-                        return false;
+                    // The whole device; pass 2's hides are not repeated.
+                    let rest: Vec<&Function> = fs.iter().filter(|g| !g.kept).collect();
+                    for g in rest {
+                        if !hide(host, core::slice::from_ref(g), REFUSED) {
+                            return false;
+                        }
                     }
                     break;
                 }
                 None => {
-                    if !host.hide(f.bdf) {
-                        return refuse(&f.name);
+                    if !hide(host, core::slice::from_ref(f), REFUSED) {
+                        return false;
                     }
-                    print_line(&format!(
-                        "PCI: {}: firmware's driver would not disconnect (hidden from the guest)",
-                        f.name
-                    ));
                 }
             }
         }

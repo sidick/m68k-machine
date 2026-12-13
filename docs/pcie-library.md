@@ -1192,9 +1192,13 @@ and the driver declines, as it should.
 try-it VM, `\M68K.CFG` `interactive`) gave the guest no PCI, because the
 host itself drives some functions there: the disk `hostblk` serves through
 firmware's Block I/O, the ESP, the GOP display it presents on, the
-virtio input devices it reads. `pci::hand_over` now splits bus 0, the one
-this library enumerates (functions on other buses are left to firmware,
-untouched):
+virtio input devices it reads. `pci::hand_over` now splits the bus:
+
+- The guest is confined to bus 0, the only bus this library enumerates
+  (`EcamBackend::confine_guest_to_bus`). Everything behind a root port
+  stays the host's, with its firmware driver, and is hidden as below, so a
+  host disk behind a root port is protected too and its INTx never
+  reaches the guest.
 
 - The PCI function behind each handle the board uses (found through its
   device path and `EFI_PCI_IO_PROTOCOL.GetLocation`): the disk, the ESP,
@@ -1206,8 +1210,8 @@ untouched):
   config writes are dropped and counted, it is not polled for INTx. The
   host's own config accesses (`host_config_read`) are unaffected.
 - A device whose function 0 ends up hidden, because it is kept or because
-  its firmware driver will not let go, is hidden whole, with no sibling
-  disconnected: a guest scan that finds function 0 absent never looks at
+  its firmware driver will not let go, has all its functions hidden (any
+  bridge among them aside), with none disconnected: a guest scan that finds function 0 absent never looks at
   functions 1–7. Function 0 is disconnected first so that this can be
   decided before the siblings are touched.
 - Bridges are never kept or hidden. They stay visible and read-only, as

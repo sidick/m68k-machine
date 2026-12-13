@@ -75,7 +75,9 @@
 //! through [`PciBackend::config_read`], its config writes are dropped and
 //! counted ([`EcamBackend::refused_hidden_writes`]), and it is not polled
 //! for INTx. The host's own [`EcamBackend`] users are unaffected (they do
-//! not go through the guest's trait). **What this does not stop:** the
+//! not go through the guest's trait). [`EcamBackend::confine_guest_to_bus`]
+//! does the same for every function off one bus, without the list.
+//! **What this does not stop:** the
 //! function's BARs stay inside the aperture allow-list, so a guest that
 //! already knows their addresses can still reach them through the
 //! aperture; nothing on the guest's side learns them from config space.
@@ -169,6 +171,7 @@ pub struct EcamBackend<M: Mmio> {
     refused_hidden_writes: u32,
     hidden: [Bdf; MAX_HIDDEN],
     hidden_count: usize,
+    guest_bus: Option<u8>,
     layout: Option<HostLayout>,
 }
 
@@ -202,6 +205,7 @@ impl<M: Mmio> EcamBackend<M> {
             refused_hidden_writes: 0,
             hidden: [NO_FUNCTION.bdf; MAX_HIDDEN],
             hidden_count: 0,
+            guest_bus: None,
             layout: None,
         };
         for w in windows {
@@ -293,9 +297,28 @@ impl<M: Mmio> EcamBackend<M> {
         true
     }
 
-    /// Whether [`Self::hide`] has taken `bdf` off the guest's bus.
+    /// Confine the guest to one bus: every function on any other bus is
+    /// hidden as [`Self::hide`] hides one (module docs, "Functions the host
+    /// keeps"), without using the list. For a guest library that only
+    /// enumerates that bus, so nothing it could drive is lost, and the host
+    /// keeps whatever sits behind its root ports.
+    pub fn confine_guest_to_bus(&mut self, bus: u8) {
+        self.guest_bus = Some(bus);
+        let mut kept = 0;
+        for i in 0..self.function_count {
+            if self.functions[i].bdf.bus == bus {
+                self.functions[kept] = self.functions[i];
+                kept += 1;
+            }
+        }
+        self.function_count = kept;
+    }
+
+    /// Whether `bdf` is off the guest's bus: hidden by [`Self::hide`] or by
+    /// [`Self::confine_guest_to_bus`].
     pub fn is_hidden(&self, bdf: Bdf) -> bool {
-        self.hidden[..self.hidden_count].contains(&bdf)
+        self.guest_bus.is_some_and(|b| b != bdf.bus)
+            || self.hidden[..self.hidden_count].contains(&bdf)
     }
 
     /// Guest config writes dropped because the function is hidden.
@@ -822,6 +845,31 @@ mod tests {
         // Its INTx line is the host's: asserted, it does not reach the guest.
         h.borrow_mut().config.get_mut(&(0, 1, 0)).unwrap()[0x06] = 0x08;
         assert_eq!(b.intx_levels(), 0);
+    }
+
+    #[test]
+    fn a_guest_confined_to_one_bus_sees_and_hears_nothing_else() {
+        let mut host = Host::default();
+        host.function(0, 1, 0, 0x1AF4, 1, false); // the guest's
+        host.function(1, 0, 0, 0x1AF4, 2, false); // behind a root port
+        let (mut b, h) = backend(host);
+        assert_eq!(b.polled_functions(), 2);
+        b.confine_guest_to_bus(0);
+        assert_eq!(b.polled_functions(), 1);
+        assert!(b.is_hidden(bdf(1, 0, 0)) && !b.is_hidden(bdf(0, 1, 0)));
+        assert_eq!(b.config_read(bdf(1, 0, 0), 0, AccessWidth::W16), 0xFFFF);
+        assert_eq!(b.config_read(bdf(0, 1, 0), 0, AccessWidth::W16), 0x1AF4);
+        assert_eq!(
+            b.host_config_read(bdf(1, 0, 0), 0, AccessWidth::W16),
+            0x1AF4
+        );
+        b.config_write(bdf(1, 0, 0), 0x60, AccessWidth::W32, 7);
+        assert_eq!(h.borrow().config[&(1, 0, 0)][0x60], 0);
+        assert_eq!(b.refused_hidden_writes(), 1);
+        h.borrow_mut().config.get_mut(&(1, 0, 0)).unwrap()[0x06] = 0x08;
+        assert_eq!(b.intx_levels(), 0, "its INTx is the host's");
+        // The hide list is untouched and still usable.
+        assert!(b.hide(bdf(0, 1, 0)));
     }
 
     #[test]
