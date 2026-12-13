@@ -28,9 +28,11 @@
 //! buffers land (a framebuffer for `virtiogfx.card` is several MB, more
 //! than chip RAM), and the bridge's DMA table hands drivers its *host
 //! physical* address (`docs/pcibridge-protocol.md` §4a). A driver can
-//! only express 32 bits, so [`allocate`] asks for pages below 4 GiB first
-//! and takes them anywhere only when that fails, saying so: the RAM still
-//! works, but `pcie.library` refuses to translate it for DMA.
+//! only express 32 bits, so [`allocate`] tries every size below 4 GiB
+//! before any size anywhere, and says which it got: above 4 GiB the RAM
+//! still works, but `pcie.library` refuses to translate it for DMA. Chip
+//! RAM, also in the DMA table, comes from [`pages`] below 4 GiB too
+//! (`main.rs`).
 
 use alloc::string::String;
 
@@ -89,56 +91,60 @@ impl FastRam {
     }
 }
 
+/// Zeroed pages from boot services, never freed (this board never calls
+/// `ExitBootServices`, so they live for the run, like every other buffer
+/// it owns). `low` asks for them to end at or below 4 GiB.
+pub fn pages(bytes: usize, low: bool) -> Option<&'static mut [u8]> {
+    let pages = bytes.div_ceil(uefi::boot::PAGE_SIZE);
+    // MaxAddress names the highest address the allocation may END at.
+    let kind = if low {
+        AllocateType::MaxAddress(0xFFFF_FFFF)
+    } else {
+        AllocateType::AnyPages
+    };
+    let ptr = boot::allocate_pages(kind, MemoryType::LOADER_DATA, pages).ok()?;
+    let len = pages * uefi::boot::PAGE_SIZE;
+    // SAFETY: `allocate_pages` just returned this pointer as the start of a
+    // fresh, exclusively-owned allocation of `len` bytes; nothing else can
+    // alias it, and it is never freed (above).
+    let mem: &'static mut [u8] = unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
+    mem.fill(0);
+    Some(mem)
+}
+
+/// Whether `mem` ends at or below 4 GiB, so its host physical addresses
+/// fit a 32-bit bus address.
+pub fn below_4g(mem: &[u8]) -> bool {
+    mem.as_ptr() as u64 + mem.len() as u64 <= 1 << 32
+}
+
 /// Try to allocate [`PREFERRED_MB`] of fast RAM from UEFI boot services,
-/// below 4 GiB if possible (module docs), halving on failure down to
-/// [`FLOOR_MB`]. Returns the largest size
-/// that succeeded, or `None` if even the floor size failed.
+/// halving on failure down to [`FLOOR_MB`]: every size below 4 GiB first
+/// (module docs -- smaller DMA-reachable RAM beats larger RAM a driver
+/// cannot use), then every size anywhere. Returns the first that
+/// succeeded, or `None` if even the floor size failed everywhere.
 pub fn allocate() -> FastRam {
-    let mut size_mb = PREFERRED_MB;
-    loop {
-        let bytes = (size_mb as usize) * 1024 * 1024;
-        let pages = bytes.div_ceil(uefi::boot::PAGE_SIZE);
-        // MaxAddress names the highest address the allocation may END at.
-        let low = boot::allocate_pages(
-            AllocateType::MaxAddress(0xFFFF_FFFF),
-            MemoryType::LOADER_DATA,
-            pages,
-        );
-        let got = low.or_else(|_| {
-            boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
-        });
-        match got {
-            Ok(ptr) => {
-                let len = pages * uefi::boot::PAGE_SIZE;
-                // SAFETY: `allocate_pages` just returned this pointer as
-                // the start of a fresh, exclusively-owned allocation of
-                // `len` bytes; nothing else can alias it, and it lives
-                // until the program exits (never freed -- this board
-                // never calls `ExitBootServices`, so leaking it for the
-                // run's duration is fine, same reasoning as the chip RAM
-                // and ROM buffers this board never frees either).
-                let mem: &'static mut [u8] =
-                    unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), len) };
-                mem.fill(0);
-                let end = ptr.as_ptr() as u64 + len as u64;
+    for low in [true, false] {
+        let mut size_mb = PREFERRED_MB;
+        loop {
+            if let Some(mem) = pages((size_mb as usize) * 1024 * 1024, low) {
                 return FastRam {
+                    below_4g: below_4g(mem),
                     mem: Some(mem),
                     requested_mb: PREFERRED_MB,
                     got_mb: size_mb,
-                    below_4g: end <= 1 << 32,
                 };
             }
-            Err(_) if size_mb > FLOOR_MB => {
-                size_mb = (size_mb / 2).max(FLOOR_MB);
+            if size_mb == FLOOR_MB {
+                break;
             }
-            Err(_) => {
-                return FastRam {
-                    mem: None,
-                    requested_mb: PREFERRED_MB,
-                    got_mb: 0,
-                    below_4g: false,
-                };
-            }
+            size_mb = (size_mb / 2).max(FLOOR_MB);
         }
+    }
+    FastRam {
+        mem: None,
+        requested_mb: PREFERRED_MB,
+        got_mb: 0,
+        below_4g: false,
     }
 }

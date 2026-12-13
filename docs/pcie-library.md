@@ -1176,15 +1176,17 @@ finds no free run, or is larger than the aperture, is unmapped and narrated.
 Without `SLICES` the library falls back to the single bank, exactly as
 before.
 
-**Fast RAM must be DMA-reachable.** The card allocates one
+**RAM must be DMA-reachable.** The card allocates one
 `width*height*8` block of DMA memory and hands the GPU its 32-bit bus
 address. The DMA table already maps fast RAM (`MachineBus::dma_regions`),
 but its bus address is the host physical address of the board's buffer,
 which UEFI is free to place above 4 GiB. `board-qemu-q35/src/fast_ram.rs`
-now asks for the buffer below 4 GiB first (`AllocateType::MaxAddress`) and
-says on serial whether it got it: `fast RAM ... at 0x4be42000 (below
-4 GiB: DMA-reachable)`. Above 4 GiB, translation refuses rather than
-truncates and the driver declines, as it should.
+now tries every size below 4 GiB (`AllocateType::MaxAddress`) before any
+size anywhere, since smaller reachable RAM beats larger RAM no driver can
+use, and says on serial which it got: `fast RAM ... at 0x4be42000 (below
+4 GiB: DMA-reachable)`. Chip RAM, also in the table, comes from the same
+below-4-GiB pages. Above 4 GiB, translation refuses rather than truncates
+and the driver declines, as it should.
 
 **Interactive mode shares the bus.** Before this, interactive mode (the
 try-it VM, `\M68K.CFG` `interactive`) gave the guest no PCI, because the
@@ -1193,20 +1195,27 @@ firmware's Block I/O, the ESP, the GOP display it presents on, the
 virtio input devices it reads. `pci::hand_over` now splits the bus:
 
 - The PCI function behind each handle the board uses (found through its
-  device path and `EFI_PCI_IO_PROTOCOL.GetLocation`), and every virtio
-  input device (`1af4:1052`), is **hidden** with
+  device path and `EFI_PCI_IO_PROTOCOL.GetLocation`): the disk, the ESP,
+  the GOP it presents on, and every console-input, pointer and serial
+  handle (UEFI input is interactive mode's fallback, e.g. a USB keyboard
+  behind an xHCI); and every virtio input device (`1af4:1052`). These are
+  **hidden** with
   `EcamBackend::hide`: its config space reads all-ones to the guest, its
   config writes are dropped and counted, it is not polled for INTx. The
   host's own config accesses (`host_config_read`) are unaffected.
+- A device whose function 0 is kept is kept whole: a guest scan that finds
+  function 0 absent never looks at functions 1–7.
 - Bridges stay visible and read-only, as always.
 - Every other function is the guest's, and **firmware's driver is
   disconnected from it first** (`DisconnectController`): QEMU's trace shows
   `VirtioGpuDxe` resetting the GPU (`set_scanout res 0`, `res_unref`)
   before the guest library ever touches it, so firmware and the guest never
-  drive one device.
-- If a function the host uses cannot be hidden (the list is capped at 16),
-  the guest gets no PCI at all rather than a bus with the host's devices
-  on it. The serial log lists every function and its fate.
+  drive one device. A function whose driver will not let go is hidden
+  instead.
+- Everything the host keeps is hidden before any driver is disconnected. If
+  one cannot be hidden (the list is capped at 16), the guest gets no PCI at
+  all, and no firmware driver has been touched. The serial log lists every
+  function and its fate.
 
 **Not confined by hiding:** a hidden function's BARs are still inside the
 aperture allow-list, so a guest that already knew their addresses could
@@ -1220,4 +1229,7 @@ GPU's own QEMU console (`screendump device=gpu0`, or a second QEMU display
 head), not in the board's window. And the board scales absolute pointer
 positions to the 752×576 chipset canvas, so on a 1280×800 RTG screen the
 pointer covers only the top-left part. Clicks land; positions are scaled
-wrong.
+wrong. Which display the board presents on is firmware's first GOP handle:
+in both runs it was not on PCI (ARM's `ramfb`, or firmware's console
+splitter), or the VGA on q35, so the GPU went to the guest. A firmware that
+listed the GPU first would make the board keep it, and say so in the log.

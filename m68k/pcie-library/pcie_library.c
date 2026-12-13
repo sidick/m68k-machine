@@ -445,6 +445,10 @@ static void map_bars_banked(struct PcieShared *sh)
 {
     ULONG i, b, best_count = 0, best_size = 0;
 
+    /* The card keeps its slice state across a warm reboot (it has no reset
+     * of its own): an earlier library may have left the aperture sliced. */
+    if (sh->features & PCIB_FEAT_SLICES)
+        *(volatile ULONG *)(sh->regs + PCIB_SLICE_CONTROL) = 0;
     sh->bank_base = sh->win_base;
     if (sh->preassigned) {
         /* Firmware's BARs can be anywhere in the window. The aperture is one
@@ -650,8 +654,10 @@ static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
         }
 
         mask = probed & ~0xFUL;
-        if (mask == 0)
+        if (mask == 0 && (probed_hi == 0 || probed_hi == 0xFFFFFFFFUL))
             continue; /* unimplemented */
+        /* Before the size: a 64-bit BAR of 4 GiB or more has its whole
+         * low half (mask 0) as size, and must be said, not skipped. */
         if (probed_hi != 0xFFFFFFFFUL) {
             dbg("pcie.library: %02lx:%02lx.%lx BAR%ld is 4 GiB or larger -- "
                 "left alone\n", (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn,

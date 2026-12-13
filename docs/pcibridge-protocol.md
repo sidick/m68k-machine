@@ -276,7 +276,10 @@ slices of `SLICE_BYTES = 0x80000` (512 KB) instead of one bank: aperture
 offset `k` reaches PCI address `SLICE_TABLE[k / SLICE_BYTES] + k %
 SLICE_BYTES`, where the table entry is the full 64-bit `base_hi:base_lo`.
 `APERTURE_BASE` is ignored while slicing is on, and keeps its value for
-when it goes off. The sum is checked: an access whose address would pass
+when it goes off. Like every register here, `SLICE_CONTROL` and the table
+survive a warm reboot (the card has no reset of its own), so a library that
+uses the bank on a card with `SLICES` writes `SLICE_CONTROL = 0` first, as
+`pcie.library` does. The sum is checked: an access whose address would pass
 `2^64 - 1` reaches nothing — reads return all-ones at the access width,
 writes are discarded. Everything else in §5 holds per slice: address
 invariance, byte lanes, natural-width sized accesses (a sized access lies

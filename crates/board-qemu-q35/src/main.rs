@@ -32,7 +32,6 @@ mod present;
 mod storage;
 mod virtio_input;
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -701,16 +700,23 @@ fn boot_guest(
         report_rom_identify("ext", ext);
     }
 
-    // Heap-allocate via the `uefi` crate's boot-services-backed allocator
-    // (`Cargo.toml`'s `global_allocator` feature): 2 MB is too large for
-    // this payload's stack, and unlike `board-qemu-virt` this board
-    // already has a real allocator, so there is no need for a bump
-    // arena — see this crate's `Cargo.toml` doc comment.
-    let mut chip_ram: Box<[u8; CHIP_RAM_SIZE]> =
-        match vec![0u8; CHIP_RAM_SIZE].into_boxed_slice().try_into() {
-            Ok(b) => b,
-            Err(_) => unreachable!("boxed_slice has exactly CHIP_RAM_SIZE elements"),
-        };
+    // From boot services (2 MB is too large for this payload's stack), and
+    // below 4 GiB when it can be: chip RAM is in the bridge's DMA table at
+    // its host physical address, which a PCI driver can only express in 32
+    // bits (`fast_ram` module docs). Anywhere is the fallback, said so.
+    let chip_ram: &'static mut [u8; CHIP_RAM_SIZE] = {
+        let mem = fast_ram::pages(CHIP_RAM_SIZE, true)
+            .or_else(|| fast_ram::pages(CHIP_RAM_SIZE, false))
+            .expect("boot services cannot spare 2 MB for chip RAM");
+        if !fast_ram::below_4g(mem) {
+            print_line("chip RAM: NOT below 4 GiB -- not DMA-reachable by PCI drivers");
+        }
+        let len = mem.len();
+        match (&mut mem[..CHIP_RAM_SIZE]).try_into() {
+            Ok(a) => a,
+            Err(_) => unreachable!("pages() returned {len} >= CHIP_RAM_SIZE bytes"),
+        }
+    };
 
     // Fast RAM: allocated from boot services, matching
     // `machine-hosted`'s 256 MB default (`tools/amibake/m68k-machine.toml`'s
@@ -731,7 +737,7 @@ fn boot_guest(
     // the pcibridge it describes).
     let mut dt_blob = vec![0u8; machine_core::fdt::MACHINE_TREE_MAX];
 
-    let mut machine_bus = MachineBus::new(&mut chip_ram, main_rom);
+    let mut machine_bus = MachineBus::new(chip_ram, main_rom);
     if let Some(ext) = ext_rom {
         machine_bus = machine_bus.with_ext_rom(ext);
     }
@@ -765,10 +771,33 @@ fn boot_guest(
         if let Some(host) = ecam.as_mut() {
             let mut in_use: Vec<uefi::Handle> = Vec::new();
             in_use.extend(rdb_scan.handle);
-            if let Ok(image) = boot::open_protocol_exclusive::<uefi::proto::loaded_image::LoadedImage>(
-                boot::image_handle(),
-            ) {
+            // SAFETY: `GetProtocol`, read-only use of our own image's
+            // `DeviceHandle` in this scope.
+            if let Ok(image) = unsafe {
+                boot::open_protocol::<uefi::proto::loaded_image::LoadedImage>(
+                    boot::OpenProtocolParams {
+                        handle: boot::image_handle(),
+                        agent: boot::image_handle(),
+                        controller: None,
+                    },
+                    boot::OpenProtocolAttributes::GetProtocol,
+                )
+            } {
                 in_use.extend(image.device()); // the ESP's disk
+            }
+            // The host's own console input (UEFI keys and pointers are
+            // interactive mode's fallback when there is no virtio-input --
+            // a USB keyboard behind an xHCI, say) and serial devices: the
+            // controllers behind them stay the host's.
+            use uefi::proto::console::pointer::{AbsolutePointer, Pointer};
+            use uefi::proto::console::{serial::Serial, text::Input};
+            for handles in [
+                boot::find_handles::<Input>(),
+                boot::find_handles::<Pointer>(),
+                boot::find_handles::<AbsolutePointer>(),
+                boot::find_handles::<Serial>(),
+            ] {
+                in_use.extend(handles.unwrap_or_default());
             }
             let shown = interactive::Display::handle();
             for h in boot::find_handles::<GraphicsOutput>().unwrap_or_default() {
