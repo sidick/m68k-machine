@@ -836,9 +836,15 @@ The scripted real-ROM tests, including the hosted `rtgboard` RTG screen
 
 **The board's pixel mapping** (`board-qemu-q35` interactive mode,
 `canvas_to_screen`) turns a host pixel into these display coordinates by
-inverting the chipset renderer's canvas layout. It takes each row's mode
-from the renderer's own copper walk (`render::display_mode_at_row`), not
-from the chipset's `BPLCON0`. The chipset has no live copper, so its
+inverting the chipset renderer's canvas layout
+(`render::DisplayLayout::canvas_to_display`, unit-tested in
+`machine-core`). The layout is the one the renderer returned for the
+frame last presented (`Renderer::render_with_layout`), so a click is
+mapped by the picture it was aimed at. Each row's mode comes from that
+copper walk, not from the chipset's `BPLCON0`, and the screen's size
+from the first band that actually paints. Only a band that paints
+decides interlace: band 0 carries whatever the CPU last wrote, often
+with no planes. The chipset has no live copper, so its
 `BPLCON0` is only what the CPU last wrote, while an OS screen sets its
 mode through its copper list. Reading it gave a hires Workbench's
 pointer half its X: aimed at the Tools menu, a click opened Window.

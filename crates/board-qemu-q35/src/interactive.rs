@@ -30,7 +30,7 @@ use core::time::Duration;
 
 use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::input::button;
-use machine_core::render::{DisplayLayout, Renderer, RowMode};
+use machine_core::render::{DisplayLayout, Renderer};
 use machine_core::MachineBus;
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
 use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput};
@@ -207,6 +207,9 @@ pub struct Display {
     origin: (usize, usize),
     dims: (usize, usize),
     host: (usize, usize),
+    /// The layout of the frame last presented: what the user aimed at, so
+    /// what a pointer is mapped by (`Input::poll`).
+    layout: Option<DisplayLayout>,
 }
 
 impl Display {
@@ -240,6 +243,7 @@ impl Display {
             origin,
             dims: (sw, sh),
             host: (w, h),
+            layout: None,
         })
     }
 
@@ -258,7 +262,8 @@ impl Display {
         let Some(mut fb) = Framebuffer::new(&mut self.staging, MAX_WIDTH, MAX_HEIGHT) else {
             return;
         };
-        Renderer::new().render(&bus.chipset, bus.chip_ram(), &mut fb);
+        self.layout =
+            Some(Renderer::new().render_with_layout(&bus.chipset, bus.chip_ram(), &mut fb));
         let f = self.factor;
         let (sw, sh) = self.dims;
         for dy in 0..sh {
@@ -312,59 +317,16 @@ fn scale_reading(n: u64, size: u128, range: u64) -> u128 {
     u128::from(n.min(range)) * size / u128::from(range.max(1))
 }
 
-/// The display mode canvas row `cy` shows, from the renderer's copper
-/// walk (`layout`, built once per poll). Not `bus.chipset.bplcon0`: that is
-/// only what the CPU last wrote, while an OS screen sets its mode through
-/// its copper list, which the renderer replays without touching the
-/// chipset -- reading it mapped a hires Workbench's pointer at half its X.
-fn row_mode(layout: &DisplayLayout, cy: i64) -> RowMode {
-    layout.mode_at_row(u32::try_from(cy.max(0)).unwrap_or(u32::MAX))
-}
-
-/// The guest screen's pixel size, from the display mode at the top of the
-/// painted window: the space absolute positions are in.
+/// The guest screen's pixel size, from the mode of the screen being shown
+/// (`DisplayLayout::screen_mode`): the space absolute positions are in.
+/// Not `bus.chipset.bplcon0`, which is only what the CPU last wrote, while
+/// an OS screen sets its mode through its copper list -- reading it mapped
+/// a hires Workbench's pointer at half its X.
 fn screen_size(layout: &DisplayLayout) -> (i32, i32) {
-    let m = row_mode(layout, 0);
-    let m = row_mode(layout, m.window_top as i64);
+    let m = layout.screen_mode();
     (
         if m.hires { 640 } else { 320 },
         if m.lace { 512 } else { 256 },
-    )
-}
-
-/// A canvas pixel as a guest display pixel: in the row's own resolution,
-/// measured from the View's origin, which is what the input driver expects
-/// before it subtracts a screen's `LeftEdge`/`TopEdge`
-/// (`docs/input-protocol.md` §16).
-///
-/// The origin is the chipset's own DIWSTRT: what the CPU set up for the
-/// View, which Intuition measures screen positions from (`render.rs`'s
-/// geometry: x0 = hstart rounded down to even, y0 = vstart). The
-/// renderer's canvas is lores-equivalent horizontally, so a hires row has
-/// two display pixels per canvas pixel. Vertically it is one row per
-/// raster line, except that from the painted window's top an interlaced
-/// picture is woven two rows per line, each a laced row. On a laced
-/// display every whole line above the window (a laced screen opened lower
-/// than the origin, as Intuition opens one) therefore counts double, and
-/// the woven rows once.
-///
-/// The layout is the live one at poll time, not the frame last presented;
-/// they differ for at most a frame while a screen changes.
-fn canvas_to_screen(bus: &MachineBus, layout: &DisplayLayout, cx: i64, cy: i64) -> (i32, i32) {
-    let c = &bus.chipset;
-    let x0 = ((c.diwstrt & 0xFF) as i64 / 2) * 2;
-    let y0 = (c.diwstrt >> 8) as i64;
-    let m = row_mode(layout, cy);
-    let top = m.window_top as i64;
-    let sx = (cx - x0) * if m.hires { 2 } else { 1 };
-    let sy = match (m.lace, cy >= top) {
-        (true, true) => (top - y0) * 2 + (cy - top),
-        (true, false) => (cy - y0) * 2,
-        (false, _) => cy - y0,
-    };
-    (
-        sx.clamp(0, i16::MAX as i64) as i32,
-        sy.clamp(0, i16::MAX as i64) as i32,
     )
 }
 
@@ -466,9 +428,17 @@ impl Input {
 
     /// Drain what UEFI has queued into the guest's input card.
     pub fn poll(&mut self, bus: &mut MachineBus, display: Option<&Display>) {
-        // One copper walk per poll, shared by every reading mapped below.
-        let layout = DisplayLayout::new(&bus.chipset, bus.chip_ram());
-        let (w, h) = screen_size(&layout);
+        // Map by the frame last presented (the picture the user aimed at);
+        // without a display, walk the copper list once for this poll.
+        let fresh;
+        let layout = match display.and_then(|d| d.layout.as_ref()) {
+            Some(l) => l,
+            None => {
+                fresh = DisplayLayout::new(&bus.chipset, bus.chip_ram());
+                &fresh
+            }
+        };
+        let (w, h) = screen_size(layout);
         // Where a tablet reading lands on the guest screen, computed before
         // the card is borrowed out of the bus.
         let tablet_to_screen = |nx: u64, ny: u64, range: (u64, u64)| -> Option<(i32, i32)> {
@@ -476,7 +446,9 @@ impl Input {
             let hx = scale_reading(nx, d.host.0 as u128, range.0) as i64;
             let hy = scale_reading(ny, d.host.1 as u128, range.1) as i64;
             let (cx, cy) = d.host_to_canvas(hx, hy)?;
-            Some(canvas_to_screen(bus, &layout, cx, cy))
+            // Display coordinates from the View's origin, the chipset's own
+            // DIWSTRT (docs/input-protocol.md §16).
+            Some(layout.canvas_to_display(bus.chipset.diwstrt, cx, cy))
         };
         // The same reading as a fraction of the display the user is looking
         // at: what the guest driver scales to an RTG screen, whose size only
