@@ -5424,36 +5424,56 @@ fn kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource() {
             );
         }
         assert!(
-            !serial.lines().any(|l| l.starts_with("DTPROBE") && l.ends_with("FAIL")),
+            // The serial log prefixes guest lines with "GUEST | ".
+            !serial.lines().any(|l| l.contains("DTPROBE") && l.ends_with("FAIL")),
             "{label}: a DTPROBE check failed:\n{serial}"
         );
     }
 
     // The same tree with NOP tokens before the root and before its first
-    // property: legal FDT (libfdt leaves NOPs behind when it deletes),
-    // accepted by the resource, and every fact DTProbe checks is unchanged,
-    // so its raw structure-block reads must step over them and still pass.
+    // property. Both are legal FDT and accepted by the resource. The one
+    // inside the root is what libfdt leaves when it deletes; the one before
+    // the root is spec-legal but not something libfdt itself produces.
+    // Every fact DTProbe checks is unchanged, so its raw structure-block
+    // reads must step over them and still pass.
     let blob = std::fs::read(&plain_dump).expect("the plain run dumped its tree");
     let nopped = std::env::temp_dir().join(format!(
         "machine-hosted-dtprobe-{}-nops.dtb",
         std::process::id()
     ));
-    std::fs::write(&nopped, with_nops_around_the_root(&blob)).unwrap();
+    let nops = with_nops_around_the_root(&blob);
+    machine_core::fdt::Fdt::new(&nops)
+        .and_then(|f| f.validate())
+        .expect("the host's own reader accepts the NOP'd tree");
+    std::fs::write(&nopped, &nops).unwrap();
+    let _ = std::fs::remove_file(&plain_dump);
     let serial = run_dtprobe(
         "nops",
         &["--dtboard", "--dtboard-blob", nopped.to_str().unwrap()],
         &hd,
     );
+    let _ = std::fs::remove_file(&nopped);
+    // Positive evidence the NOP'd tree is the one that was served and
+    // registered, not a generated one.
+    let registered = format!(
+        "devicetree.resource: 6 node(s), 13 properties, {} bytes",
+        nops.len()
+    );
     for marker in [
-        "DTPROBE base +46 is the structure block (the root's name after its BEGIN_NODE): expected $00000001 got $00000001 PASS",
+        registered.as_str(),
+        "DTPROBE the structure block holds the root's BEGIN_NODE, then its name: expected $00000001 got $00000001 PASS",
         "DTPROBE base +50 is the strings block (the root's first property name offset): expected $00000001 got $00000001 PASS",
+        "DTPROBE base +46 is the structure block (blocks as far apart as the served header says): expected $00000001 got $00000001 PASS",
         "DTPROBE result: ALL PASS",
     ] {
         assert!(serial.contains(marker), "nops: expected {marker:?} -- serial log:\n{serial}");
     }
-    for f in [&plain_dump, &nopped] {
-        let _ = std::fs::remove_file(f);
-    }
+    assert!(
+        !serial
+            .lines()
+            .any(|l| l.contains("DTPROBE") && l.ends_with("FAIL")),
+        "nops: a DTPROBE check failed:\n{serial}"
+    );
 }
 
 /// `blob` with an `FDT_NOP` before the root's `BEGIN_NODE` and another after

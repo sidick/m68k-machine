@@ -12,9 +12,9 @@
 # binaries are rc27 builds. /opt/m68k-amigaos-gcc-16.2 is a symlink to
 # whichever release candidate is current, and each one emits different
 # bytes, so a rebuild after a toolchain update changes the binaries
-# without any source change. Override with $M68K_CC. The script refuses to guess: it prints which compiler it
-# is using, and the verification below checks the *output*, not the
-# compiler's good intentions.
+# without any source change. Override with $M68K_CC. The script refuses
+# to guess: it prints which compiler it is using, and the verification
+# below checks the *output*, not the compiler's good intentions.
 #
 # ROM-SAFETY IS CHECKED, NOT ASSUMED (docs/pcie-library.md section 2): the
 # library's object files must contain no .data and no .bss at all.

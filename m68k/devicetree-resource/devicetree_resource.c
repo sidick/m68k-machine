@@ -118,11 +118,6 @@ AT(DtBase, strings, DT_BASE_STRINGS);
 /* ---- FDT validation + build (section 5) ------------------------------ */
 
 #define FDT_MAGIC      0xd00dfeedUL
-#define TOK_BEGIN_NODE 1UL
-#define TOK_END_NODE   2UL
-#define TOK_PROP       3UL
-#define TOK_NOP        4UL
-#define TOK_END        9UL
 #define MAX_DEPTH      16
 #define MAX_ITEMS      4096UL
 
@@ -189,7 +184,7 @@ static BOOL parse_fdt(const UBYTE *blob, ULONG blob_len, APTR arena,
             return FALSE;
         at += 4;
         switch (tok) {
-        case TOK_BEGIN_NODE: {
+        case DT_TOK_BEGIN_NODE: {
             ULONG n = 0, padded;
             struct DtNode *node = NULL;
 
@@ -223,14 +218,14 @@ static BOOL parse_fdt(const UBYTE *blob, ULONG blob_len, APTR arena,
             at += padded;
             break;
         }
-        case TOK_END_NODE:
+        case DT_TOK_END_NODE:
             if (depth == 0)
                 return FALSE;
             depth--;
             if (depth == 0)
                 root_closed = TRUE;
             break;
-        case TOK_PROP: {
+        case DT_TOK_PROP: {
             ULONG len, nameoff, pad, n = 0;
 
             if (depth == 0)
@@ -269,9 +264,9 @@ static BOOL parse_fdt(const UBYTE *blob, ULONG blob_len, APTR arena,
             at += pad;
             break;
         }
-        case TOK_NOP:
+        case DT_TOK_NOP:
             break;
-        case TOK_END:
+        case DT_TOK_END:
             if (depth != 0 || !root_closed)
                 return FALSE;
             *nodes_out = nodes;

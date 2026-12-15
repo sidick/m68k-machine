@@ -1478,8 +1478,13 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     }
 
     if let Some(path) = &args.dtboard_dump {
-        // `--dtboard-dump` requires `--dtboard`, so the card is there.
-        if let Some(card) = bus.0.dtboard() {
+        // `--dtboard-dump` requires `--dtboard`, so the card should be there.
+        let card = bus.0.dtboard();
+        if card.is_none() {
+            console
+                .diag("dtboard: --dtboard-dump, but no dtboard card is on the bus; nothing dumped");
+        }
+        if let Some(card) = card {
             match card.status() {
                 machine_core::dtboard::status::OK if !card.blob().is_empty() => {
                     match std::fs::write(path, card.blob()) {

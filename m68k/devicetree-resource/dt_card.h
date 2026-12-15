@@ -49,9 +49,12 @@
 #define DT_PROP_LEN       8
 #define DT_PROP_VALUE     12
 
-/* FDT structure-block tokens, for DTProbe's raw read of the block. */
-#define DT_TOK_BEGIN_NODE 1
-#define DT_TOK_PROP       3
-#define DT_TOK_NOP        4
+/* FDT structure-block tokens (Devicetree Specification v0.4 §5.4), for the
+ * resource's parser and DTProbe's raw read of the block. */
+#define DT_TOK_BEGIN_NODE 1UL
+#define DT_TOK_END_NODE   2UL
+#define DT_TOK_PROP       3UL
+#define DT_TOK_NOP        4UL
+#define DT_TOK_END        9UL
 
 #endif

@@ -328,21 +328,40 @@ int main(void)
         /* The structure block, read raw: NOPs may come first, then the
          * root's BEGIN_NODE, its name (empty, so one padded longword),
          * more NOPs, and its first PROP token, length and name offset.
-         * The name must sit right after BEGIN_NODE, and the name offset
-         * must land on the first property's name in the strings block:
-         * that pins +46 and +50 exactly. The walk is bounded by the
-         * tree's own size; the resource has validated it. */
-        while (*tok == DT_TOK_NOP)
-            tok++;
-        check((CONST_STRPTR)"base +46 is the structure block (the root's name after its BEGIN_NODE)",
-              1, tok[0] == DT_TOK_BEGIN_NODE && FIELD(root, DT_NODE_NAME) == (APTR)&tok[1]);
-        tok += 2;
-        while (*tok == DT_TOK_NOP)
-            tok++;
-        check((CONST_STRPTR)"base +50 is the strings block (the root's first property name offset)",
-              1, first_prop && tok[0] == DT_TOK_PROP &&
-                     (const char *)DT_GetPropName(first_prop) ==
-                         (const char *)FIELD(res, DT_BASE_STRINGS) + tok[2]);
+         * The name offset must land exactly on the first property's name
+         * in the strings block, which pins +50. +46 is then pinned by the
+         * distance between the two blocks, which must equal the offsets
+         * in the header of the blob the card served. Each NOP run is
+         * bounded, so a wrong +46 fails a check instead of walking off
+         * into memory. */
+        {
+            struct ConfigDev *dt =
+                ExpansionBase ? FindConfigDev(NULL, DTBOARD_MANUFACTURER, DTBOARD_PRODUCT) : NULL;
+            const UBYTE *regs = dt ? (const UBYTE *)dt->cd_BoardAddr : NULL;
+            const ULONG *hdr = regs ? (const ULONG *)(regs + *(const ULONG *)(regs + DTB_FDT_OFFSET))
+                                    : NULL;
+            const UBYTE *structs = (const UBYTE *)FIELD(res, DT_BASE_STRUCTS);
+            const UBYTE *strings = (const UBYTE *)FIELD(res, DT_BASE_STRINGS);
+            ULONG n = 0;
+            BOOL root_ok;
+
+            while (n < 16 && tok[n] == DT_TOK_NOP)
+                n++;
+            root_ok = tok[n] == DT_TOK_BEGIN_NODE && FIELD(root, DT_NODE_NAME) == (APTR)&tok[n + 1];
+            check((CONST_STRPTR)"the structure block holds the root's BEGIN_NODE, then its name", 1,
+                  root_ok);
+            if (root_ok) {
+                n += 2;
+                while (n < 32 && tok[n] == DT_TOK_NOP)
+                    n++;
+                check((CONST_STRPTR)"base +50 is the strings block (the root's first property name offset)",
+                      1, first_prop && tok[n] == DT_TOK_PROP &&
+                             (const char *)DT_GetPropName(first_prop) ==
+                                 (const char *)strings + tok[n + 2]);
+            }
+            check((CONST_STRPTR)"base +46 is the structure block (blocks as far apart as the served header says)",
+                  1, hdr && (LONG)(structs - strings) == (LONG)hdr[2] - (LONG)hdr[3]);
+        }
         bad = layout_mismatches(root, NULL, &nodes, &props);
         check((CONST_STRPTR)"node/property fields disagreeing with the calls", 0, bad);
         KPrintF((CONST_STRPTR)"DTPROBE layout walked %ld node(s), %ld propert%s\n",
