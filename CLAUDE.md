@@ -85,7 +85,10 @@ cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
   (`rtgboard-card`, `prometheus-library`, `pcie-library`, `virtionet-device`,
   `devicetree-resource`;
   `pcie-library` and `devicetree-resource` are built with the AmigaDev 16.2 GCC under
-  `/opt/m68k-amigaos-gcc-16.2`, the rest still with `/opt/amiga/bin`). Each
+  `/opt/m68k-amigaos-gcc-16.2`, a symlink to the current release candidate,
+  the rest still with `/opt/amiga/bin`). Different release candidates emit
+  different bytes, so a rebuild after a toolchain update changes committed
+  binaries with no source change. Each
   device has a `docs/*-protocol.md` contract document — the register
   map is specified there, not discovered from code.
 

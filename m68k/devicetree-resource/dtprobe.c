@@ -91,17 +91,17 @@ static ULONG layout_mismatches(APTR node, APTR parent, ULONG *nodes, ULONG *prop
     APTR p, c;
 
     (*nodes)++;
-    bad += FIELD(node, 0) != (parent ? DT_GetChild(parent, node) : NULL);
-    bad += FIELD(node, 4) != DT_GetParent(node);
-    bad += FIELD(node, 8) != (APTR)DT_GetKeyName(node);
-    bad += FIELD(node, 12) != DT_GetChild(node, NULL);
-    bad += FIELD(node, 16) != DT_GetProperty(node, NULL);
+    bad += FIELD(node, DT_NODE_NEXT) != (parent ? DT_GetChild(parent, node) : NULL);
+    bad += FIELD(node, DT_NODE_PARENT) != DT_GetParent(node);
+    bad += FIELD(node, DT_NODE_NAME) != (APTR)DT_GetKeyName(node);
+    bad += FIELD(node, DT_NODE_CHILD) != DT_GetChild(node, NULL);
+    bad += FIELD(node, DT_NODE_PROPS) != DT_GetProperty(node, NULL);
     for (p = DT_GetProperty(node, NULL); p; p = DT_GetProperty(node, p)) {
         (*props)++;
-        bad += FIELD(p, 0) != DT_GetProperty(node, p);
-        bad += FIELD(p, 4) != (APTR)DT_GetPropName(p);
-        bad += (ULONG)FIELD(p, 8) != DT_GetPropLen(p);
-        bad += FIELD(p, 12) != (APTR)DT_GetPropValue(p);
+        bad += FIELD(p, DT_PROP_NEXT) != DT_GetProperty(node, p);
+        bad += FIELD(p, DT_PROP_NAME) != (APTR)DT_GetPropName(p);
+        bad += (ULONG)FIELD(p, DT_PROP_LEN) != DT_GetPropLen(p);
+        bad += FIELD(p, DT_PROP_VALUE) != (APTR)DT_GetPropValue(p);
     }
     for (c = DT_GetChild(node, NULL); c; c = DT_GetChild(node, c))
         bad += layout_mismatches(c, node, nodes, props);
@@ -316,23 +316,33 @@ int main(void)
         ULONG nodes = 0, props = 0, bad;
         APTR first_prop = DT_GetProperty(root, NULL);
 
-        check((CONST_STRPTR)"base +34 is exec's base", 1, FIELD(res, 34) == (APTR)sys);
-        check((CONST_STRPTR)"base +38 is the root", 1, FIELD(res, 38) == root);
+        const ULONG *tok = (const ULONG *)FIELD(res, DT_BASE_STRUCTS);
+
+        check((CONST_STRPTR)"base +34 is exec's base", 1,
+              FIELD(res, DT_BASE_EXEC) == (APTR)sys);
+        check((CONST_STRPTR)"base +38 is the root", 1, FIELD(res, DT_BASE_ROOT) == root);
         check((CONST_STRPTR)"base +42 is the \"(null)\" the name calls return", 1,
-              FIELD(res, 42) == (APTR)DT_GetKeyName(NULL));
-        /* The structure block opens with the root's BEGIN_NODE token, and
-         * the root's name follows it. */
-        check((CONST_STRPTR)"base +46 is the structure block (the root's name at +4)", 1,
-              *(ULONG *)FIELD(res, 46) == 1 &&
-                  FIELD(root, 8) == (APTR)((UBYTE *)FIELD(res, 46) + 4));
-        /* Names are offsets into the strings block; a tree this size keeps
-         * them all well inside 4 KiB of its start. Either block may come
-         * first in the blob. */
-        check((CONST_STRPTR)"base +50 is the strings block holding the root's first property name",
-              1, first_prop && (UBYTE *)DT_GetPropName(first_prop) >= (UBYTE *)FIELD(res, 50) &&
-                     (UBYTE *)DT_GetPropName(first_prop) < (UBYTE *)FIELD(res, 50) + 4096);
+              FIELD(res, DT_BASE_NULL_NAME) == (APTR)DT_GetKeyName(NULL));
         check((CONST_STRPTR)"the root's name is empty", 1,
-              ((const char *)FIELD(root, 8))[0] == 0);
+              ((const char *)FIELD(root, DT_NODE_NAME))[0] == 0);
+        /* The structure block, read raw: NOPs may come first, then the
+         * root's BEGIN_NODE, its name (empty, so one padded longword),
+         * more NOPs, and its first PROP token, length and name offset.
+         * The name must sit right after BEGIN_NODE, and the name offset
+         * must land on the first property's name in the strings block:
+         * that pins +46 and +50 exactly. The walk is bounded by the
+         * tree's own size; the resource has validated it. */
+        while (*tok == DT_TOK_NOP)
+            tok++;
+        check((CONST_STRPTR)"base +46 is the structure block (the root's name after its BEGIN_NODE)",
+              1, tok[0] == DT_TOK_BEGIN_NODE && FIELD(root, DT_NODE_NAME) == (APTR)&tok[1]);
+        tok += 2;
+        while (*tok == DT_TOK_NOP)
+            tok++;
+        check((CONST_STRPTR)"base +50 is the strings block (the root's first property name offset)",
+              1, first_prop && tok[0] == DT_TOK_PROP &&
+                     (const char *)DT_GetPropName(first_prop) ==
+                         (const char *)FIELD(res, DT_BASE_STRINGS) + tok[2]);
         bad = layout_mismatches(root, NULL, &nodes, &props);
         check((CONST_STRPTR)"node/property fields disagreeing with the calls", 0, bad);
         KPrintF((CONST_STRPTR)"DTPROBE layout walked %ld node(s), %ld propert%s\n",

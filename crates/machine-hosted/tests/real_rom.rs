@@ -271,6 +271,19 @@ fn find_xdftool() -> String {
 /// the time this is called the boot run itself already succeeded and the
 /// fixture is known present.
 fn xdftool_read(hdf: &str, guest_path: &str) -> String {
+    String::from_utf8(xdftool_read_bytes(hdf, guest_path))
+        .unwrap_or_else(|e| panic!("{hdf}:{guest_path} is not UTF-8: {e}"))
+}
+
+/// [`xdftool_read`] for a file a guest tool may have filled with anything
+/// (a broken layout makes `ListDeviceTree` print whatever memory it walks
+/// into): decoded lossily, so the caller can still show what was written.
+fn xdftool_read_lossy(hdf: &str, guest_path: &str) -> String {
+    String::from_utf8_lossy(&xdftool_read_bytes(hdf, guest_path)).into_owned()
+}
+
+/// The raw bytes of one file in an HDF image.
+fn xdftool_read_bytes(hdf: &str, guest_path: &str) -> Vec<u8> {
     // Unique per call, not just per process: tests run in parallel in one
     // process, and two of them read the same guest path from different
     // images. With a shared name one removed the other's file before it
@@ -292,12 +305,7 @@ fn xdftool_read(hdf: &str, guest_path: &str) -> String {
         "{xdftool} -r {hdf} read {guest_path} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // Lossy: a guest tool gone wrong can write any bytes, and the caller
-    // still wants to show what it wrote.
-    let contents = String::from_utf8_lossy(
-        &std::fs::read(&out_path).unwrap_or_else(|e| panic!("read {out_path:?}: {e}")),
-    )
-    .into_owned();
+    let contents = std::fs::read(&out_path).unwrap_or_else(|e| panic!("read {out_path:?}: {e}"));
     let _ = std::fs::remove_file(&out_path);
     contents
 }
@@ -5355,8 +5363,19 @@ fn kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource() {
     if !have_fixtures(&[&rom, &hd]) {
         return;
     }
+    let plain_dump = std::env::temp_dir().join(format!(
+        "machine-hosted-dtprobe-{}-plain.dtb",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&plain_dump);
+    let plain_dump_arg = plain_dump.to_str().unwrap().to_string();
     for (label, extra, nodes, pci_markers) in [
-        ("plain", vec!["--dtboard"], 6, vec![]),
+        (
+            "plain",
+            vec!["--dtboard", "--dtboard-dump", plain_dump_arg.as_str()],
+            6,
+            vec![],
+        ),
         (
             "legacy",
             vec!["--dtboard", "--pcibridge=pcie"],
@@ -5409,6 +5428,60 @@ fn kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource() {
             "{label}: a DTPROBE check failed:\n{serial}"
         );
     }
+
+    // The same tree with NOP tokens before the root and before its first
+    // property: legal FDT (libfdt leaves NOPs behind when it deletes),
+    // accepted by the resource, and every fact DTProbe checks is unchanged,
+    // so its raw structure-block reads must step over them and still pass.
+    let blob = std::fs::read(&plain_dump).expect("the plain run dumped its tree");
+    let nopped = std::env::temp_dir().join(format!(
+        "machine-hosted-dtprobe-{}-nops.dtb",
+        std::process::id()
+    ));
+    std::fs::write(&nopped, with_nops_around_the_root(&blob)).unwrap();
+    let serial = run_dtprobe(
+        "nops",
+        &["--dtboard", "--dtboard-blob", nopped.to_str().unwrap()],
+        &hd,
+    );
+    for marker in [
+        "DTPROBE base +46 is the structure block (the root's name after its BEGIN_NODE): expected $00000001 got $00000001 PASS",
+        "DTPROBE base +50 is the strings block (the root's first property name offset): expected $00000001 got $00000001 PASS",
+        "DTPROBE result: ALL PASS",
+    ] {
+        assert!(serial.contains(marker), "nops: expected {marker:?} -- serial log:\n{serial}");
+    }
+    for f in [&plain_dump, &nopped] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// `blob` with an `FDT_NOP` before the root's `BEGIN_NODE` and another after
+/// the root's (empty, one-longword) name, header fixed up to match.
+fn with_nops_around_the_root(blob: &[u8]) -> Vec<u8> {
+    let be = |o: usize| u32::from_be_bytes(blob[o..o + 4].try_into().unwrap()) as usize;
+    let off_struct = be(8);
+    assert_eq!(
+        be(off_struct),
+        1,
+        "the structure block opens with the root's BEGIN_NODE"
+    );
+    let nop = 4u32.to_be_bytes();
+    let mut out = blob[..off_struct].to_vec();
+    out.extend_from_slice(&nop);
+    out.extend_from_slice(&blob[off_struct..off_struct + 8]); // BEGIN_NODE, ""
+    out.extend_from_slice(&nop);
+    out.extend_from_slice(&blob[off_struct + 8..]);
+    let mut put = |o: usize, v: usize| out[o..o + 4].copy_from_slice(&(v as u32).to_be_bytes());
+    put(4, be(4) + 8); // totalsize
+    for field in [12, 16] {
+        // strings / memory reservations, if they follow the structure block
+        if be(field) > off_struct {
+            put(field, be(field) + 8);
+        }
+    }
+    put(36, be(36) + 8); // size_dt_struct
+    out
 }
 
 /// Without the card there is no resource, and the probe says so (the positive
@@ -5576,7 +5649,7 @@ fn kickstart_3_2_2_a1200_emu68_listdevicetree_walks_the_served_tree() {
         eprintln!("{label}: exit {status:?}\n{stdout}");
         let blob = std::fs::read(&dump)
             .unwrap_or_else(|e| panic!("{label}: the host dumped no tree ({dump:?}: {e})"));
-        let listed = xdftool_read(hd.to_str().unwrap(), "listdt.log");
+        let listed = xdftool_read_lossy(hd.to_str().unwrap(), "listdt.log");
         let lines: Vec<&str> = listed.lines().filter(|l| !l.is_empty()).collect();
         // For failure messages: a broken layout makes the tool print
         // whatever memory it wanders into, megabytes of it.

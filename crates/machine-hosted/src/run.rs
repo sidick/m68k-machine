@@ -1478,20 +1478,30 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     }
 
     if let Some(path) = &args.dtboard_dump {
-        match bus.0.dtboard().map(|d| d.blob()).filter(|b| !b.is_empty()) {
-            Some(blob) => match std::fs::write(path, blob) {
-                Ok(()) => console.diag(&format!(
-                    "dtboard: wrote the served tree to {} ({} bytes)",
-                    path.display(),
-                    blob.len()
+        // `--dtboard-dump` requires `--dtboard`, so the card is there.
+        if let Some(card) = bus.0.dtboard() {
+            match card.status() {
+                machine_core::dtboard::status::OK if !card.blob().is_empty() => {
+                    match std::fs::write(path, card.blob()) {
+                        Ok(()) => console.diag(&format!(
+                            "dtboard: wrote the served tree to {} ({} bytes)",
+                            path.display(),
+                            card.blob().len()
+                        )),
+                        Err(e) => console
+                            .diag(&format!("dtboard: --dtboard-dump {}: {e}", path.display())),
+                    }
+                }
+                machine_core::dtboard::status::NEVER => {
+                    console.diag("dtboard: the guest never latched a tree; nothing dumped")
+                }
+                machine_core::dtboard::status::FAILED => console
+                    .diag("dtboard: the last latch failed to generate a tree; nothing dumped"),
+                other => console.diag(&format!(
+                    "dtboard: no tree to dump (status {other}, blob {} bytes)",
+                    card.blob().len()
                 )),
-                Err(e) => console.diag(&format!("dtboard: --dtboard-dump {}: {e}", path.display())),
-            },
-            None => console.diag(&format!(
-                "dtboard: no tree to dump (status {}: the guest never latched, or the last \
-                 latch produced nothing)",
-                bus.0.dtboard().map_or(u32::MAX, |d| d.status())
-            )),
+            }
         }
     }
 

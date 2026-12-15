@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Rebuilds m68k/devicetree-resource/devicetree.resource and DTProbe
 # (docs/devicetree-resource.md, GitHub issue #19) with the AmigaDev 16.2 GCC.
+# The committed binaries are rc28 builds. /opt/m68k-amigaos-gcc-16.2 is a
+# symlink to whichever release candidate is current, and each one emits
+# different bytes, so a rebuild after a toolchain update changes the
+# binaries (and assets/dt-rom/) without any source change.
 # The built binaries are committed beside the source, like every other guest
 # binary here; assets/dt-rom/ embeds the resource, rebuilt by
 # scripts/build-dt-rom.sh.

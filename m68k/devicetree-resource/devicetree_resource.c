@@ -99,20 +99,20 @@ struct DtBase {
  * toolchain that pads differently fails the build, not a client. */
 #define AT(type, field, off) \
     _Static_assert(__builtin_offsetof(struct type, field) == (off), #type "." #field)
-AT(DtProp, next, 0);
-AT(DtProp, name, 4);
-AT(DtProp, len, 8);
-AT(DtProp, value, 12);
-AT(DtNode, next, 0);
-AT(DtNode, parent, 4);
-AT(DtNode, name, 8);
-AT(DtNode, child, 12);
-AT(DtNode, props, 16);
-AT(DtBase, exec, 34);
-AT(DtBase, root, 38);
-AT(DtBase, null_name, 42);
-AT(DtBase, structs, 46);
-AT(DtBase, strings, 50);
+AT(DtProp, next, DT_PROP_NEXT);
+AT(DtProp, name, DT_PROP_NAME);
+AT(DtProp, len, DT_PROP_LEN);
+AT(DtProp, value, DT_PROP_VALUE);
+AT(DtNode, next, DT_NODE_NEXT);
+AT(DtNode, parent, DT_NODE_PARENT);
+AT(DtNode, name, DT_NODE_NAME);
+AT(DtNode, child, DT_NODE_CHILD);
+AT(DtNode, props, DT_NODE_PROPS);
+AT(DtBase, exec, DT_BASE_EXEC);
+AT(DtBase, root, DT_BASE_ROOT);
+AT(DtBase, null_name, DT_BASE_NULL_NAME);
+AT(DtBase, structs, DT_BASE_STRUCTS);
+AT(DtBase, strings, DT_BASE_STRINGS);
 #undef AT
 
 /* ---- FDT validation + build (section 5) ------------------------------ */

@@ -30,4 +30,28 @@
 
 #define DTB_MAX_BLOB     0x8000UL /* the blob window's size */
 
+/* The resource's public structures (docs/devicetree-resource.md section
+ * 2a): byte offsets clients such as Emu68's ListDeviceTree read directly.
+ * The resource asserts its structures against these at compile time, and
+ * DTProbe reads by them, so the two cannot disagree. */
+#define DT_BASE_EXEC      34
+#define DT_BASE_ROOT      38
+#define DT_BASE_NULL_NAME 42
+#define DT_BASE_STRUCTS   46
+#define DT_BASE_STRINGS   50
+#define DT_NODE_NEXT      0
+#define DT_NODE_PARENT    4
+#define DT_NODE_NAME      8
+#define DT_NODE_CHILD     12
+#define DT_NODE_PROPS     16
+#define DT_PROP_NEXT      0
+#define DT_PROP_NAME      4
+#define DT_PROP_LEN       8
+#define DT_PROP_VALUE     12
+
+/* FDT structure-block tokens, for DTProbe's raw read of the block. */
+#define DT_TOK_BEGIN_NODE 1
+#define DT_TOK_PROP       3
+#define DT_TOK_NOP        4
+
 #endif
