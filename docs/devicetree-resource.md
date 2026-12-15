@@ -23,8 +23,10 @@ the machine what it is without a bespoke register per question, (b) the
 bare-metal boards can pass their firmware's description through, and (c) it is
 the prerequisite for ever running Emu68's real `pcie.library`, which would
 also need an interrupt controller library (`interrupt.library`), explicitly
-out of scope. This is therefore scoped as **the resource and an honest tree**,
-not a compatibility target for Emu68's tools.
+out of scope. This is therefore scoped as **the resource and an honest tree**.
+That does include its ABI, the structure layout of §2a among it, so that
+any Emu68 tool that reads only generic nodes runs unmodified. It does not
+include the Pi- or Emu68-specific nodes those tools look for.
 
 ## 2. The ABI (facts, recorded for implementation)
 
@@ -45,8 +47,10 @@ not a compatibility target for Emu68's tools.
   | −60 | `DT_GetKeyName(key)` | A0 |
   | −66 | `DT_FindPropertyRecursive(key, name)` | A0, A1 |
 
-  Library base in A6; results in D0. Keys and properties are **opaque
-  handles**. Client code must treat them so; ours are pointers, as theirs.
+  Library base in A6; results in D0. Keys and properties are handles the
+  functions treat as opaque. They are pointers, as in Emu68's, and the
+  structures they point to are themselves ABI (§2a): clients do walk
+  them.
 * **Semantics clients rely on:**
   * `DT_OpenKey` takes only **absolute** paths. `"/"` is the root. Each
     component matches a node name exactly, **except** that a node named
@@ -196,7 +200,7 @@ unterminated inputs regardless.
   arrangement as `virtionet.device` and `sata.device`, except that nothing
   is compiled here.
 
-## 7. What is proven (2026-12-09)
+## 7. What is proven (2026-12-09, extended 2026-12-15)
 
 * **Host:** `fdt.rs` writer + validating reader (16 tests incl. truncation at
   every length, header lies, oversized lengths, unterminated names, runaway

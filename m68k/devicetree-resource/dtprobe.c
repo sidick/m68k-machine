@@ -320,9 +320,17 @@ int main(void)
         check((CONST_STRPTR)"base +38 is the root", 1, FIELD(res, 38) == root);
         check((CONST_STRPTR)"base +42 is the \"(null)\" the name calls return", 1,
               FIELD(res, 42) == (APTR)DT_GetKeyName(NULL));
+        /* The structure block opens with the root's BEGIN_NODE token, and
+         * the root's name follows it. */
+        check((CONST_STRPTR)"base +46 is the structure block (the root's name at +4)", 1,
+              *(ULONG *)FIELD(res, 46) == 1 &&
+                  FIELD(root, 8) == (APTR)((UBYTE *)FIELD(res, 46) + 4));
+        /* Names are offsets into the strings block; a tree this size keeps
+         * them all well inside 4 KiB of its start. Either block may come
+         * first in the blob. */
         check((CONST_STRPTR)"base +50 is the strings block holding the root's first property name",
               1, first_prop && (UBYTE *)DT_GetPropName(first_prop) >= (UBYTE *)FIELD(res, 50) &&
-                     (UBYTE *)FIELD(res, 50) > (UBYTE *)FIELD(res, 46));
+                     (UBYTE *)DT_GetPropName(first_prop) < (UBYTE *)FIELD(res, 50) + 4096);
         check((CONST_STRPTR)"the root's name is empty", 1,
               ((const char *)FIELD(root, 8))[0] == 0);
         bad = layout_mismatches(root, NULL, &nodes, &props);

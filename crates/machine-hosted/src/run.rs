@@ -1487,7 +1487,11 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
                 )),
                 Err(e) => console.diag(&format!("dtboard: --dtboard-dump {}: {e}", path.display())),
             },
-            None => console.diag("dtboard: the guest never latched a tree; nothing dumped"),
+            None => console.diag(&format!(
+                "dtboard: no tree to dump (status {}: the guest never latched, or the last \
+                 latch produced nothing)",
+                bus.0.dtboard().map_or(u32::MAX, |d| d.status())
+            )),
         }
     }
 

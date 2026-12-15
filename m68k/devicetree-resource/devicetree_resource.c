@@ -95,6 +95,26 @@ struct DtBase {
     ULONG arena_size;
 };
 
+/* The section 2a offsets, held at compile time: a field moved or a
+ * toolchain that pads differently fails the build, not a client. */
+#define AT(type, field, off) \
+    _Static_assert(__builtin_offsetof(struct type, field) == (off), #type "." #field)
+AT(DtProp, next, 0);
+AT(DtProp, name, 4);
+AT(DtProp, len, 8);
+AT(DtProp, value, 12);
+AT(DtNode, next, 0);
+AT(DtNode, parent, 4);
+AT(DtNode, name, 8);
+AT(DtNode, child, 12);
+AT(DtNode, props, 16);
+AT(DtBase, exec, 34);
+AT(DtBase, root, 38);
+AT(DtBase, null_name, 42);
+AT(DtBase, structs, 46);
+AT(DtBase, strings, 50);
+#undef AT
+
 /* ---- FDT validation + build (section 5) ------------------------------ */
 
 #define FDT_MAGIC      0xd00dfeedUL

@@ -271,10 +271,16 @@ fn find_xdftool() -> String {
 /// the time this is called the boot run itself already succeeded and the
 /// fixture is known present.
 fn xdftool_read(hdf: &str, guest_path: &str) -> String {
+    // Unique per call, not just per process: tests run in parallel in one
+    // process, and two of them read the same guest path from different
+    // images. With a shared name one removed the other's file before it
+    // was read.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let xdftool = find_xdftool();
     let out_path = std::env::temp_dir().join(format!(
-        "machine-hosted-xdftool-read-{}-{}",
+        "machine-hosted-xdftool-read-{}-{}-{}",
         std::process::id(),
+        CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         guest_path.replace(['/', ':'], "_")
     ));
     let output = Command::new(&xdftool)
@@ -286,8 +292,12 @@ fn xdftool_read(hdf: &str, guest_path: &str) -> String {
         "{xdftool} -r {hdf} read {guest_path} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let contents =
-        std::fs::read_to_string(&out_path).unwrap_or_else(|e| panic!("read {out_path:?}: {e}"));
+    // Lossy: a guest tool gone wrong can write any bytes, and the caller
+    // still wants to show what it wrote.
+    let contents = String::from_utf8_lossy(
+        &std::fs::read(&out_path).unwrap_or_else(|e| panic!("read {out_path:?}: {e}")),
+    )
+    .into_owned();
     let _ = std::fs::remove_file(&out_path);
     contents
 }
@@ -5480,8 +5490,10 @@ fn expected_listdt(blob: &[u8]) -> Vec<(String, String, Vec<u8>)> {
 
 /// One `ListDeviceTree` line at LEVEL 1, checked against the property it
 /// should describe: `["key"]["name"] : kind[len] = value`, where the value
-/// is a quoted string (kind `chars`, printed up to the first NUL) or the
-/// bytes in hex.
+/// is a quoted string (kind `chars`) or the bytes in hex. The tool prints a
+/// string only up to its first NUL, so for a string list only the first
+/// string and the total length can be checked from its output; the
+/// DTProbe layout walk covers the value pointer itself.
 fn check_listdt_line(line: &str, key: &str, name: &str, value: &[u8]) -> Result<(), String> {
     let head = format!("[\"{key}\"][\"{name}\"] : ");
     let rest = line
@@ -5540,6 +5552,8 @@ fn kickstart_3_2_2_a1200_emu68_listdevicetree_walks_the_served_tree() {
         let hd = tmp.join(format!("machine-hosted-listdt-{tag}.hdf"));
         std::fs::copy(&fixture_hd, &hd).unwrap();
         let dump = tmp.join(format!("machine-hosted-listdt-{tag}.dtb"));
+        // Never read a previous run's tree.
+        let _ = std::fs::remove_file(&dump);
         let log = tmp.join(format!("machine-hosted-listdt-{tag}.serial.log"));
         let mut args = vec![
             "--rom",
