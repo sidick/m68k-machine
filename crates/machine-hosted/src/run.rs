@@ -1477,6 +1477,20 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         ));
     }
 
+    if let Some(path) = &args.dtboard_dump {
+        match bus.0.dtboard().map(|d| d.blob()).filter(|b| !b.is_empty()) {
+            Some(blob) => match std::fs::write(path, blob) {
+                Ok(()) => console.diag(&format!(
+                    "dtboard: wrote the served tree to {} ({} bytes)",
+                    path.display(),
+                    blob.len()
+                )),
+                Err(e) => console.diag(&format!("dtboard: --dtboard-dump {}: {e}", path.display())),
+            },
+            None => console.diag("dtboard: the guest never latched a tree; nothing dumped"),
+        }
+    }
+
     // Introspection runs after the guest has stopped moving (whatever the
     // reason), reading whatever state it left behind -- see
     // `introspect.rs`'s doc comment for why guest memory is the only

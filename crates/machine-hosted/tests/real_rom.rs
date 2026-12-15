@@ -153,6 +153,13 @@ fn dtprobe_hd_image() -> String {
     fixture("M68K_TEST_DTPROBE_HDF", "m68k-machine-dtprobe.hdf")
 }
 
+/// Emu68's unmodified `ListDeviceTree` listing the whole tree into
+/// `SYS:listdt.log` at boot (`scripts/fetch-emu68-listdevicetree.sh` +
+/// `scripts/patch-listdt-hdf.sh`; docs/devicetree-resource.md section 7).
+fn listdt_hd_image() -> String {
+    fixture("M68K_TEST_LISTDT_HDF", "m68k-machine-listdt.hdf")
+}
+
 /// `emu68_virtionet_hd_image()`'s ROM form (`scripts/patch-emu68-virtionet-hdf.sh
 /// --rom`): their driver and our `VNetTest`, no library files.
 fn emu68_virtionet_rom_hd_image() -> String {
@@ -5373,6 +5380,10 @@ fn kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource() {
             "DTPROBE chip RAM size == exec's MaxLocMem: expected $00200000 got $00200000 PASS",
             "DTPROBE a memory node sits at the fast-RAM board's AUTOCONFIG base: expected $00000001 got $00000001 PASS",
             "DTPROBE cpu compatible matches exec's AttnFlags: expected $00000001 got $00000001 PASS",
+            // The public structure layout (devicetree-resource.md §2a),
+            // read by raw offset and checked against the calls.
+            "DTPROBE base +38 is the root: expected $00000001 got $00000001 PASS",
+            "DTPROBE node/property fields disagreeing with the calls: expected $00000000 got $00000000 PASS",
             "DTPROBE result: ALL PASS",
         ]
         .into_iter()
@@ -5438,6 +5449,154 @@ fn first_prop_token(b: &[u8]) -> usize {
         at += 4;
     }
     at
+}
+
+/// What `ListDeviceTree` prints for every property of the tree in `blob`,
+/// in document order, as (key path, property name, value): its key path is
+/// the node names joined by `/` from the root's `/`.
+fn expected_listdt(blob: &[u8]) -> Vec<(String, String, Vec<u8>)> {
+    let fdt = machine_core::fdt::Fdt::new(blob).expect("the dumped tree parses");
+    let mut path: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    fdt.walk(|e| match e {
+        machine_core::fdt::Event::Begin { name, .. } => {
+            path.push(String::from_utf8_lossy(name).into_owned())
+        }
+        machine_core::fdt::Event::End => {
+            path.pop();
+        }
+        machine_core::fdt::Event::Prop { name, value } => {
+            let key = format!("/{}", path[1..].join("/"));
+            out.push((
+                key,
+                String::from_utf8_lossy(name).into_owned(),
+                value.to_vec(),
+            ));
+        }
+    })
+    .expect("the dumped tree walks");
+    out
+}
+
+/// One `ListDeviceTree` line at LEVEL 1, checked against the property it
+/// should describe: `["key"]["name"] : kind[len] = value`, where the value
+/// is a quoted string (kind `chars`, printed up to the first NUL) or the
+/// bytes in hex.
+fn check_listdt_line(line: &str, key: &str, name: &str, value: &[u8]) -> Result<(), String> {
+    let head = format!("[\"{key}\"][\"{name}\"] : ");
+    let rest = line
+        .strip_prefix(&head)
+        .ok_or_else(|| format!("expected a line for {key} {name}"))?;
+    let (kind, rest) = rest.split_once('[').ok_or("no length")?;
+    let (len, rest) = rest.split_once(']').ok_or("no length")?;
+    if len.parse::<usize>().ok() != Some(value.len()) {
+        return Err(format!("length {len}, tree has {}", value.len()));
+    }
+    let shown = rest.strip_prefix(" = ").ok_or("no value")?;
+    if kind == "chars" {
+        let text = shown
+            .strip_prefix('"')
+            .and_then(|t| t.strip_suffix('"'))
+            .ok_or("chars value not quoted")?;
+        let nul = value.iter().position(|&b| b == 0).unwrap_or(value.len());
+        if text.as_bytes() != &value[..nul] {
+            return Err(format!("text {text:?}"));
+        }
+    } else {
+        let bytes: Vec<u8> = shown
+            .split_whitespace()
+            .map(|h| u8::from_str_radix(h, 16).map_err(|e| format!("hex {h:?}: {e}")))
+            .collect::<Result<_, _>>()?;
+        if bytes != value {
+            return Err(format!("bytes {bytes:02x?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Emu68's own `ListDeviceTree`, unmodified, as the independent oracle
+/// (docs/devicetree-resource.md section 7). It calls none of the resource's
+/// functions: it walks the public structures (section 2a) from the base, so
+/// this proves the layout a structure-walking client relies on. Every
+/// property it prints is checked, in order, against the exact tree the host
+/// served (`--dtboard-dump`), and it must print every property there is.
+/// Two machines: no bridge, and a bridge on the host layout (whose `/pci`
+/// `ranges`/`dma-ranges` are the longest values in the tree).
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched listdt HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_emu68_listdevicetree_walks_the_served_tree() {
+    let rom = kickstart_a1200();
+    let fixture_hd = listdt_hd_image();
+    if !have_fixtures(&[&rom, &fixture_hd]) {
+        return;
+    }
+    for (label, extra) in [
+        ("plain", vec![]),
+        ("host", vec!["--pcibridge=pcie", "--pcibridge-layout=host"]),
+    ] {
+        let tmp = std::env::temp_dir();
+        let tag = format!("{}-{label}", std::process::id());
+        // A copy: the guest writes its log onto the image.
+        let hd = tmp.join(format!("machine-hosted-listdt-{tag}.hdf"));
+        std::fs::copy(&fixture_hd, &hd).unwrap();
+        let dump = tmp.join(format!("machine-hosted-listdt-{tag}.dtb"));
+        let log = tmp.join(format!("machine-hosted-listdt-{tag}.serial.log"));
+        let mut args = vec![
+            "--rom",
+            &rom,
+            "--hostblk",
+            hd.to_str().unwrap(),
+            "--hostblk-writable",
+            "--max-frames",
+            "3000",
+            "--max-instructions",
+            "2000000000",
+            "--serial-log",
+            log.to_str().unwrap(),
+            "--dtboard",
+            "--dtboard-dump",
+            dump.to_str().unwrap(),
+        ];
+        args.extend_from_slice(&extra);
+        let (status, stdout) = run(&args).unwrap();
+        eprintln!("{label}: exit {status:?}\n{stdout}");
+        let blob = std::fs::read(&dump)
+            .unwrap_or_else(|e| panic!("{label}: the host dumped no tree ({dump:?}: {e})"));
+        let listed = xdftool_read(hd.to_str().unwrap(), "listdt.log");
+        let lines: Vec<&str> = listed.lines().filter(|l| !l.is_empty()).collect();
+        // For failure messages: a broken layout makes the tool print
+        // whatever memory it wanders into, megabytes of it.
+        let shown: String = listed.chars().take(4000).collect();
+        let expected = expected_listdt(&blob);
+        assert!(
+            expected.len() >= 13,
+            "{label}: the served tree is implausibly small ({} properties)",
+            expected.len()
+        );
+        assert_eq!(
+            lines.len(),
+            expected.len(),
+            "{label}: ListDeviceTree printed {} line(s) for {} properties:\n{shown}",
+            lines.len(),
+            expected.len()
+        );
+        for (line, (key, name, value)) in lines.iter().zip(&expected) {
+            if let Err(why) = check_listdt_line(line, key, name, value) {
+                panic!("{label}: {line:?} -- {why}\nlisting:\n{shown}");
+            }
+        }
+        if label == "host" {
+            assert!(
+                expected
+                    .iter()
+                    .any(|(k, n, _)| k == "/pci" && n == "dma-ranges"),
+                "host: no /pci dma-ranges in the served tree"
+            );
+        }
+        for f in [&hd, &dump, &log] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
 }
 
 /// The guest's C parser against hostile trees (docs/devicetree-resource.md

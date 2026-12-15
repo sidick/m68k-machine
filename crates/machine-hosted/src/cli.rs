@@ -473,6 +473,13 @@ pub struct Args {
     #[arg(long, value_name = "PATH", requires = "dtboard")]
     pub dtboard_blob: Option<std::path::PathBuf>,
 
+    /// With `--dtboard`: when the run ends, write the device tree the
+    /// guest was served (the blob as of its last latch) to this file, so a
+    /// test can compare what a guest tool printed against the exact tree.
+    /// Nothing is written if the guest never asked for one.
+    #[arg(long, value_name = "PATH", requires = "dtboard")]
+    pub dtboard_dump: Option<std::path::PathBuf>,
+
     /// How the virtual PCI bus presents itself to the guest. `legacy` (the
     /// default) is the contract every existing image knows: the guest
     /// library assigns BARs from its own fixed region and bus addresses are

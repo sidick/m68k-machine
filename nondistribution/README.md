@@ -27,6 +27,8 @@ skipped forever while still reporting success.
 | `m68k-machine-emu68-virtionet.hdf` | The image that driver is tested from | `scripts/patch-emu68-virtionet-hdf.sh` |
 | `amigaports/virtiogfx.card` | AmigaPorts' unmodified Picasso96 driver for QEMU's virtio-gpu (MPL-2.0), run against this project's `pcie.library` | `scripts/build-virtiogfx-card.sh` (builds their source in their CI's docker image; also writes `amigaports/virtiogfx-PROVENANCE.txt` and their licence). Their work, run as-is, never part of this repository |
 | `m68k-machine-virtiogfx.hdf` | `m68k-machine.hdf` with that card, a `VirtioGFX` monitor and a screen mode that opens Workbench on the GPU | `scripts/patch-virtiogfx-hdf.sh` |
+| `emu68/ListDeviceTree` | Emu68-tools' own, unmodified release build of `ListDeviceTree` (MPL-2.0), the independent oracle for this project's `devicetree.resource` | `scripts/fetch-emu68-listdevicetree.sh` (downloads their v1.1 release, checks both SHA-256s, writes `emu68/listdevicetree-PROVENANCE.txt`). Their work, run as-is, never part of this repository |
+| `m68k-machine-listdt.hdf` | `m68k-machine.hdf` running that tool once at boot into `SYS:listdt.log` | `scripts/patch-listdt-hdf.sh` |
 
 Each is overridable by environment variable — `M68K_TEST_HDF`,
 `M68K_TEST_KICKSTART`, and `M68K_TEST_KICKSTART_3_1` / `_3_2` / `_34_5` /

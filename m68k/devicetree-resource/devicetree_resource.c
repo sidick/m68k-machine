@@ -36,12 +36,12 @@
 #define SysBase (*(struct ExecBase **)4UL)
 
 #define DT_VERSION  1
-#define DT_REVISION 0
+#define DT_REVISION 1
 #define DT_PRIORITY 100
 
 static const char name_dt[] = "devicetree.resource";
 static const char id_dt[] =
-    "$VER: devicetree.resource 1.0 (9.12.2026) m68k-machine\r\n";
+    "$VER: devicetree.resource 1.1 (15.12.2026) m68k-machine\r\n";
 static const char exp_name[] = "expansion.library";
 static const char null_str[] = "(null)";
 
@@ -58,28 +58,37 @@ static void dbg(const char *fmt, ...)
     va_end(ap);
 }
 
-/* ---- the parsed tree (our own design; handles are pointers to these) --- */
+/* ---- the parsed tree; handles are pointers to these ------------------
+ * The leading fields are public ABI (section 2a): clients such as Emu68's
+ * ListDeviceTree walk them directly, so their order and offsets are fixed.
+ * Private fields come after them. */
 
 struct DtProp {
     struct DtProp *next;
     const char *name;
-    const UBYTE *value; /* NULL when the property is empty */
     ULONG len;
+    const UBYTE *value; /* NULL when the property is empty */
 };
 
 struct DtNode {
-    struct DtNode *parent;
     struct DtNode *next;       /* next sibling, document order */
-    struct DtNode *child;      /* first child */
-    struct DtNode *last_child; /* build-time append point */
-    struct DtProp *props;
-    struct DtProp *last_prop;
+    struct DtNode *parent;
     const char *name;          /* full name, including any @unit */
+    struct DtNode *child;      /* first child */
+    struct DtProp *props;
+    /* private */
+    struct DtNode *last_child; /* build-time append point */
+    struct DtProp *last_prop;
 };
 
 struct DtBase {
     struct Library lib;
+    struct ExecBase *exec;
     struct DtNode *root;
+    const char *null_name;     /* what the name calls return for NULL */
+    const ULONG *structs;      /* the owned blob's structure block */
+    const char *strings;       /* the owned blob's strings block */
+    /* private */
     UBYTE *blob;               /* the owned copy */
     ULONG blob_size;           /* allocation size, for freeing */
     APTR arena;                /* nodes + props, one allocation */
@@ -516,6 +525,17 @@ static struct Library *init_resident(APTR seglist REG(a0),
         DECLINE("out of memory for the tree");
     if (!parse_fdt(copy, len, b->arena, &b->root, &nodes, &props) || !b->root)
         DECLINE("the second pass disagreed with the first");
+    {
+        /* Both offsets were bounds-checked by the parse. */
+        ULONG struct_off = 0, str_off = 0;
+
+        be32(copy, len, 8, &struct_off);
+        be32(copy, len, 12, &str_off);
+        b->structs = (const ULONG *)(copy + struct_off);
+        b->strings = (const char *)(copy + str_off);
+    }
+    b->exec = SysBase;
+    b->null_name = null_str;
 
     b->lib.lib_Node.ln_Type = NT_RESOURCE;
     b->lib.lib_Node.ln_Name = (char *)name_dt;

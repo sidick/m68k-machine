@@ -75,6 +75,40 @@ not a compatibility target for Emu68's tools.
   would count it twice. The tree *describes* the machine; it does not
   replace AUTOCONFIG.
 
+### 2a. The public structures (also ABI)
+
+The handles are opaque to callers of the eleven functions, but **the
+structures behind them are not private in practice.** Emu68's own
+`ListDeviceTree` uses no function at all. It reads the root from the
+resource base and walks the nodes and properties through their fields.
+Found 2026-12-15, when an earlier version of ours, with its own layout,
+would have handed it the blob pointer as the root. These are the
+layouts a client may rely on, as offsets from the base or the handle.
+All fields are 32-bit pointers or ULONGs:
+
+| Structure | Offset | Field |
+|---|---|---|
+| resource base | 0 | `struct Library` (34 bytes) |
+| | 34 | exec base |
+| | 38 | the root node |
+| | 42 | the constant string `"(null)"` that the name calls return |
+| | 46 | the blob's structure block (in Emu68's, a cursor left wherever the parse stopped; not something to read) |
+| | 50 | the blob's strings block |
+| node | 0 | next sibling (NULL at the end) |
+| | 4 | parent (NULL for the root) |
+| | 8 | name, including any `@unit` (the root's is `""`) |
+| | 12 | first child (NULL if none) |
+| | 16 | first property (NULL if none) |
+| property | 0 | next property (NULL at the end) |
+| | 4 | name (pointing into the strings block) |
+| | 8 | value length in bytes |
+| | 12 | value (NULL when the length is 0) |
+
+Ours keeps its private fields *after* these (node: build-time append
+points; base: the owned blob and arena), so the shared prefix is exact.
+Values are big-endian cells exactly as in the blob. Revision 1 of ours
+(2026-12-15) is the first to honour this layout.
+
 ## 3. Delivery: the `dtboard` card
 
 A tiny Zorro III AUTOCONFIG board (manufacturer `0x07DB`, **product 8**),
@@ -152,11 +186,15 @@ unterminated inputs regardless.
 
 * ABI facts above: derived from `devicetree_lib.sfd` and from reading
   Emu68's implementation on 2026-12-09 for semantics only; recorded here,
-  then implemented from this document. No code or header is copied.
+  then implemented from this document. No code or header is copied. The
+  §2a structure layouts were recorded the same way on 2026-12-15, from
+  their public structure definitions and from what `ListDeviceTree` reads.
 * FDT format: the public Devicetree Specification (v0.4), clean implementation.
-* Their `ListDeviceTree` may be built from source and *run* as an oracle
-  (separate MPL work, git-ignored, never linked) — the same arrangement as
-  `virtionet.device` and `sata.device`.
+* Their `ListDeviceTree` is *run* as an oracle: their own v1.1 release
+  build, fetched and hash-pinned by `scripts/fetch-emu68-listdevicetree.sh`
+  (a separate MPL work, git-ignored, never linked). It's the same
+  arrangement as `virtionet.device` and `sata.device`, except that nothing
+  is compiled here.
 
 ## 7. What is proven (2026-12-09)
 
@@ -196,5 +234,16 @@ describe hardware the guest cannot touch. So the bare-metal boards attach the
 same generated tree: q35 does so for Kickstart boots (like the bridge it
 describes); `virt` runs AROS only and has no bridge yet, so it has no consumer.
 
-Not done: no Emu68 consumer runs against it (§1: none that we run needs it;
-building `ListDeviceTree` as an oracle remains optional).
+* **Emu68's own `ListDeviceTree` (2026-12-15):**
+  `kickstart_3_2_2_a1200_emu68_listdevicetree_walks_the_served_tree` runs
+  their unmodified release build on two machines (no bridge, and a bridge
+  on the host layout). Every line it prints is checked, in order, against
+  the exact blob the host served (`machine-hosted --dtboard-dump`): key
+  path, name, length and value, and it must print every property. It
+  calls none of the eleven functions, so this proves the §2a layout from
+  an independent implementation. Running it found that revision 0 of ours
+  did not honour that layout: with the old ROM it reads the blob pointer
+  as the root and prints a 16 MB "property" of ROM code (the negative
+  control). DTProbe now checks the same layout by raw offset against the
+  calls on every node and property. Swapping two property fields makes it
+  report 26 disagreements and fail.

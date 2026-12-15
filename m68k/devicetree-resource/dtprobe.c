@@ -10,7 +10,9 @@
  *   - the pcibridge node from the bridge's raw registers (window, DMA map).
  *
  * It also pins the ABI semantics clients rely on (absolute paths only,
- * name@unit matching, NULL-argument behaviour, parent chain). Every line
+ * name@unit matching, NULL-argument behaviour, parent chain), and the
+ * public structure layout (section 2a) that clients such as Emu68's
+ * ListDeviceTree walk without calling anything. Every line
  * starts "DTPROBE "; one verdict at the end. Printed through KPrintF.
  */
 
@@ -75,6 +77,35 @@ static void print_tree(APTR key, int depth)
                 (LONG)DT_GetPropLen(p));
     for (c = DT_GetChild(key, NULL); c; c = DT_GetChild(key, c))
         print_tree(c, depth + 1);
+}
+
+/* The section 2a layout, read by raw offset (not through any structure
+ * of the resource's own), against what the calls say, for this node, its
+ * properties and everything below it. Returns the number of disagreements
+ * and counts what it visited. */
+#define FIELD(p, off) (*(APTR *)((UBYTE *)(p) + (off)))
+
+static ULONG layout_mismatches(APTR node, APTR parent, ULONG *nodes, ULONG *props)
+{
+    ULONG bad = 0;
+    APTR p, c;
+
+    (*nodes)++;
+    bad += FIELD(node, 0) != (parent ? DT_GetChild(parent, node) : NULL);
+    bad += FIELD(node, 4) != DT_GetParent(node);
+    bad += FIELD(node, 8) != (APTR)DT_GetKeyName(node);
+    bad += FIELD(node, 12) != DT_GetChild(node, NULL);
+    bad += FIELD(node, 16) != DT_GetProperty(node, NULL);
+    for (p = DT_GetProperty(node, NULL); p; p = DT_GetProperty(node, p)) {
+        (*props)++;
+        bad += FIELD(p, 0) != DT_GetProperty(node, p);
+        bad += FIELD(p, 4) != (APTR)DT_GetPropName(p);
+        bad += (ULONG)FIELD(p, 8) != DT_GetPropLen(p);
+        bad += FIELD(p, 12) != (APTR)DT_GetPropValue(p);
+    }
+    for (c = DT_GetChild(node, NULL); c; c = DT_GetChild(node, c))
+        bad += layout_mismatches(c, node, nodes, props);
+    return bad;
 }
 
 static ULONG count_children(APTR key)
@@ -279,6 +310,26 @@ int main(void)
     check((CONST_STRPTR)"every child of the root reports the root as parent",
           count_children(root), expect_cpu);
     print_tree(root, 0);
+
+    /* ---- the public structures (section 2a) ---------------------------- */
+    {
+        ULONG nodes = 0, props = 0, bad;
+        APTR first_prop = DT_GetProperty(root, NULL);
+
+        check((CONST_STRPTR)"base +34 is exec's base", 1, FIELD(res, 34) == (APTR)sys);
+        check((CONST_STRPTR)"base +38 is the root", 1, FIELD(res, 38) == root);
+        check((CONST_STRPTR)"base +42 is the \"(null)\" the name calls return", 1,
+              FIELD(res, 42) == (APTR)DT_GetKeyName(NULL));
+        check((CONST_STRPTR)"base +50 is the strings block holding the root's first property name",
+              1, first_prop && (UBYTE *)DT_GetPropName(first_prop) >= (UBYTE *)FIELD(res, 50) &&
+                     (UBYTE *)FIELD(res, 50) > (UBYTE *)FIELD(res, 46));
+        check((CONST_STRPTR)"the root's name is empty", 1,
+              ((const char *)FIELD(root, 8))[0] == 0);
+        bad = layout_mismatches(root, NULL, &nodes, &props);
+        check((CONST_STRPTR)"node/property fields disagreeing with the calls", 0, bad);
+        KPrintF((CONST_STRPTR)"DTPROBE layout walked %ld node(s), %ld propert%s\n",
+                (LONG)nodes, (LONG)props, props == 1 ? (CONST_STRPTR)"y" : (CONST_STRPTR)"ies");
+    }
 
     if (ExpansionBase)
         CloseLibrary((struct Library *)ExpansionBase);

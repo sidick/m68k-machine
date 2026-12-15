@@ -499,8 +499,13 @@ the machine; it does **not** add RAM or replace AUTOCONFIG. Proven on real
 Kickstart by `DTProbe` against facts the guest learns separately (exec's
 `MaxLocMem`, the fast-RAM ConfigDev, `AttnFlags`, the bridge's raw
 registers), and its C parser is held to the host's Rust reader on 42 hostile
-trees. Attached by `machine-hosted --dtboard` (and `--dtboard-blob` to serve a
-file verbatim); the bare-metal boards do not attach it yet.
+trees. Emu68's unmodified `ListDeviceTree` also walks it on real Kickstart.
+That tool reads the resource's public structures rather than calling it, so
+this pins the structure layout too (revision 1, 2026-12-15). Attached by
+`machine-hosted --dtboard` (`--dtboard-blob` serves a file verbatim,
+`--dtboard-dump` writes out the tree served) and by `board-qemu-q35` for
+Kickstart boots. `board-qemu-virt` does not attach it, because it has no
+consumer there.
 
 **Stage 2 landed (2026-09-15), both halves.** Host side: the INTx→INT2
 routing (`INTX_STATUS`/`INTX_ENABLE`/`INTX_TEST`, level-triggered,
