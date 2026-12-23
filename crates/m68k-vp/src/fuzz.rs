@@ -856,6 +856,9 @@ struct Program<'a> {
     pages: &'a [(u32, u32)],
     /// (address, long)
     data: &'a [(usize, u32)],
+    /// Present a level 7 interrupt (not to m68k-rs) on coming back to the
+    /// start with this in D7.
+    irq: Option<u32>,
 }
 
 const PROGRAM: Program = Program {
@@ -864,6 +867,7 @@ const PROGRAM: Program = Program {
     handler: &[],
     pages: &[(5, 0x5000)],
     data: &[],
+    irq: None,
 };
 
 /// What a program left behind.
@@ -945,10 +949,16 @@ impl Program<'_> {
             case.load(&mut core, &mut buf);
             patch(&mut buf);
             let mut mem = VpMemory::new(&mut buf);
-            if hooked {
-                core.run_hooked(&mut mem, STEPS, |_, _| true);
-            } else {
-                core.run(&mut mem, STEPS, &[]);
+            let batch = if self.irq.is_some() { 1 } else { STEPS };
+            for _ in 0..STEPS / batch {
+                if core.cpu.pc == 0x1000 && Some(core.cpu.r[7]) == self.irq {
+                    core.cpu.irq_level = 7;
+                }
+                if hooked {
+                    core.run_hooked(&mut mem, batch, |_, _| true);
+                } else {
+                    core.run(&mut mem, batch, &[]);
+                }
             }
             End {
                 r: core.cpu.r[..16].try_into().unwrap(),
@@ -1156,6 +1166,31 @@ fn a_nested_restart_keeps_the_outer_one() {
     }
     .run();
     assert_eq!((vp.r[7], vp.r[2]), (4, 1));
+}
+
+/// An interrupt waits for the instruction the handler returned to.
+#[test]
+fn no_interrupt_comes_before_a_restart() {
+    let (vp, _) = Program {
+        code: &[
+            0x4290, // CLR.L (A0)
+            0x60FE, // BRA.S *
+        ],
+        handler: &[
+            0x5287, // ADDQ.L #1,D7
+            0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
+            0x4E73, // RTE
+        ],
+        data: &[
+            (31 * 4, 0x3000),
+            (0x3000, 0x2A2F_0002), // MOVE.L (2,A7),D5
+            (0x3004, 0x60FE_0000), // BRA.S *
+        ],
+        irq: Some(1),
+        ..PROGRAM
+    }
+    .run();
+    assert_eq!((vp.r[7], vp.r[5]), (1, 0x1002));
 }
 
 /// An odd vector for the exception an odd address, or a refused access,

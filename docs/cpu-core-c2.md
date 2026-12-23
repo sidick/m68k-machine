@@ -72,12 +72,11 @@ Limits:
   The instruction is restarted without that write, and reads there what it
   read the first time. What to skip is kept per interrupted instruction
   (PC, stack pointer, root pointer and privilege), so tasks sharing code and
-  handlers that fault do not mix. It covers eight at once, and is dropped
-  if a million instructions pass between the RTE and the restart. Within
-  that, a new task with the same stack and code as one removed just there
-  would still lose the write. Exceptions: an FPU
-  store, which m68k-rs runs, would fault again; and a write over the
-  instruction's own pointer (memory indirect) or over the source of an
+  handlers that fault do not mix. It covers eight at once. No
+  interrupt is taken between the RTE and the restart, so the task cannot be
+  removed there; only a handler that is itself being traced leaves that open.
+  Exceptions: an FPU store, which m68k-rs runs, would fault again; and a
+  write over the instruction's own pointer (memory indirect) or over the source of an
   ADDX, ABCD or the like is not undone for the restart.
 - An odd vector for an address or access error halts the CPU, as a double
   bus fault. m68k-rs goes on stacking frames.
@@ -85,6 +84,9 @@ Limits:
   the refused part, as in m68k-rs. The manual says those of the whole
   operand. T0 does not trace CINV, CPUSH, STOP or some FPU instructions,
   which the manual says it should.
+- A real 68040 has no 68030-form MMU instructions and takes Line-F. m68k-rs
+  accepts them in supervisor state for 68040.library's sake, and so do we, by
+  handing them to it. To be decided when m68k-rs goes.
 - The M bit is dropped in user state, as in m68k-rs. A 68040 is believed to
   keep it, and use the master stack for the next exception. Neither exec nor
   AROS runs that way.

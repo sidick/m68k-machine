@@ -135,12 +135,6 @@ const NO_RESTART: Restart = Restart {
 /// Past that the oldest is forgotten.
 const MAX_RESTARTS: usize = 8;
 
-/// Instructions an RTE may wait for the one it went back to. The task can
-/// have been switched out in between, or removed for good, and then another
-/// with the same stack and code must not find the record. Forgetting too
-/// soon does little harm: the write is refused again.
-const PATIENCE: u32 = 1 << 20;
-
 #[derive(Clone, Debug)]
 pub struct Mmu {
     /// Translation is on: TC.E, as of the last [`Mmu::sync`].
@@ -165,8 +159,6 @@ pub struct Mmu {
     made: u64,
     /// Some restart is armed.
     armed: bool,
-    /// Instructions until armed ones are forgotten.
-    patience: u32,
     /// The one the instruction now running continues.
     live: Option<usize>,
     /// What this instruction read from an operand it is going to write:
@@ -206,7 +198,6 @@ impl Mmu {
             restarts: [NO_RESTART; MAX_RESTARTS],
             made: 0,
             armed: false,
-            patience: 0,
             live: None,
             operand: (0, 0, 0),
             #[cfg(test)]
@@ -262,22 +253,21 @@ impl Mmu {
     #[cold]
     #[inline(never)]
     fn resume(&mut self, supervisor: bool, pc: u32, sp: u32) {
-        if self.patience == 0 {
-            for r in &mut self.restarts {
-                if r.armed {
-                    (r.armed, r.context) = (false, None);
-                }
-            }
-            self.armed = false;
-            return;
-        }
-        self.patience -= 1;
-        let context = Some(self.context(supervisor, pc, sp));
-        self.live = self
-            .restarts
-            .iter()
-            .position(|r| r.armed && r.context == context);
+        self.live = self.armed_for(supervisor, pc, sp);
         self.set_mode();
+    }
+
+    /// The armed restart of the instruction at `pc`. No interrupt may be
+    /// taken before it: that could switch tasks, and if this one never came
+    /// back, another with the same stack and code would find the record.
+    pub(crate) fn armed_for(&self, supervisor: bool, pc: u32, sp: u32) -> Option<usize> {
+        if !self.armed {
+            return None;
+        }
+        let context = Some(self.context(supervisor, pc, sp));
+        self.restarts
+            .iter()
+            .position(|r| r.armed && r.context == context)
     }
 
     fn context(&self, supervisor: bool, pc: u32, sp: u32) -> Context {
@@ -368,7 +358,6 @@ impl Mmu {
         } else {
             r.armed = true;
             self.armed = true;
-            self.patience = PATIENCE;
         }
     }
 
@@ -945,22 +934,6 @@ mod tests {
         mmu.suspend(at(101), Some(WRITE));
         let kept = mmu.restarts.map(|r| r.context.map_or(0, |c| c.pc));
         assert_eq!(kept, [100, 101, 2, 3, 4, 5, 6, 7]);
-    }
-
-    #[test]
-    fn a_restart_that_never_comes_is_forgotten() {
-        let mut mmu = Mmu::new();
-        mmu.suspend(at(8), Some(WRITE));
-        mmu.restart(at(8), Some(WRITE.addr));
-        for _ in 0..1000 {
-            assert!(!skips(&mut mmu, 2));
-        }
-        assert!(skips(&mut mmu, 8));
-        for _ in 0..PATIENCE {
-            skips(&mut mmu, 2);
-        }
-        assert!(!skips(&mut mmu, 8));
-        assert!(!mmu.armed);
     }
 
     #[test]

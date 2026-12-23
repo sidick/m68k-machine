@@ -523,7 +523,7 @@ impl<'a> VpCore<'a> {
             self.cpu.flush_pending = false;
             self.cache.flush();
         }
-        if self.cpu.irq_level != 0 && self.cpu.irq_serviceable() {
+        if self.cpu.irq_level != 0 && self.cpu.irq_serviceable() && !self.cpu.restarting() {
             self.cpu.service_irq(bus);
             if self.cpu.halted {
                 return Some(VpExit::Stopped);

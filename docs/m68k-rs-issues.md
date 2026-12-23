@@ -123,10 +123,12 @@ manual's table (8.2.6). The m68k-rs session reproduced it on `c5f6709` for the
   the address error. The manual is unclear: Table 8-4 ranks the address error
   higher, 8.2.2 defers it when the instruction raises another exception.
 - **An odd vector 2 or 3** makes m68k-rs raise address errors without end,
-  each stacking a frame, until the stack has run over memory. A 68040 is
-  expected to stop with a double bus fault. Seen in the fuzz, not filed.
-- **PMOVE to SRP or CRP with a refused operand** (68030 form) stores zero in
-  the register and does not restore it. Seen from `m68k-vp`, not filed.
+  each stacking a frame, until the stack has run over memory. The manual
+  (8.2.2) makes it a double bus fault. The m68k-rs session reproduced it on
+  `c5f6709`. Not filed yet.
+- **PMOVE with a refused operand** (68030 form) stores zero in the register
+  and does not restore it. The m68k-rs session reproduced it on `c5f6709` for
+  TC, SRP, CRP, TT0, TT1 and MMUSR. Not filed yet.
 - **M in user state.** `set_sr` clears M whenever S is clear. We believe a
   68040 keeps it and uses the master stack for the next exception. `m68k-vp`
   does the same as m68k-rs. Check on hardware before reporting.

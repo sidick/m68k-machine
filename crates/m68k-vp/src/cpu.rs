@@ -147,6 +147,16 @@ impl VpCpu {
         self.mmu.reset();
     }
 
+    /// The next instruction is one an access error handler just returned to
+    /// after disposing of its write.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn restarting(&self) -> bool {
+        let cpu = &self.state;
+        let next = self.mmu.armed_for(cpu.supervisor(), cpu.pc, cpu.r[15]);
+        self.mmu.on && next.is_some()
+    }
+
     /// Reload the MMU if anything about translation changed.
     #[inline(always)]
     pub(crate) fn sync_mmu(&mut self) {
