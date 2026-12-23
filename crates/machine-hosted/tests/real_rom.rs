@@ -4966,6 +4966,18 @@ mod replay_gate {
         name: &str,
         checkpoint_interval: Option<u64>,
     ) -> (std::path::PathBuf, String) {
+        record_with(rom, hd, frames, name, checkpoint_interval, &[])
+    }
+
+    /// [`record`] with extra command-line arguments.
+    pub fn record_with(
+        rom: &str,
+        hd: &str,
+        frames: u64,
+        name: &str,
+        checkpoint_interval: Option<u64>,
+        extra: &[&str],
+    ) -> (std::path::PathBuf, String) {
         let log_path = std::env::temp_dir().join(format!(
             "machine-hosted-replay-{name}-{}.log",
             std::process::id()
@@ -4985,6 +4997,7 @@ mod replay_gate {
             "--record",
             log_path.to_str().unwrap(),
         ]);
+        cmd.args(extra);
         if let Some(interval) = checkpoint_interval {
             cmd.env("REPLAY_CHECKPOINT_INTERVAL", interval.to_string());
         }
@@ -5011,6 +5024,11 @@ mod replay_gate {
     /// Replays `log_path` against the same ROM/HD, returning
     /// `(exit_success, stdout)`.
     pub fn replay(rom: &str, hd: &str, log_path: &Path) -> (bool, String) {
+        replay_with(rom, hd, log_path, &[])
+    }
+
+    /// [`replay`] with extra command-line arguments.
+    pub fn replay_with(rom: &str, hd: &str, log_path: &Path, extra: &[&str]) -> (bool, String) {
         let output = Command::new(env!("CARGO_BIN_EXE_machine-hosted"))
             .args([
                 "--rom",
@@ -5026,6 +5044,7 @@ mod replay_gate {
                 "--replay",
                 log_path.to_str().unwrap(),
             ])
+            .args(extra)
             .output()
             .expect("spawn machine-hosted --replay");
         (
@@ -5071,6 +5090,32 @@ fn record_replay_self_replay_gate() {
         replay_stdout.contains("REPLAY CLEAN") && replay_stdout.contains("zero divergences"),
         "expected the player's clean-replay success line:\n{replay_stdout}"
     );
+}
+
+/// Lockstep of the project's own core against m68k-rs
+/// (`docs/cpu-core-c2.md`): m68k-rs records a 500-frame HD boot, `vp`
+/// replays it. Every device access must match in order, address, width and
+/// value, and all registers and SR must match every 10,000 instructions.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and HD image on disk; run with --ignored"]
+fn vp_core_replays_an_m68k_rs_boot() {
+    let rom = kickstart_a1200();
+    let hd = hd_image();
+    if !have_fixtures(&[&rom, &hd]) {
+        return;
+    }
+    let (log_path, _) =
+        replay_gate::record_with(&rom, &hd, 500, "vp-lockstep", Some(10_000), &["--no-mmu"]);
+    let (ok, out) = replay_gate::replay_with(&rom, &hd, &log_path, &["--cpu-core", "vp"]);
+    let _ = std::fs::remove_file(&log_path);
+    eprintln!("{out}");
+    assert!(ok, "vp diverged from m68k-rs:\n{out}");
+    assert!(
+        out.contains("REPLAY CLEAN") && out.contains("zero divergences"),
+        "expected the player's clean-replay success line:\n{out}"
+    );
+    // Proof that it was `vp` that ran.
+    assert!(out.contains("cpu-core vp:"), "{out}");
 }
 
 /// Seeded divergence (a): perturbing one logged `IoRead` value. Detection

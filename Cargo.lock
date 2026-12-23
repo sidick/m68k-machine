@@ -534,6 +534,7 @@ dependencies = [
  "clap",
  "libc",
  "m68k",
+ "m68k-vp",
  "machine-core",
  "png",
  "serde_json",

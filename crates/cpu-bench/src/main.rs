@@ -35,7 +35,7 @@
 
 use m68k::core::memory::{AddressBus, LinearMemoryBus};
 use m68k::{CpuCore, CpuType};
-use m68k_vp::{VpCore, VpExit, VpMemory};
+use m68k_vp::{BlockCache, BlockSlot, IrInstr, VpCore, VpExit, VpMemory};
 use std::time::{Duration, Instant};
 
 /// The assembled kernel blob, built by `scripts/build-cpubench.sh` from
@@ -160,19 +160,36 @@ fn new_vp_buf() -> Vec<u8> {
     buf
 }
 
+/// Backing storage for one `m68k-vp` block cache; the core only borrows it.
+struct VpStorage {
+    slots: Vec<BlockSlot>,
+    ops: Vec<IrInstr>,
+}
+
+impl VpStorage {
+    fn new() -> Self {
+        VpStorage {
+            slots: vec![BlockSlot::EMPTY; 1024],
+            ops: vec![IrInstr::EMPTY; 16 * 1024],
+        }
+    }
+    fn core(&mut self) -> VpCore<'_> {
+        VpCore::new(BlockCache::new(&mut self.slots, &mut self.ops))
+    }
+}
+
 /// Set up one `m68k-vp` call exactly like `prepare_call` does for
 /// m68k-rs: `d0` = outer iteration count, `a0`/`a1` = buffers, `a7` =
-/// stack top (`m68k-vp` has no `reset`/`set_a` helpers of its own --
-/// registers are plain public fields).
+/// stack top (registers are a plain public array).
 fn prepare_call_vp(core: &mut VpCore, kernel: &KernelMeta, iterations: u32) {
     core.cpu.pc = kernel.entry;
-    core.cpu.d[0] = iterations;
-    core.cpu.a[7] = STACK_TOP;
+    core.cpu.r[0] = iterations;
+    core.cpu.r[15] = STACK_TOP;
     if kernel.buffers >= 1 {
-        core.cpu.a[0] = BUF_A;
+        core.cpu.r[8] = BUF_A;
     }
     if kernel.buffers >= 2 {
-        core.cpu.a[1] = BUF_B;
+        core.cpu.r[9] = BUF_B;
     }
 }
 
@@ -187,7 +204,8 @@ fn calibrate_vp(buf: &mut [u8], kernel: &KernelMeta) {
     const CALIBRATION_ITERS: u32 = 97;
 
     let mut mem = VpMemory::new(buf);
-    let mut core = VpCore::new();
+    let mut store = VpStorage::new();
+    let mut core = store.core();
     prepare_call_vp(&mut core, kernel, CALIBRATION_ITERS);
     mem.write_u32(STACK_TOP, RETURN_SENTINEL);
 
@@ -373,7 +391,8 @@ fn batch_label() -> &'static str {
 /// instructions.
 fn measure_vp_interp(buf: &mut [u8], kernel: &KernelMeta) -> Measurement {
     let mut mem = VpMemory::new(buf);
-    let mut core = VpCore::new();
+    let mut store = VpStorage::new();
+    let mut core = store.core();
     prepare_call_vp(&mut core, kernel, u32::MAX);
 
     let mut total_instructions: u64 = 0;
@@ -407,7 +426,8 @@ fn measure_vp_interp(buf: &mut [u8], kernel: &KernelMeta) -> Measurement {
 /// than decoding it once and running it a million times.
 fn measure_vp_cold(buf: &mut [u8], kernel: &KernelMeta) -> Measurement {
     let mut mem = VpMemory::new(buf);
-    let mut core = VpCore::new();
+    let mut store = VpStorage::new();
+    let mut core = store.core();
     prepare_call_vp(&mut core, kernel, u32::MAX);
 
     // At least one full outer iteration per chunk, so the chunk always

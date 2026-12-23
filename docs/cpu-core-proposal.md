@@ -56,7 +56,7 @@ The IR is the layer that makes a third host cheap. Amiga DE (Tao Elate/intent) u
 
 - 68000/010/020/030 quirk emulation (prefetch, address errors, model-specific timing).
 - Cycle accuracy of any kind. Timers derive from the host clock — this is ADR 0006's max mode, and the core slots into that timing model unchanged. This proposal redefines the reproducible mode for tests and gates without cycle tables; see §5.2.
-- MMU. Neither OS needs it; debugging tools that do are out of scope.
+- MMU. Neither OS needs it; debugging tools that do are out of scope. *Not true as written (2026-12-23):* the reference image's 68040.library does turn translation on, with an identity map for everything that exists. Whether the MMU stays out is an open decision, `docs/cpu-core-c2.md`.
 - A general-purpose optimising compiler above the IR. No SSA, no register allocator, no scheduling.
 - Games, chipset code, anything Copperline is for.
 
@@ -189,7 +189,7 @@ Correctness is what makes a second core affordable.
 
 ### 5.1 Layers
 
-1. **Instruction-level suites** — the SingleStepTests 68000 set, run against the IR interpreter and each JIT emitter. *Open item:* confirm whether a 68020+ set exists. If it does not, the 020+ addressing modes and instructions (scaled index, memory-indirect, bitfields, `CAS`, 32-bit `MUL`/`DIV`) rest on lockstep alone, and a small hand-written 020+ vector set generated from m68k-rs becomes a C2 task.
+1. **Instruction-level suites** — the SingleStepTests 68000 set, run against the IR interpreter and each JIT emitter. *Answered (2026-12-23):* no published 68020+ set was found; `crates/m68k-vp/src/fuzz.rs` checks every opcode against m68k-rs instead, SR included (`docs/cpu-core-c2.md`). *Open item as first written:* confirm whether a 68020+ set exists. If it does not, the 020+ addressing modes and instructions (scaled index, memory-indirect, bitfields, `CAS`, 32-bit `MUL`/`DIV`) rest on lockstep alone, and a small hand-written 020+ vector set generated from m68k-rs becomes a C2 task.
 
   *This open item got more pressing on 2026-09-28, not less.* The prototype's own differential gate compared registers, PC and all of guest RAM, but **not SR** — so its flag formulas are unverified by anything — and its kernels never reach the `DIVU`/`DIVS` overflow path specified in §4.2. Those are precisely the two classes this layer exists to catch, and both are invisible to a lockstep run over ordinary code that happens not to exercise them. Resolving whether a 68020+ suite exists is therefore on the critical path to C2, not a footnote to it.
 2. **Record/replay lockstep vs m68k-rs** — see §5.3.

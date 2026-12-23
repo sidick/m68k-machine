@@ -269,6 +269,20 @@ fn replay_read(player: &mut Player, bus: &mut MachineBus, address: u32, width: u
     }
 }
 
+/// Instruction-stream counterpart of [`replay_read`]. A fetch from an
+/// `Io` page is code running out of a board's own boot ROM (DiagArea),
+/// not device I/O: how often it is fetched depends on how the core
+/// decodes, so the recorder does not log it and it is served here from the
+/// player's own `MachineBus`, which holds the same static ROM at the
+/// placement the replayed AUTOCONFIG writes gave it.
+fn replay_fetch(player: &mut Player, bus: &mut MachineBus, address: u32, width: u8) -> u32 {
+    if player.classify(address) == PageType::Io {
+        crate::replay::read_rom_value(bus, address, width)
+    } else {
+        replay_read(player, bus, address, width)
+    }
+}
+
 /// Whether an `Io`-classified write must still be applied to the
 /// player's own (otherwise-dead) `MachineBus`, rather than discarded --
 /// found and fixed against a real boot recording (`docs/replay-log.md`'s
@@ -519,7 +533,7 @@ impl AddressBus for Bus<'_> {
 
     fn read_immediate_word(&mut self, address: u32) -> u16 {
         if let Some(player) = &mut self.7 {
-            return replay_read(player, &mut self.0, address, 2) as u16;
+            return replay_fetch(player, &mut self.0, address, 2) as u16;
         }
         if let Some(dm) = &self.5 {
             match dm.read_word(address) {
@@ -530,17 +544,12 @@ impl AddressBus for Bus<'_> {
         self.record(address, true);
         let value = self.0.read_word(address);
         trace_serial(self.2, "R", address, value);
-        if let Some(rec) = &mut self.6 {
-            if rec.classify(address) == PageType::Io {
-                let _ = rec.log_io_read(address, 2, value as u32);
-            }
-        }
         value
     }
 
     fn read_immediate_long(&mut self, address: u32) -> u32 {
         if let Some(player) = &mut self.7 {
-            return replay_read(player, &mut self.0, address, 4);
+            return replay_fetch(player, &mut self.0, address, 4);
         }
         if let Some(dm) = &self.5 {
             match dm.read_long(address) {
@@ -549,13 +558,7 @@ impl AddressBus for Bus<'_> {
             }
         }
         self.record(address, true);
-        let value = self.0.read_long(address);
-        if let Some(rec) = &mut self.6 {
-            if rec.classify(address) == PageType::Io {
-                let _ = rec.log_io_read(address, 4, value);
-            }
-        }
-        value
+        self.0.read_long(address)
     }
 
     /// Direct window into fast RAM's placed AUTOCONFIG window, for

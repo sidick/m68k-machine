@@ -1,0 +1,353 @@
+//! `m68k-vp` behind the [`GuestCpu`] seam (`--cpu-core vp`,
+//! `docs/cpu-core-c2.md`).
+//!
+//! The core surfaces an instruction it does not implement (FPU, PTEST,
+//! CAS2, MOVES, 030-form PMMU probes) with its state untouched. This
+//! adapter runs that one instruction on an m68k-rs core that otherwise
+//! sits idle and holds the FPU registers, and counts it by opcode family,
+//! so what is still missing is measured rather than guessed.
+
+use std::collections::BTreeMap;
+
+use m68k::core::types::StepResult;
+use m68k::AddressBus;
+use m68k_vp::cpu::{VEC_ALINE, VEC_FLINE, VEC_ILLEGAL, VEC_TRAP};
+use m68k_vp::{BlockCache, BlockSlot, IrInstr, VpBus, VpCore, VpCpu, VpExit};
+
+use crate::bus::Bus;
+use crate::cli::CpuModel;
+use crate::cpu::{GuestBatchResult, GuestCpu, GuestExit, HookControl, HookCpu};
+
+/// Translation storage: 8,192 lookup slots over 256 Ki ops.
+const SLOTS: usize = 8 * 1024;
+const OPS: usize = 256 * 1024;
+
+impl VpBus for Bus<'_> {
+    #[inline]
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.read_byte(addr)
+    }
+    #[inline]
+    fn read16(&mut self, addr: u32) -> u16 {
+        self.read_word(addr)
+    }
+    #[inline]
+    fn read32(&mut self, addr: u32) -> u32 {
+        self.read_long(addr)
+    }
+    #[inline]
+    fn write8(&mut self, addr: u32, value: u8) {
+        self.write_byte(addr, value);
+    }
+    #[inline]
+    fn write16(&mut self, addr: u32, value: u16) {
+        self.write_word(addr, value);
+    }
+    #[inline]
+    fn write32(&mut self, addr: u32, value: u32) {
+        self.write_long(addr, value);
+    }
+    fn fetch16(&mut self, addr: u32) -> u16 {
+        self.read_immediate_word(addr)
+    }
+    fn interrupt_acknowledge(&mut self, level: u8) -> Option<u8> {
+        match AddressBus::interrupt_acknowledge(self, level) {
+            u32::MAX => None,
+            vector => Some(vector as u8),
+        }
+    }
+    fn reset_devices(&mut self) {
+        AddressBus::reset_devices(self);
+    }
+    #[inline]
+    fn take_boundary_request(&mut self) -> bool {
+        AddressBus::take_boundary_request(self)
+    }
+}
+
+impl HookCpu for VpCpu {
+    fn pc(&self) -> u32 {
+        self.pc
+    }
+    fn ppc(&self) -> u32 {
+        self.ppc
+    }
+    fn dar(&self, index: usize) -> u32 {
+        self.r[index]
+    }
+    fn int_mask(&self) -> u32 {
+        u32::from(self.sys & 0x0700)
+    }
+    fn set_irq(&mut self, level: u8) {
+        self.irq_level = level & 7;
+    }
+    fn sr(&self) -> u16 {
+        VpCpu::sr(self)
+    }
+    fn take_aline_exception(&mut self, bus: &mut Bus) -> i32 {
+        self.exception(bus, VEC_ALINE, self.ppc, None);
+        0
+    }
+    fn take_fline_exception(&mut self, bus: &mut Bus) -> i32 {
+        self.exception(bus, VEC_FLINE, self.ppc, None);
+        0
+    }
+    fn take_trap_exception(&mut self, bus: &mut Bus, trap_num: u8) -> i32 {
+        self.exception(bus, VEC_TRAP + (trap_num & 15), self.pc, None);
+        0
+    }
+    fn take_bkpt_exception(&mut self, bus: &mut Bus) -> i32 {
+        self.exception(bus, VEC_ILLEGAL, self.ppc, None);
+        0
+    }
+    fn take_illegal_exception(&mut self, bus: &mut Bus) -> i32 {
+        self.exception(bus, VEC_ILLEGAL, self.ppc, None);
+        0
+    }
+}
+
+pub struct VpGuest {
+    core: VpCore<'static>,
+    /// Executes what `core` surfaces as unimplemented; owns the FPU state.
+    aux: Box<m68k::CpuCore>,
+    called_out: BTreeMap<u16, u64>,
+    retired: u64,
+    pending_ipl: Option<(u64, u8)>,
+}
+
+impl VpGuest {
+    /// Run the instruction at PC on the m68k-rs core. `None` when it
+    /// completed (possibly by taking an exception), else the exit it
+    /// surfaced.
+    fn call_out(&mut self, bus: &mut Bus) -> Option<GuestExit> {
+        let (cpu, aux) = (&mut self.core.cpu, &mut *self.aux);
+        aux.set_sr_noint_nosp(cpu.sr());
+        aux.dar.copy_from_slice(&cpu.r[..16]);
+        aux.sp[0] = cpu.usp;
+        aux.sp[4] = cpu.isp;
+        aux.sp[6] = cpu.msp;
+        aux.pc = cpu.pc;
+        aux.vbr = cpu.vbr;
+        aux.sfc = cpu.sfc;
+        aux.dfc = cpu.dfc;
+        aux.cacr = cpu.cacr;
+        aux.mmu_sr = cpu.mmusr;
+        aux.int_level = 0;
+
+        let result = aux.step(bus);
+        *self.called_out.entry(aux.ir as u16 & 0xFFC0).or_default() += 1;
+
+        cpu.r[..16].copy_from_slice(&aux.dar);
+        // The banks are set directly: `dar` already holds the active A7.
+        cpu.sys = aux.get_sr() & 0xFF00;
+        cpu.ccr = aux.get_sr() as u8;
+        cpu.usp = aux.sp[0];
+        cpu.isp = aux.sp[4];
+        cpu.msp = aux.sp[6];
+        cpu.mmusr = aux.mmu_sr;
+        cpu.ppc = aux.ppc;
+        cpu.pc = aux.pc;
+        match result {
+            StepResult::Ok { .. } => None,
+            StepResult::Stopped => Some(GuestExit::Stopped),
+            StepResult::AlineTrap { opcode } => Some(GuestExit::AlineTrap { opcode }),
+            StepResult::FlineTrap { opcode } => Some(GuestExit::FlineTrap { opcode }),
+            StepResult::TrapInstruction { trap_num } => {
+                Some(GuestExit::TrapInstruction { trap_num })
+            }
+            StepResult::Breakpoint { bp_num } => Some(GuestExit::Breakpoint { bp_num }),
+            StepResult::IllegalInstruction { opcode } => {
+                Some(GuestExit::IllegalInstruction { opcode })
+            }
+        }
+    }
+
+    fn map_exit(&self, exit: VpExit, bus: &mut Bus) -> GuestExit {
+        let mut opcode = || bus.read_immediate_word(self.core.cpu.ppc);
+        match exit {
+            VpExit::BudgetExhausted => GuestExit::BudgetExhausted,
+            VpExit::BoundaryRequested => GuestExit::BoundaryRequested,
+            VpExit::Stopped => GuestExit::Stopped,
+            VpExit::Aline => GuestExit::AlineTrap { opcode: opcode() },
+            VpExit::Fline => GuestExit::FlineTrap { opcode: opcode() },
+            VpExit::Illegal => GuestExit::IllegalInstruction { opcode: opcode() },
+            VpExit::Trap(trap_num) => GuestExit::TrapInstruction { trap_num },
+            VpExit::Breakpoint(bp_num) => GuestExit::Breakpoint { bp_num },
+            VpExit::WatchedPc(_) | VpExit::Unimplemented => {
+                unreachable!("no watch list is passed, and callouts are handled before mapping")
+            }
+        }
+    }
+}
+
+impl HookCpu for VpGuest {
+    fn pc(&self) -> u32 {
+        self.core.cpu.pc
+    }
+    fn ppc(&self) -> u32 {
+        self.core.cpu.ppc
+    }
+    fn dar(&self, index: usize) -> u32 {
+        self.core.cpu.r[index]
+    }
+    fn int_mask(&self) -> u32 {
+        HookCpu::int_mask(&self.core.cpu)
+    }
+    fn set_irq(&mut self, level: u8) {
+        self.core.cpu.set_irq(level);
+    }
+    fn sr(&self) -> u16 {
+        self.core.cpu.sr()
+    }
+    fn take_aline_exception(&mut self, bus: &mut Bus) -> i32 {
+        self.core.cpu.take_aline_exception(bus)
+    }
+    fn take_fline_exception(&mut self, bus: &mut Bus) -> i32 {
+        self.core.cpu.take_fline_exception(bus)
+    }
+    fn take_trap_exception(&mut self, bus: &mut Bus, trap_num: u8) -> i32 {
+        self.core.cpu.take_trap_exception(bus, trap_num)
+    }
+    fn take_bkpt_exception(&mut self, bus: &mut Bus) -> i32 {
+        self.core.cpu.take_bkpt_exception(bus)
+    }
+    fn take_illegal_exception(&mut self, bus: &mut Bus) -> i32 {
+        self.core.cpu.take_illegal_exception(bus)
+    }
+}
+
+impl GuestCpu for VpGuest {
+    type Hook = VpCpu;
+
+    fn new() -> Self {
+        // One core per process, alive until exit: leaking the borrowed
+        // storage is what gives the `no_std` core its `'static` lifetime.
+        let cache = BlockCache::new(
+            vec![BlockSlot::EMPTY; SLOTS].leak(),
+            vec![IrInstr::EMPTY; OPS].leak(),
+        );
+        VpGuest {
+            core: VpCore::new(cache),
+            aux: Box::new(m68k::CpuCore::new()),
+            called_out: BTreeMap::new(),
+            retired: 0,
+            pending_ipl: None,
+        }
+    }
+
+    fn set_cpu_model(&mut self, model: CpuModel) {
+        self.aux.set_cpu_type(model.into());
+        // No translation on either side: see `--no-mmu`.
+        self.aux.has_pmmu = false;
+    }
+
+    fn reset(&mut self, bus: &mut Bus) {
+        self.core.cpu.reset(bus);
+        self.aux.reset_soft();
+        self.retired = 0;
+        self.pending_ipl = None;
+    }
+
+    fn sp(&self) -> u32 {
+        self.core.cpu.r[15]
+    }
+
+    fn retired_instructions(&self) -> u64 {
+        self.retired
+    }
+
+    fn queue_ipl_injection(&mut self, at_index: u64, level: u8) {
+        self.pending_ipl = Some((at_index, level));
+    }
+
+    /// `cycle_budget` counts instructions: this core has no cycle model,
+    /// and the CLI refuses it in cycle mode.
+    fn run_for_cycles_with_hook<F>(
+        &mut self,
+        bus: &mut Bus,
+        cycle_budget: i32,
+        mut hook: F,
+    ) -> GuestBatchResult
+    where
+        F: FnMut(&mut VpCpu, &mut Bus, i32) -> HookControl,
+    {
+        let budget = cycle_budget.max(0) as u32;
+        let mut n = 0u32;
+        let exit = loop {
+            let (retired, pending) = (&mut self.retired, &mut self.pending_ipl);
+            let mut hooked = |cpu: &mut VpCpu, bus: &mut Bus| {
+                *retired += 1;
+                if let Some((_, level)) = pending.take_if(|(at, _)| *retired >= *at) {
+                    cpu.set_irq(level);
+                }
+                hook(cpu, bus, 1) == HookControl::Continue
+            };
+            let r = self.core.run_hooked(bus, budget - n, &mut hooked);
+            n += r.instructions;
+            if r.exit != VpExit::Unimplemented {
+                break self.map_exit(r.exit, bus);
+            }
+            if let Some(exit) = self.call_out(bus) {
+                break exit;
+            }
+            n += 1;
+            let (retired, pending) = (&mut self.retired, &mut self.pending_ipl);
+            *retired += 1;
+            if let Some((_, level)) = pending.take_if(|(at, _)| *retired >= *at) {
+                self.core.cpu.set_irq(level);
+            }
+            if hook(&mut self.core.cpu, bus, 1) == HookControl::Return {
+                break GuestExit::BoundaryRequested;
+            }
+            if n >= budget {
+                break GuestExit::BudgetExhausted;
+            }
+        };
+        GuestBatchResult {
+            cycles: n as i32,
+            instructions: n,
+            exit,
+        }
+    }
+
+    fn run_for_cycles(&mut self, bus: &mut Bus, cycle_budget: i32) -> GuestBatchResult {
+        let budget = cycle_budget.max(0) as u32;
+        let mut n = 0u32;
+        let exit = loop {
+            let r = self.core.run(bus, budget.saturating_sub(n), &[]);
+            n += r.instructions;
+            if r.exit != VpExit::Unimplemented {
+                break self.map_exit(r.exit, bus);
+            }
+            if let Some(exit) = self.call_out(bus) {
+                break exit;
+            }
+            n += 1;
+        };
+        self.retired += u64::from(n);
+        GuestBatchResult {
+            cycles: n as i32,
+            instructions: n,
+            exit,
+        }
+    }
+
+    fn report(&self) -> Option<String> {
+        let total: u64 = self.called_out.values().sum();
+        let mut families: Vec<_> = self.called_out.iter().collect();
+        families.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        let list: Vec<String> = families
+            .iter()
+            .take(12)
+            .map(|(op, n)| format!("{op:04x}:{n}"))
+            .collect();
+        Some(format!(
+            "cpu-core vp: {} blocks decoded, {} cache flushes, {total} instructions called out \
+             to m68k-rs [{}], TC={:#06x}",
+            self.core.cache.decodes,
+            self.core.cache.flushes,
+            list.join(" "),
+            self.core.cpu.tc,
+        ))
+    }
+}

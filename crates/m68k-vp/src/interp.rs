@@ -1,169 +1,153 @@
-//! The IR interpreter (§4.4): a block cache keyed by m68k PC (decode
-//! once, execute many times) plus a straight-line dispatch loop over each
-//! cached block's ops, with lazy flag evaluation -- in this PoC's sense
-//! of "lazy": the liveness pass (`passes.rs`) decides *at decode time*
-//! which flag bits an op must actually compute, and the interpreter skips
-//! the rest, rather than the fuller "store the operands, compute flags
-//! only if read" scheme some interpreters use. Both are commonly called
-//! "lazy flags"; this PoC's version is the cheaper one to build correctly
-//! in the time available and is transparently documented as the
-//! interpretation taken (docs/cpu-core-poc-results.md).
+//! The IR interpreter: a block cache keyed by guest PC and a dispatch loop
+//! over each block's ops (docs/cpu-core-proposal.md §4.4).
 //!
-//! Control flow -- `bsr`/`rts`/`bne` -- never keeps two blocks "open" at
-//! once: each is block-terminating, so a `bsr` ends its block, pushes a
-//! return address onto the guest stack, and sets PC to the callee; the
-//! next iteration of the outer run loop looks up (or decodes) whatever
-//! block starts at the new PC. A leaf call therefore costs a full
-//! block-cache dispatch on both the call and the return, fragmenting a
-//! straight-line call site into several small cached blocks
-//! (`jsr_rts_chain`'s four `bsr`s each end their own block) -- a real
-//! limitation of this PoC's granularity, not hidden here or in the
-//! results doc.
+//! Two run modes share one op executor. [`VpCore::run`] retires whole
+//! blocks and looks at interrupts between them. [`VpCore::run_hooked`]
+//! stops between every two instructions, for hosts that synchronize or
+//! compare state there; it uses blocks decoded without the liveness pass,
+//! so the CCR is exact at every hook.
 
-use crate::ir::{
-    AluBin, AluUn, BfOp, Ea, IrBlock, MulDiv, Op, Size, Source, F_C, F_N, F_V, F_X, F_Z,
-};
-use crate::mem::VpMemory;
+use crate::bus::VpBus;
+use crate::cpu::*;
+use crate::ir::*;
 
-/// Direct-mapped block cache. Sized well above the number of distinct
-/// hot blocks any one kernel in this set produces (`jsr_rts_chain`, the
-/// most fragmented, has 6); no eviction policy beyond "the new block for
-/// this slot wins" -- correctness never depends on what's cached, since
-/// decode is a pure function of the (never self-modified) kernel blob.
-const CACHE_SLOTS: usize = 32;
-
-#[derive(Clone, Copy)]
-struct CacheSlot {
-    tag: u32,
-    valid: bool,
-    block: IrBlock,
+/// Where a decoded block lives in the op arena.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockSlot {
+    pc: u32,
+    start: u32,
+    /// Zero marks an empty slot; a decoded block has at least one op.
+    len: u32,
 }
 
-impl CacheSlot {
-    const fn empty() -> Self {
-        CacheSlot {
-            tag: 0,
-            valid: false,
-            block: IrBlock::empty(),
-        }
-    }
+impl BlockSlot {
+    pub const EMPTY: BlockSlot = BlockSlot {
+        pc: 0,
+        start: 0,
+        len: 0,
+    };
 }
 
-pub struct BlockCache {
-    slots: [CacheSlot; CACHE_SLOTS],
+/// Direct-mapped lookup over a bump-allocated op arena, both borrowed from
+/// the caller. Exhausting the arena drops everything (§4.7).
+pub struct BlockCache<'a> {
+    slots: &'a mut [BlockSlot],
+    ops: &'a mut [IrInstr],
+    used: usize,
+    liveness: bool,
+    pub decodes: u64,
+    pub flushes: u64,
 }
 
-impl BlockCache {
-    pub const fn new() -> Self {
+impl<'a> BlockCache<'a> {
+    /// `slots` must be a power of two long, `ops` at least [`MAX_OPS`].
+    pub fn new(slots: &'a mut [BlockSlot], ops: &'a mut [IrInstr]) -> Self {
+        assert!(
+            slots.len().is_power_of_two(),
+            "slot count must be a power of two"
+        );
+        assert!(ops.len() >= MAX_OPS, "op arena smaller than one block");
+        slots.fill(BlockSlot::EMPTY);
         BlockCache {
-            slots: [CacheSlot::empty(); CACHE_SLOTS],
+            slots,
+            ops,
+            used: 0,
+            liveness: true,
+            decodes: 0,
+            flushes: 0,
         }
     }
 
-    #[inline]
-    fn slot_index(pc: u32) -> usize {
-        ((pc >> 1) as usize) % CACHE_SLOTS
-    }
-
-    /// Drop every cached block. Used by the "cold-decode-inclusive"
-    /// measurement (crates/cpu-bench) to force a redecode every outer
-    /// batch, making the steady-state (hot-cache) numbers' optimism
-    /// visible next to a number that pays for decode every time.
     pub fn flush(&mut self) {
-        for slot in &mut self.slots {
-            slot.valid = false;
+        if self.used != 0 {
+            self.slots.fill(BlockSlot::EMPTY);
+            self.used = 0;
+            self.flushes += 1;
         }
     }
 
-    fn get_or_decode(&mut self, mem: &VpMemory, pc: u32) -> &IrBlock {
-        let idx = Self::slot_index(pc);
-        let slot = &mut self.slots[idx];
-        if !slot.valid || slot.tag != pc {
-            let mut block = crate::decoder::decode_block(mem, pc);
-            crate::passes::run_passes(&mut block);
-            slot.block = block;
-            slot.tag = pc;
-            slot.valid = true;
+    fn set_liveness(&mut self, on: bool) {
+        if self.liveness != on {
+            self.flush();
+            self.liveness = on;
         }
-        &slot.block
+    }
+
+    #[inline(always)]
+    fn get<B: VpBus>(&mut self, bus: &mut B, pc: u32) -> &[IrInstr] {
+        let i = (pc >> 1) as usize & (self.slots.len() - 1);
+        let mut s = self.slots[i];
+        if s.pc != pc || s.len == 0 {
+            s = self.decode(bus, pc, i);
+        }
+        &self.ops[s.start as usize..(s.start + s.len) as usize]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode<B: VpBus>(&mut self, bus: &mut B, pc: u32, i: usize) -> BlockSlot {
+        if self.used + MAX_OPS > self.ops.len() {
+            self.flush();
+        }
+        let out = &mut self.ops[self.used..self.used + MAX_OPS];
+        let len = crate::decoder::decode_block(bus, pc, out, self.liveness);
+        let slot = BlockSlot {
+            pc,
+            start: self.used as u32,
+            len: len as u32,
+        };
+        self.used += len;
+        self.slots[i] = slot;
+        self.decodes += 1;
+        slot
     }
 }
 
-impl Default for BlockCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Architectural state: D0-D7, A0-A7, PC, and CCR flags (X N Z V C,
-/// packed as in `ir::F_*`). No SR supervisor bits, no other control
-/// registers -- out of scope for this PoC (see the task brief's
-/// "Not needed at all" list).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct VpCpu {
-    pub d: [u32; 8],
-    pub a: [u32; 8],
-    pub pc: u32,
-    pub flags: u8,
-}
-
-impl VpCpu {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[inline]
-    pub fn reg(&self, idx: u8) -> u32 {
-        if idx < 8 {
-            self.d[idx as usize]
-        } else {
-            self.a[(idx - 8) as usize]
-        }
-    }
-
-    #[inline]
-    pub fn set_reg(&mut self, idx: u8, value: u32) {
-        if idx < 8 {
-            self.d[idx as usize] = value;
-        } else {
-            self.a[(idx - 8) as usize] = value;
-        }
-    }
-
-    #[inline]
-    fn set_reg_sized(&mut self, idx: u8, value: u32, size: Size) {
-        if idx < 8 {
-            let mask = size.mask();
-            self.d[idx as usize] = (self.d[idx as usize] & !mask) | (value & mask);
-        } else {
-            // Address registers always take the full 32-bit value.
-            self.a[(idx - 8) as usize] = value;
-        }
-    }
-}
-
+/// Why a run returned. The trap variants leave PC past the opcode and
+/// `ppc` on it, with no exception taken: the host decides, and calls
+/// [`VpCpu::exception`] (or one of its wrappers) for the hardware
+/// behaviour. That is the contract m68k-rs offers, so both cores can sit
+/// behind one host loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VpExit {
-    WatchedPc(u32),
     BudgetExhausted,
+    /// The bus or the hook asked for control.
+    BoundaryRequested,
+    WatchedPc(u32),
+    Stopped,
+    Aline,
+    Fline,
+    Trap(u8),
+    Breakpoint(u8),
+    Illegal,
+    /// A real 68040 instruction this core does not implement. PC and all
+    /// other state are as they were before it.
+    Unimplemented,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct VpRunResult {
+    /// Instructions retired; one that surfaced as an exit is not counted.
     pub instructions: u32,
     pub exit: VpExit,
 }
 
-pub struct VpCore {
+pub struct VpCore<'a> {
     pub cpu: VpCpu,
-    cache: BlockCache,
+    pub cache: BlockCache<'a>,
 }
 
-impl VpCore {
-    pub fn new() -> Self {
+enum Flow {
+    Next,
+    Jump(u32),
+    Exit(VpExit),
+}
+
+impl<'a> VpCore<'a> {
+    pub fn new(cache: BlockCache<'a>) -> Self {
         VpCore {
             cpu: VpCpu::new(),
-            cache: BlockCache::new(),
+            cache,
         }
     }
 
@@ -171,504 +155,1332 @@ impl VpCore {
         self.cache.flush();
     }
 
-    /// Run until `instr_budget` retired instructions have executed or
-    /// `cpu.pc` matches one of `watch_pcs` (checked *before* decoding
-    /// whatever block starts there, matching `m68k::CpuCore::run_batch`'s
-    /// watch semantics -- see crates/cpu-bench's calibration, which
-    /// relies on stopping exactly at a kernel's own `rts` target).
-    /// Instruction-budget granularity is one block, not one instruction
-    /// (a whole block executes atomically); `instructions` in the result
-    /// is always the exact retired count, never rounded to the budget.
-    pub fn run(&mut self, mem: &mut VpMemory, instr_budget: u32, watch_pcs: &[u32]) -> VpRunResult {
-        let mut executed: u32 = 0;
+    /// Run whole blocks until at least `budget` instructions have retired.
+    /// `watch` addresses are checked before the block starting there runs.
+    pub fn run<B: VpBus>(&mut self, bus: &mut B, budget: u32, watch: &[u32]) -> VpRunResult {
+        self.cache.set_liveness(true);
+        let mut n = 0u32;
         loop {
-            if watch_pcs.contains(&self.cpu.pc) {
+            // Tracing needs instruction boundaries.
+            if self.cpu.sys & (SR_T1 | SR_T0) != 0 && n < budget {
+                let r = self.run_hooked(bus, 1, |_, _| true);
+                self.cache.set_liveness(true);
+                n += r.instructions;
+                match r.exit {
+                    VpExit::BudgetExhausted if n < budget => continue,
+                    exit => {
+                        return VpRunResult {
+                            instructions: n,
+                            exit,
+                        }
+                    }
+                }
+            }
+            if let Some(exit) = self.boundary(bus) {
                 return VpRunResult {
-                    instructions: executed,
-                    exit: VpExit::WatchedPc(self.cpu.pc),
+                    instructions: n,
+                    exit,
                 };
             }
-            if executed >= instr_budget {
+            let pc = self.cpu.pc;
+            if !watch.is_empty() && watch.contains(&pc) {
                 return VpRunResult {
-                    instructions: executed,
+                    instructions: n,
+                    exit: VpExit::WatchedPc(pc),
+                };
+            }
+            if n >= budget {
+                return VpRunResult {
+                    instructions: n,
                     exit: VpExit::BudgetExhausted,
                 };
             }
-            let block = self.cache.get_or_decode(mem, self.cpu.pc);
-            let (retired, next_pc) = execute_block(&mut self.cpu, mem, block);
-            executed += retired;
-            self.cpu.pc = next_pc;
-        }
-    }
-}
-
-impl Default for VpCore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[inline]
-fn resolve_ea(cpu: &mut VpCpu, ea: Ea, size: Size) -> u32 {
-    match ea {
-        Ea::Ind(r) => cpu.reg(r),
-        Ea::PostInc(r) => {
-            let addr = cpu.reg(r);
-            cpu.set_reg(r, addr.wrapping_add(size.bytes()));
-            addr
-        }
-        Ea::PreDec(r) => {
-            let addr = cpu.reg(r).wrapping_sub(size.bytes());
-            cpu.set_reg(r, addr);
-            addr
-        }
-        Ea::Disp(r, d) => cpu.reg(r).wrapping_add(d as i32 as u32),
-    }
-}
-
-#[inline]
-fn read_sized(mem: &VpMemory, addr: u32, size: Size) -> u32 {
-    match size {
-        Size::B => u32::from(mem.read_u8(addr)),
-        Size::W => u32::from(mem.read_u16(addr)),
-        Size::L => mem.read_u32(addr),
-    }
-}
-
-#[inline]
-fn write_sized(mem: &mut VpMemory, addr: u32, value: u32, size: Size) {
-    match size {
-        Size::B => mem.write_u8(addr, value as u8),
-        Size::W => mem.write_u16(addr, value as u16),
-        Size::L => mem.write_u32(addr, value),
-    }
-}
-
-/// `a OP b -> result`, sized flag computation shared by add/sub-shaped
-/// ops (`add`, `sub`, `addq`, `subq`, `cmp`, `neg` via `0 - x`). Not
-/// gated by the differential-correctness tests (those compare D/A/PC/RAM,
-/// never SR -- see the task brief), implemented to the standard 68k
-/// formulas anyway so the liveness pass has real, representative work to
-/// skip, and so a future consumer of this crate that does read flags
-/// isn't handed nonsense.
-#[inline]
-fn add_flags(a: u32, b: u32, size: Size) -> (u32, u8) {
-    let mask = size.mask();
-    let sign = size.sign_bit();
-    let av = a & mask;
-    let bv = b & mask;
-    let sum = (u64::from(av)) + u64::from(bv);
-    let result = (sum as u32) & mask;
-    let carry = sum > u64::from(mask);
-    let a_s = av & sign != 0;
-    let b_s = bv & sign != 0;
-    let r_s = result & sign != 0;
-    let overflow = a_s == b_s && r_s != a_s;
-    let mut flags = 0u8;
-    if r_s {
-        flags |= F_N;
-    }
-    if result == 0 {
-        flags |= F_Z;
-    }
-    if overflow {
-        flags |= F_V;
-    }
-    if carry {
-        flags |= F_C | F_X;
-    }
-    (result, flags)
-}
-
-#[inline]
-fn sub_flags(a: u32, b: u32, size: Size) -> (u32, u8) {
-    let mask = size.mask();
-    let sign = size.sign_bit();
-    let av = a & mask;
-    let bv = b & mask;
-    let result = av.wrapping_sub(bv) & mask;
-    let borrow = av < bv;
-    let a_s = av & sign != 0;
-    let b_s = bv & sign != 0;
-    let r_s = result & sign != 0;
-    let overflow = a_s != b_s && r_s != a_s;
-    let mut flags = 0u8;
-    if r_s {
-        flags |= F_N;
-    }
-    if result == 0 {
-        flags |= F_Z;
-    }
-    if overflow {
-        flags |= F_V;
-    }
-    if borrow {
-        flags |= F_C | F_X;
-    }
-    (result, flags)
-}
-
-#[inline]
-fn logic_flags(result: u32, size: Size) -> u8 {
-    let mut flags = 0u8;
-    if result & size.sign_bit() != 0 {
-        flags |= F_N;
-    }
-    if result & size.mask() == 0 {
-        flags |= F_Z;
-    }
-    flags
-}
-
-fn bf_read(mem: &VpMemory, base_addr: u32, offset: u8, width: u8) -> u32 {
-    let start_byte = base_addr.wrapping_add(u32::from(offset) / 8);
-    let bit_in_byte = u32::from(offset) % 8;
-    let total_bits = bit_in_byte + u32::from(width);
-    let nbytes = total_bits.div_ceil(8) as usize;
-    let mut value: u64 = 0;
-    for i in 0..nbytes {
-        value = (value << 8) | u64::from(mem.read_u8(start_byte.wrapping_add(i as u32)));
-    }
-    let total_bit_len = (nbytes as u32) * 8;
-    let shift = total_bit_len - bit_in_byte - u32::from(width);
-    let mask: u64 = if width == 32 {
-        u32::MAX as u64
-    } else {
-        (1u64 << width) - 1
-    };
-    ((value >> shift) & mask) as u32
-}
-
-fn bf_write(mem: &mut VpMemory, base_addr: u32, offset: u8, width: u8, value: u32) {
-    let start_byte = base_addr.wrapping_add(u32::from(offset) / 8);
-    let bit_in_byte = u32::from(offset) % 8;
-    let total_bits = bit_in_byte + u32::from(width);
-    let nbytes = total_bits.div_ceil(8) as usize;
-    let mut buf: u64 = 0;
-    for i in 0..nbytes {
-        buf = (buf << 8) | u64::from(mem.read_u8(start_byte.wrapping_add(i as u32)));
-    }
-    let total_bit_len = (nbytes as u32) * 8;
-    let shift = total_bit_len - bit_in_byte - u32::from(width);
-    let field_mask: u64 = if width == 32 {
-        u32::MAX as u64
-    } else {
-        (1u64 << width) - 1
-    };
-    let mask = field_mask << shift;
-    buf = (buf & !mask) | ((u64::from(value) << shift) & mask);
-    for i in (0..nbytes).rev() {
-        mem.write_u8(start_byte.wrapping_add(i as u32), (buf & 0xFF) as u8);
-        buf >>= 8;
-    }
-}
-
-/// Execute every op in `block` in order, applying only what each op's
-/// (liveness-narrowed) `flags` mask asks for, until its terminating
-/// control-transfer op. Returns `(retired_instructions, next_pc)`.
-fn execute_block(cpu: &mut VpCpu, mem: &mut VpMemory, block: &IrBlock) -> (u32, u32) {
-    let mut retired: u32 = 0;
-    for instr in &block.instrs[..block.count] {
-        if instr.retire {
-            retired += 1;
-        }
-        match instr.op {
-            Op::Nop => {}
-            Op::MoveqImm { dst, imm } => {
-                let v = imm as u32;
-                cpu.set_reg(dst, v);
-                cpu.flags = (cpu.flags & !(F_N | F_Z | F_V | F_C)) | logic_flags(v, Size::L);
-            }
-            Op::RegMove { dst, src } => {
-                let v = cpu.reg(src);
-                cpu.set_reg(dst, v);
-            }
-            Op::LoadReg { dst, src, size } => {
-                let addr = resolve_ea(cpu, src, size);
-                let v = read_sized(mem, addr, size);
-                cpu.set_reg_sized(dst, v, size);
-            }
-            Op::MoveMem { src, dst, size } => {
-                // Source is resolved (and its own address-register side
-                // effect applied) before the destination, matching real
-                // 68k `move` evaluation order -- observable here only
-                // when src and dst share an address register, which
-                // none of these kernels do, but implemented in the
-                // architecturally correct order regardless.
-                let value = match src {
-                    Source::Ea(ea) => {
-                        let addr = resolve_ea(cpu, ea, size);
-                        read_sized(mem, addr, size)
+            let block = self.cache.get(bus, pc);
+            let cpu = &mut self.cpu;
+            let mut exit = None;
+            let mut last = &block[0];
+            let mut next = None;
+            for instr in block {
+                last = instr;
+                match exec(cpu, bus, instr) {
+                    Flow::Next => n += instr.retire as u32,
+                    Flow::Jump(pc) => {
+                        n += 1;
+                        next = Some(pc);
+                        break;
                     }
-                    Source::Reg(r) => cpu.reg(r),
-                    Source::Imm(v) => v,
-                };
-                let addr = resolve_ea(cpu, dst, size);
-                write_sized(mem, addr, value, size);
-            }
-            Op::Lea { dst, ea } => {
-                let addr = match ea {
-                    Ea::Ind(r) => cpu.reg(r),
-                    Ea::Disp(r, d) => cpu.reg(r).wrapping_add(d as i32 as u32),
-                    // LEA never uses PostInc/PreDec on real hardware
-                    // (illegal addressing mode); the decoder never emits
-                    // them here.
-                    Ea::PostInc(r) | Ea::PreDec(r) => cpu.reg(r),
-                };
-                cpu.set_reg(dst, addr);
-            }
-            Op::AluBinReg {
-                op,
-                dst,
-                src,
-                size,
-                flags,
-            } => {
-                let a = cpu.reg(dst);
-                let b = cpu.reg(src);
-                let (result, computed) = match op {
-                    AluBin::Add => add_flags(a, b, size),
-                    AluBin::Sub | AluBin::Cmp => sub_flags(a, b, size),
-                    AluBin::And => {
-                        let r = a & b;
-                        (r, logic_flags(r, size))
-                    }
-                    AluBin::Or => {
-                        let r = a | b;
-                        (r, logic_flags(r, size))
-                    }
-                    AluBin::Eor => {
-                        let r = a ^ b;
-                        (r, logic_flags(r, size))
-                    }
-                };
-                if op != AluBin::Cmp {
-                    cpu.set_reg_sized(dst, result, size);
-                }
-                apply_flags(cpu, computed, flags);
-            }
-            Op::AluImm {
-                op,
-                dst,
-                imm,
-                size,
-                flags,
-            } => {
-                let a = cpu.reg(dst);
-                let b = imm as u32;
-                let (result, computed) = match op {
-                    AluBin::Add => add_flags(a, b, size),
-                    AluBin::Sub => sub_flags(a, b, size),
-                    _ => unreachable!("decoder only emits Add/Sub for addq/subq"),
-                };
-                cpu.set_reg_sized(dst, result, size);
-                apply_flags(cpu, computed, flags);
-            }
-            Op::AluUnary {
-                op,
-                dst,
-                size,
-                flags,
-            } => {
-                let a = cpu.reg(dst);
-                match op {
-                    AluUn::Not => {
-                        let r = (!a) & size.mask();
-                        cpu.set_reg_sized(dst, r, size);
-                        apply_flags(cpu, logic_flags(r, size), flags);
-                    }
-                    AluUn::Neg => {
-                        let (result, computed) = sub_flags(0, a, size);
-                        cpu.set_reg_sized(dst, result, size);
-                        apply_flags(cpu, computed, flags);
-                    }
-                    AluUn::Tst => {
-                        apply_flags(cpu, logic_flags(a, size), flags);
-                    }
-                    AluUn::ExtL => {
-                        let r = ((a & 0xFFFF) as i16 as i32) as u32;
-                        cpu.set_reg(dst, r);
-                        apply_flags(cpu, logic_flags(r, Size::L), flags);
+                    Flow::Exit(e) => {
+                        exit = Some(e);
+                        break;
                     }
                 }
             }
-            Op::Shift {
-                left,
-                arith,
-                dst,
-                count,
-                size,
-                flags,
-            } => {
-                let a = cpu.reg(dst) & size.mask();
-                let bits = size.bytes() * 8;
-                let n = u32::from(count);
-                let sign = size.sign_bit();
-                let orig_sign = a & sign != 0;
-                let (result, last_out, overflow) = if left {
-                    let result = if n >= bits { 0 } else { (a << n) & size.mask() };
-                    let last_out = if n == 0 {
-                        false
-                    } else if n <= bits {
-                        (a >> (bits - n)) & 1 != 0
-                    } else {
-                        false
+            cpu.ppc = last.pc;
+            match exit {
+                None => cpu.pc = next.unwrap_or(last.next_pc()),
+                Some(e) => {
+                    n += settle_exit(cpu, last, e);
+                    if e == VpExit::Stopped && cpu.irq_serviceable() {
+                        continue; // never really stopped
+                    }
+                    return VpRunResult {
+                        instructions: n,
+                        exit: e,
                     };
-                    // Arithmetic-left overflow: any bit shifted out of
-                    // the sign position differed from the final sign.
-                    let mut overflow = false;
-                    if arith {
-                        let final_sign = result & sign != 0;
-                        let mut probe = a;
-                        for _ in 0..n.min(bits) {
-                            let bit = probe & sign != 0;
-                            if bit != final_sign {
-                                overflow = true;
-                            }
-                            probe = (probe << 1) & size.mask();
-                        }
-                    }
-                    (result, last_out, overflow)
-                } else {
-                    let result = if n >= bits {
-                        0
-                    } else if arith {
-                        (((a as i32) >> n.min(31)) as u32) & size.mask()
-                    } else {
-                        a >> n.min(31)
-                    };
-                    let last_out = if n == 0 {
-                        false
-                    } else if n <= bits {
-                        (a >> (n - 1)) & 1 != 0
-                    } else {
-                        false
-                    };
-                    let _ = orig_sign;
-                    (result, last_out, false)
+                }
+            }
+            if bus.take_boundary_request() {
+                return VpRunResult {
+                    instructions: n,
+                    exit: VpExit::BoundaryRequested,
                 };
-                cpu.set_reg_sized(dst, result, size);
-                let mut computed = logic_flags(result, size);
-                if last_out {
-                    computed |= F_C | F_X;
-                }
-                if overflow {
-                    computed |= F_V;
-                }
-                if n == 0 {
-                    // A zero-count shift leaves C clear and X unaffected;
-                    // not reachable from this decoder (count is always
-                    // 1..=8), kept for documentation of the rule.
-                }
-                apply_flags(cpu, computed, flags);
             }
-            Op::MulDivOp { op, dst, src } => {
-                let a = cpu.reg(dst);
-                let b = cpu.reg(src);
-                match op {
-                    MulDiv::MulU => {
-                        let r = (a & 0xFFFF).wrapping_mul(b & 0xFFFF);
-                        cpu.set_reg(dst, r);
-                    }
-                    MulDiv::MulS => {
-                        let av = (a as u16) as i16 as i32;
-                        let bv = (b as u16) as i16 as i32;
-                        let r = av.wrapping_mul(bv) as u32;
-                        cpu.set_reg(dst, r);
-                    }
-                    MulDiv::DivU => {
-                        let divisor = b & 0xFFFF;
-                        // Divide-by-zero: real hardware traps; this PoC
-                        // has no exception model (explicitly out of
-                        // scope), so a zero divisor leaves the
-                        // destination unchanged instead. Never exercised
-                        // by these kernels (the fixed divisor is 7).
-                        if let (Some(q), Some(r)) = (a.checked_div(divisor), a.checked_rem(divisor))
-                        {
-                            if q <= 0xFFFF {
-                                cpu.set_reg(dst, (r << 16) | (q & 0xFFFF));
-                            }
-                            // Overflow (q > 0xFFFF): destination is left
-                            // unmodified, matching real 68k DIVU/DIVS
-                            // behaviour -- only V would be set, which
-                            // this PoC's untested (by design; see module
-                            // doc) flag path doesn't bother computing
-                            // here.
-                        }
-                    }
-                    MulDiv::DivS => {
-                        let divisor = (b as u16) as i16 as i32;
-                        let dividend = a as i32;
-                        if let (Some(q), Some(r)) =
-                            (dividend.checked_div(divisor), dividend.checked_rem(divisor))
-                        {
-                            if (-32768..=32767).contains(&q) {
-                                let qv = (q as i16) as u16 as u32;
-                                let rv = (r as i16) as u16 as u32;
-                                cpu.set_reg(dst, (rv << 16) | qv);
-                            }
-                        }
-                    }
-                }
+        }
+    }
+
+    /// Run up to `budget` instructions, calling `hook` after each one with
+    /// PC, `ppc` and the SR exact. The hook returns false to stop. It is
+    /// not called for STOP, for surfaced traps or for interrupt entry. A
+    /// STOP whose new mask admits an interrupt already presented takes it
+    /// and carries on rather than returning.
+    pub fn run_hooked<B: VpBus, F>(&mut self, bus: &mut B, budget: u32, mut hook: F) -> VpRunResult
+    where
+        F: FnMut(&mut VpCpu, &mut B) -> bool,
+    {
+        self.cache.set_liveness(false);
+        let mut n = 0u32;
+        loop {
+            if let Some(exit) = self.boundary(bus) {
+                return VpRunResult {
+                    instructions: n,
+                    exit,
+                };
             }
-            Op::Bitfield {
-                op,
-                base,
-                reg,
-                offset,
-                width,
-            } => {
-                let base_addr = cpu.reg(base);
-                match op {
-                    BfOp::ExtU => {
-                        let v = bf_read(mem, base_addr, offset, width);
-                        cpu.set_reg(reg, v);
-                    }
-                    BfOp::Ins => {
-                        let v = cpu.reg(reg);
-                        let field_mask = if width == 32 {
-                            u32::MAX
-                        } else {
-                            (1u32 << width) - 1
+            if n >= budget {
+                return VpRunResult {
+                    instructions: n,
+                    exit: VpExit::BudgetExhausted,
+                };
+            }
+            let block = self.cache.get(bus, self.cpu.pc);
+            let cpu = &mut self.cpu;
+            for instr in block {
+                let trace = cpu.sys & (SR_T1 | SR_T0);
+                cpu.took_exception = false;
+                let (next, jumped) = match exec(cpu, bus, instr) {
+                    Flow::Next if !instr.retire => continue,
+                    Flow::Next => (instr.next_pc(), false),
+                    Flow::Jump(pc) => (pc, true),
+                    Flow::Exit(e) => {
+                        cpu.ppc = instr.pc;
+                        n += settle_exit(cpu, instr, e);
+                        if e == VpExit::Stopped && cpu.irq_serviceable() {
+                            break; // never really stopped
+                        }
+                        return VpRunResult {
+                            instructions: n,
+                            exit: e,
                         };
-                        bf_write(mem, base_addr, offset, width, v & field_mask);
                     }
+                };
+                cpu.ppc = instr.pc;
+                cpu.pc = next;
+                n += 1;
+                if trace != 0
+                    && !cpu.took_exception
+                    && (trace & SR_T1 != 0 || syncs(&instr.op, jumped))
+                {
+                    cpu.exception(bus, VEC_TRACE, next, Some(instr.pc));
                 }
-            }
-            Op::Bsr { target } => {
-                let sp = cpu.a[7].wrapping_sub(4);
-                cpu.a[7] = sp;
-                let return_pc = instr.pc.wrapping_add(u32::from(instr.len));
-                mem.write_u32(sp, return_pc);
-                return (retired, target);
-            }
-            Op::Bne {
-                target,
-                fallthrough,
-            } => {
-                let taken = cpu.flags & F_Z == 0;
-                return (retired, if taken { target } else { fallthrough });
-            }
-            Op::Rts => {
-                let sp = cpu.a[7];
-                let return_pc = mem.read_u32(sp);
-                cpu.a[7] = sp.wrapping_add(4);
-                return (retired, return_pc);
+                let go = hook(cpu, bus);
+                if bus.take_boundary_request() || !go {
+                    return VpRunResult {
+                        instructions: n,
+                        exit: VpExit::BoundaryRequested,
+                    };
+                }
+                if cpu.pc != instr.next_pc() || cpu.irq_serviceable() || cpu.flush_pending {
+                    break;
+                }
+                if n >= budget {
+                    return VpRunResult {
+                        instructions: n,
+                        exit: VpExit::BudgetExhausted,
+                    };
+                }
             }
         }
     }
-    // A block that hit MAX_OPS without a control transfer -- not
-    // produced by this kernel set (every block ends in bsr/bne/rts), but
-    // handled by falling through to the next sequential address rather
-    // than panicking, since this is a real (if unreachable here)
-    // interpreter path, not a decode error.
-    (retired, block.entry_pc)
+
+    /// Work due between blocks: a pending code flush, then interrupts.
+    #[inline(always)]
+    fn boundary<B: VpBus>(&mut self, bus: &mut B) -> Option<VpExit> {
+        if self.cpu.flush_pending {
+            self.cpu.flush_pending = false;
+            self.cache.flush();
+        }
+        if self.cpu.irq_level != 0 && self.cpu.irq_serviceable() {
+            self.cpu.service_irq(bus);
+        }
+        if self.cpu.stopped {
+            if self.cpu.supervisor() {
+                return Some(VpExit::Stopped);
+            }
+            // STOP loaded a user-mode SR: a privilege violation on it.
+            self.cpu.stopped = false;
+            let pc = self.cpu.pc.wrapping_sub(4);
+            self.cpu.exception(bus, VEC_PRIVILEGE, pc, None);
+        }
+        None
+    }
 }
 
-/// Merge `computed`'s flag bits into `cpu.flags`, but only the bits
-/// `wanted` asks for (the liveness pass's narrowed mask, `passes.rs`) --
-/// this is the interpreter side of "skip computing/writing dead flags".
-#[inline]
-fn apply_flags(cpu: &mut VpCpu, computed: u8, wanted: u8) {
-    cpu.flags = (cpu.flags & !wanted) | (computed & wanted);
+/// Put PC where each exit's contract says. Returns how many instructions
+/// the exit itself retired: STOP completes, surfaced traps do not.
+fn settle_exit(cpu: &mut VpCpu, instr: &IrInstr, exit: VpExit) -> u32 {
+    match exit {
+        VpExit::Stopped => {
+            cpu.pc = instr.next_pc();
+            1
+        }
+        VpExit::Unimplemented => {
+            cpu.pc = instr.pc;
+            0
+        }
+        _ => {
+            cpu.pc = instr.pc.wrapping_add(2);
+            0
+        }
+    }
+}
+
+/// Whether T0 traces this instruction: changes of flow, plus the 68040's
+/// pipeline-synchronizing instructions.
+fn syncs(op: &Op, jumped: bool) -> bool {
+    jumped && !matches!(op, Op::Trapcc { .. })
+        || matches!(
+            op,
+            Op::Nop
+                | Op::MoveToSr { .. }
+                | Op::LogicSr { .. }
+                | Op::Movec { .. }
+                | Op::MoveUsp { to_usp: true, .. }
+                | Op::Cas { .. }
+                | Op::Un { op: UnOp::Tas, .. }
+                | Op::Pflush
+        )
+}
+
+macro_rules! r {
+    ($cpu:expr, $i:expr) => {
+        $cpu.r[$i as usize & (REGS - 1)]
+    };
+}
+
+#[inline(always)]
+fn read<B: VpBus>(bus: &mut B, addr: u32, size: Size) -> u32 {
+    match size {
+        Size::B => bus.read8(addr) as u32,
+        Size::W => bus.read16(addr) as u32,
+        Size::L => bus.read32(addr),
+    }
+}
+
+#[inline(always)]
+fn write<B: VpBus>(bus: &mut B, addr: u32, v: u32, size: Size) {
+    match size {
+        Size::B => bus.write8(addr, v as u8),
+        Size::W => bus.write16(addr, v as u16),
+        Size::L => bus.write32(addr, v),
+    }
+}
+
+#[inline(always)]
+fn sext(v: u32, size: Size) -> u32 {
+    match size {
+        Size::B => v as i8 as u32,
+        Size::W => v as i16 as u32,
+        Size::L => v,
+    }
+}
+
+#[inline(always)]
+fn index(cpu: &VpCpu, idx: Reg, sc: u8) -> u32 {
+    let v = r!(cpu, idx);
+    let v = if sc & 4 != 0 { v } else { v as i16 as u32 };
+    v << (sc & 3)
+}
+
+/// Address of a memory operand, applying `(An)+` / `-(An)`.
+#[inline(always)]
+fn addr(cpu: &mut VpCpu, ea: Ea) -> u32 {
+    match ea {
+        Ea::Ind(n) => r!(cpu, n),
+        Ea::Post(n, step) => {
+            let a = r!(cpu, n);
+            r!(cpu, n) = a.wrapping_add(step as u32);
+            a
+        }
+        Ea::Pre(n, step) => {
+            let a = r!(cpu, n).wrapping_sub(step as u32);
+            r!(cpu, n) = a;
+            a
+        }
+        Ea::Disp(n, d) => r!(cpu, n).wrapping_add(d as u32),
+        Ea::Abs(a) => a,
+        Ea::Idx {
+            base,
+            idx,
+            sc,
+            disp,
+        } => r!(cpu, base)
+            .wrapping_add(index(cpu, idx, sc))
+            .wrapping_add(disp as u32),
+        // The decoder routes registers and immediates elsewhere.
+        Ea::Reg(_) | Ea::Imm(_) => {
+            debug_assert!(false, "address of a non-memory operand");
+            0
+        }
+    }
+}
+
+/// Operand value, in the low bits; bits above `size` are unspecified for
+/// registers.
+#[inline(always)]
+fn value<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, ea: Ea, size: Size) -> u32 {
+    match ea {
+        Ea::Reg(n) => r!(cpu, n),
+        Ea::Imm(v) => v,
+        _ => {
+            let a = addr(cpu, ea);
+            read(bus, a, size)
+        }
+    }
+}
+
+#[inline(always)]
+fn set_reg(cpu: &mut VpCpu, n: Reg, v: u32, size: Size) {
+    let m = size.mask();
+    let slot = &mut r!(cpu, n);
+    *slot = *slot & !m | v & m;
+}
+
+/// Write a result to a register or memory operand not read beforehand.
+#[inline(always)]
+fn store<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, ea: Ea, v: u32, size: Size) {
+    if let Ea::Reg(n) = ea {
+        set_reg(cpu, n, v, size);
+    } else {
+        let a = addr(cpu, ea);
+        write(bus, a, v, size);
+    }
+}
+
+/// Read-modify-write of an operand whose address is formed once.
+#[inline(always)]
+fn modify<B: VpBus>(
+    cpu: &mut VpCpu,
+    bus: &mut B,
+    ea: Ea,
+    size: Size,
+    f: impl FnOnce(&mut VpCpu, u32) -> u32,
+) {
+    if let Ea::Reg(n) = ea {
+        let v = f(cpu, r!(cpu, n));
+        set_reg(cpu, n, v, size);
+    } else {
+        let a = addr(cpu, ea);
+        let old = read(bus, a, size);
+        let v = f(cpu, old);
+        write(bus, a, v, size);
+    }
+}
+
+#[inline(always)]
+fn put_flags(cpu: &mut VpCpu, f: u8, wanted: u8) {
+    cpu.ccr = cpu.ccr & !wanted | f & wanted;
+}
+
+/// N and Z of a `size` value, V and C clear.
+#[inline(always)]
+fn nz(v: u32, size: Size) -> u8 {
+    let t = v << size.shift();
+    ((t >> 31) as u8) << 3 | ((t == 0) as u8) << 2
+}
+
+#[inline(always)]
+fn flags(n: bool, z: bool, v: bool, c: bool) -> u8 {
+    (n as u8) << 3 | (z as u8) << 2 | (v as u8) << 1 | c as u8
+}
+
+/// `b op a` in 68k operand order: `a` is the destination.
+#[inline(always)]
+fn alu(cpu: &mut VpCpu, op: AluOp, a: u32, b: u32, size: Size, fl: u8) -> u32 {
+    let logic = match op {
+        AluOp::Add | AluOp::Sub | AluOp::Cmp => {
+            if fl == 0 {
+                return if op == AluOp::Add {
+                    a.wrapping_add(b)
+                } else {
+                    a.wrapping_sub(b)
+                };
+            }
+            // At the top of the word, host carry and sign are the guest's.
+            let sh = size.shift();
+            let (a, b) = (a << sh, b << sh);
+            let (r, c, v) = if op == AluOp::Add {
+                let (r, c) = a.overflowing_add(b);
+                (r, c, (a ^ r) & (b ^ r))
+            } else {
+                let (r, c) = a.overflowing_sub(b);
+                (r, c, (a ^ b) & (a ^ r))
+            };
+            let f = flags(r >> 31 != 0, r == 0, v >> 31 != 0, c) | (c as u8) << 4;
+            put_flags(cpu, f, fl);
+            return r >> sh;
+        }
+        AluOp::And => a & b,
+        AluOp::Or => a | b,
+        AluOp::Eor => a ^ b,
+    };
+    if fl != 0 {
+        put_flags(cpu, nz(logic, size), fl);
+    }
+    logic
+}
+
+/// ADDX/SUBX/NEGX: X takes part, and Z is only ever cleared.
+fn addx(cpu: &mut VpCpu, sub: bool, a: u32, b: u32, size: Size, fl: u8) -> u32 {
+    let m = size.mask() as u64;
+    let x = (cpu.ccr >> 4 & 1) as u64;
+    let (a, b) = (a as u64 & m, b as u64 & m);
+    let wide = if sub {
+        a.wrapping_sub(b).wrapping_sub(x)
+    } else {
+        a + b + x
+    };
+    let r = (wide & m) as u32;
+    let c = wide & !m != 0;
+    let (a, b) = (a as u32, b as u32);
+    let v = if sub {
+        (a ^ b) & (a ^ r)
+    } else {
+        (a ^ r) & (b ^ r)
+    };
+    let top = size.bits() - 1;
+    let z = r == 0 && cpu.ccr & F_Z != 0;
+    let f = flags(r >> top & 1 != 0, z, v >> top & 1 != 0, c) | (c as u8) << 4;
+    put_flags(cpu, f, fl);
+    r
+}
+
+/// ABCD/SBCD/NBCD. N and V are undefined; N follows the result and V is
+/// left clear.
+fn bcd(cpu: &mut VpCpu, sub: bool, a: u32, b: u32, fl: u8) -> u32 {
+    let x = (cpu.ccr >> 4 & 1) as i32;
+    let (a, b) = (a as i32 & 0xFF, b as i32 & 0xFF);
+    let (r, c) = if sub {
+        let whole = a - b - x;
+        let mut r = whole;
+        if (a & 15) - (b & 15) - x < 0 {
+            r -= 6;
+        }
+        let c = r < 0;
+        if whole < 0 {
+            r -= 0x60;
+        }
+        (r, c)
+    } else {
+        let mut r = a + b + x;
+        if (a & 15) + (b & 15) + x > 9 {
+            r += 6;
+        }
+        let c = r > 0x9F;
+        if c {
+            r += 0x60;
+        }
+        (r, c)
+    };
+    let r = r as u32 & 0xFF;
+    let f = flags(r & 0x80 != 0, r == 0 && cpu.ccr & F_Z != 0, false, c) | (c as u8) << 4;
+    put_flags(cpu, f, fl);
+    r
+}
+
+fn shift(cpu: &mut VpCpu, kind: ShKind, left: bool, v: u32, n: u32, size: Size, fl: u8) -> u32 {
+    let bits = size.bits();
+    let v = v & size.mask();
+    let old_x = cpu.ccr & F_X;
+    let wide = v as u64;
+    let (r, c, overflow) = match kind {
+        _ if n == 0 => (v, kind == ShKind::RotX && old_x != 0, false),
+        ShKind::Arith | ShKind::Logic if left => {
+            let w = if n > 32 { 0 } else { wide << n };
+            let overflow = kind == ShKind::Arith && {
+                // Any of the bits that pass through the sign position
+                // differing from the original sign.
+                let s = ((v << size.shift()) as i32) >> size.shift();
+                if n >= bits {
+                    v != 0
+                } else {
+                    !matches!(s >> (bits - 1 - n), 0 | -1)
+                }
+            };
+            (w as u32, w >> bits & 1 != 0, overflow)
+        }
+        ShKind::Logic => {
+            let w = if n > 32 { 0 } else { wide << 1 >> n };
+            ((w >> 1) as u32, w & 1 != 0, false)
+        }
+        ShKind::Arith => {
+            let s = sext(v, size) as i32 as i64;
+            let w = (s << 1) >> n.min(40);
+            ((w >> 1) as u32, w & 1 != 0, false)
+        }
+        ShKind::Rot => {
+            let k = n % bits;
+            let k = if left { k } else { (bits - k) % bits };
+            let r = ((wide << k) | (wide << k >> bits)) as u32 & size.mask();
+            (
+                r,
+                if left {
+                    r & 1 != 0
+                } else {
+                    r >> (bits - 1) & 1 != 0
+                },
+                false,
+            )
+        }
+        ShKind::RotX => {
+            // Rotate a (bits + 1)-wide value with X on top.
+            let w = bits + 1;
+            let k = n % w;
+            let k = if left { k } else { (w - k) % w };
+            let whole = wide | ((old_x != 0) as u64) << bits;
+            let r = (whole << k) as u128 | (whole as u128) << k >> w;
+            (r as u32, r >> bits & 1 != 0, false)
+        }
+    };
+    let r = r & size.mask();
+    if fl != 0 {
+        let mut f = nz(r, size) | (overflow as u8) << 1 | c as u8;
+        let mut wanted = fl;
+        if n == 0 {
+            wanted &= !F_X;
+        } else {
+            f |= (c as u8) << 4;
+        }
+        put_flags(cpu, f, wanted);
+    }
+    r
+}
+
+#[inline(always)]
+fn cond(ccr: u8, cc: u8) -> bool {
+    // One 32-entry truth table per condition, indexed by XNZVC.
+    const fn table(cc: u8) -> u32 {
+        let mut t = 0u32;
+        let mut f = 0u32;
+        while f < 32 {
+            let (n, z, v, c) = (f >> 3 & 1, f >> 2 & 1, f >> 1 & 1, f & 1);
+            let base = match cc >> 1 {
+                0 => 1,
+                1 => (c | z) ^ 1,
+                2 => c ^ 1,
+                3 => z ^ 1,
+                4 => v ^ 1,
+                5 => n ^ 1,
+                6 => n ^ v ^ 1,
+                _ => (z | (n ^ v)) ^ 1,
+            };
+            t |= (base ^ (cc as u32 & 1)) << f;
+            f += 1;
+        }
+        t
+    }
+    const TABLES: [u32; 16] = {
+        let mut t = [0; 16];
+        let mut i = 0;
+        while i < 16 {
+            t[i] = table(i as u8);
+            i += 1;
+        }
+        t
+    };
+    TABLES[cc as usize & 15] >> (ccr & 31) & 1 != 0
+}
+
+fn div_w(cpu: &mut VpCpu, signed: bool, dst: Reg, d: u32, fl: u8) -> bool {
+    let n = r!(cpu, dst);
+    if d as u16 == 0 {
+        cpu.ccr &= !F_C; // the one flag a zero divide defines
+        return false;
+    }
+    let (q, rem, fits) = if signed {
+        let (n, d) = (n as i32 as i64, d as i16 as i64);
+        let q = n / d;
+        (q as u32, (n % d) as u32, q == q as i16 as i64)
+    } else {
+        let d = d & 0xFFFF;
+        (n / d, n % d, n / d <= 0xFFFF)
+    };
+    finish_div(cpu, q, fits, Size::W, fl);
+    if fits {
+        r!(cpu, dst) = rem << 16 | q & 0xFFFF;
+    }
+    true
+}
+
+/// Quotient flags. On overflow only V (set) and C (clear) are defined and
+/// the destination keeps its value.
+fn finish_div(cpu: &mut VpCpu, q: u32, fits: bool, size: Size, fl: u8) {
+    if fits {
+        put_flags(cpu, nz(q, size), fl);
+    } else {
+        put_flags(cpu, F_V, fl & (F_V | F_C));
+    }
+}
+
+fn div_l(cpu: &mut VpCpu, d: u32, ext: u16, fl: u8) -> bool {
+    if d == 0 {
+        cpu.ccr &= !F_C;
+        return false;
+    }
+    let (dq, dr) = ((ext >> 12 & 7) as u8, (ext & 7) as u8);
+    let (signed, wide) = (ext & 0x800 != 0, ext & 0x400 != 0);
+    let lo = r!(cpu, dq);
+    let (q, rem, fits) = if signed {
+        let n = if wide {
+            ((r!(cpu, dr) as u64) << 32 | lo as u64) as i64
+        } else {
+            lo as i32 as i64
+        };
+        let d = d as i32 as i64;
+        // i64::MIN / -1 overflows the host's division too.
+        let q = n.wrapping_div(d);
+        let fits = q == q as i32 as i64 && !(n == i64::MIN && d == -1);
+        (q as u32, n.wrapping_rem(d) as u32, fits)
+    } else {
+        let n = if wide {
+            (r!(cpu, dr) as u64) << 32 | lo as u64
+        } else {
+            lo as u64
+        };
+        let q = n / d as u64;
+        (q as u32, (n % d as u64) as u32, q <= u32::MAX as u64)
+    };
+    finish_div(cpu, q, fits, Size::L, fl);
+    if fits {
+        r!(cpu, dr) = rem;
+        r!(cpu, dq) = q;
+    }
+    true
+}
+
+fn mul_l(cpu: &mut VpCpu, s: u32, ext: u16, fl: u8) {
+    let (dl, dh) = ((ext >> 12 & 7) as u8, (ext & 7) as u8);
+    let d = r!(cpu, dl);
+    let signed = ext & 0x800 != 0;
+    let p = if signed {
+        (s as i32 as i64 * d as i32 as i64) as u64
+    } else {
+        s as u64 * d as u64
+    };
+    let f = if ext & 0x400 != 0 {
+        r!(cpu, dh) = (p >> 32) as u32;
+        flags(p >> 63 != 0, p == 0, false, false)
+    } else {
+        let v = if signed {
+            p as i64 != p as i32 as i64
+        } else {
+            p >> 32 != 0
+        };
+        nz(p as u32, Size::L) | (v as u8) << 1
+    };
+    r!(cpu, dl) = p as u32;
+    put_flags(cpu, f, fl);
+}
+
+fn bitfield<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, op: BfOp, ea: Ea, ext: u16, fl: u8) {
+    let reg = (ext >> 12 & 7) as u8;
+    let offset = if ext & 0x800 != 0 {
+        r!(cpu, ext >> 6 & 7)
+    } else {
+        (ext >> 6 & 31) as u32
+    };
+    let width = if ext & 0x20 != 0 {
+        r!(cpu, ext & 7)
+    } else {
+        ext as u32
+    };
+    let width = (width.wrapping_sub(1) & 31) + 1;
+    let ones = u32::MAX >> (32 - width);
+
+    // Bring the field to the bottom, whatever holds it.
+    let (base, nbytes, whole, down) = if let Ea::Reg(n) = ea {
+        let v = r!(cpu, n).rotate_left(offset & 31);
+        (n as u32, 0, v as u64, 32 - width)
+    } else {
+        let a = addr(cpu, ea).wrapping_add(((offset as i32) >> 3) as u32);
+        let bit = offset & 7;
+        let nbytes = (bit + width).div_ceil(8);
+        let whole = match nbytes {
+            1 => bus.read8(a) as u64,
+            2 => bus.read16(a) as u64,
+            3 => (bus.read16(a) as u64) << 8 | bus.read8(a.wrapping_add(2)) as u64,
+            4 => bus.read32(a) as u64,
+            _ => (bus.read32(a) as u64) << 8 | bus.read8(a.wrapping_add(4)) as u64,
+        };
+        (a, nbytes, whole, nbytes * 8 - bit - width)
+    };
+    let field = (whole >> down) as u32 & ones;
+    let shown = if op == BfOp::Ins {
+        r!(cpu, reg) & ones
+    } else {
+        field
+    };
+    let f = flags(shown >> (width - 1) & 1 != 0, shown == 0, false, false);
+    put_flags(cpu, f, fl);
+    let new = match op {
+        BfOp::Tst => return,
+        BfOp::ExtU => return r!(cpu, reg) = field,
+        BfOp::ExtS => {
+            let sh = 32 - width;
+            r!(cpu, reg) = (((field << sh) as i32) >> sh) as u32;
+            return;
+        }
+        BfOp::Ffo => {
+            let lead = (field << (32 - width)).leading_zeros().min(width);
+            r!(cpu, reg) = offset.wrapping_add(lead);
+            return;
+        }
+        BfOp::Chg => !field & ones,
+        BfOp::Clr => 0,
+        BfOp::Set => ones,
+        BfOp::Ins => shown,
+    };
+    let whole = whole & !((ones as u64) << down) | (new as u64) << down;
+    match nbytes {
+        0 => r!(cpu, base) = (whole as u32).rotate_right(offset & 31),
+        1 => bus.write8(base, whole as u8),
+        2 => bus.write16(base, whole as u16),
+        3 => {
+            bus.write16(base, (whole >> 8) as u16);
+            bus.write8(base.wrapping_add(2), whole as u8);
+        }
+        4 => bus.write32(base, whole as u32),
+        _ => {
+            bus.write32(base, (whole >> 8) as u32);
+            bus.write8(base.wrapping_add(4), whole as u8);
+        }
+    }
+}
+
+fn movem_store<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, mask: u16, size: Size, ea: Ea) {
+    let step = size.bytes();
+    let mut m = mask;
+    if let Ea::Pre(an, _) = ea {
+        // Reversed mask, A7 downwards. An itself is stored as its initial
+        // value less one operand (68020 and later).
+        let mut a = r!(cpu, an);
+        let own = a.wrapping_sub(step);
+        while m != 0 {
+            let n = 15 - m.trailing_zeros() as u8;
+            m &= m - 1;
+            a = a.wrapping_sub(step);
+            let v = if n == an { own } else { r!(cpu, n) };
+            write(bus, a, v, size);
+        }
+        r!(cpu, an) = a;
+        return;
+    }
+    let mut a = addr(cpu, ea);
+    while m != 0 {
+        let n = m.trailing_zeros();
+        m &= m - 1;
+        write(bus, a, r!(cpu, n), size);
+        a = a.wrapping_add(step);
+    }
+}
+
+fn movem_load<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, mask: u16, size: Size, ea: Ea) {
+    let step = size.bytes();
+    let (post, mut a) = match ea {
+        Ea::Post(an, _) => (Some(an), r!(cpu, an)),
+        _ => (None, addr(cpu, ea)),
+    };
+    let mut m = mask;
+    while m != 0 {
+        let n = m.trailing_zeros();
+        m &= m - 1;
+        r!(cpu, n) = sext(read(bus, a, size), size);
+        a = a.wrapping_add(step);
+    }
+    if let Some(an) = post {
+        r!(cpu, an) = a;
+    }
+}
+
+fn rte<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, instr: &IrInstr) -> Flow {
+    loop {
+        let sp = cpu.r[15];
+        let sr = bus.read16(sp);
+        let pc = bus.read32(sp.wrapping_add(2));
+        let format = bus.read16(sp.wrapping_add(6)) >> 12;
+        let size = match format {
+            0 | 1 => 8,
+            2 | 3 => 12,
+            7 => 60,
+            _ => return raise(cpu, bus, VEC_FORMAT, instr.pc, None),
+        };
+        cpu.r[15] = sp.wrapping_add(size);
+        cpu.set_sr(sr);
+        if format != 1 {
+            return Flow::Jump(pc);
+        }
+        // A throwaway frame: carry on with the one on the stack it named.
+    }
+}
+
+#[cold]
+fn raise<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, vec: u8, pc: u32, instr: Option<u32>) -> Flow {
+    cpu.exception(bus, vec, pc, instr);
+    Flow::Jump(cpu.pc)
+}
+
+/// Raise a privilege violation unless in supervisor state.
+macro_rules! privileged {
+    ($cpu:expr, $bus:expr, $i:expr) => {
+        if !$cpu.supervisor() {
+            return raise($cpu, $bus, VEC_PRIVILEGE, $i.pc, None);
+        }
+    };
+}
+
+#[inline(always)]
+fn exec<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, i: &IrInstr) -> Flow {
+    match i.op {
+        Op::Nop => {}
+        Op::EaMem {
+            dst,
+            base,
+            idx,
+            sc,
+            post,
+            bd,
+            od,
+        } => {
+            let x = index(cpu, idx, sc);
+            let (pre_x, post_x) = if post { (0, x) } else { (x, 0) };
+            let at = r!(cpu, base).wrapping_add(bd as u32).wrapping_add(pre_x);
+            r!(cpu, dst) = bus.read32(at).wrapping_add(post_x).wrapping_add(od as u32);
+        }
+        Op::LoadTmp { src, size } => r!(cpu, R_TMP_VAL) = value(cpu, bus, src, size),
+        Op::MovImm { dst, imm, fl } => {
+            r!(cpu, dst) = imm;
+            put_flags(cpu, nz(imm, Size::L), fl);
+        }
+        Op::MovRR { dst, src, size, fl } => {
+            let v = r!(cpu, src);
+            set_reg(cpu, dst, v, size);
+            put_flags(cpu, nz(v, size), fl);
+        }
+        Op::Load { dst, src, size, fl } => {
+            let v = value(cpu, bus, src, size);
+            set_reg(cpu, dst, v, size);
+            put_flags(cpu, nz(v, size), fl);
+        }
+        Op::Store { src, dst, size, fl } => {
+            let v = r!(cpu, src);
+            let a = addr(cpu, dst);
+            write(bus, a, v, size);
+            put_flags(cpu, nz(v, size), fl);
+        }
+        Op::MovMM { src, dst, size, fl } => {
+            let v = value(cpu, bus, src, size);
+            let a = addr(cpu, dst);
+            write(bus, a, v, size);
+            put_flags(cpu, nz(v, size), fl);
+        }
+        Op::MoveA { dst, src, size } => {
+            let v = value(cpu, bus, src, size);
+            r!(cpu, dst) = sext(v, size);
+        }
+        Op::Lea { dst, ea } => r!(cpu, dst) = addr(cpu, ea),
+        Op::Pea { ea } => {
+            let a = addr(cpu, ea);
+            cpu.push32(bus, a);
+        }
+        Op::AluRR {
+            op,
+            dst,
+            src,
+            size,
+            fl,
+        } => {
+            let v = alu(cpu, op, r!(cpu, dst), r!(cpu, src), size, fl);
+            if op != AluOp::Cmp {
+                set_reg(cpu, dst, v, size);
+            }
+        }
+        Op::AluRI {
+            op,
+            dst,
+            imm,
+            size,
+            fl,
+        } => {
+            let v = alu(cpu, op, r!(cpu, dst), imm, size, fl);
+            if op != AluOp::Cmp {
+                set_reg(cpu, dst, v, size);
+            }
+        }
+        Op::AluRM {
+            op,
+            dst,
+            src,
+            size,
+            fl,
+        } => {
+            let b = value(cpu, bus, src, size);
+            let v = alu(cpu, op, r!(cpu, dst), b, size, fl);
+            if op != AluOp::Cmp {
+                set_reg(cpu, dst, v, size);
+            }
+        }
+        Op::AluM {
+            op,
+            src,
+            dst,
+            size,
+            fl,
+        } => {
+            let b = value(cpu, bus, src, size);
+            let a = addr(cpu, dst);
+            let old = read(bus, a, size);
+            let v = alu(cpu, op, old, b, size, fl);
+            if op != AluOp::Cmp {
+                write(bus, a, v, size);
+            }
+        }
+        Op::AluA {
+            op,
+            dst,
+            src,
+            size,
+            fl,
+        } => {
+            let b = value(cpu, bus, src, size);
+            let v = alu(cpu, op, r!(cpu, dst), sext(b, size), Size::L, fl);
+            if op != AluOp::Cmp {
+                r!(cpu, dst) = v;
+            }
+        }
+        Op::CmpM { ay, ax, size, fl } => {
+            let b = value(cpu, bus, ay, size);
+            let a = value(cpu, bus, ax, size);
+            alu(cpu, AluOp::Cmp, a, b, size, fl);
+        }
+        Op::X {
+            op,
+            src,
+            dst,
+            size,
+            fl,
+        } => {
+            let b = value(cpu, bus, src, size);
+            modify(cpu, bus, dst, size, |cpu, a| match op {
+                XOp::AddX => addx(cpu, false, a, b, size, fl),
+                XOp::SubX => addx(cpu, true, a, b, size, fl),
+                XOp::Abcd => bcd(cpu, false, a, b, fl),
+                XOp::Sbcd => bcd(cpu, true, a, b, fl),
+            });
+        }
+        Op::Un {
+            op: UnOp::Tst,
+            dst,
+            size,
+            fl,
+        } => {
+            let v = value(cpu, bus, dst, size);
+            put_flags(cpu, nz(v, size), fl);
+        }
+        Op::Un {
+            op: UnOp::Clr,
+            dst,
+            size,
+            fl,
+        } => {
+            store(cpu, bus, dst, 0, size);
+            put_flags(cpu, F_Z, fl);
+        }
+        Op::Un { op, dst, size, fl } => modify(cpu, bus, dst, size, |cpu, a| match op {
+            UnOp::Neg => alu(cpu, AluOp::Sub, 0, a, size, fl),
+            UnOp::NegX => addx(cpu, true, 0, a, size, fl),
+            UnOp::Nbcd => bcd(cpu, true, 0, a, fl),
+            UnOp::Tas => {
+                put_flags(cpu, nz(a, Size::B), fl);
+                a | 0x80
+            }
+            _ => {
+                put_flags(cpu, nz(!a, size), fl);
+                !a
+            }
+        }),
+        Op::Ext { dst, from, to, fl } => {
+            let v = sext(r!(cpu, dst), from);
+            set_reg(cpu, dst, v, to);
+            put_flags(cpu, nz(v, to), fl);
+        }
+        Op::Swap { dst, fl } => {
+            let v = r!(cpu, dst).rotate_left(16);
+            r!(cpu, dst) = v;
+            put_flags(cpu, nz(v, Size::L), fl);
+        }
+        Op::Exg { a, b } => {
+            let t = r!(cpu, a);
+            r!(cpu, a) = r!(cpu, b);
+            r!(cpu, b) = t;
+        }
+        Op::MulW {
+            signed,
+            dst,
+            src,
+            fl,
+        } => {
+            let b = value(cpu, bus, src, Size::W);
+            let a = r!(cpu, dst);
+            let v = if signed {
+                (a as i16 as i32 * b as i16 as i32) as u32
+            } else {
+                (a & 0xFFFF) * (b & 0xFFFF)
+            };
+            r!(cpu, dst) = v;
+            put_flags(cpu, nz(v, Size::L), fl);
+        }
+        Op::DivW {
+            signed,
+            dst,
+            src,
+            fl,
+        } => {
+            let d = value(cpu, bus, src, Size::W);
+            if !div_w(cpu, signed, dst, d, fl) {
+                return raise(cpu, bus, VEC_ZERO_DIVIDE, i.next_pc(), Some(i.pc));
+            }
+        }
+        Op::MulL { src, ext, fl } => {
+            let s = value(cpu, bus, src, Size::L);
+            mul_l(cpu, s, ext, fl);
+        }
+        Op::DivL { src, ext, fl } => {
+            let d = value(cpu, bus, src, Size::L);
+            if !div_l(cpu, d, ext, fl) {
+                return raise(cpu, bus, VEC_ZERO_DIVIDE, i.next_pc(), Some(i.pc));
+            }
+        }
+        Op::ShiftI {
+            kind,
+            left,
+            dst,
+            count,
+            size,
+            fl,
+        } => {
+            let v = shift(cpu, kind, left, r!(cpu, dst), count as u32, size, fl);
+            set_reg(cpu, dst, v, size);
+        }
+        Op::ShiftR {
+            kind,
+            left,
+            dst,
+            count,
+            size,
+            fl,
+        } => {
+            let n = r!(cpu, count) & 63;
+            let v = shift(cpu, kind, left, r!(cpu, dst), n, size, fl);
+            set_reg(cpu, dst, v, size);
+        }
+        Op::ShiftM {
+            kind,
+            left,
+            dst,
+            fl,
+        } => modify(cpu, bus, dst, Size::W, |cpu, a| {
+            shift(cpu, kind, left, a, 1, Size::W, fl)
+        }),
+        Op::Bit { op, dst, num, fl } => {
+            let n = value(cpu, bus, num, Size::B);
+            let (n, size) = if matches!(dst, Ea::Reg(_)) {
+                (n & 31, Size::L)
+            } else {
+                (n & 7, Size::B)
+            };
+            let test = |cpu: &mut VpCpu, a: u32| put_flags(cpu, ((!a >> n & 1) as u8) << 2, fl);
+            if op == BitOp::Tst {
+                let a = value(cpu, bus, dst, size);
+                test(cpu, a);
+            } else {
+                modify(cpu, bus, dst, size, |cpu, a| {
+                    test(cpu, a);
+                    match op {
+                        BitOp::Chg => a ^ 1 << n,
+                        BitOp::Clr => a & !(1 << n),
+                        _ => a | 1 << n,
+                    }
+                });
+            }
+        }
+        Op::Bf { op, ea, ext, fl } => bitfield(cpu, bus, op, ea, ext, fl),
+        Op::Scc { cond: cc, dst } => {
+            let v = if cond(cpu.ccr, cc) { 0xFF } else { 0 };
+            store(cpu, bus, dst, v, Size::B);
+        }
+        Op::MovemStore { mask, size, ea } => movem_store(cpu, bus, mask, size, ea),
+        Op::MovemLoad { mask, size, ea } => movem_load(cpu, bus, mask, size, ea),
+        Op::Movep {
+            reg,
+            an,
+            disp,
+            size,
+            to_mem,
+        } => {
+            let a = r!(cpu, an).wrapping_add(disp as u32);
+            let n = size.bytes();
+            let mut v = if to_mem {
+                r!(cpu, reg) << size.shift()
+            } else {
+                0
+            };
+            for k in 0..n {
+                let at = a.wrapping_add(k * 2);
+                if to_mem {
+                    bus.write8(at, (v >> 24) as u8);
+                    v <<= 8;
+                } else {
+                    v = v << 8 | bus.read8(at) as u32;
+                }
+            }
+            if !to_mem {
+                set_reg(cpu, reg, v, size);
+            }
+        }
+        Op::Move16 { src, dst } => {
+            let s = addr(cpu, src) & !15;
+            let same = matches!((src, dst), (Ea::Post(a, _), Ea::Post(b, _)) if a == b);
+            let d = if same { s } else { addr(cpu, dst) & !15 };
+            let mut line = [0u32; 4];
+            for (k, w) in line.iter_mut().enumerate() {
+                *w = bus.read32(s + 4 * k as u32);
+            }
+            for (k, w) in line.iter().enumerate() {
+                bus.write32(d + 4 * k as u32, *w);
+            }
+        }
+        Op::Cas {
+            size,
+            ea,
+            dc,
+            du,
+            fl,
+        } => {
+            let a = addr(cpu, ea);
+            let old = read(bus, a, size);
+            alu(cpu, AluOp::Cmp, old, r!(cpu, dc), size, fl);
+            if (old ^ r!(cpu, dc)) & size.mask() == 0 {
+                write(bus, a, r!(cpu, du), size);
+            } else {
+                set_reg(cpu, dc, old, size);
+            }
+        }
+        Op::Cmp2 {
+            size,
+            ea,
+            reg,
+            trap,
+            fl,
+        } => {
+            let a = addr(cpu, ea);
+            let mut lo = read(bus, a, size);
+            let mut hi = read(bus, a.wrapping_add(size.bytes()), size);
+            let mut v = r!(cpu, reg);
+            // An address register compares whole against sign-extended
+            // bounds; a data register at the operand size.
+            let sh = if reg >= 8 {
+                (lo, hi) = (sext(lo, size), sext(hi, size));
+                0
+            } else {
+                size.shift()
+            };
+            (lo, hi, v) = (lo << sh, hi << sh, v << sh);
+            // Distance from the lower bound, modulo the operand width, is
+            // the same test for signed and unsigned ranges.
+            let out = v.wrapping_sub(lo) > hi.wrapping_sub(lo);
+            put_flags(cpu, flags(false, v == lo || v == hi, false, out), fl);
+            if trap && out {
+                return raise(cpu, bus, VEC_CHK, i.next_pc(), Some(i.pc));
+            }
+        }
+        Op::Chk { size, src, reg } => {
+            let bound = sext(value(cpu, bus, src, size), size) as i32;
+            let v = sext(r!(cpu, reg), size) as i32;
+            // N is undefined unless the trap is taken; clear it then too.
+            put_flags(cpu, if v < 0 { F_N } else { 0 }, F_N);
+            if v < 0 || v > bound {
+                return raise(cpu, bus, VEC_CHK, i.next_pc(), Some(i.pc));
+            }
+        }
+        Op::Pack { src, dst, adj } => {
+            let v = value(cpu, bus, src, Size::W).wrapping_add(adj as u32);
+            store(cpu, bus, dst, v >> 4 & 0xF0 | v & 0x0F, Size::B);
+        }
+        Op::Unpk { src, dst, adj } => {
+            let v = value(cpu, bus, src, Size::B);
+            let v = ((v & 0xF0) << 4 | v & 0x0F).wrapping_add(adj as u32);
+            store(cpu, bus, dst, v, Size::W);
+        }
+        Op::Link { reg, disp } => {
+            // LINK A7 stores the already decremented pointer.
+            let sp = cpu.r[15].wrapping_sub(4);
+            cpu.r[15] = sp;
+            bus.write32(sp, r!(cpu, reg));
+            r!(cpu, reg) = sp;
+            cpu.r[15] = sp.wrapping_add(disp as u32);
+        }
+        Op::Unlk { reg } => {
+            let a = r!(cpu, reg);
+            let v = bus.read32(a);
+            cpu.r[15] = a.wrapping_add(4);
+            r!(cpu, reg) = v;
+        }
+        Op::MoveFromCcr { dst } => store(cpu, bus, dst, cpu.ccr as u32, Size::W),
+        Op::MoveToCcr { src } => cpu.ccr = value(cpu, bus, src, Size::W) as u8 & F_ALL,
+        Op::LogicCcr { op, imm } => {
+            cpu.ccr = match op {
+                AluOp::And => cpu.ccr & imm,
+                AluOp::Or => cpu.ccr | imm,
+                _ => cpu.ccr ^ imm,
+            } & F_ALL;
+        }
+
+        Op::Bcc { cond: cc, target } => {
+            let next = if cond(cpu.ccr, cc) {
+                target
+            } else {
+                i.next_pc()
+            };
+            return Flow::Jump(next);
+        }
+        Op::Bra { target } => return Flow::Jump(target),
+        Op::Dbcc {
+            cond: cc,
+            reg,
+            target,
+        } => {
+            if !cond(cpu.ccr, cc) {
+                let n = (r!(cpu, reg) as u16).wrapping_sub(1);
+                set_reg(cpu, reg, n as u32, Size::W);
+                if n != 0xFFFF {
+                    return Flow::Jump(target);
+                }
+            }
+        }
+        Op::Bsr { target } => {
+            cpu.push32(bus, i.next_pc());
+            return Flow::Jump(target);
+        }
+        Op::Jmp { ea } => return Flow::Jump(addr(cpu, ea)),
+        Op::Jsr { ea } => {
+            let a = addr(cpu, ea);
+            cpu.push32(bus, i.next_pc());
+            return Flow::Jump(a);
+        }
+        Op::Rts => return Flow::Jump(cpu.pull32(bus)),
+        Op::Rtd { disp } => {
+            let pc = cpu.pull32(bus);
+            cpu.r[15] = cpu.r[15].wrapping_add(disp as u32);
+            return Flow::Jump(pc);
+        }
+        Op::Rtr => {
+            let sp = cpu.r[15];
+            cpu.ccr = bus.read16(sp) as u8 & F_ALL;
+            let pc = bus.read32(sp.wrapping_add(2));
+            cpu.r[15] = sp.wrapping_add(6);
+            return Flow::Jump(pc);
+        }
+        Op::Rte => {
+            privileged!(cpu, bus, i);
+            return rte(cpu, bus, i);
+        }
+        Op::Trapcc { cond: cc } => {
+            if cond(cpu.ccr, cc) {
+                return raise(cpu, bus, VEC_TRAPV, i.next_pc(), Some(i.pc));
+            }
+        }
+        Op::Trap { n } => return Flow::Exit(VpExit::Trap(n)),
+        Op::Bkpt { n } => return Flow::Exit(VpExit::Breakpoint(n)),
+        Op::Illegal => return Flow::Exit(VpExit::Illegal),
+        Op::Aline => return Flow::Exit(VpExit::Aline),
+        Op::Fline => return Flow::Exit(VpExit::Fline),
+        Op::Callout => return Flow::Exit(VpExit::Unimplemented),
+        Op::MoveFromSr { dst } => {
+            privileged!(cpu, bus, i);
+            let v = cpu.sr() as u32;
+            store(cpu, bus, dst, v, Size::W);
+        }
+        Op::MoveToSr { src } => {
+            privileged!(cpu, bus, i);
+            let v = value(cpu, bus, src, Size::W);
+            cpu.set_sr(v as u16);
+        }
+        Op::LogicSr { op, imm } => {
+            privileged!(cpu, bus, i);
+            let sr = cpu.sr();
+            cpu.set_sr(match op {
+                AluOp::And => sr & imm,
+                AluOp::Or => sr | imm,
+                _ => sr ^ imm,
+            });
+        }
+        Op::MoveUsp { an, to_usp } => {
+            privileged!(cpu, bus, i);
+            if to_usp {
+                cpu.usp = r!(cpu, an);
+            } else {
+                r!(cpu, an) = cpu.usp;
+            }
+        }
+        Op::Movec { ext, to_ctl } => {
+            privileged!(cpu, bus, i);
+            let (reg, ctl) = (ext >> 12, ext & 0xFFF);
+            let Some(v) = cpu.read_control(ctl) else {
+                return Flow::Exit(VpExit::Illegal);
+            };
+            if to_ctl {
+                cpu.write_control(ctl, r!(cpu, reg));
+                // Turning the caches off or on is a point where software
+                // may have changed code underneath us.
+                cpu.flush_pending |= ctl == 0x002;
+            } else {
+                r!(cpu, reg) = v;
+            }
+        }
+        Op::Reset => {
+            privileged!(cpu, bus, i);
+            bus.reset_devices();
+        }
+        Op::Stop { sr } => {
+            privileged!(cpu, bus, i);
+            cpu.set_sr(sr);
+            cpu.stopped = true;
+            return Flow::Exit(VpExit::Stopped);
+        }
+        Op::CacheOp { code } => {
+            privileged!(cpu, bus, i);
+            cpu.flush_pending |= code;
+        }
+        Op::Pflush => privileged!(cpu, bus, i),
+    }
+    Flow::Next
 }

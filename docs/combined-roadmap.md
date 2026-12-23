@@ -91,8 +91,8 @@ Not a phase in the original plan, which put all performance questions at Phase 4
 - Bus fast path, lazy CIA/beam ticking, per-line device batching, fat LTO (`bus-fast-path-plan.md`).
 - **ADR 0006:** three timing modes. Wall-clock-paced `--cpu-speed max` is the one meant for users (hosted runner only so far); `fixed` is the reproducible one, with record/replay (`replay-log.md`) and a wedge detector (`wedge-detection.md`); `cycle` is still the CLI default and what the QEMU boards run. Making `max` the default is intended and not done. In `max`, boot to Workbench is about four seconds and frame-paced, not CPU-bound.
 - Direct guest-memory mapping (`direct-mapping.md`), about +12% busy throughput.
-- **The CPU core is where the remaining time goes** (C0: m68k-rs is 66–81% of CPU-busy host time). A prototype purpose-built core (`m68k-vp`) measured 3–7× the fork's interpreter on clean kernels (`cpu-core-poc-results.md`). The fork's own batch and JIT backends were measured too and are not the route to the 150–200 M instr/s floor the experience goal wants.
-- **Parked 2026-09-30, owner's decision pending:** whether to accept `cpu-core-proposal.md` and start C2 (decoder + IR + interpreter). Not to be started unasked. One measurement is still owed either way: the Linux fault cost for direct mapping (needs a Linux host).
+- **The CPU core is where the remaining time goes** (C0: m68k-rs is 66–81% of CPU-busy host time). The purpose-built core (`m68k-vp`) measures 2.2–10× the fork's interpreter on kernels with correct flags (`cpu-core-c2.md`; the prototype's earlier 3–7× was taken with wrong ones). The fork's own batch and JIT backends were measured too and are not the route to the 150–200 M instr/s floor the experience goal wants.
+- **C2 built 2026-12-23** (`cpu-core-c2.md`): `--cpu-core vp` boots Kickstart 3.2 to Workbench in lockstep with m68k-rs, 2.3–2.6× faster for the whole machine at equal work. Opt-in and hosted-only; it still hands FPU instructions to m68k-rs. *Owner's decisions pending:* accepting `cpu-core-proposal.md`, and whether the MMU stays out. One measurement is still owed either way: the Linux fault cost for direct mapping (needs a Linux host).
 
 ## Phase 4 — Real hardware via KVM + AROS gate (medium) — under way
 
@@ -176,7 +176,7 @@ In the order that closes the most for the least, with the owner's open decisions
 
 Decisions that are the owner's and are waiting, none of them blocking 1–4:
 
-- CPU core: accept `cpu-core-proposal.md` and start C2, or stay on the fork.
+- CPU core: accept `cpu-core-proposal.md` now that C2 runs (`cpu-core-c2.md`), or stay on the fork; and whether the MMU is in scope.
 - ADR 0001: bare metal, Linux host, or the UEFI-application middle that now exists. Wants item 4 and item 6's evidence.
 - The fate of `board-qemu-virt`.
 

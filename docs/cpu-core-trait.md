@@ -144,13 +144,9 @@ monomorphized function call too, not a virtual one. See "Performance"
 below for the measurement confirming this cost is not just theoretically
 zero but actually unchanged.
 
-If C2 or C3 ever need runtime CPU selection (e.g. an `--cpu-core` flag
-choosing between m68k-rs and the new core at process start, rather than a
-build-time choice), that would need `Box<dyn GuestCpu>`-shaped surgery on
-top of this -- likely trimming the hook closure to a non-generic
-`&mut dyn FnMut(...)` and giving `Hook` a concrete, non-generic shape (or
-dropping the `Self::Hook` split by requiring `type Hook = Self`). Nothing
-in this milestone needs that, so it is not built.
+**Runtime selection (2026-12-23).** `--cpu-core` picks m68k-rs or `m68k-vp`
+at process start (`docs/cpu-core-c2.md`). It needed no `dyn`: `run.rs`
+instantiates its run loops once per core and matches on the flag once.
 
 ## How §5.3's replay log maps onto the trait
 

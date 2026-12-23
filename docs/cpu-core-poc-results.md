@@ -6,6 +6,12 @@ what was built and measured. `docs/cpu-core-proposal.md`,
 `docs/bus-fast-path-plan.md` and the ADRs are unedited; the supervisor
 decides what these results change in them.
 
+**Superseded 2026-12-23 by `docs/cpu-core-c2.md`.** The prototype measured
+here computed flags wrongly (several instruction classes never set the CCR,
+and flags live across a block's end were dropped), and its gate did not
+compare SR, so the gate could not show it. Do not quote the speed figures
+below; the corrected core's are in the C2 document.
+
 **The one question this answers:** is a purpose-built IR interpreter
 materially faster than m68k-rs's interpreter on the same retired
 instructions? **Yes, on 10 of 11 kernels, by 1.6x-15x; on the eleventh

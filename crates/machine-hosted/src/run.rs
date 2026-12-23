@@ -602,6 +602,17 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             ),
         );
     }
+    if args.cpu_core == crate::cli::CpuCoreKind::Vp
+        && (args.cpu_speed == crate::cli::CpuSpeed::Cycle
+            || args.cpu_backend == crate::cli::CpuBackend::Batch)
+    {
+        return setup_error(
+            console,
+            "--cpu-core vp has no cycle model and no batch back end; use --cpu-speed max or \
+             fixed with the default --cpu-backend"
+                .to_string(),
+        );
+    }
     if (record_active || replay_active) && args.cpu_backend == crate::cli::CpuBackend::Batch {
         return setup_error(
             console,
@@ -1408,52 +1419,67 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         None => None,
     };
 
-    let mut cpu = M68kRsCore::new();
-    cpu.set_cpu_model(args.cpu);
-    cpu.reset(&mut bus);
+    // Monomorphized per core, like the run loops themselves: the choice is
+    // made once here, not per instruction.
+    macro_rules! run_on {
+        ($core:ty) => {{
+            let mut cpu = <$core>::new();
+            cpu.set_cpu_model(args.cpu);
+            cpu.set_mmu(!args.no_mmu);
+            cpu.reset(&mut bus);
 
-    console.diag(&format!(
-        "reset vector: SSP={:#010x} PC={:#010x} (overlay {})",
-        cpu.sp(),
-        cpu.pc(),
-        if bus.0.overlay() { "mapped" } else { "clear" }
-    ));
+            console.diag(&format!(
+                "reset vector: SSP={:#010x} PC={:#010x} (overlay {})",
+                cpu.sp(),
+                cpu.pc(),
+                if bus.0.overlay() { "mapped" } else { "clear" }
+            ));
 
-    let report = if replay_active {
-        run_guest_replay(console, &mut cpu, &mut bus)
-    } else if cpu_speed_max {
-        run_guest_max(
-            args,
-            console,
-            &mut cpu,
-            &mut bus,
-            serial_script.as_mut(),
-            input_script.as_mut(),
-            serial_tcp.as_ref(),
-            &guest_frames,
-        )
-    } else if args.cpu_speed == crate::cli::CpuSpeed::Fixed {
-        run_guest_fixed(
-            args,
-            console,
-            &mut cpu,
-            &mut bus,
-            serial_script.as_mut(),
-            input_script.as_mut(),
-            serial_tcp.as_ref(),
-            &guest_frames,
-        )
-    } else {
-        run_guest(
-            args,
-            console,
-            &mut cpu,
-            &mut bus,
-            serial_script.as_mut(),
-            input_script.as_mut(),
-            serial_tcp.as_ref(),
-            &guest_frames,
-        )
+            let report = if replay_active {
+                run_guest_replay(console, &mut cpu, &mut bus)
+            } else if cpu_speed_max {
+                run_guest_max(
+                    args,
+                    console,
+                    &mut cpu,
+                    &mut bus,
+                    serial_script.as_mut(),
+                    input_script.as_mut(),
+                    serial_tcp.as_ref(),
+                    &guest_frames,
+                )
+            } else if args.cpu_speed == crate::cli::CpuSpeed::Fixed {
+                run_guest_fixed(
+                    args,
+                    console,
+                    &mut cpu,
+                    &mut bus,
+                    serial_script.as_mut(),
+                    input_script.as_mut(),
+                    serial_tcp.as_ref(),
+                    &guest_frames,
+                )
+            } else {
+                run_guest(
+                    args,
+                    console,
+                    &mut cpu,
+                    &mut bus,
+                    serial_script.as_mut(),
+                    input_script.as_mut(),
+                    serial_tcp.as_ref(),
+                    &guest_frames,
+                )
+            };
+            if let Some(line) = cpu.report() {
+                console.diag(&line);
+            }
+            report
+        }};
+    }
+    let report = match args.cpu_core {
+        crate::cli::CpuCoreKind::M68kRs => run_on!(M68kRsCore),
+        crate::cli::CpuCoreKind::Vp => run_on!(crate::cpu_vp::VpGuest),
     };
 
     if let Some(script) = &serial_script {

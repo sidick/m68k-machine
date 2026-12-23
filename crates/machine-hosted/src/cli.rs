@@ -115,6 +115,22 @@ pub struct Args {
     #[arg(long, default_value_t = crate::run::DEFAULT_INSTRUCTIONS_PER_LINE)]
     pub instructions_per_line: u32,
 
+    /// Which 68040 executes the guest: `m68k-rs` (the default), or `vp`,
+    /// the project's own core (`docs/cpu-core-c2.md`), which is still
+    /// being brought up. `vp` has no cycle model, so it needs
+    /// `--cpu-speed max` or `fixed`; it replays logs an m68k-rs run
+    /// recorded.
+    #[arg(long, default_value = "m68k-rs")]
+    pub cpu_core: CpuCoreKind,
+
+    /// Leave 68040 address translation out of the `m68k-rs` core: TC and
+    /// the root pointers still read back as written, but every address is
+    /// physical and no descriptor's U or M bit is set. `--cpu-core vp`
+    /// always behaves this way, so a log meant for it to replay must be
+    /// recorded with this flag (`docs/cpu-core-c2.md`).
+    #[arg(long)]
+    pub no_mmu: bool,
+
     /// `--cpu-speed max`'s CPU back end (plan step 7.2): `interp` (the
     /// default) runs `m68k::CpuCore::run_for_cycles`, exactly as before
     /// this flag existed. `batch` runs `CpuCore::run_batch` instead --
@@ -685,6 +701,14 @@ pub enum CpuBackend {
     /// `m68k::CpuCore::run_batch`, with a `FastMem` window over fast RAM
     /// when one is available.
     Batch,
+}
+
+/// `--cpu-core`'s choices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CpuCoreKind {
+    #[value(name = "m68k-rs")]
+    M68kRs,
+    Vp,
 }
 
 /// The CPU models this runner knows how to select. A thin wrapper around

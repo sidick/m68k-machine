@@ -267,11 +267,13 @@ is built at in a non-recording run. Per bus access, in `bus.rs`'s
 
 - **Ram/Rom/OpenBus:** pass through to `MachineBus` unlogged, exactly as
   a plain run would.
-- **Io read** (including instruction fetches -- `read_immediate_word`/
-  `read_immediate_long` route through the same logging as
-  `read_word`/`read_long`, since DiagArea boot ROM code is fetched from
-  board windows classified `Io`): perform the real read, then log
+- **Io read:** perform the real read, then log
   `{ordinal, addr, width, value}`.
+- **Instruction fetch from an `Io` page** (DiagArea boot ROM code, fetched
+  from board windows): not logged since log version 3. How often code is
+  fetched depends on how a core decodes, so logging it made a log
+  replayable only by the core that recorded it. The player serves fetches
+  from its own `MachineBus`, which holds the same static ROM.
 - **Io write:** log `{ordinal, addr, width, value}`, perform the write,
   then re-check the classification fingerprint
   (`Recorder::maybe_transition`) -- unconditionally after every write
@@ -433,6 +435,10 @@ device concern removed:
   later End-digest mismatch, never both).
 
 ### How a second-core player would differ
+
+*Built 2026-12-23:* `--cpu-core vp` replays m68k-rs logs recorded with
+`--no-mmu`, and needed no undefined-flag masking (`docs/cpu-core-c2.md`).
+The text below is the plan as written beforehand.
 
 Nothing in `Player`'s own design assumes the replaying core is
 `M68kRsCore`: `run_guest_replay<C: GuestCpu>` is already generic over the

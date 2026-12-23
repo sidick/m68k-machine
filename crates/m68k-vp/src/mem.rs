@@ -98,3 +98,30 @@ impl<'a> VpMemory<'a> {
         self.buf
     }
 }
+
+impl crate::bus::VpBus for VpMemory<'_> {
+    #[inline]
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.read_u8(addr)
+    }
+    #[inline]
+    fn read16(&mut self, addr: u32) -> u16 {
+        self.read_u16(addr)
+    }
+    #[inline]
+    fn read32(&mut self, addr: u32) -> u32 {
+        self.read_u32(addr)
+    }
+    #[inline]
+    fn write8(&mut self, addr: u32, value: u8) {
+        self.write_u8(addr, value);
+    }
+    #[inline]
+    fn write16(&mut self, addr: u32, value: u16) {
+        self.write_u16(addr, value);
+    }
+    #[inline]
+    fn write32(&mut self, addr: u32, value: u32) {
+        self.write_u32(addr, value);
+    }
+}
