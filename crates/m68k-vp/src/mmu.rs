@@ -118,6 +118,8 @@ struct Restart {
     refused: Option<Absorbed>,
     writes: [Absorbed; MAX_ABSORBED],
     n: usize,
+    /// When it was made: the lowest is the oldest.
+    made: u64,
 }
 
 const NO_RESTART: Restart = Restart {
@@ -126,11 +128,18 @@ const NO_RESTART: Restart = Restart {
     refused: None,
     writes: [NO_WRITE; MAX_ABSORBED],
     n: 0,
+    made: 0,
 };
 
 /// How many can be unfinished at once, over all tasks and nested handlers.
 /// Past that the oldest is forgotten.
 const MAX_RESTARTS: usize = 8;
+
+/// Instructions an RTE may wait for the one it went back to. The task can
+/// have been switched out in between, or removed for good, and then another
+/// with the same stack and code must not find the record. Forgetting too
+/// soon does little harm: the write is refused again.
+const PATIENCE: u32 = 1 << 20;
 
 #[derive(Clone, Debug)]
 pub struct Mmu {
@@ -152,10 +161,12 @@ pub struct Mmu {
     in_exception: bool,
     pub(crate) fault: Option<Fault>,
     restarts: [Restart; MAX_RESTARTS],
-    /// The one to replace next.
-    oldest: usize,
+    /// Restarts made so far.
+    made: u64,
     /// Some restart is armed.
     armed: bool,
+    /// Instructions until armed ones are forgotten.
+    patience: u32,
     /// The one the instruction now running continues.
     live: Option<usize>,
     /// What this instruction read from an operand it is going to write:
@@ -193,8 +204,9 @@ impl Mmu {
             in_exception: false,
             fault: None,
             restarts: [NO_RESTART; MAX_RESTARTS],
-            oldest: 0,
+            made: 0,
             armed: false,
+            patience: 0,
             live: None,
             operand: (0, 0, 0),
             #[cfg(test)]
@@ -250,6 +262,16 @@ impl Mmu {
     #[cold]
     #[inline(never)]
     fn resume(&mut self, supervisor: bool, pc: u32, sp: u32) {
+        if self.patience == 0 {
+            for r in &mut self.restarts {
+                if r.armed {
+                    (r.armed, r.context) = (false, None);
+                }
+            }
+            self.armed = false;
+            return;
+        }
+        self.patience -= 1;
         let context = Some(self.context(supervisor, pc, sp));
         self.live = self
             .restarts
@@ -297,9 +319,13 @@ impl Mmu {
                 if write.is_none() {
                     return;
                 }
-                let free = self.restarts.iter().position(|r| r.context.is_none());
-                let i = free.unwrap_or(self.oldest);
-                self.oldest = (i + 1) % MAX_RESTARTS;
+                let age = |&i: &usize| {
+                    let r = &self.restarts[i];
+                    (r.context.is_some(), r.made)
+                };
+                let i = (0..MAX_RESTARTS).min_by_key(age).unwrap_or(0);
+                self.made += 1;
+                self.restarts[i].made = self.made;
                 self.restarts[i].n = 0;
                 i
             }
@@ -342,7 +368,15 @@ impl Mmu {
         } else {
             r.armed = true;
             self.armed = true;
+            self.patience = PATIENCE;
         }
+    }
+
+    /// The processor was reset: nothing will be returned to.
+    pub(crate) fn reset(&mut self) {
+        self.restarts = [NO_RESTART; MAX_RESTARTS];
+        self.armed = false;
+        self.live = None;
     }
 
     fn absorbed(&self) -> &[Absorbed] {
@@ -868,5 +902,75 @@ pub(crate) fn access_error<B: VpBus>(cpu: &mut CpuState, t: &mut MmuBus<'_, B>) 
     cpu.pc = t.read32(cpu.vbr.wrapping_add(2 << 2));
     if t.mmu.fault.take().is_some() || cpu.pc & 1 != 0 {
         cpu.halt();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WRITE: Absorbed = Absorbed {
+        addr: 0x5000,
+        size: 4,
+        old: 0,
+        known: 0,
+    };
+
+    fn at(pc: u32) -> Context {
+        Context {
+            pc,
+            sp: 0x4000,
+            root: 0,
+            supervisor: false,
+        }
+    }
+
+    fn skips(mmu: &mut Mmu, pc: u32) -> bool {
+        mmu.begin_instruction(false, pc, 0x4000);
+        mmu.is_absorbed(WRITE.addr)
+    }
+
+    #[test]
+    fn the_oldest_restart_is_replaced() {
+        let mut mmu = Mmu::new();
+        for pc in 0..MAX_RESTARTS as u32 {
+            mmu.suspend(at(pc), Some(WRITE));
+        }
+        // The first completes, and its slot goes to a newer one.
+        mmu.restart(at(0), Some(WRITE.addr));
+        assert!(skips(&mut mmu, 0));
+        mmu.retired();
+        mmu.suspend(at(100), Some(WRITE));
+        // Full: this must replace 1, the oldest, and nothing else.
+        mmu.suspend(at(101), Some(WRITE));
+        let kept = mmu.restarts.map(|r| r.context.map_or(0, |c| c.pc));
+        assert_eq!(kept, [100, 101, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn a_restart_that_never_comes_is_forgotten() {
+        let mut mmu = Mmu::new();
+        mmu.suspend(at(8), Some(WRITE));
+        mmu.restart(at(8), Some(WRITE.addr));
+        for _ in 0..1000 {
+            assert!(!skips(&mut mmu, 2));
+        }
+        assert!(skips(&mut mmu, 8));
+        for _ in 0..PATIENCE {
+            skips(&mut mmu, 2);
+        }
+        assert!(!skips(&mut mmu, 8));
+        assert!(!mmu.armed);
+    }
+
+    #[test]
+    fn reset_forgets_restarts() {
+        let mut cpu = crate::cpu::VpCpu::new();
+        cpu.sync_mmu();
+        cpu.mmu.suspend(at(8), Some(WRITE));
+        cpu.mmu.restart(at(8), Some(WRITE.addr));
+        cpu.reset(&mut crate::VpMemory::new(&mut [0; 16]));
+        cpu.sync_mmu();
+        assert!(!skips(&mut cpu.mmu, 8));
     }
 }

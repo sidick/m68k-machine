@@ -72,7 +72,10 @@ Limits:
   The instruction is restarted without that write, and reads there what it
   read the first time. What to skip is kept per interrupted instruction
   (PC, stack pointer, root pointer and privilege), so tasks sharing code and
-  handlers that fault do not mix. It covers eight at once. Exceptions: an FPU
+  handlers that fault do not mix. It covers eight at once, and is dropped
+  if a million instructions pass between the RTE and the restart. Within
+  that, a new task with the same stack and code as one removed just there
+  would still lose the write. Exceptions: an FPU
   store, which m68k-rs runs, would fault again; and a write over the
   instruction's own pointer (memory indirect) or over the source of an
   ADDX, ABCD or the like is not undone for the restart.

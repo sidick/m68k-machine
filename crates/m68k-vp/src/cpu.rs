@@ -141,6 +141,12 @@ impl VpCpu {
         phys.map_or(0, |p| bus.fetch16(p))
     }
 
+    /// The processor's reset input, as [`CpuState::reset`].
+    pub fn reset<B: VpBus>(&mut self, bus: &mut B) {
+        self.state.reset(bus);
+        self.mmu.reset();
+    }
+
     /// Reload the MMU if anything about translation changed.
     #[inline(always)]
     pub(crate) fn sync_mmu(&mut self) {
