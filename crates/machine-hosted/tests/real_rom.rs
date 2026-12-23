@@ -3022,7 +3022,7 @@ fn max_cpu_speed_boots_to_workbench_and_keeps_real_time_across_wait_5() {
             "--max-frames",
             "8300",
             "--max-instructions",
-            "2000000000",
+            "0",
         ])
         .stdout(Stdio::piped())
         .spawn()
@@ -3167,9 +3167,8 @@ fn kickstart_3_2_2_a1200_cpubench_reports_every_kernel_under_max_speed() {
     // frames at roughly one per 20ms of real time regardless of how busy
     // the CPU is (docs/adr-0006's own measurements) -- so 6000 frames is
     // about 120 real seconds of headroom over the ~35-50s this run is
-    // expected to actually need, and 5 billion instructions is generous
-    // headroom over the ~30 M/s busy rate ADR 0006 measured times that
-    // many active seconds.
+    // expected to actually need. No instruction limit: 5 billion used to
+    // be generous, and `m68k-vp` can do them in 20 seconds.
     let (status, stdout) = run(&[
         "--rom",
         &rom,
@@ -3180,7 +3179,7 @@ fn kickstart_3_2_2_a1200_cpubench_reports_every_kernel_under_max_speed() {
         "--max-frames",
         "6000",
         "--max-instructions",
-        "5000000000",
+        "0",
         "--serial-log",
         serial_log_path.to_str().unwrap(),
     ])

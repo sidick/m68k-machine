@@ -66,8 +66,12 @@ pub struct Args {
     /// `--serial-tcp` use case as `--max-frames`'s `0`. Pass both as `0`
     /// for a genuinely unbounded interactive session -- terminate it from
     /// the outside (Ctrl-C, killing the process) instead.
-    #[arg(long, default_value_t = 200_000_000)]
-    pub max_instructions: u64,
+    ///
+    /// The default is 200,000,000, or unlimited with `--cpu-speed max`: the
+    /// CPU can do that many in two seconds there, and `--max-frames` ends
+    /// the run in any case.
+    #[arg(long)]
+    pub max_instructions: Option<u64>,
 
     /// Log every retired instruction: PC, opcode, and a best-effort
     /// disassembly from `m68k::dasm`.
@@ -654,6 +658,20 @@ mod rtgboard_cli_tests {
     }
 
     #[test]
+    fn only_max_speed_has_no_instruction_limit_of_its_own() {
+        use clap::Parser;
+        for (extra, limit) in [
+            (&[][..], 0),
+            (&["--cpu-speed", "fixed"], 200_000_000),
+            (&["--cpu-speed", "cycle"], 200_000_000),
+            (&["--max-instructions", "7"], 7),
+        ] {
+            let args = ["machine-hosted", "--rom", "x"].iter().chain(extra);
+            assert_eq!(Args::parse_from(args).instruction_limit(), limit);
+        }
+    }
+
+    #[test]
     fn parses_a_well_formed_geometry() {
         assert_eq!(parse_rtgboard_geometry("640x480"), Ok((640, 480)));
     }
@@ -723,6 +741,16 @@ pub enum CpuBackend {
 }
 
 impl Args {
+    /// `--max-instructions`, or its default for the mode. 0 is unlimited.
+    pub fn instruction_limit(&self) -> u64 {
+        self.max_instructions
+            .unwrap_or(if self.cpu_speed == CpuSpeed::Max {
+                0
+            } else {
+                200_000_000
+            })
+    }
+
     /// The core to run: the one asked for, or the one the mode needs.
     pub fn core(&self) -> CpuCoreKind {
         self.cpu_core.unwrap_or(

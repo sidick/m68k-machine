@@ -70,3 +70,41 @@ fn synthetic_rom_boots_and_halts_cleanly() {
          unidentified rather than fabricate a match; stdout:\n{stdout}"
     );
 }
+
+/// A guest that writes to its serial port as fast as it can makes the runner
+/// come back every few bytes to take them. In the default `max` mode that must
+/// not advance the machine's clock: 100 frames are still two seconds.
+#[test]
+fn heavy_serial_output_does_not_speed_the_machine_up() {
+    let mut rom = synthetic_rom();
+    let program: [u16; 9] = [
+        0x7063, // MOVEQ #99,D0
+        0x51C8, 0xFFFE, // DBRA D0,.
+        0x33FC, 0x0141, 0x00DF, 0xF030, // MOVE.W #$141,$DFF030 (SERDAT: 'A')
+        0x60F0, // BRA to the start
+        NOP,
+    ];
+    for (n, word) in program.iter().enumerate() {
+        rom[8 + n * 2..][..2].copy_from_slice(&word.to_be_bytes());
+    }
+    let rom_path =
+        std::env::temp_dir().join(format!("machine-hosted-serial-{}.rom", std::process::id()));
+    fs::write(&rom_path, rom).expect("write synthetic ROM");
+    let started = std::time::Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_machine-hosted"))
+        .args(["--max-frames", "100", "--rom"])
+        .arg(&rom_path)
+        .output()
+        .expect("run machine-hosted");
+    let took = started.elapsed().as_secs_f64();
+    let _ = fs::remove_file(&rom_path);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let written: usize = stdout
+        .lines()
+        .filter(|l| l.starts_with("GUEST"))
+        .map(|l| l.matches('A').count())
+        .sum();
+    assert!(stdout.contains("LIMIT REACHED (max-frames)"));
+    assert!(took > 1.9, "100 frames took {took:.2} s");
+    assert!(written > 50_000, "only {written} bytes written");
+}

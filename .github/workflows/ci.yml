@@ -297,6 +297,8 @@ jobs:
       # `Outcome` docs), so exit code 1 ("LIMIT REACHED") is the normal,
       # passing outcome here -- only exit codes other than 0 (clean halt)
       # or 1 (bounded) indicate a real failure (wedge or setup error).
+      # `--cpu-speed fixed`, because `max`, the default, only calls a guest
+      # wedged after 15 seconds without progress, and 300 frames are 6.
       # `set +e`/`set -e` bracket just the run so that expected non-zero
       # exit doesn't trip `set -e` before the status is inspected.
       - name: Run AROS smoke boot
@@ -305,6 +307,7 @@ jobs:
           ./target/release/machine-hosted \
             --rom assets/aros/aros-amiga-m68k-rom.bin \
             --ext-rom assets/aros/aros-amiga-m68k-ext.bin \
+            --cpu-speed fixed \
             --max-frames 300 \
             --serial-log aros-serial.log
           status=$?

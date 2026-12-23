@@ -178,8 +178,10 @@ exposes that and never advances device time past it in one step:
 
 1. Read the deadline `d` (clocks) and turn it into a real-time target:
    `t_event = t_device + d / 14.19 MHz`.
-2. Run the CPU until the host clock reaches `t_event` (or the CPU stops,
-   or the guest requests a boundary, below).
+2. Run the CPU until the host clock reaches `t_event` (or the CPU stops).
+   A boundary that the guest requests (below) ends the chunk, not this
+   step. *Until 2026-12-23 it ended the step, so a guest that made many
+   requests ran its clock ahead of the host's.*
 3. Advance device time by exactly `d`, sample `pending_irq_level()`,
    set the CPU's IPL, and go round again.
 

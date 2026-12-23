@@ -1589,6 +1589,7 @@ fn run_guest<C: GuestCpu>(
     serial_tcp: Option<&SerialTcpBridge>,
     guest_frames: &std::cell::Cell<u64>,
 ) -> Report {
+    let max_instructions = args.instruction_limit();
     let mut total_instructions: u64 = 0;
     let mut last_progress_frame: u64 = 0;
     let mut overlay_was_cleared = false;
@@ -1766,7 +1767,7 @@ fn run_guest<C: GuestCpu>(
                 }
             }
 
-            if args.max_instructions != 0 && total_instructions >= args.max_instructions {
+            if max_instructions != 0 && total_instructions >= max_instructions {
                 hook_limit = Some("max-instructions");
                 return HookControl::Return;
             }
@@ -2037,6 +2038,7 @@ fn run_guest_max<C: GuestCpu>(
     serial_tcp: Option<&SerialTcpBridge>,
     guest_frames: &std::cell::Cell<u64>,
 ) -> Report {
+    let max_instructions = args.instruction_limit();
     let mut total_instructions: u64 = 0;
     let mut overlay_was_cleared = false;
     let mut overlay_cleared_frame: Option<u64> = None;
@@ -2230,7 +2232,7 @@ fn run_guest_max<C: GuestCpu>(
             );
 
             if hook_wedge.is_none() {
-                if args.max_instructions != 0 && total_instructions >= args.max_instructions {
+                if max_instructions != 0 && total_instructions >= max_instructions {
                     hook_limit = Some("max-instructions");
                 } else if args.max_frames != 0 && frames >= args.max_frames {
                     hook_limit = Some("max-frames");
@@ -2242,12 +2244,15 @@ fn run_guest_max<C: GuestCpu>(
             }
 
             match result.exit {
-                GuestExit::BudgetExhausted => {
+                // A boundary request has been served by now: the IPL is set
+                // and the serial buffer is empty. It is no reason to advance
+                // device time early. That would run the guest's clock ahead
+                // of the host's for as long as the requests keep coming.
+                GuestExit::BudgetExhausted | GuestExit::BoundaryRequested => {
                     if Instant::now() >= t_event {
                         break;
                     }
                 }
-                GuestExit::BoundaryRequested => break,
                 GuestExit::Stopped => {
                     stopped_exit = true;
                     break;
@@ -2551,6 +2556,7 @@ fn run_guest_fixed<C: GuestCpu>(
     let instructions_per_line = args.instructions_per_line.max(1);
     let n64 = instructions_per_line as u64;
 
+    let max_instructions = args.instruction_limit();
     let mut total_instructions: u64 = 0;
     let mut instr_this_line: u32 = 0;
     let mut last_progress_frame: u64 = 0;
@@ -2750,7 +2756,7 @@ fn run_guest_fixed<C: GuestCpu>(
                     }
                 }
 
-                if args.max_instructions != 0 && total_instructions >= args.max_instructions {
+                if max_instructions != 0 && total_instructions >= max_instructions {
                     hook_limit = Some("max-instructions");
                     return HookControl::Return;
                 }
