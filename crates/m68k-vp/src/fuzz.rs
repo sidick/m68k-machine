@@ -179,7 +179,7 @@ impl Mapping {
         let found = (0..words)
             .map(|i| {
                 mmu.fault = None;
-                mmu.begin(sup, 0);
+                mmu.begin(sup);
                 MmuBus {
                     bus: &mut VpMemory::new(mem),
                     mmu: &mut mmu,
@@ -233,6 +233,12 @@ fn fill(mem: &mut [u8], case: &Case) {
     let mut rng = Rng(case.mem_seed);
     for w in mem.as_chunks_mut::<4>().0 {
         w.copy_from_slice(&rng.next().to_be_bytes());
+    }
+    // An odd vector 2 or 3 halts this core and not m68k-rs. Whichever page
+    // VBR 0 is mapped to, make both even.
+    for page in mem.as_chunks_mut::<0x1000>().0 {
+        page[0x0B] &= !1;
+        page[0x0F] &= !1;
     }
     if let Some(m) = &case.mmu {
         m.put_tables(mem);
@@ -437,6 +443,17 @@ fn early_privilege(case: &Case) -> bool {
             || matches!(op, 0x007C | 0x027C | 0x0A7C | 0x4E72 | 0x4E7A | 0x4E7B))
 }
 
+/// A fault whose vector is odd, because `fill` was overruled by code there or
+/// VBR moved. This core halts, m68k-rs goes on to an address error.
+fn odd_vector(core: &mut VpCore, buf: &[u8], o: &Oracle) -> bool {
+    core.cpu.halted
+        && !o.cpu.is_halted()
+        && [0x0B, 0x0F].into_iter().any(|low| {
+            let at = stacked(core, buf, core.cpu.vbr.wrapping_add(low));
+            buf[at as usize] & 1 != 0
+        })
+}
+
 /// The frame of a trace exception could not be stacked.
 fn trace_double_fault(case: &Case, core: &VpCore, o: &Oracle) -> bool {
     case.sr & (SR_T1 | SR_T0) != 0 && core.cpu.halted && !o.cpu.is_halted()
@@ -472,7 +489,7 @@ fn stacked(core: &mut VpCore, buf: &[u8], at: u32) -> u32 {
     let mut copy = buf.to_vec();
     let cpu = &mut core.cpu;
     let at = if cpu.mmu.on {
-        cpu.mmu.begin(cpu.state.supervisor(), 0);
+        cpu.mmu.begin(cpu.state.supervisor());
         let found = MmuBus {
             bus: &mut VpMemory::new(&mut copy),
             mmu: &mut cpu.mmu,
@@ -598,7 +615,7 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
         {
             Ok(false)
         }
-        Some(_) if trace_double_fault(case, core, &o) => Ok(false),
+        Some(_) if trace_double_fault(case, core, &o) || odd_vector(core, buf, &o) => Ok(false),
         Some(d) => Err(d),
         None => Ok(true),
     }
@@ -797,7 +814,7 @@ fn blocks(mapped: bool) {
             skipped += 1;
             continue;
         }
-        if trace_double_fault(&case, &core, &o) {
+        if trace_double_fault(&case, &core, &o) || odd_vector(&mut core, &buf, &o) {
             skipped += 1;
             continue;
         }
@@ -871,7 +888,7 @@ impl Program<'_> {
     }
 
     fn run_with_d0(&self, d0: u32) -> (End, End) {
-        const STEPS: u32 = 40;
+        const STEPS: u32 = 100;
         const ROOT: u32 = TABLES;
         let mut tables = vec![(ROOT, 0x8202), (ROOT + 0x200, 0x8402)];
         for page in 0..16 {
@@ -941,7 +958,8 @@ impl Program<'_> {
             }
         });
         assert_eq!((vp.r, vp.pc), (by_block.r, by_block.pc));
-        assert!(vp.mem == by_block.mem);
+        let differs = (0..vp.mem.len()).find(|&i| vp.mem[i] != by_block.mem[i]);
+        assert_eq!(differs.map(|i| (i, vp.mem[i], by_block.mem[i])), None);
         let mut o = case.oracle();
         patch(o.bus.as_mut_slice());
         for _ in 0..STEPS {
@@ -1080,6 +1098,84 @@ fn a_refused_second_frame_leaves_the_master_stack_alone() {
     assert_eq!((end.r[7], end.r[3]), (1, 0x5008));
 }
 
+/// The handler absorbs the first write, then gives up on the instruction
+/// and starts the program again. That is a new MOVEP: refused once more, then
+/// given the page, it writes everything.
+#[test]
+fn an_abandoned_restart_is_forgotten() {
+    let (vp, _) = Program {
+        code: &[
+            0x01C8, 0x0000, // MOVEP.L D0,(0,A0)
+            0x60FE, // BRA.S *
+        ],
+        handler: &[
+            0x5287, // ADDQ.L #1,D7
+            0x0C87, 0x0000, 0x0002, // CMPI.L #2,D7
+            0x670A, // BEQ.S again
+            0x6E10, // BGT.S map
+            0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
+            0x4E73, // RTE
+            0x4FF8, 0x4000, // again: LEA $4000.W,A7
+            0x4EF8, 0x1000, // JMP $1000.W
+            0x00A9, 0x0000, 0x0001, 0x0014, // map: ORI.L #1,(5*4,A1)
+            0xF518, // PFLUSHA
+            0x4E73, // RTE
+        ],
+        data: &[(0x5000, 0), (0x5004, 0)],
+        ..PROGRAM
+    }
+    .run_with_d0(0x1122_3344);
+    assert_eq!(vp.r[7], 3);
+    assert_eq!(
+        (vp.long(0x5000), vp.long(0x5004)),
+        (0x1100_2200, 0x3300_4400)
+    );
+}
+
+/// The handler has a write of its own absorbed, every time.
+#[test]
+fn a_nested_restart_keeps_the_outer_one() {
+    let (vp, _) = Program {
+        code: &[
+            0x48D0, 0x0003, // MOVEM.L D0-D1,(A0)
+            0x7401, // MOVEQ #1,D2
+            0x60FE, // BRA.S *
+        ],
+        handler: &[
+            0x5287, // ADDQ.L #1,D7
+            0x4A86, // TST.L D6
+            0x660E, // BNE.S nested
+            0x7C01, // MOVEQ #1,D6
+            0x6000, 0x0002, // BRA.W *+4: ends the block, so the frame's flags are exact
+            0x23C0, 0x0000, 0x5800, // MOVE.L D0,$5800.L
+            0x7C00, // MOVEQ #0,D6
+            0x026F, 0xFF7F, 0x000E, // nested: ANDI.W #$FF7F,($E,A7)
+            0x4E73, // RTE
+        ],
+        ..PROGRAM
+    }
+    .run();
+    assert_eq!((vp.r[7], vp.r[2]), (4, 1));
+}
+
+/// An odd vector for the exception an odd address, or a refused access,
+/// raises: a double bus fault.
+#[test]
+fn an_odd_fault_vector_halts() {
+    for (code, vector, frame) in [
+        (&[0x4EF8, 0x1101][..], 3, 12), // JMP $1101.W
+        (&[0x4290][..], 2, 60),         // CLR.L (A0)
+    ] {
+        let (vp, _) = Program {
+            code,
+            data: &[(vector * 4, 0x2001)],
+            ..PROGRAM
+        }
+        .run();
+        assert_eq!((vp.halted, vp.r[15]), (true, 0x4000 - frame));
+    }
+}
+
 /// Where m68k-rs is wrong and this core is not. Each test pins what m68k-rs
 /// does, so it fails when a new version fixes it: then update
 /// `docs/m68k-rs-issues.md`, which describes them.
@@ -1134,6 +1230,28 @@ mod known_bugs {
         // 2 - 1 is not zero.
         assert_eq!((vp.long(0x5000), vp.r[2]), (1, 0));
         assert_eq!((rs.long(0x5000), rs.r[2]), (1, 0xFF));
+    }
+
+    #[test]
+    fn overlapping_move_after_the_handler_wrote() {
+        let (vp, rs) = Program {
+            code: &[
+                0x2150, 0x0002, // MOVE.L (A0),(2,A0)
+                0x57C2, // SEQ D2
+                0x60FE, // BRA.S *
+            ],
+            handler: &[
+                0x23EF, 0x001C, 0x0000, 0xA002, // MOVE.L (WB3D,A7),$A002.L
+                0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
+                0x4E73, // RTE
+            ],
+            pages: &[(5, 0x5005), (10, 0x5001)],
+            data: &[(0x5000, 0x8000)],
+            ..PROGRAM
+        }
+        .run();
+        assert_eq!((vp.long(0x5002), vp.r[2]), (0x8000, 0));
+        assert_eq!((rs.long(0x5002), rs.r[2]), (0x8000, 0xFF));
     }
 
     #[test]

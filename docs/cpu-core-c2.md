@@ -70,9 +70,14 @@ Limits:
   restarts the instruction cannot tell. One that skips it could.
 - A handler may clear WB3S.V to say it has done the refused write itself.
   The instruction is restarted without that write, and reads there what it
-  read the first time. Two exceptions: an FPU store, which m68k-rs runs,
-  would fault again; and if another write was refused before the handler
-  returned, a read-modify-write reads memory as it now is.
+  read the first time. What to skip is kept per interrupted instruction
+  (PC, stack pointer, root pointer and privilege), so tasks sharing code and
+  handlers that fault do not mix. It covers eight at once. Exceptions: an FPU
+  store, which m68k-rs runs, would fault again; and a write over the
+  instruction's own pointer (memory indirect) or over the source of an
+  ADDX, ABCD or the like is not undone for the restart.
+- An odd vector for an address or access error halts the CPU, as a double
+  bus fault. m68k-rs goes on stacking frames.
 - For an access split by a page end, the frame gives the address and size of
   the refused part, as in m68k-rs. The manual says those of the whole
   operand. T0 does not trace CINV, CPUSH, STOP or some FPU instructions,
@@ -135,7 +140,7 @@ Under translation these differences from m68k-rs are allowed, not matched:
 - which fault wins when an instruction near a page end has more than one,
   and how much of an illegal or privileged one is fetched there;
 - LINK.L after a refused push: m68k-rs goes on fetching;
-- three trace cases and split writes, where m68k-rs is wrong;
+- three trace cases, split writes and odd fault vectors, where m68k-rs is wrong;
 - blocks that end in a fault: registers and PC are compared, not the frame.
 
 m68k-rs is the only oracle here. A mistake both cores share is invisible

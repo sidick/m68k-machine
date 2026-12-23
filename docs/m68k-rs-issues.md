@@ -45,6 +45,9 @@ Filed as [#329](https://github.com/benletchford/m68k-rs/issues/329).
 and clears WB3S.V. The restart suppresses the write but reads the operand
 again, now 1, and sets Z. Memory is right, the condition codes are not.
 
+`overlapping_move_after_the_handler_wrote` is the same thing without a
+read-modify-write: `MOVE.L (A0),(2,A0)`. Not mentioned in #329.
+
 Suggested fix: on that restart, read what was read the first time.
 
 ## 3. Half of a split write is stored before the other half is refused
@@ -102,7 +105,8 @@ would find no stack for either frame: a double bus fault.
 
 The RTE arm never sets `change_of_flow` either, though RTE is in the
 manual's table (8.2.6). The m68k-rs session reproduced it on `c5f6709` for the
-68020, 68030 and 68040. Found after the others were filed; not filed yet.
+68020, 68030 and 68040. The fix is going into
+[PR #333](https://github.com/benletchford/m68k-rs/pull/333).
 
 ## Not certain, or minor
 
@@ -113,7 +117,16 @@ manual's table (8.2.6). The m68k-rs session reproduced it on `c5f6709` for the
   not branch.** The same table lists them as traced. m68k-rs traces none of
   them (the m68k-rs session ran one form of each). `m68k-vp` does not trace the
   first three and leaves the rest to m68k-rs. The comment on m68k-rs's list
-  says it follows WinUAE, so this may be deliberate.
+  says it follows WinUAE, so this may be deliberate. Filed as
+  [#334](https://github.com/benletchford/m68k-rs/issues/334).
+- **A traced branch to an odd address.** Both cores take the trace first, then
+  the address error. The manual is unclear: Table 8-4 ranks the address error
+  higher, 8.2.2 defers it when the instruction raises another exception.
+- **An odd vector 2 or 3** makes m68k-rs raise address errors without end,
+  each stacking a frame, until the stack has run over memory. A 68040 is
+  expected to stop with a double bus fault. Seen in the fuzz, not filed.
+- **PMOVE to SRP or CRP with a refused operand** (68030 form) stores zero in
+  the register and does not restore it. Seen from `m68k-vp`, not filed.
 - **M in user state.** `set_sr` clears M whenever S is clear. We believe a
   68040 keeps it and uses the master stack for the next exception. `m68k-vp`
   does the same as m68k-rs. Check on hardware before reporting.

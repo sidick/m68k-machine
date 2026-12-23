@@ -61,7 +61,7 @@ pub trait VpBus {
     #[doc(hidden)]
     fn set_space(&mut self, _fc: Option<u8>) {}
     /// The instruction read `value` from the `size` bytes at `addr` and is
-    /// about to write there.
+    /// about to write there, or over part of it.
     #[doc(hidden)]
     fn note_operand(&mut self, _addr: u32, _size: u32, _value: u64) {}
     /// Store the low `size` bytes (3 or 5) of `value`: all but the last
@@ -81,9 +81,10 @@ pub trait VpBus {
     fn faulted(&self) -> bool {
         false
     }
-    /// RTE from an access error whose handler disposed of the write.
+    /// RTE from an access error, to `pc` with the stack at `sp`. `absorbed`
+    /// is the address of a write its handler disposed of.
     #[doc(hidden)]
-    fn absorb_write(&mut self, _pc: u32, _addr: u32) {}
+    fn restart(&mut self, _supervisor: bool, _pc: u32, _sp: u32, _absorbed: Option<u32>) {}
     /// PTEST, as the MMUSR value. Without translation an address is its
     /// own resident page.
     #[doc(hidden)]

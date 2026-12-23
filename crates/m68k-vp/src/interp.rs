@@ -303,7 +303,7 @@ impl<'a> VpCore<'a> {
     fn run_mapped_block<B: VpBus>(&mut self, bus: &mut B, n: &mut u32) -> Option<VpExit> {
         let VpCpu { state: cpu, mmu } = &mut self.cpu;
         let sup = cpu.supervisor();
-        mmu.begin(sup, cpu.pc);
+        mmu.begin_instruction(sup, cpu.pc, cpu.r[15]);
         let mut t = MmuBus { bus, mmu };
         let mut undo = Undo::new(cpu);
         let Some(block) = self.cache.get_mapped(&mut t, cpu.pc) else {
@@ -330,7 +330,7 @@ impl<'a> VpCore<'a> {
                         t.mmu.retired();
                         undo = Undo::new(cpu);
                         // Only an instruction that ends the block changes S.
-                        t.mmu.begin(sup, instr.next_pc());
+                        t.mmu.begin_instruction(sup, instr.next_pc(), cpu.r[15]);
                     }
                 }
                 Flow::Jump(pc) => {
@@ -341,6 +341,7 @@ impl<'a> VpCore<'a> {
                     return None;
                 }
                 Flow::Exit(e) => {
+                    t.mmu.retired();
                     cpu.ppc = instr.pc;
                     *n += settle_exit(cpu, instr, e);
                     return Some(e);
@@ -391,7 +392,8 @@ impl<'a> VpCore<'a> {
             let on = cpu.mmu.on;
             let mut undo = if on { Undo::new(cpu) } else { Undo::NONE };
             let block = if on {
-                cpu.mmu.begin(cpu.state.supervisor(), cpu.state.pc);
+                let (sup, pc, sp) = (cpu.supervisor(), cpu.pc, cpu.r[15]);
+                cpu.mmu.begin_instruction(sup, pc, sp);
                 let mut t = MmuBus {
                     bus,
                     mmu: &mut cpu.mmu,
@@ -429,7 +431,7 @@ impl<'a> VpCore<'a> {
                         access_error(&mut cpu.state, &mut t);
                         Flow::Jump(cpu.state.pc)
                     } else {
-                        if instr.retire {
+                        if instr.retire || matches!(flow, Flow::Exit(_)) {
                             t.mmu.retired();
                         }
                         flow
@@ -483,7 +485,8 @@ impl<'a> VpCore<'a> {
                 }
                 if on {
                     undo = Undo::new(cpu);
-                    cpu.mmu.begin(cpu.state.supervisor(), cpu.state.pc);
+                    let (sup, pc, sp) = (cpu.supervisor(), cpu.pc, cpu.r[15]);
+                    cpu.mmu.begin_instruction(sup, pc, sp);
                 }
                 if n >= budget {
                     return VpRunResult {
@@ -503,6 +506,10 @@ impl<'a> VpCore<'a> {
         let pc = self.cpu.pc;
         self.cpu.ppc = pc;
         self.cpu.exception(bus, VEC_ADDRESS, pc, Some(pc & !1));
+        if self.cpu.pc & 1 != 0 {
+            // The handler's address is odd too: a double bus fault.
+            self.cpu.halt();
+        }
     }
 
     /// Work due between blocks: a pending code flush, then interrupts.
@@ -1159,6 +1166,7 @@ fn rte<B: VpBus>(cpu: &mut CpuState, bus: &mut B, instr: &IrInstr) -> Flow {
         let format = bus.read16(sp.wrapping_add(6)) >> 12;
         let sr = bus.read16(sp);
         let pc = bus.read32(sp.wrapping_add(2));
+        let mut absorbed = None;
         let size = match format {
             0 | 1 => 8,
             2 | 3 => 12,
@@ -1168,8 +1176,7 @@ fn rte<B: VpBus>(cpu: &mut CpuState, bus: &mut B, instr: &IrInstr) -> Flow {
                 // whose WB3S.V the handler cleared must not happen again.
                 let status = bus.read16(sp.wrapping_add(0x0C));
                 if status & 0x0500 == 0x0400 && bus.read16(sp.wrapping_add(0x0E)) & 0x80 == 0 {
-                    let at = bus.read32(sp.wrapping_add(0x18));
-                    bus.absorb_write(pc, at);
+                    absorbed = Some(bus.read32(sp.wrapping_add(0x18)));
                 }
                 60
             }
@@ -1182,6 +1189,9 @@ fn rte<B: VpBus>(cpu: &mut CpuState, bus: &mut B, instr: &IrInstr) -> Flow {
         }
         cpu.r[15] = sp.wrapping_add(size);
         cpu.set_sr(sr);
+        if format == 7 {
+            bus.restart(cpu.supervisor(), pc, cpu.r[15], absorbed);
+        }
         if format != 1 {
             return Flow::Jump(pc);
         }
@@ -1245,7 +1255,15 @@ fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Flow {
             put_flags(cpu, nz(v, size), fl);
         }
         Op::MovMM { src, dst, size, fl } => {
-            let v = value(cpu, bus, src, size);
+            let v = if let Ea::Imm(v) = src {
+                v
+            } else {
+                let from = addr(cpu, src);
+                let v = read(bus, from, size);
+                // They may overlap.
+                bus.note_operand(from, size.bytes(), v as u64);
+                v
+            };
             let a = addr(cpu, dst);
             write(bus, a, v, size);
             put_flags(cpu, nz(v, size), fl);

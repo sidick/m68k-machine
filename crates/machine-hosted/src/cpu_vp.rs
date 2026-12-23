@@ -141,6 +141,7 @@ impl VpGuest {
         aux.atc.flush_all();
         aux.int_level = 0;
 
+        let sp = cpu.r[15];
         let result = aux.step(bus);
         *self.called_out.entry(aux.ir as u16 & 0xFFC0).or_default() += 1;
 
@@ -153,7 +154,11 @@ impl VpGuest {
         cpu.msp = aux.sp[6];
         cpu.mmusr = aux.mmu_sr;
         let mmu = (aux.mmu_tc, aux.mmu_srp_aptr, aux.mmu_crp_aptr);
-        if mmu != (cpu.tc, cpu.srp, cpu.urp) {
+        // A refused access leaves its frame on the stack, 60 bytes long. The
+        // instruction then never happened, though m68k-rs has already stored
+        // what it read, zero, in the register.
+        let refused = aux.dar[15] == sp.wrapping_sub(60);
+        if mmu != (cpu.tc, cpu.srp, cpu.urp) && !refused {
             // A 68030's PMOVE to one of them, which m68k-rs accepts.
             (cpu.tc, cpu.srp, cpu.urp) = mmu;
             cpu.mmu_changed();
@@ -368,5 +373,60 @@ impl GuestCpu for VpGuest {
             list.join(" "),
             self.core.cpu.tc,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use machine_core::{MachineBus, CHIP_RAM_SIZE, ROM_BASE, ROM_WINDOW_SIZE};
+
+    /// Run `PMOVE (A0),SRP` with translation on. Only the low 16 MB is
+    /// mapped, by the transparent translation registers.
+    fn pmove_srp(a0: u32) -> VpGuest {
+        const CODE: usize = 0x400;
+        const HANDLER: u32 = ROM_BASE + 0x600;
+        let mut rom = vec![0u8; ROM_WINDOW_SIZE];
+        rom[..4].copy_from_slice(&0x0018_0000u32.to_be_bytes());
+        rom[4..8].copy_from_slice(&(ROM_BASE + CODE as u32).to_be_bytes());
+        rom[8..12].copy_from_slice(&HANDLER.to_be_bytes());
+        rom[CODE..CODE + 4].copy_from_slice(&[0xF0, 0x10, 0x48, 0x00]);
+        let mut chip: Box<[u8; CHIP_RAM_SIZE]> = vec![0u8; CHIP_RAM_SIZE]
+            .into_boxed_slice()
+            .try_into()
+            .expect("the size matches");
+        chip[0x11_0000..0x11_0008].copy_from_slice(&0x7FFF_0002_0012_0000u64.to_be_bytes());
+        let machine = MachineBus::new(&mut chip, &rom);
+        let mut bus = Bus(machine, None, false, false, None, None, None, None);
+        let mut guest = VpGuest::new();
+        guest.set_cpu_model(CpuModel::M68040);
+        guest.set_mmu(true);
+        guest.reset(&mut bus);
+        let cpu = &mut guest.core.cpu;
+        cpu.r[8] = a0;
+        cpu.ttr = [0xC000; 4];
+        cpu.srp = 0x10_0000; // no valid descriptor
+        cpu.tc = 0x8000;
+        cpu.mmu_changed();
+        let r = guest.run_for_cycles(&mut bus, 1);
+        assert_eq!(r.instructions, 1);
+        assert_eq!(guest.called_out.len(), 1);
+        guest
+    }
+
+    #[test]
+    fn a_called_out_pmove_sets_the_root_pointer() {
+        let guest = pmove_srp(0x11_0000);
+        assert_eq!(guest.core.cpu.srp, 0x12_0000);
+        assert_eq!(guest.core.cpu.pc, ROM_BASE + 0x404);
+    }
+
+    #[test]
+    fn a_refused_pmove_leaves_the_root_pointer_alone() {
+        let guest = pmove_srp(0x0100_0000);
+        let cpu = &guest.core.cpu;
+        assert_eq!((cpu.srp, cpu.tc), (0x10_0000, 0x8000));
+        assert_eq!((cpu.pc, cpu.r[15]), (ROM_BASE + 0x600, 0x18_0000 - 60));
+        assert!(!cpu.halted);
     }
 }

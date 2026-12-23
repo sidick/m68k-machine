@@ -9,7 +9,7 @@
 //! access error.
 //!
 //! The fast path is one tag compare. Everything unusual (a fault already
-//! recorded, a locked cycle, MOVES, an absorbed write) is handled by
+//! recorded, a locked cycle, MOVES, a restart with absorbed writes) is handled by
 //! setting `mode` to a value no tag can hold, so the fast path misses and
 //! costs nothing for the possibility.
 //!
@@ -70,22 +70,67 @@ pub(crate) struct Fault {
     /// Raised by exception entry itself: a double bus fault.
     pub(crate) fatal: bool,
     /// What a read-modify-write had read from there.
-    old: Option<u32>,
+    old: (u32, u8),
 }
 
-/// A write whose fault handler cleared WB3S.V. The instruction is restarted
-/// but this write is taken as done, and the instruction reads there what it
-/// read the first time, not what the handler may have stored since.
+/// A refused write. If its handler clears WB3S.V, the instruction is
+/// restarted but this write is taken as done, and the instruction reads
+/// there what it read the first time, not what the handler stored since.
 #[derive(Clone, Copy, Debug)]
 struct Absorbed {
     addr: u32,
     size: u32,
-    old: Option<u32>,
+    /// What the instruction had read from there, and which of the bytes
+    /// (bit 0 for the lowest address) that covers.
+    old: u32,
+    known: u8,
 }
+
+const NO_WRITE: Absorbed = Absorbed {
+    addr: 0,
+    size: 0,
+    old: 0,
+    known: 0,
+};
 
 /// More than any instruction can have refused one at a time: a MOVEM.L of
 /// all registers, one of them split by a page end.
 const MAX_ABSORBED: usize = 20;
+
+/// What an access error left unfinished. An address alone does not say
+/// which instruction is meant: tasks share code, and handlers fault too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Context {
+    pc: u32,
+    sp: u32,
+    root: u32,
+    supervisor: bool,
+}
+
+/// An instruction with a refused write, until it completes.
+#[derive(Clone, Copy, Debug)]
+struct Restart {
+    context: Option<Context>,
+    /// RTE went back to it and it has not run since. Without that, the same
+    /// instruction in the same context is a new one: the handler gave up on
+    /// the old.
+    armed: bool,
+    refused: Option<Absorbed>,
+    writes: [Absorbed; MAX_ABSORBED],
+    n: usize,
+}
+
+const NO_RESTART: Restart = Restart {
+    context: None,
+    armed: false,
+    refused: None,
+    writes: [NO_WRITE; MAX_ABSORBED],
+    n: 0,
+};
+
+/// How many can be unfinished at once, over all tasks and nested handlers.
+/// Past that the oldest is forgotten.
+const MAX_RESTARTS: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct Mmu {
@@ -106,15 +151,13 @@ pub struct Mmu {
     tail: bool,
     in_exception: bool,
     pub(crate) fault: Option<Fault>,
-    /// Writes absorbed so far for the instruction at `absorbed_pc`. They
-    /// are kept until it completes: each later refusal restarts it.
-    absorbed: [Absorbed; MAX_ABSORBED],
-    absorbed_n: usize,
-    absorbed_pc: u32,
-    /// `absorbed` applies to the instruction now running.
-    absorbing: bool,
-    /// The latest refused write and its instruction, for RTE to recognize.
-    refused: Option<(u32, Absorbed)>,
+    restarts: [Restart; MAX_RESTARTS],
+    /// The one to replace next.
+    oldest: usize,
+    /// Some restart is armed.
+    armed: bool,
+    /// The one the instruction now running continues.
+    live: Option<usize>,
     /// What this instruction read from an operand it is going to write:
     /// address, size (0 for none) and value.
     operand: (u32, u32, u64),
@@ -149,15 +192,10 @@ impl Mmu {
             tail: false,
             in_exception: false,
             fault: None,
-            absorbed: [Absorbed {
-                addr: 0,
-                size: 0,
-                old: None,
-            }; MAX_ABSORBED],
-            absorbed_n: 0,
-            absorbed_pc: 0,
-            absorbing: false,
-            refused: None,
+            restarts: [NO_RESTART; MAX_RESTARTS],
+            oldest: 0,
+            armed: false,
+            live: None,
             operand: (0, 0, 0),
             #[cfg(test)]
             withheld: ([(0, 0, 0); 4], 0),
@@ -180,7 +218,8 @@ impl Mmu {
     }
 
     fn set_mode(&mut self) {
-        let special = self.fault.is_some() || self.locked || self.space.is_some() || self.absorbing;
+        let special =
+            self.fault.is_some() || self.locked || self.space.is_some() || self.live.is_some();
         self.mode = match (special, self.supervisor) {
             (true, _) => NEVER,
             (_, true) => VALID | SUPER,
@@ -188,65 +227,143 @@ impl Mmu {
         };
     }
 
-    /// Start an instruction, or anything else that accesses memory.
+    /// Start something other than an instruction that accesses memory.
     #[inline(always)]
-    pub(crate) fn begin(&mut self, supervisor: bool, pc: u32) {
+    pub(crate) fn begin(&mut self, supervisor: bool) {
         self.supervisor = supervisor;
         self.in_exception = false;
+        self.locked = false;
+        self.live = None;
         self.mode = if supervisor { VALID | SUPER } else { VALID };
         self.operand.1 = 0;
-        if self.locked || self.absorbed_n != 0 {
-            self.locked = false;
-            self.absorbing = self.absorbed_n != 0 && self.absorbed_pc == pc;
-            self.set_mode();
+    }
+
+    /// Start the instruction at `pc`.
+    #[inline(always)]
+    pub(crate) fn begin_instruction(&mut self, supervisor: bool, pc: u32, sp: u32) {
+        self.begin(supervisor);
+        if self.armed {
+            self.resume(supervisor, pc, sp);
         }
     }
 
-    /// The instruction at `pc` finished without a fault.
+    #[cold]
+    #[inline(never)]
+    fn resume(&mut self, supervisor: bool, pc: u32, sp: u32) {
+        let context = Some(self.context(supervisor, pc, sp));
+        self.live = self
+            .restarts
+            .iter()
+            .position(|r| r.armed && r.context == context);
+        self.set_mode();
+    }
+
+    fn context(&self, supervisor: bool, pc: u32, sp: u32) -> Context {
+        Context {
+            pc,
+            sp,
+            root: if supervisor { self.srp } else { self.urp },
+            supervisor,
+        }
+    }
+
+    /// The instruction finished without a fault, or left for the host.
     #[inline(always)]
     pub(crate) fn retired(&mut self) {
-        if self.absorbing {
-            self.absorbing = false;
-            self.absorbed_n = 0;
+        if let Some(i) = self.live.take() {
+            self.forget(i);
         }
     }
 
-    pub(crate) fn absorb_write(&mut self, pc: u32, addr: u32) {
-        if self.absorbed_pc != pc {
-            self.absorbed_n = 0;
-        }
-        self.absorbed_pc = pc;
-        let write = match self.refused {
-            Some((at, w)) if at == pc && w.addr == addr => w,
-            // Something else faulted in between: only the address is known.
-            _ => Absorbed {
-                addr,
-                size: 0,
-                old: None,
-            },
+    #[cold]
+    #[inline(never)]
+    fn forget(&mut self, i: usize) {
+        self.restarts[i].context = None;
+        self.restarts[i].armed = false;
+        self.armed = self.restarts.iter().any(|r| r.armed);
+    }
+
+    /// The instruction in `context` was refused an access: `write`, unless
+    /// it was a read.
+    fn suspend(&mut self, context: Context, write: Option<Absorbed>) {
+        let i = match self.live.take() {
+            Some(i) => i,
+            None => {
+                // Anything left from an earlier run of it is stale.
+                let stale = |r: &Restart| r.context == Some(context);
+                if let Some(i) = self.restarts.iter().position(stale) {
+                    self.forget(i);
+                }
+                if write.is_none() {
+                    return;
+                }
+                let free = self.restarts.iter().position(|r| r.context.is_none());
+                let i = free.unwrap_or(self.oldest);
+                self.oldest = (i + 1) % MAX_RESTARTS;
+                self.restarts[i].n = 0;
+                i
+            }
         };
-        if self.absorbed_n < MAX_ABSORBED {
-            self.absorbed[self.absorbed_n] = write;
-            self.absorbed_n += 1;
+        let r = &mut self.restarts[i];
+        r.context = Some(context);
+        r.refused = write;
+        r.armed = false;
+        self.armed = self.restarts.iter().any(|r| r.armed);
+    }
+
+    /// RTE from an access error to `context`. `absorbed` is the address of
+    /// a write the handler disposed of.
+    fn restart(&mut self, context: Context, absorbed: Option<u32>) {
+        let known = |r: &Restart| r.context == Some(context);
+        let i = match (self.restarts.iter().position(known), absorbed) {
+            (Some(i), _) => i,
+            (None, None) => return,
+            (None, Some(addr)) => {
+                // The handler moved the stack, or made the frame up.
+                let write = Absorbed { addr, ..NO_WRITE };
+                self.suspend(context, Some(write));
+                match self.restarts.iter().position(known) {
+                    Some(i) => i,
+                    None => return,
+                }
+            }
+        };
+        let r = &mut self.restarts[i];
+        if let Some(addr) = absorbed {
+            let write = r.refused.filter(|w| w.addr == addr);
+            if r.n < MAX_ABSORBED {
+                r.writes[r.n] = write.unwrap_or(Absorbed { addr, ..NO_WRITE });
+                r.n += 1;
+            }
         }
+        r.refused = None;
+        if r.n == 0 {
+            self.forget(i);
+        } else {
+            r.armed = true;
+            self.armed = true;
+        }
+    }
+
+    fn absorbed(&self) -> &[Absorbed] {
+        self.live.map_or(&[], |i| {
+            let r = &self.restarts[i];
+            &r.writes[..r.n]
+        })
     }
 
     fn is_absorbed(&self, addr: u32) -> bool {
-        self.absorbing
-            && self.absorbed[..self.absorbed_n]
-                .iter()
-                .any(|a| a.addr == addr)
+        self.absorbed().iter().any(|a| a.addr == addr)
     }
 
     /// `v`, just read from memory, with any absorbed write's bytes as they
     /// were before its handler ran.
     fn before_absorbed(&self, addr: u32, size: u32, mut v: u32) -> u32 {
-        for a in &self.absorbed[..self.absorbed_n] {
-            let Some(old) = a.old else { continue };
+        for a in self.absorbed() {
             for i in 0..size {
                 let k = addr.wrapping_add(i).wrapping_sub(a.addr);
-                if k < a.size {
-                    let byte = old >> ((a.size - 1 - k) * 8) & 0xFF;
+                if k < a.size && a.known & 1 << k != 0 {
+                    let byte = a.old >> ((a.size - 1 - k) * 8) & 0xFF;
                     let shift = (size - 1 - i) * 8;
                     v = v & !(0xFF << shift) | byte << shift;
                 }
@@ -255,13 +372,18 @@ impl Mmu {
         v
     }
 
-    /// The part of the noted operand at `addr`, if it covers that.
-    fn operand_part(&self, addr: u32, size: u32) -> Option<u32> {
+    /// What the noted operand says of the `size` bytes at `addr`, as
+    /// [`Absorbed`] has it.
+    fn operand_part(&self, addr: u32, size: u32) -> (u32, u8) {
         let (base, len, v) = self.operand;
-        let k = addr.wrapping_sub(base);
-        (k < len && k + size <= len).then(|| {
-            let v = v >> ((len - k - size) * 8);
-            (v & ((1 << (size * 8)) - 1)) as u32
+        (0..size).fold((0, 0), |(old, known), i| {
+            let k = addr.wrapping_add(i).wrapping_sub(base);
+            if k < len {
+                let byte = (v >> ((len - 1 - k) * 8)) as u8;
+                (old << 8 | byte as u32, known | 1 << i)
+            } else {
+                (old << 8, known)
+            }
         })
     }
 
@@ -416,7 +538,7 @@ impl<B: VpBus> MmuBus<'_, B> {
             old: if write {
                 self.mmu.operand_part(addr, size)
             } else {
-                None
+                (0, 0)
             },
         });
         self.mmu.set_mode();
@@ -453,7 +575,7 @@ impl<B: VpBus> MmuBus<'_, B> {
             (Some(p), 2) => self.bus.read16(p) as u32,
             (Some(p), _) => self.bus.read32(p),
         };
-        if self.mmu.absorbing {
+        if self.mmu.live.is_some() {
             self.mmu.before_absorbed(addr, size, v)
         } else {
             v
@@ -662,10 +784,9 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     fn faulted(&self) -> bool {
         self.mmu.fault.is_some()
     }
-    fn absorb_write(&mut self, pc: u32, addr: u32) {
-        if self.mmu.fault.is_none() {
-            self.mmu.absorb_write(pc, addr);
-        }
+    fn restart(&mut self, supervisor: bool, pc: u32, sp: u32, absorbed: Option<u32>) {
+        let context = self.mmu.context(supervisor, pc, sp);
+        self.mmu.restart(context, absorbed);
     }
 
     fn ptest(&mut self, addr: u32, fc: u8, write: bool) -> u32 {
@@ -699,19 +820,18 @@ pub(crate) fn access_error<B: VpBus>(cpu: &mut CpuState, t: &mut MmuBus<'_, B>) 
     t.mmu.space = None;
     t.mmu.locked = false;
     t.mmu.tail = false;
-    t.mmu.absorbing = false;
     if f.fatal {
         cpu.halt();
         return;
     }
-    if f.write {
-        let write = Absorbed {
-            addr: f.addr,
-            size: f.size,
-            old: f.old,
-        };
-        t.mmu.refused = Some((cpu.ppc, write));
-    }
+    let write = f.write.then_some(Absorbed {
+        addr: f.addr,
+        size: f.size,
+        old: f.old.0,
+        known: f.old.1,
+    });
+    let context = t.mmu.context(cpu.supervisor(), cpu.ppc, cpu.r[15]);
+    t.mmu.suspend(context, write);
     let sr = cpu.sr();
     cpu.enter_supervisor();
     t.set_supervisor(true);
@@ -746,7 +866,7 @@ pub(crate) fn access_error<B: VpBus>(cpu: &mut CpuState, t: &mut MmuBus<'_, B>) 
     cpu.push32(t, cpu.ppc);
     cpu.push16(t, sr);
     cpu.pc = t.read32(cpu.vbr.wrapping_add(2 << 2));
-    if t.mmu.fault.take().is_some() {
+    if t.mmu.fault.take().is_some() || cpu.pc & 1 != 0 {
         cpu.halt();
     }
 }

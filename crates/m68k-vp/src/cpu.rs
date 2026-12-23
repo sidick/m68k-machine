@@ -131,7 +131,7 @@ impl VpCpu {
         if !self.mmu.on {
             return bus.fetch16(addr);
         }
-        self.mmu.begin(self.state.supervisor(), addr);
+        self.mmu.begin(self.state.supervisor());
         let mut t = MmuBus {
             bus,
             mmu: &mut self.mmu,
@@ -191,7 +191,7 @@ impl VpCpu {
         if !self.mmu.on {
             return plain(cpu, bus);
         }
-        self.mmu.begin(cpu.supervisor(), cpu.pc);
+        self.mmu.begin(cpu.supervisor());
         let mut t = MmuBus {
             bus,
             mmu: &mut self.mmu,
