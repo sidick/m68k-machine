@@ -150,7 +150,7 @@ checkpoints; RAM digests, page tables included, at the end.
 | soak | 3000 | 42,859,568 | 43 | 0 |
 
 The software floating point is checked in three ways. The third fuzz now includes
-all of it, with packed operands and k-factors: 21.0 million instructions, 2.8 million
+all of it, with packed operands and k-factors: 20.9 million instructions, 2.8 million
 exceptions and 1.1 million frames matched over four seeds. That tests what
 surrounds the copied code and the arithmetic below it, not the copied
 code itself, which is the same on both sides. For that, every function is
@@ -158,7 +158,9 @@ compared with the host's mathematics library over every exponent of a double
 (4,000 values each, all within 7e-16), and the copied tests bring reference
 values computed at high precision. It found one bug in the copied code by its
 NaN's sign: FETOXM1 of a large number (issue 15 in `m68k-rs-issues.md`),
-corrected here. Seven bugs seeded in the surrounding code were each caught.
+corrected here. Review found three more that no comparison could show (issue 16), and an
+underflow this core lost for single and double results. Tests now also run
+the functions over every extended exponent, which the host's doubles do not reach. Seven bugs seeded in the surrounding code were each caught.
 
 cpubench now stops at instruction 159,348,861, where m68k-rs is wrong. Its C
 library's software division gives a NaN (`bus-fast-path-plan.md`, section 8), converts

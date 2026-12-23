@@ -661,6 +661,7 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
         Some(_) if fp::nan_to_integer(&case.code, &o.cpu) => Ok(false),
         Some(_) if fp::out_of_range(&case.code, &o.cpu) => Ok(false),
         Some(_) if fp::huge_etoxm1(&case.code, &o.cpu) => Ok(false),
+        Some(_) if fp::inexact_kernel(&case.code, &o.cpu) => Ok(false),
         Some(_) if trace_double_fault(case, core, &o) || odd_vector(core, buf, &o) => Ok(false),
         Some(d) => Err(d),
         None => Ok(true),
@@ -890,7 +891,10 @@ fn blocks(mapped: bool) {
             };
             o.cpu.step(&mut o.bus);
             if case.code.get(i..).is_some_and(|w| {
-                !w.is_empty() && (fp::out_of_range(w, &o.cpu) || fp::huge_etoxm1(w, &o.cpu))
+                !w.is_empty()
+                    && (fp::out_of_range(w, &o.cpu)
+                        || fp::huge_etoxm1(w, &o.cpu)
+                        || fp::inexact_kernel(w, &o.cpu))
             }) {
                 skipped += 1;
                 continue 'case;
@@ -1798,6 +1802,31 @@ mod known_bugs {
         assert_eq!((rs.r[0] & 0x7FFF_FFFF, rs.r[1]), (0x7FFF_FFFF, 0xBF80_0000));
         // INEX2: it is not exactly -1.
         assert_eq!((vp.r[2] & 0x200, rs.r[2] & 0x200), (0x200, 0));
+    }
+
+    /// FATAN, FSINH and FLOG2 where the kernels' double-double fails them.
+    #[test]
+    fn kernels_at_their_limits() {
+        let (vp, rs) = Program {
+            code: &[
+                0xF212, 0x480A, // FATAN.X (A2),FP0
+                0xF200, 0x6400, // FMOVE.S FP0,D0
+                0xF23C, 0x9000, 0x0000, 0x0020, // FMOVE.L #$20,FPCR: round down
+                0xF23C, 0x4002, 0xFFFF, 0xD120, // FSINH.L #-12000,FP0
+                0xF201, 0xA800, // FMOVE.L FPSR,D1
+                0xF23C, 0x4016, 0x0000, 0x0008, // FLOG2.L #8,FP0
+                0xF202, 0x6000, // FMOVE.L FP0,D2
+                0x60FE, // BRA.S *
+            ],
+            data: &[(0x6000, 0x7FFE_0000), (0x6004, 0x8000_0000), (0x6008, 0)],
+            ..PROGRAM
+        }
+        .run();
+        assert_eq!((vp.r[0], vp.r[2]), (0x3FC9_0FDB, 3));
+        assert_eq!((rs.r[0] & 0x7FFF_FFFF, rs.r[2]), (0x7FFF_FFFF, 2));
+        // Down from the largest number is infinity.
+        const INFINITE: u32 = 1 << 25;
+        assert_eq!((vp.r[1] & INFINITE, rs.r[1] & INFINITE), (INFINITE, 0));
     }
 
     #[test]

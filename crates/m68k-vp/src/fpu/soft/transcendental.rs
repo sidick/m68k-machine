@@ -16,7 +16,9 @@
 use core::cmp::Ordering;
 
 use super::dd::{self, Df};
-use super::softfloat::{self, exponent as unbiased_exp, from_f64, nearest, ExcFlags, RoundCtx};
+use super::softfloat::{
+    self, exponent as unbiased_exp, from_f64, nearest, ExcFlags, RoundCtx, RoundMode,
+};
 use super::two_over_pi::TWO_OVER_PI;
 use super::X80;
 
@@ -93,7 +95,9 @@ fn tiny_operand(opmode: u16, x: X80, ctx: RoundCtx, f: &mut ExcFlags) -> Option<
     // beside 2^-16383 (a biased exponent of 0 with the integer bit set) as
     // well. That operand is normalized, though: a 68060 and a 68882 set only
     // INEX2 for atan of it, and UNFL is for a denormalized operand.
-    if !is_denormalized(x) {
+    // Unlike m68k-rs, this core gives single and double results their own
+    // range, and falling below that is a real underflow.
+    if !is_denormalized(x) && ctx.bits == 64 {
         f.0 &= !ExcFlags::UNFL;
     }
     Some(result)
@@ -320,6 +324,10 @@ fn ln(x: X80, ctx: RoundCtx, f: &mut ExcFlags) -> X80 {
 fn log2(x: X80, ctx: RoundCtx, f: &mut ExcFlags) -> X80 {
     if let Some(r) = log_special(x, f) {
         return r;
+    }
+    // Not in m68k-rs: a power of two has an exact logarithm.
+    if x.mant.is_power_of_two() {
+        return X80::from_i32(unbiased_exp(x));
     }
     dd::mul(ln_dd(x), dd::consts().log2e).to_x80(ctx, f)
 }
@@ -651,7 +659,9 @@ fn atan(x: X80, ctx: RoundCtx, f: &mut ExcFlags) -> X80 {
     if x.is_zero() {
         return x; // atan(+-0) = +-0
     }
-    if x.is_inf() {
+    // Not in m68k-rs: far out 1/x is below pi/2's 128 bits, and `dd::recip`
+    // overflows in the end and gives a NaN.
+    if x.is_inf() || unbiased_exp(x) > 130 {
         let pi2 = dd::consts().pi_2;
         return if x.is_neg() { pi2.neg() } else { pi2 }.to_x80(ctx, f);
     }
@@ -721,7 +731,13 @@ fn sinh(x: X80, ctx: RoundCtx, f: &mut ExcFlags) -> X80 {
     }
     if x.to_f64().abs() > EXP_RANGE_LIMIT {
         // sinh(x) = sign(x) * e^|x| / 2 this far out.
-        let r = exp_scaled(softfloat::abs(x), -1, ctx, f);
+        // Not in m68k-rs: negating swaps rounding down and up.
+        let mode = match ctx.mode {
+            RoundMode::Down if x.is_neg() => RoundMode::Up,
+            RoundMode::Up if x.is_neg() => RoundMode::Down,
+            mode => mode,
+        };
+        let r = exp_scaled(softfloat::abs(x), -1, RoundCtx { mode, ..ctx }, f);
         return if x.is_neg() { softfloat::neg(r) } else { r };
     }
     let d = if x.to_f64().abs() <= 0.5 {
@@ -976,7 +992,6 @@ pub fn remainder(dst: X80, src: X80, ieee: bool, f: &mut ExcFlags) -> Remainder 
 
 #[cfg(test)]
 mod tests {
-    use super::softfloat::RoundMode;
     use super::*;
 
     fn rn() -> RoundCtx {
@@ -1101,6 +1116,160 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    fn run(opmode: u16, x: X80, mode: RoundMode, bits: u32) -> (u16, u64, u8) {
+        let mut f = noflags();
+        let v = eval_unary(opmode, x, RoundCtx { mode, bits }, &mut f).unwrap();
+        (v.se, v.mant, f.0)
+    }
+
+    const MODES: [RoundMode; 4] = [
+        RoundMode::Nearest,
+        RoundMode::Zero,
+        RoundMode::Down,
+        RoundMode::Up,
+    ];
+
+    /// Only a NaN gives a NaN, wherever the function is defined.
+    #[test]
+    fn every_exponent_gives_a_number() {
+        // All of them only in a release build, which is much faster.
+        let step = if cfg!(debug_assertions) { 31 } else { 1 };
+        for exp in (0..0x7FFF).step_by(step).chain(0x7FC0..0x7FFF) {
+            for mant in [1 << 63, 0xC123_4567_89AB_CDEF, u64::MAX] {
+                for se in [exp, exp | 0x8000] {
+                    let x = X80 { se, mant };
+                    // Within 1 everything is; beyond, not asin, acos, atanh.
+                    for opmode in [
+                        0x02, 0x08, 0x09, 0x0A, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x19, 0x1D,
+                    ] {
+                        let v = run(opmode, x, RoundMode::Nearest, 64);
+                        assert!(!(X80 { se: v.0, mant: v.1 }).is_nan(), "{opmode:x} {x:x?}");
+                    }
+                    if exp < 0x3FFF || se == exp {
+                        let one_sided: &[u16] = if se == exp {
+                            &[0x06, 0x14, 0x15, 0x16]
+                        } else {
+                            &[0x06]
+                        };
+                        for &opmode in one_sided {
+                            let v = run(opmode, x, RoundMode::Nearest, 64);
+                            assert!(!(X80 { se: v.0, mant: v.1 }).is_nan(), "{opmode:x} {x:x?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn atan_of_a_huge_operand_is_just_inside_half_pi() {
+        const HALF_PI: u64 = 0xC90F_DAA2_2168_C234; // and a bit
+        for exp in [0x4080, 0x40C0, 0x5000, 0x7FDE, 0x7FFE] {
+            for (mode, up) in MODES.into_iter().zip([1, 0, 0, 1]) {
+                let v = run(
+                    0x0A,
+                    X80 {
+                        se: exp,
+                        mant: 1 << 63,
+                    },
+                    mode,
+                    64,
+                );
+                assert_eq!(
+                    v,
+                    (0x3FFF, HALF_PI + up, ExcFlags::INEX2),
+                    "{exp:x} {mode:?}"
+                );
+            }
+            let v = run(
+                0x0A,
+                X80 {
+                    se: exp | 0x8000,
+                    mant: 1 << 63,
+                },
+                RoundMode::Up,
+                64,
+            );
+            assert_eq!(v, (0xBFFF, HALF_PI, ExcFlags::INEX2), "{exp:x}");
+        }
+    }
+
+    #[test]
+    fn a_tiny_result_below_single_range_underflows() {
+        let x = X80 {
+            se: 0x3FFF - 200,
+            mant: 1 << 63,
+        };
+        let small = ExcFlags::UNFL | ExcFlags::INEX2;
+        for opmode in [0x02, 0x06, 0x08, 0x09, 0x0A, 0x0C, 0x0D, 0x0E, 0x0F] {
+            assert_eq!(
+                run(opmode, x, RoundMode::Nearest, 24),
+                (0, 0, small),
+                "{opmode:x}"
+            );
+            assert_eq!(
+                run(opmode, x, RoundMode::Nearest, 64).2,
+                ExcFlags::INEX2,
+                "{opmode:x}"
+            );
+        }
+    }
+
+    #[test]
+    fn odd_functions_round_a_negative_operand_the_other_way() {
+        for opmode in [0x02, 0x09, 0x0A, 0x0C, 0x0D, 0x0E, 0x0F] {
+            for x in [0.3, 0.7, 5.0, 11100.0, 12000.0, 1e300] {
+                if x > 1.0 && matches!(opmode, 0x0C | 0x0D) {
+                    continue;
+                }
+                for (mode, other) in [
+                    (RoundMode::Up, RoundMode::Down),
+                    (RoundMode::Down, RoundMode::Up),
+                ] {
+                    for bits in [24, 53, 64] {
+                        let (a, b) = (
+                            run(opmode, fx(x), mode, bits),
+                            run(opmode, fx(-x), other, bits),
+                        );
+                        assert_eq!(
+                            (a.0 ^ 0x8000, a.1, a.2),
+                            b,
+                            "{opmode:x} {x} {mode:?} {bits}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn log2_of_a_power_of_two_is_exact() {
+        for k in -16383..=16383 {
+            let x = X80 {
+                se: (k + 16383) as u16,
+                mant: 1 << 63,
+            };
+            for mode in MODES {
+                let v = X80::from_i32(k);
+                assert_eq!(run(0x16, x, mode, 64), (v.se, v.mant, 0), "{k} {mode:?}");
+            }
+        }
+        // A denormalized one too.
+        let v = X80::from_i32(-16393);
+        assert_eq!(
+            run(
+                0x16,
+                X80 {
+                    se: 0,
+                    mant: 1 << 53
+                },
+                RoundMode::Zero,
+                64
+            ),
+            (v.se, v.mant, 0)
+        );
     }
 
     #[test]

@@ -440,6 +440,30 @@ pub(super) fn huge_etoxm1(words: &[u16], rs: &CpuCore) -> bool {
             || (v.sign_exp, v.mantissa) == (0xBFFF, 1 << 63))
 }
 
+/// Three more of the kernels' mistakes that this core's copy does not have
+/// (`known_bugs`): FATAN of a number so large that it gives a NaN, FSINH of a
+/// large negative one rounded down or up, and FLOG2 of a power of two, which
+/// comes out beside the integer or as an inexact one. Looks at m68k-rs's result.
+pub(super) fn inexact_kernel(words: &[u16], rs: &CpuCore) -> bool {
+    let (op, cmd) = (words[0], words.get(1).copied().unwrap_or(0));
+    if op & 0xFFC0 != 0xF200 || cmd & 0xA000 != 0 || (0x5C00..0x6000).contains(&cmd) {
+        return false;
+    }
+    let v = rs.fpr[(cmd >> 7 & 7) as usize];
+    let exp = v.sign_exp & 0x7FFF;
+    match cmd & 0x7F {
+        0x0A => (exp, v.mantissa) == (0x7FFF, u64::MAX),
+        0x02 => rs.fpcr & 0x20 != 0 && v.sign_exp >> 15 != 0 && exp > 0x7D00,
+        // Its fraction is within a few units, of the precision, of nothing.
+        0x16 if (0x3FFE..0x400E).contains(&exp) => {
+            let shift = exp - 0x3FFE;
+            let near = [4u64, 4 << 40, 4 << 11, 4][(rs.fpcr >> 6 & 3) as usize] << shift;
+            (v.mantissa << shift).wrapping_add(near) <= 2 * near
+        }
+        _ => false,
+    }
+}
+
 /// An FScc that raised BSUN. m68k-rs does that before it fetches the rest of
 /// the instruction or a pointer in memory, this core after, so different
 /// pages are marked as used.
@@ -517,6 +541,7 @@ fn float_sequences_match_m68k_rs() {
                 || nan_to_integer(&words, &o.cpu)
                 || out_of_range(&words, &o.cpu)
                 || huge_etoxm1(&words, &o.cpu)
+                || inexact_kernel(&words, &o.cpu)
             {
                 break;
             }

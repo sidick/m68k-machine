@@ -6,7 +6,7 @@ checked them against the manual, and filed them the same day with the user's
 approval at <https://github.com/benletchford/m68k-rs>. Links are below.
 
 Issues 1-7 were each reproduced on our pin (`db9cde9`, 0.18.4 plus `no_std`)
-and on the published 0.19.0. Issues 8-15 came later the same day.
+and on the published 0.19.0. Issues 8-16 came later the same day.
 
 Upstream at the end of 2026-12-23, as the m68k-rs session reports it: #330,
 #331, #332 and #334 are closed as completed. PR #343 (for #329) and PR #342
@@ -115,7 +115,7 @@ manual's table (8.2.6). The m68k-rs session reproduced it on `c5f6709` for the
 68020, 68030 and 68040. The fix is going into
 [PR #333](https://github.com/benletchford/m68k-rs/pull/333).
 
-## Floating point (8-15)
+## Floating point (8-16)
 
 Found while building the native FPU, on our pin (`db9cde9`). The m68k-rs session
 reproduced them on upstream master (`5f4899d`) the same day. Not filed. All with the default
@@ -174,6 +174,18 @@ of `exp_dd` overflows (in `dd::split`) or vanishes. `m68k-vp`'s copy of
 the file has the missing checks. Related and minor: `tanh` above 32 returns 1
 in every rounding mode, where rounding toward zero should give the number
 below. `m68k-vp` does that too.
+
+**16. FATAN, FSINH and FLOG2 at their limits.** `kernels_at_their_limits`
+
+Three more in `transcendental.rs`, found by review of our copy:
+
+- FATAN of a number from about 2^16352 on gives a NaN instead of pi/2.
+  `atan_df` takes its reciprocal, and `dd::split` overflows as in issue 15.
+- FSINH below -11000 computes e^|x|/2 in the caller's rounding mode and then
+  negates, so rounding down and up are swapped.
+- FLOG2 of a power of two is not exact: it often sets INEX2, and rounding
+  down or to zero can give the number just below. log2(8) rounds to 2.99..., and an FINTRZ
+  after it gives 2.
 
 ## Not certain, or minor
 
