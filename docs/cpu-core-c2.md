@@ -129,8 +129,7 @@ Limits:
   bus fault. m68k-rs goes on stacking frames.
 - For an access split by a page end, the frame gives the address and size of
   the refused part, as in m68k-rs. The manual says those of the whole
-  operand, and m68k-rs is about to (its PR #343). T0 does not trace CINV, CPUSH or STOP,
-  which the manual says it should.
+  operand, and m68k-rs is about to (its PR #343).
 - The 68030's MMU instructions (`$F0xx`: PMOVE, and its PFLUSH and PTEST) take
   Line-F, as on a real 68040; Emu68 does the same. The owner's decision,
   2026-12-23. m68k-rs accepts them in supervisor state, so a guest that uses

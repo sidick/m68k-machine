@@ -14,8 +14,8 @@
 # well, and starts again when it gets one. This was `REPEAT 400` until
 # 2026-12-23, and worked by luck of timing: with other instruction timings
 # every character met the next DEL, the debugger entered itself 87 times, and
-# then the CPU was running rubbish. Of
-# the counts tried, 4 to 16 always worked, and 24 never.
+# then the CPU was running rubbish. Of the counts tried, 4 to 16 always
+# worked, and 24 never.
 #
 # Usage (see `docs/serial-debugging.md` for the full writeup):
 #

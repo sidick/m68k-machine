@@ -42,8 +42,8 @@ license = "MIT OR Apache-2.0"
 # the test suite (or, now, under bare-metal execution) must be a deliberate,
 # reviewed step, not something that happens because someone else pushed to
 # the fork. The revision is the head of its `feat/no-std-2de671b`: upstream
-# `2de671b` plus the `no_std` commit. Defined once here so every consumer (machine-core's
-# hosted-only dev-dependency, machine-hosted's runtime dependency, and
+# `2de671b` plus the `no_std` commit. Defined once here so every consumer
+# (machine-core's hosted-only dev-dependency, machine-hosted's runtime dependency, and
 # board-qemu-virt's new runtime dependency) shares one pin instead of three
 # copies that could drift.
 #
