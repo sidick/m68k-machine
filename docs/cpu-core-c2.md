@@ -75,6 +75,11 @@ Limits:
   handlers that fault do not mix. It covers eight at once. Only
   the instruction right after an RTE to that place continues one. No interrupt
   is taken in between, so the task cannot be removed there.
+  If a trace comes in between, the RTE from that continues it. Two cases are
+  still wrong. If the trace handler never returns, an interrupt at the same
+  place, with the same stack, can later revive the restart and lose a write.
+  And a handler that has had one write skipped, then returns from the next
+  fault through a frame other than format 7, loses the record of the first.
   Exceptions: an FPU store, which m68k-rs runs, would fault again; and a
   write over the instruction's own pointer (memory indirect) or over the source of an
   ADDX, ABCD or the like is not undone for the restart.
