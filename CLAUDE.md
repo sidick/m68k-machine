@@ -67,7 +67,9 @@ cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
   closed, never panics.
 - `crates/m68k-vp` — `#![no_std]`: the project's own 68040 core (decoder,
   IR, interpreter, MMU, FPU), meant to replace m68k-rs. Opt-in with
-  `--cpu-core vp` (`docs/cpu-core-c2.md`); needs nothing from m68k-rs. `src/fpu/soft/` is adapted from m68k-rs (MIT). `fuzz.rs` checks it against m68k-rs.
+  `--cpu-core vp`, or the boards' `vp` feature (`docs/cpu-core-c2.md`); needs nothing from m68k-rs. `src/fpu/soft/` is adapted from m68k-rs (MIT). `fuzz.rs` checks it against m68k-rs.
+- `crates/board-cpu` — `#![no_std]`: either CPU core behind one interface
+  for the board crates, chosen at build time.
 - `crates/machine-hosted` — std runner: boots real ROMs, hosts the
   filesystem service (`pktvol.rs`, over the published `amiga-rdb`/
   `amiga-ffs` crates), net/serial/input backends, `--screenshot`/

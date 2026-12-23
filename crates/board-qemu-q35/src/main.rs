@@ -38,9 +38,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::fmt::Write;
-use core::ptr::addr_of_mut;
 
-use m68k::{AddressBus, CpuCore, CpuType, CycleBatchControl, CycleBatchExit};
+use board_cpu::{Bus, Cpu, Exit, Storage};
+use core::ptr::addr_of_mut;
 use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::render::Renderer;
 use machine_core::{MachineBus, CHIP_RAM_SIZE, ROM_WINDOW_SIZE};
@@ -511,42 +511,18 @@ const KICKSTART_LIMITS: RunLimits = RunLimits {
 /// common library to hold them.
 const BOOT_MAX_FRAMES: u64 = 200;
 const BOOT_MAX_INSTRUCTIONS: u64 = 50_000_000;
-const BOOT_RUN_BATCH_CYCLES: i32 = 2_000_000;
+const BOOT_RUN_BATCH_CLOCKS: u32 = 2_000_000;
 const BOOT_PROGRESS_EVERY_FRAMES: u64 = 10;
 /// See `board-qemu-virt`'s identical constant's doc comment.
 const BOOT_TIGHT_LOOP_THRESHOLD: u64 = 5_000_000;
 const BOOT_EXCEPTION_STORM_THRESHOLD: u64 = 1_000;
 
-/// Adapts [`MachineBus`] to `m68k`'s [`AddressBus`] trait. Can't be a
-/// blanket `impl` (both traits are foreign to this crate — orphan rule),
-/// and can't be shared with `board-qemu-virt`'s identical adapter since
-/// the two boards are independent crates.
-struct Bus<'a>(MachineBus<'a>);
-
-impl AddressBus for Bus<'_> {
-    fn read_byte(&mut self, address: u32) -> u8 {
-        self.0.read_byte(address)
-    }
-    fn read_word(&mut self, address: u32) -> u16 {
-        self.0.read_word(address)
-    }
-    fn read_long(&mut self, address: u32) -> u32 {
-        self.0.read_long(address)
-    }
-    fn write_byte(&mut self, address: u32, value: u8) {
-        self.0.write_byte(address, value);
-    }
-    fn write_word(&mut self, address: u32, value: u16) {
-        self.0.write_word(address, value);
-    }
-    fn write_long(&mut self, address: u32, value: u32) {
-        self.0.write_long(address, value);
-    }
-}
+/// The CPU's own memory, such as `m68k-vp`'s translations.
+static mut CPU_STORAGE: Storage = Storage::new();
 
 /// Why the AROS boot run ended — see `board-qemu-virt`'s identical enum
 /// for the full rationale (not shared for the same independent-crates
-/// reason as `Bus` above).
+/// reason as the constants above).
 enum BootOutcome {
     CleanHalt,
     LimitReached(&'static str),
@@ -652,16 +628,16 @@ fn track_exception(
     }
 }
 
-/// Boot the embedded AROS ROM pair on a real `m68k::CpuCore`, reporting
+/// Boot the embedded AROS ROM pair on a real CPU core, reporting
 /// progress over serial, and print the `PHASE1 BOARD-QEMU-Q35:` marker
 /// line CI greps for once the run ends.
 ///
 /// Drives the CPU exactly as `machine-hosted/src/run.rs` documents (that
 /// module's doc comment is the canonical source for this contract) and
-/// exactly as `board-qemu-virt`'s `boot_aros` does: `run_for_cycles_with_
-/// hook`, ticking the bus and resampling `pending_irq_level` from the
+/// exactly as `board-qemu-virt`'s `boot_aros` does: `Cpu::run`,
+/// ticking the bus and resampling `pending_irq_level` from the
 /// hook after every retired instruction, delivering A-line/F-line/TRAP/
-/// BKPT/illegal exceptions via the matching `take_*_exception`, and
+/// BKPT/illegal exceptions via `Cpu::take`, and
 /// ticking the bus in raster-line slices while the CPU is `Stopped`
 /// (`docs/phase0-findings.md`'s STOP/interrupt-resume contract) instead
 /// of freezing machine time along with the CPU.
@@ -679,10 +655,10 @@ fn boot_guest(
             tight_loop: u64::MAX,
         }
     } else if kickstart.is_some() {
-        print_line("-- booting Kickstart on a real m68k::CpuCore --");
+        print_line(&format!("-- booting Kickstart on {} --", Cpu::NAME));
         KICKSTART_LIMITS
     } else {
-        print_line("-- booting AROS 68k on a real m68k::CpuCore --");
+        print_line(&format!("-- booting AROS 68k on {} --", Cpu::NAME));
         RunLimits {
             max_frames: BOOT_MAX_FRAMES,
             max_instructions: BOOT_MAX_INSTRUCTIONS,
@@ -842,14 +818,14 @@ fn boot_guest(
 
     let mut bus = Bus(machine_bus);
 
-    let mut cpu = CpuCore::new();
-    cpu.set_cpu_type(CpuType::M68040);
+    // SAFETY: single-threaded, and no other CPU is alive.
+    let mut cpu = Cpu::new(unsafe { &mut *addr_of_mut!(CPU_STORAGE) });
     cpu.reset(&mut bus);
 
     print_line(&format!(
         "reset vector: SSP {:#010x} PC {:#010x} (overlay {})",
         cpu.sp(),
-        cpu.pc,
+        cpu.pc(),
         if bus.0.overlay() { "mapped" } else { "clear" }
     ));
 
@@ -857,7 +833,7 @@ fn boot_guest(
     let mut total_instructions: u64 = 0;
     let mut last_progress_frame: u64 = 0;
     let mut overlay_was_cleared = false;
-    let mut last_pc: u32 = cpu.pc;
+    let mut last_pc: u32 = cpu.pc();
     let mut same_pc_streak: u64 = 0;
     let mut last_exception: Option<(&'static str, u32)> = None;
     let mut exception_streak: u64 = 0;
@@ -896,15 +872,13 @@ fn boot_guest(
         let mut hook_wedge = false;
         let mut hook_limit: Option<&'static str> = None;
 
-        let hook_instructions_before = total_instructions;
-        let result =
-            cpu.run_for_cycles_with_hook(&mut bus, BOOT_RUN_BATCH_CYCLES, |cpu, bus, cycles| {
-                bus.0.tick(cycles.max(0) as u32);
-                cpu.set_irq(bus.0.pending_irq_level());
+        let exit =
+            cpu.run(&mut bus, BOOT_RUN_BATCH_CLOCKS, |bus, retired| {
+                bus.0.tick(retired.clocks);
                 drain_serial(bus, &mut guest_line);
 
                 total_instructions += 1;
-                let pc = cpu.ppc;
+                let pc = retired.ppc;
 
                 if pc == last_pc {
                     same_pc_streak += 1;
@@ -917,25 +891,25 @@ fn boot_guest(
                         "wedge: tight loop at PC {pc:#010x} ({same_pc_streak} instructions with no progress)"
                     ));
                     hook_wedge = true;
-                    return CycleBatchControl::Return;
+                    return false;
                 }
 
                 let frames = bus.0.frames();
                 if interactive_mode && frames != shown_frame {
-                    return CycleBatchControl::Return;
+                    return false;
                 }
                 if !overlay_was_cleared && !bus.0.overlay() {
                     overlay_was_cleared = true;
                     print_line(&format!(
                         "PHASE1 BOARD-QEMU-Q35: overlay cleared (frame {frames}, instr {total_instructions}, PC {:#010x})",
-                        cpu.pc
+                        retired.pc
                     ));
                 }
                 if frames >= last_progress_frame + BOOT_PROGRESS_EVERY_FRAMES {
                     last_progress_frame = frames;
                     print_line(&format!(
                         "progress: frame {frames}, PC {:#010x}, overlay {}, INTENA {:#06x}, INTREQ {:#06x}",
-                        cpu.pc,
+                        retired.pc,
                         if bus.0.overlay() { "mapped" } else { "clear" },
                         bus.0.chipset.intena,
                         bus.0.chipset.intreq,
@@ -944,19 +918,15 @@ fn boot_guest(
 
                 if total_instructions >= limits.max_instructions {
                     hook_limit = Some("max-instructions");
-                    return CycleBatchControl::Return;
+                    return false;
                 }
                 if frames >= limits.max_frames {
                     hook_limit = Some("max-frames");
-                    return CycleBatchControl::Return;
+                    return false;
                 }
 
-                CycleBatchControl::Continue
+                true
             });
-
-        if total_instructions < hook_instructions_before + result.instructions as u64 {
-            total_instructions = hook_instructions_before + result.instructions as u64;
-        }
 
         if hook_wedge {
             break 'outer BootOutcome::Wedged;
@@ -965,12 +935,10 @@ fn boot_guest(
             break 'outer BootOutcome::LimitReached(which);
         }
 
-        match result.exit {
-            CycleBatchExit::BudgetExhausted | CycleBatchExit::BoundaryRequested => {
-                continue 'outer;
-            }
-            CycleBatchExit::Stopped => {
-                if cpu.int_mask & 0x0700 == 0x0700 {
+        match exit {
+            Exit::Continue => continue 'outer,
+            Exit::Stopped => {
+                if cpu.all_masked() {
                     break 'outer BootOutcome::CleanHalt;
                 }
 
@@ -987,7 +955,7 @@ fn boot_guest(
                 // gulp undercounts VERTBs and CIA timer underflows).
                 const STOP_TICK_SLICE: u32 = machine_core::chipset::PAL_COLOUR_CLOCKS_PER_LINE
                     * machine_core::CPU_CLOCKS_PER_COLOUR_CLOCK;
-                let mut budget = BOOT_RUN_BATCH_CYCLES as u32;
+                let mut budget = BOOT_RUN_BATCH_CLOCKS;
                 while budget > 0 {
                     bus.0.tick(STOP_TICK_SLICE.min(budget));
                     budget = budget.saturating_sub(STOP_TICK_SLICE);
@@ -1003,7 +971,7 @@ fn boot_guest(
                     last_progress_frame = frames;
                     print_line(&format!(
                         "progress: frame {frames}, PC {:#010x} (stopped), overlay {}, INTENA {:#06x}, INTREQ {:#06x}",
-                        cpu.pc,
+                        cpu.pc(),
                         if bus.0.overlay() { "mapped" } else { "clear" },
                         bus.0.chipset.intena,
                         bus.0.chipset.intreq,
@@ -1011,64 +979,18 @@ fn boot_guest(
                 }
                 continue 'outer;
             }
-            CycleBatchExit::AlineTrap { opcode } => {
-                let _ = opcode;
+            Exit::Trap(trap) => {
                 if !interactive_mode
                     && track_exception(
-                        "A-line",
-                        cpu.ppc,
+                        trap.name(),
+                        cpu.ppc(),
                         &mut last_exception,
                         &mut exception_streak,
                     )
                 {
                     break 'outer BootOutcome::Wedged;
                 }
-                cpu.take_aline_exception(&mut bus);
-            }
-            CycleBatchExit::FlineTrap { opcode } => {
-                let _ = opcode;
-                if !interactive_mode
-                    && track_exception(
-                        "F-line",
-                        cpu.ppc,
-                        &mut last_exception,
-                        &mut exception_streak,
-                    )
-                {
-                    break 'outer BootOutcome::Wedged;
-                }
-                cpu.take_fline_exception(&mut bus);
-            }
-            CycleBatchExit::TrapInstruction { trap_num } => {
-                if !interactive_mode
-                    && track_exception("TRAP", cpu.ppc, &mut last_exception, &mut exception_streak)
-                {
-                    break 'outer BootOutcome::Wedged;
-                }
-                cpu.take_trap_exception(&mut bus, trap_num);
-            }
-            CycleBatchExit::Breakpoint { bp_num } => {
-                let _ = bp_num;
-                if !interactive_mode
-                    && track_exception("BKPT", cpu.ppc, &mut last_exception, &mut exception_streak)
-                {
-                    break 'outer BootOutcome::Wedged;
-                }
-                cpu.take_bkpt_exception(&mut bus);
-            }
-            CycleBatchExit::IllegalInstruction { opcode } => {
-                let _ = opcode;
-                if !interactive_mode
-                    && track_exception(
-                        "illegal",
-                        cpu.ppc,
-                        &mut last_exception,
-                        &mut exception_streak,
-                    )
-                {
-                    break 'outer BootOutcome::Wedged;
-                }
-                cpu.take_illegal_exception(&mut bus);
+                cpu.take(&mut bus, trap);
             }
         }
     };
@@ -1077,7 +999,7 @@ fn boot_guest(
 
     let frames = bus.0.frames();
     let overlay_cleared = !bus.0.overlay();
-    let final_pc = cpu.pc;
+    let final_pc = cpu.pc();
     let overlay_word = if overlay_cleared {
         "cleared"
     } else {

@@ -2,8 +2,8 @@
 
 **Status:** Decoder, IR, interpreter, MMU, FPU and hosted integration built,
 2026-12-23. Boots Kickstart 3.2 to Workbench in lockstep with m68k-rs, with
-address translation on. Opt-in with `--cpu-core vp`; m68k-rs is still the
-default everywhere, and the board crates do not use this core.
+address translation on, and AROS, hosted and on the QEMU boards. Opt-in with
+`--cpu-core vp`, or the boards' `vp` feature; m68k-rs is still the default.
 `docs/cpu-core-proposal.md` is accepted. m68k-rs stays selectable for now.
 
 ## What exists
@@ -11,6 +11,11 @@ default everywhere, and the board crates do not use this core.
 - `crates/m68k-vp`: `no_std`, allocator-free. The decoder is total over all
   65,536 opcodes. The block cache's storage is borrowed from the caller.
 - `crates/machine-hosted/src/cpu_vp.rs`: the `GuestCpu` adapter.
+- `crates/board-cpu`: what the bare-metal boards drive, either core behind the
+  same methods, chosen at build time (`--features vp`, or `CPU_CORE=vp` for
+  `scripts/run-qemu-q35.sh`). The boards still tick devices after every
+  instruction; under this core at a fixed 424 instructions a raster line, as
+  in hosted fixed mode.
 - Two run paths. `run` retires whole blocks and checks interrupts between
   them (max mode). `run_hooked` stops after every instruction with exact
   flags (fixed mode, replay).
@@ -21,8 +26,14 @@ default everywhere, and the board crates do not use this core.
 
 | Missing | What happens instead |
 |---|---|
-| Code changed without a cache flush | the old translation keeps running. Only CINV/CPUSH naming the instruction cache, or MOVEC to CACR, discards code. The proposal's §4.7 source check is not built |
+| Code changed without a cache flush, with the instruction cache on | the old translation keeps running. Only CINV/CPUSH naming the instruction cache, or MOVEC to CACR, discards code. The proposal's §4.7 source check is not built |
 | Bus errors | only the MMU raises them; absent memory is open bus |
+
+With the guest's instruction cache off (CACR bit 15), as after reset, nothing is kept: every
+instruction is decoded when it runs. AROS depends on that. It patches
+`CacheClearU`'s jump and calls it before it has turned the cache on. Until
+2026-12-23 this core ran the old jump, and AROS died. A page marked
+cache-inhibited is still cached.
 
 Nothing is handed to m68k-rs any more, and the adapter no longer contains one.
 (Before the FPU was built a boot handed over 9,813 instructions, nearly all FSAVE and
@@ -147,6 +158,7 @@ checkpoints; RAM digests, page tables included, at the end.
 | cpubench | 3000 | 195,908,507 | 196 | 0 (see below) |
 | devtest | 3000 | 37,954,496 | 38 | 0 |
 | soak | 3000 | 42,859,568 | 43 | 0 |
+| AROS, no disk | 200 | 9,809,014 | 9 | 0 |
 
 The software floating point is checked in three ways. The third fuzz now includes
 all of it, with packed operands and k-factors: 20.9 million instructions, 2.8 million
@@ -171,10 +183,17 @@ the fix.
 The same five were clean with `--no-mmu` before the MMU was added.
 
 No masking of undefined flags was needed. Permanent test:
-`vp_core_replays_an_m68k_rs_boot` in `tests/real_rom.rs`.
+`vp_core_replays_an_m68k_rs_boot` in `tests/real_rom.rs`, and
+`vp_core_replays_an_m68k_rs_aros_boot`, which needs no licensed files.
 
 **Live boots**, 4400 frames: the final screenshot is byte-identical to
 m68k-rs's in fixed mode and in max mode.
+
+**Boards**, under QEMU: AROS boots on `board-qemu-virt` and on
+`board-qemu-q35` for x86-64 and ARM, with the same guest serial output as on
+m68k-rs, in about half the time (12 s against 22 s, debug builds). CI runs
+both cores on all three. Kickstart 3.2 boots to Workbench on the ARM UEFI
+board with HVF, its MMU on, to the same picture as on m68k-rs.
 
 **Fuzzing** (`crates/m68k-vp/src/fuzz.rs`), against m68k-rs: every opcode
 with random operands, and random straight-line blocks with flag liveness

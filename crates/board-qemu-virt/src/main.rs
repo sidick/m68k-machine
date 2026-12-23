@@ -12,7 +12,7 @@
 //!      RAM buffer and a small test ROM, and runs a few checks that
 //!      exercise the open-bus rule, chip RAM read/write, and ROM
 //!      mirroring — printing PASS/FAIL per check.
-//!   3. Instantiates a real `m68k::CpuCore`, resets it through the same
+//!   3. Instantiates a real CPU core (`board-cpu`), resets it through the same
 //!      ROM-overlay-at-reset mechanism `tests/hello_guest.rs` exercises
 //!      hosted, and steps `MOVEQ #42,D0` followed by two `NOP`s — the
 //!      first guest instruction this project has ever executed on bare
@@ -40,7 +40,7 @@ use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
 use core::ptr::addr_of_mut;
 
-use m68k::{AddressBus, CpuCore, CpuType, CycleBatchControl, CycleBatchExit, StepResult};
+use board_cpu::{Bus, Cpu, Exit, Storage};
 use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::render::Renderer;
 use machine_core::{MachineBus, CHIP_RAM_BASE, CHIP_RAM_SIZE};
@@ -233,37 +233,17 @@ static mut RENDER_STAGING: MaybeUninit<[u32; MAX_WIDTH * MAX_HEIGHT]> = MaybeUni
 static mut HOST_FRAMEBUFFER: MaybeUninit<[u32; (ramfb::HOST_WIDTH * ramfb::HOST_HEIGHT) as usize]> =
     MaybeUninit::uninit();
 
-/// Adapts [`MachineBus`] to m68k-rs's [`AddressBus`] trait, same shape as
-/// the hosted adapter in `tests/hello_guest.rs` (can't share it: the
-/// adapter has to live wherever it's used, since both `MachineBus` and
-/// `AddressBus` are foreign to this crate and a blanket `impl` would
-/// violate the orphan rule from either side).
-struct Bus<'a>(MachineBus<'a>);
+/// The CPU's own memory, such as `m68k-vp`'s translations.
+static mut CPU_STORAGE: Storage = Storage::new();
 
-impl AddressBus for Bus<'_> {
-    fn read_byte(&mut self, address: u32) -> u8 {
-        self.0.read_byte(address)
-    }
-
-    fn read_word(&mut self, address: u32) -> u16 {
-        self.0.read_word(address)
-    }
-
-    fn read_long(&mut self, address: u32) -> u32 {
-        self.0.read_long(address)
-    }
-
-    fn write_byte(&mut self, address: u32, value: u8) {
-        self.0.write_byte(address, value);
-    }
-
-    fn write_word(&mut self, address: u32, value: u16) {
-        self.0.write_word(address, value);
-    }
-
-    fn write_long(&mut self, address: u32, value: u32) {
-        self.0.write_long(address, value);
-    }
+/// Run one instruction; whether it completed without a trap.
+fn step(cpu: &mut Cpu, bus: &mut Bus) -> bool {
+    let mut retired = 0;
+    let exit = cpu.run(bus, 1, |_, _| {
+        retired += 1;
+        true
+    });
+    exit == Exit::Continue && retired == 1
 }
 
 /// Tracks whether every check so far has passed.
@@ -361,7 +341,7 @@ pub extern "C" fn main() -> ! {
     checks.check("ROM write is discarded", rom_after_write == 0x11);
 
     uprintln!();
-    uprintln!("-- stepping a real m68k::CpuCore on bare metal --");
+    uprintln!("-- stepping {} on bare metal --", Cpu::NAME);
     uprintln!("(the first guest instruction this project has executed");
     uprintln!(" outside a hosted `cargo test` process)");
     uprintln!();
@@ -374,13 +354,13 @@ pub extern "C" fn main() -> ! {
     let cpu_bus = MachineBus::new(cpu_chip_ram, &GUEST_ROM);
     let mut bus = Bus(cpu_bus);
 
-    let mut cpu = CpuCore::new();
-    cpu.set_cpu_type(CpuType::M68040);
+    // SAFETY: single-threaded, and no other CPU is alive.
+    let mut cpu = Cpu::new(unsafe { &mut *addr_of_mut!(CPU_STORAGE) });
     cpu.reset(&mut bus);
 
     checks.check(
         "CPU reset: PC loaded from reset vector",
-        cpu.pc == CPU_PROGRAM_ADDR,
+        cpu.pc() == CPU_PROGRAM_ADDR,
     );
     checks.check(
         "CPU reset: SSP loaded from reset vector",
@@ -388,22 +368,22 @@ pub extern "C" fn main() -> ! {
     );
 
     // Step MOVEQ #42,D0.
-    let step = cpu.step(&mut bus);
-    checks.check(
-        "MOVEQ #42,D0 stepped without a fault",
-        matches!(step, StepResult::Ok { .. }),
-    );
+    let stepped = step(&mut cpu, &mut bus);
+    checks.check("MOVEQ #42,D0 stepped without a fault", stepped);
     checks.check("D0 == 42 after MOVEQ", cpu.d(0) == 42);
-    checks.check("PC advanced past MOVEQ", cpu.pc == CPU_PROGRAM_ADDR + 2);
+    checks.check("PC advanced past MOVEQ", cpu.pc() == CPU_PROGRAM_ADDR + 2);
 
     // Step the two NOPs.
     let mut nops_ok = true;
     for _ in 0..2 {
-        let step = cpu.step(&mut bus);
-        nops_ok &= matches!(step, StepResult::Ok { .. });
+        let stepped = step(&mut cpu, &mut bus);
+        nops_ok &= stepped;
     }
     checks.check("both NOPs stepped without a fault", nops_ok);
-    checks.check("PC advanced past both NOPs", cpu.pc == CPU_PROGRAM_ADDR + 6);
+    checks.check(
+        "PC advanced past both NOPs",
+        cpu.pc() == CPU_PROGRAM_ADDR + 6,
+    );
     checks.check("D0 still == 42 after the NOPs", cpu.d(0) == 42);
 
     uprintln!();
@@ -432,11 +412,11 @@ pub extern "C" fn main() -> ! {
 /// by frame ~40-50 and a few million instructions, so this budget is
 /// measured headroom over that, not a guess -- generous enough to reach
 /// idle and print several progress lines, while keeping a CI run of this
-/// payload (m68k-rs interpreting AROS, itself inside QEMU emulating
+/// payload (the CPU core interpreting AROS, itself inside QEMU emulating
 /// aarch64 -- two layers of emulation) bounded to a sane wall-clock time.
 const BOOT_MAX_FRAMES: u64 = 200;
 const BOOT_MAX_INSTRUCTIONS: u64 = 50_000_000;
-const BOOT_RUN_BATCH_CYCLES: i32 = 2_000_000;
+const BOOT_RUN_BATCH_CLOCKS: u32 = 2_000_000;
 const BOOT_PROGRESS_EVERY_FRAMES: u64 = 10;
 /// Instructions retired at an unchanging PC before this is called a wedge
 /// rather than a legitimate busy-wait. Scaled down from
@@ -651,16 +631,16 @@ fn present_to_ramfb(bus: &mut Bus, ramfb_status: &ramfb::RamfbStatus) {
     );
 }
 
-/// Boot the embedded AROS ROM pair on a real `m68k::CpuCore`, reporting
+/// Boot the embedded AROS ROM pair on a real CPU core, reporting
 /// progress over the polled UART, and print the `PHASE1 BOARD-QEMU-VIRT:`
 /// marker line CI greps for once the run ends.
 ///
 /// Drives the CPU exactly as `machine-hosted/src/run.rs` documents driving
 /// it must work (that module's doc comment is the canonical source for
-/// this contract): `run_for_cycles_with_hook`, ticking the bus and
+/// this contract): `Cpu::run`, ticking the bus and
 /// resampling `pending_irq_level` from the hook after every retired
 /// instruction, delivering A-line/F-line/TRAP/BKPT/illegal exceptions via
-/// the matching `take_*_exception` rather than letting them escape
+/// `Cpu::take` rather than letting them escape
 /// undelivered, and -- the STOP/interrupt-resume contract
 /// `docs/phase0-findings.md` documents -- ticking the bus in raster-line
 /// slices while the CPU is `Stopped` instead of freezing machine time
@@ -668,7 +648,7 @@ fn present_to_ramfb(bus: &mut Bus, ramfb_status: &ramfb::RamfbStatus) {
 /// "looks halted, is actually idling" failure that section records.
 fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
     uprintln!();
-    uprintln!("-- booting AROS 68k on a real m68k::CpuCore --");
+    uprintln!("-- booting AROS 68k on {} --", Cpu::NAME);
     uprintln!();
 
     report_rom_identify("main", AROS_ROM);
@@ -702,14 +682,14 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
     let machine_bus = MachineBus::new(chip_ram, AROS_ROM).with_ext_rom(AROS_EXT_ROM);
     let mut bus = Bus(machine_bus);
 
-    let mut cpu = CpuCore::new();
-    cpu.set_cpu_type(CpuType::M68040);
+    // SAFETY: single-threaded, and no other CPU is alive.
+    let mut cpu = Cpu::new(unsafe { &mut *addr_of_mut!(CPU_STORAGE) });
     cpu.reset(&mut bus);
 
     uprintln!(
         "reset vector: SSP {:#010x} PC {:#010x} (overlay {})",
         cpu.sp(),
-        cpu.pc,
+        cpu.pc(),
         if bus.0.overlay() { "mapped" } else { "clear" }
     );
 
@@ -717,7 +697,7 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
     let mut total_instructions: u64 = 0;
     let mut last_progress_frame: u64 = 0;
     let mut overlay_was_cleared = false;
-    let mut last_pc: u32 = cpu.pc;
+    let mut last_pc: u32 = cpu.pc();
     let mut same_pc_streak: u64 = 0;
     let mut last_exception: Option<(&'static str, u32)> = None;
     let mut exception_streak: u64 = 0;
@@ -726,15 +706,13 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
         let mut hook_wedge = false;
         let mut hook_limit: Option<&'static str> = None;
 
-        let hook_instructions_before = total_instructions;
-        let result =
-            cpu.run_for_cycles_with_hook(&mut bus, BOOT_RUN_BATCH_CYCLES, |cpu, bus, cycles| {
-                bus.0.tick(cycles.max(0) as u32);
-                cpu.set_irq(bus.0.pending_irq_level());
+        let exit =
+            cpu.run(&mut bus, BOOT_RUN_BATCH_CLOCKS, |bus, retired| {
+                bus.0.tick(retired.clocks);
                 drain_serial(bus, &mut guest_line);
 
                 total_instructions += 1;
-                let pc = cpu.ppc;
+                let pc = retired.ppc;
 
                 if pc == last_pc {
                     same_pc_streak += 1;
@@ -747,7 +725,7 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
                         "wedge: tight loop at PC {pc:#010x} ({same_pc_streak} instructions with no progress)"
                     );
                     hook_wedge = true;
-                    return CycleBatchControl::Return;
+                    return false;
                 }
 
                 let frames = bus.0.frames();
@@ -755,14 +733,14 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
                     overlay_was_cleared = true;
                     uprintln!(
                         "PHASE1 BOARD-QEMU-VIRT: overlay cleared (frame {frames}, instr {total_instructions}, PC {:#010x})",
-                        cpu.pc
+                        retired.pc
                     );
                 }
                 if frames >= last_progress_frame + BOOT_PROGRESS_EVERY_FRAMES {
                     last_progress_frame = frames;
                     uprintln!(
                         "progress: frame {frames}, PC {:#010x}, overlay {}, INTENA {:#06x}, INTREQ {:#06x}",
-                        cpu.pc,
+                        retired.pc,
                         if bus.0.overlay() { "mapped" } else { "clear" },
                         bus.0.chipset.intena,
                         bus.0.chipset.intreq,
@@ -771,19 +749,15 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
 
                 if total_instructions >= BOOT_MAX_INSTRUCTIONS {
                     hook_limit = Some("max-instructions");
-                    return CycleBatchControl::Return;
+                    return false;
                 }
                 if frames >= BOOT_MAX_FRAMES {
                     hook_limit = Some("max-frames");
-                    return CycleBatchControl::Return;
+                    return false;
                 }
 
-                CycleBatchControl::Continue
+                true
             });
-
-        if total_instructions < hook_instructions_before + result.instructions as u64 {
-            total_instructions = hook_instructions_before + result.instructions as u64;
-        }
 
         if hook_wedge {
             break 'outer BootOutcome::Wedged;
@@ -792,12 +766,10 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
             break 'outer BootOutcome::LimitReached(which);
         }
 
-        match result.exit {
-            CycleBatchExit::BudgetExhausted | CycleBatchExit::BoundaryRequested => {
-                continue 'outer;
-            }
-            CycleBatchExit::Stopped => {
-                if cpu.int_mask & 0x0700 == 0x0700 {
+        match exit {
+            Exit::Continue => continue 'outer,
+            Exit::Stopped => {
+                if cpu.all_masked() {
                     break 'outer BootOutcome::CleanHalt;
                 }
 
@@ -810,7 +782,7 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
                 // the interrupt that would wake it can never fire: see
                 // this function's doc comment and
                 // `docs/phase0-findings.md`'s STOP section.
-                // `run_for_cycles_with_hook`'s hook is not called for an
+                // `Cpu::run`'s hook is not called for an
                 // already-stopped CPU, so nothing above ticks the bus
                 // while `stopped` stays set -- tick it here instead, in
                 // raster-line slices (never one `RUN_BATCH_CYCLES` gulp;
@@ -819,7 +791,7 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
                 // at the first slice that leaves an interrupt pending.
                 const STOP_TICK_SLICE: u32 = machine_core::chipset::PAL_COLOUR_CLOCKS_PER_LINE
                     * machine_core::CPU_CLOCKS_PER_COLOUR_CLOCK;
-                let mut budget = BOOT_RUN_BATCH_CYCLES as u32;
+                let mut budget = BOOT_RUN_BATCH_CLOCKS;
                 while budget > 0 {
                     bus.0.tick(STOP_TICK_SLICE.min(budget));
                     budget = budget.saturating_sub(STOP_TICK_SLICE);
@@ -835,7 +807,7 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
                     last_progress_frame = frames;
                     uprintln!(
                         "progress: frame {frames}, PC {:#010x} (stopped), overlay {}, INTENA {:#06x}, INTREQ {:#06x}",
-                        cpu.pc,
+                        cpu.pc(),
                         if bus.0.overlay() { "mapped" } else { "clear" },
                         bus.0.chipset.intena,
                         bus.0.chipset.intreq,
@@ -843,54 +815,16 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
                 }
                 continue 'outer;
             }
-            CycleBatchExit::AlineTrap { opcode } => {
-                let _ = opcode;
+            Exit::Trap(trap) => {
                 if track_exception(
-                    "A-line",
-                    cpu.ppc,
+                    trap.name(),
+                    cpu.ppc(),
                     &mut last_exception,
                     &mut exception_streak,
                 ) {
                     break 'outer BootOutcome::Wedged;
                 }
-                cpu.take_aline_exception(&mut bus);
-            }
-            CycleBatchExit::FlineTrap { opcode } => {
-                let _ = opcode;
-                if track_exception(
-                    "F-line",
-                    cpu.ppc,
-                    &mut last_exception,
-                    &mut exception_streak,
-                ) {
-                    break 'outer BootOutcome::Wedged;
-                }
-                cpu.take_fline_exception(&mut bus);
-            }
-            CycleBatchExit::TrapInstruction { trap_num } => {
-                if track_exception("TRAP", cpu.ppc, &mut last_exception, &mut exception_streak) {
-                    break 'outer BootOutcome::Wedged;
-                }
-                cpu.take_trap_exception(&mut bus, trap_num);
-            }
-            CycleBatchExit::Breakpoint { bp_num } => {
-                let _ = bp_num;
-                if track_exception("BKPT", cpu.ppc, &mut last_exception, &mut exception_streak) {
-                    break 'outer BootOutcome::Wedged;
-                }
-                cpu.take_bkpt_exception(&mut bus);
-            }
-            CycleBatchExit::IllegalInstruction { opcode } => {
-                let _ = opcode;
-                if track_exception(
-                    "illegal",
-                    cpu.ppc,
-                    &mut last_exception,
-                    &mut exception_streak,
-                ) {
-                    break 'outer BootOutcome::Wedged;
-                }
-                cpu.take_illegal_exception(&mut bus);
+                cpu.take(&mut bus, trap);
             }
         }
     };
@@ -899,7 +833,7 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
 
     let frames = bus.0.frames();
     let overlay_cleared = !bus.0.overlay();
-    let final_pc = cpu.pc;
+    let final_pc = cpu.pc();
 
     uprintln!();
     match outcome {

@@ -37,11 +37,12 @@ bench = false
 [dependencies]
 machine-core = { path = "../machine-core" }
 
-# The no_std fork (see the root Cargo.toml's [workspace.dependencies] doc
-# comment and docs/phase0-findings.md): this is the first board layer that
-# can actually link a CpuCore, now that upstream's no-no_std blocker is
-# worked around by the fork.
-m68k = { workspace = true }
+# The guest CPU, m68k-rs or m68k-vp.
+board-cpu = { path = "../board-cpu" }
+
+[features]
+# Run the project's own CPU core instead of m68k-rs (docs/cpu-core-c2.md).
+vp = ["board-cpu/vp"]
 
 [lints.clippy]
 all = "warn"

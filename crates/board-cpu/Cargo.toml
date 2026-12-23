@@ -1,0 +1,20 @@
+[package]
+name = "board-cpu"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "The guest CPU as the bare-metal boards drive it: m68k-rs or m68k-vp, chosen at build time (docs/cpu-core-c2.md). no_std."
+publish = false
+
+[features]
+# Which core `board_cpu::Cpu` is. Both are always compiled, so neither can
+# rot unnoticed; the linker drops the one not used.
+vp = []
+
+[dependencies]
+machine-core = { path = "../machine-core" }
+m68k = { workspace = true }
+m68k-vp = { path = "../m68k-vp" }
+
+[lints.clippy]
+all = "warn"

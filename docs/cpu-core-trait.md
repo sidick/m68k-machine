@@ -359,9 +359,6 @@ both cycle mode and max mode's `interp` backend.
   `Bus`-side optimization (how `Bus` resolves an address), not a
   CPU-trait concern.
 - No signal-fault cost measurement.
-- No bare-metal board integration. `board-qemu-virt`/`board-qemu-q35`
-  still drive `m68k::CpuCore` directly through their own bespoke
-  `AddressBus` adapters, untouched by this change. Bringing them onto
-  `GuestCpu` (so a future C2/C3 core could be board-tested too) is future
-  work and was out of scope here -- see "Why `machine-hosted`, not
-  `machine-core`" above for why doing so now would have been premature.
+- No bare-metal board integration. Done differently since (2026-12-23): the
+  boards drive either core through `crates/board-cpu`, a smaller interface
+  chosen at build time, not through `GuestCpu`.

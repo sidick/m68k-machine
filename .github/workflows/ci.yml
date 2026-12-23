@@ -36,6 +36,13 @@ jobs:
       - name: cargo clippy -p machine-core
         run: cargo clippy -p machine-core --all-targets -- -D warnings
 
+      # m68k-vp's tests include its fuzz against m68k-rs, and board-cpu's
+      # run both cores through the boards' interface.
+      - name: clippy and test m68k-vp and board-cpu
+        run: |
+          cargo clippy -p m68k-vp -p board-cpu --all-targets -- -D warnings
+          cargo test -p m68k-vp -p board-cpu
+
       - name: cargo clippy -p board-qemu-virt (aarch64-unknown-none)
         run: cargo clippy -p board-qemu-virt --target aarch64-unknown-none -- -D warnings
 
@@ -73,8 +80,12 @@ jobs:
   # machine, and assert it runs its bus/CPU checks and then boots the
   # embedded AROS ROM pair on bare metal, narrating over the PL011 UART.
   qemu-virt:
-    name: qemu-virt (aarch64)
+    name: qemu-virt (aarch64), ${{ matrix.core }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        core: [m68k-rs, vp]
     steps:
       - uses: actions/checkout@v7
 
@@ -89,7 +100,7 @@ jobs:
           sudo apt-get install -y qemu-system-arm
 
       - name: Build board-qemu-virt
-        run: cargo build -p board-qemu-virt --target aarch64-unknown-none
+        run: cargo build -p board-qemu-virt --target aarch64-unknown-none ${{ matrix.core == 'vp' && '--features vp' || '' }}
 
       # Poll for AROS's own boot narration rather than the payload's
       # Phase 0 marker: the guest booting is the later and stronger
@@ -118,6 +129,7 @@ jobs:
         run: |
           ./scripts/check-serial-markers.sh virt-serial.log \
             "PHASE0 BOARD-QEMU-VIRT: ALL CHECKS PASSED" \
+            "booting AROS 68k on m68k-${{ matrix.core == 'vp' && 'vp' || 'rs' }}" \
             "PHASE1 BOARD-QEMU-VIRT: overlay cleared" \
             "GUEST | callroms done" \
             "'chip memory'"
@@ -126,7 +138,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: qemu-virt-serial-log
+          name: qemu-virt-serial-log-${{ matrix.core }}
           path: virt-serial.log
           if-no-files-found: ignore
 
@@ -136,8 +148,14 @@ jobs:
   # needs to assemble an ESP directory from the built .efi), so this job
   # does not build it separately first.
   qemu-q35:
-    name: qemu-q35 (x86-64 UEFI)
+    name: qemu-q35 (x86-64 UEFI), ${{ matrix.core }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        core: [m68k-rs, vp]
+    env:
+      CPU_CORE: ${{ matrix.core }}
     steps:
       - uses: actions/checkout@v7
 
@@ -155,7 +173,7 @@ jobs:
       # the compile out of the marker-poll window below (which would
       # otherwise have to absorb a cold-cache build of the uefi crate).
       - name: Build board-qemu-q35
-        run: cargo build -p board-qemu-q35 --target x86_64-unknown-uefi
+        run: cargo build -p board-qemu-q35 --target x86_64-unknown-uefi ${{ matrix.core == 'vp' && '--features vp' || '' }}
 
       # As for qemu-virt above, but with a longer budget: OVMF's own
       # firmware boot runs before the payload starts at all.
@@ -173,6 +191,7 @@ jobs:
         run: |
           ./scripts/check-serial-markers.sh q35-serial.log \
             "PHASE0 BOARD-QEMU-Q35: ALL CHECKS PASSED" \
+            "booting AROS 68k on m68k-${{ matrix.core == 'vp' && 'vp' || 'rs' }}" \
             "PHASE4 BOARD-QEMU-Q35: PCI CHECKS PASSED" \
             "function(s), 2 AHCI controller(s)" \
             "IDENTIFY data landed in guest RAM through the DMA table" \
@@ -186,7 +205,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: qemu-q35-serial-log
+          name: qemu-q35-serial-log-${{ matrix.core }}
           path: q35-serial.log
           if-no-files-found: ignore
 
@@ -195,8 +214,14 @@ jobs:
   # PCI checks and AROS boot as q35. `virt` has no built-in AHCI controller,
   # so there is one (the extra one), not two.
   qemu-uefi-aarch64:
-    name: qemu-uefi (aarch64 virt, EDK2)
+    name: qemu-uefi (aarch64 virt, EDK2), ${{ matrix.core }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        core: [m68k-rs, vp]
+    env:
+      CPU_CORE: ${{ matrix.core }}
     steps:
       - uses: actions/checkout@v7
 
@@ -211,7 +236,7 @@ jobs:
           sudo apt-get install -y qemu-system-arm qemu-efi-aarch64
 
       - name: Build board-qemu-q35 for aarch64
-        run: cargo build -p board-qemu-q35 --target aarch64-unknown-uefi
+        run: cargo build -p board-qemu-q35 --target aarch64-unknown-uefi ${{ matrix.core == 'vp' && '--features vp' || '' }}
 
       - name: Run under QEMU and wait for the AROS boot
         run: |
@@ -227,6 +252,7 @@ jobs:
         run: |
           ./scripts/check-serial-markers.sh uefi-aa64-serial.log \
             "PHASE0 BOARD-QEMU-Q35: ALL CHECKS PASSED" \
+            "booting AROS 68k on m68k-${{ matrix.core == 'vp' && 'vp' || 'rs' }}" \
             "PHASE4 BOARD-QEMU-Q35: PCI CHECKS PASSED" \
             "function(s), 1 AHCI controller(s)" \
             "IDENTIFY data landed in guest RAM through the DMA table" \
@@ -238,7 +264,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: qemu-uefi-aarch64-serial-log
+          name: qemu-uefi-aarch64-serial-log-${{ matrix.core }}
           path: uefi-aa64-serial.log
           if-no-files-found: ignore
 
