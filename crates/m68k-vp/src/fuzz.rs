@@ -658,6 +658,8 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
         // The manual has T0 trace these; m68k-rs does not.
         Some(_) if case.sr & (SR_T1 | SR_T0) == SR_T0 && fp::synchronizes(&case.code) => Ok(false),
         Some(_) if fp::early_bsun(case, &o.cpu) => Ok(false),
+        Some(_) if fp::nan_to_integer(&case.code, &o.cpu) => Ok(false),
+        Some(_) if fp::out_of_range(&case.code, &o.cpu) => Ok(false),
         Some(_) if trace_double_fault(case, core, &o) || odd_vector(core, buf, &o) => Ok(false),
         Some(d) => Err(d),
         None => Ok(true),
@@ -816,12 +818,28 @@ fn blocks(mapped: bool) {
             continue;
         }
         for _ in 0..r.instructions {
+            let i = o.cpu.pc.wrapping_sub(case.pc) as usize / 2;
+            if case
+                .code
+                .get(i..)
+                .is_some_and(|w| !w.is_empty() && fp::nan_to_integer(w, &o.cpu))
+            {
+                skipped += 1;
+                continue 'case;
+            }
             let divide = {
-                let i = o.cpu.pc.wrapping_sub(case.pc) as usize / 2;
                 let op = case.code.get(i).copied().unwrap_or(0);
                 op & 0xF0C0 == 0x80C0 || op & 0xFFC0 == 0x4C40
             };
             o.cpu.step(&mut o.bus);
+            if case
+                .code
+                .get(i..)
+                .is_some_and(|w| !w.is_empty() && fp::out_of_range(w, &o.cpu))
+            {
+                skipped += 1;
+                continue 'case;
+            }
             if divide && o.cpu.flag_v() {
                 skipped += 1; // overflow: N and Z undefined from here on
                 continue 'case;
@@ -1363,6 +1381,24 @@ fn a_float_exception_waits_for_the_next_float_instruction() {
     assert_eq!((end.r[3], end.r[4], end.r[0]), (1, 0x1014, 5));
 }
 
+/// Unlike FMOVEM.X, which has neither mode (M68000PRM 5-87, 5-92, 5-93).
+#[test]
+fn control_registers_load_downwards_and_store_upwards() {
+    let end = Program {
+        code: &[
+            0xF223, 0x9400, // FMOVEM.L -(A3),FPCR/FPIAR
+            0xF21A, 0xB400, // FMOVEM.L FPCR/FPIAR,(A2)+
+            0x60FE, // BRA.S *
+        ],
+        data: &[(0x6FF8, 0x10), (0x6FFC, 0x1234_5678)],
+        ..PROGRAM
+    }
+    .agreed();
+    assert!(!end.line_f);
+    assert_eq!((end.r[10], end.r[11]), (0x6008, 0x6FF8));
+    assert_eq!((end.long(0x6000), end.long(0x6004)), (0x10, 0x1234_5678));
+}
+
 #[test]
 fn a_bad_float_frame_is_a_format_error() {
     let end = Program {
@@ -1642,6 +1678,43 @@ mod known_bugs {
             assert_eq!(rs.r[7], 1);
             assert_ne!(rs.r[0], right);
         }
+    }
+
+    #[test]
+    fn a_nan_as_an_integer_is_its_significand() {
+        let (vp, rs) = Program {
+            code: &[
+                0xF212, 0xD080, // FMOVEM.X (A2),FP0
+                0xF200, 0x6000, // FMOVE.L FP0,D0
+                0xF201, 0x7000, // FMOVE.W FP0,D1
+                0xF202, 0x7800, // FMOVE.B FP0,D2
+                0x60FE, // BRA.S *
+            ],
+            // A signaling NaN: its quiet bit, bit 62, gets set.
+            data: &[(0x6000, 0x7FFF_0000), (0x6004, 0x9234_5678), (0x6008, 0)],
+            ..PROGRAM
+        }
+        .run();
+        assert_eq!((vp.r[0], vp.r[1], vp.r[2]), (0xD234_5678, 0xD234, 0xD2));
+        assert_eq!((rs.r[0], rs.r[1], rs.r[2]), (0x8000_0000, 0x8000, 0x80));
+    }
+
+    #[test]
+    fn a_single_result_goes_beyond_single_range() {
+        let (vp, rs) = Program {
+            code: &[
+                0xF23C, 0x4400, 0x7149, 0xF2CA, // FMOVE.S #1E30,FP0
+                0xF200, 0x0063, // FSMUL.X FP0,FP0
+                0xF200, 0xA800, // FMOVE.L FPSR,D0
+                0xF212, 0x6800, // FMOVE.X FP0,(A2)
+                0x60FE, // BRA.S *
+            ],
+            ..PROGRAM
+        }
+        .run();
+        // Infinity, with OVFL and INEX2; m68k-rs has 1E60 and only INEX2.
+        assert_eq!((vp.r[0], vp.long(0x6000)), (0x0200_1248, 0x7FFF_0000));
+        assert_eq!((rs.r[0], rs.long(0x6000)), (0x0000_0208, 0x40C6_0000));
     }
 
     #[test]

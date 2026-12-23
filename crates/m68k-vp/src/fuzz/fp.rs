@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::fpu::{Fpu, X80};
+use crate::ir::{FMT_B, FMT_L, FMT_W};
 
 /// A register file for both cores.
 #[derive(Clone)]
@@ -333,6 +334,39 @@ fn infinities_differ(words: &[u16], rs: &CpuCore, vp: &Fpu) -> bool {
     (fcmp || restarted) && vp.fpsr & Z != 0 && rs.fpsr & Z == 0
 }
 
+/// FMOVE of a NaN to an integer, where m68k-rs stores the wrong value
+/// (`known_bugs`). The register is the same before and after.
+pub(super) fn nan_to_integer(words: &[u16], rs: &CpuCore) -> bool {
+    let (op, cmd) = (words[0], words.get(1).copied().unwrap_or(0));
+    op & 0xFFC0 == 0xF200
+        && cmd >> 13 == 3
+        && [FMT_L, FMT_W, FMT_B].contains(&(cmd >> 10 & 7))
+        && rs.fpr[(cmd >> 7 & 7) as usize].is_nan()
+}
+
+/// A result beyond the range of the single or double precision it was
+/// rounded to. m68k-rs keeps the extended range there (`known_bugs`), and
+/// for most of these has the wrong value too. Looks at m68k-rs's result.
+pub(super) fn out_of_range(words: &[u16], rs: &CpuCore) -> bool {
+    let (op, cmd) = (words[0], words.get(1).copied().unwrap_or(0));
+    let opmode = cmd & 0x7F;
+    let (lowest, highest) = match (opmode & 0x44, rs.fpcr >> 6 & 3) {
+        (0x40, _) => (0x3F81, 0x407E),
+        (0x44, _) => (0x3C01, 0x43FE),
+        (_, 1) => (0x3F81, 0x407E),
+        (_, 2) => (0x3C01, 0x43FE),
+        _ => return false,
+    };
+    // Rounding can lift a result onto the lowest exponent.
+    let v = rs.fpr[(cmd >> 7 & 7) as usize];
+    op & 0xFFC0 == 0xF200
+        && cmd & 0xA000 == 0
+        && !matches!(opmode, 0x24 | 0x27 | 0x38 | 0x3A)
+        && !v.is_zero()
+        && !(lowest + 1..=highest).contains(&(v.sign_exp & 0x7FFF))
+        && v.sign_exp & 0x7FFF != 0x7FFF
+}
+
 /// An FScc that raised BSUN. m68k-rs does that before it fetches the rest of
 /// the instruction or a pointer in memory, this core after, so different
 /// pages are marked as used.
@@ -404,7 +438,10 @@ fn float_sequences_match_m68k_rs() {
                     break;
                 }
             }
-            if infinities_differ(&words, &o.cpu, &core.cpu.fpu) {
+            if infinities_differ(&words, &o.cpu, &core.cpu.fpu)
+                || nan_to_integer(&words, &o.cpu)
+                || out_of_range(&words, &o.cpu)
+            {
                 break;
             }
             let d = if !same_exit(r.exit, rs) {
@@ -418,6 +455,11 @@ fn float_sequences_match_m68k_rs() {
                 }
                 diff(&o, &core, &buf, 0, None).or_else(|| diff_fpu(&o.cpu, &core.cpu.fpu))
             };
+            // The same as `out_of_range`, for an instruction FRESTORE restarted.
+            let restarted = words[0] & 0xFFC0 == 0xF340;
+            if d.is_some() && restarted && core.cpu.fpu.fpsr & 0x1800 != 0 {
+                break;
+            }
             if let Some(d) = d {
                 failures += 1;
                 let key = format!(

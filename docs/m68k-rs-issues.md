@@ -5,8 +5,15 @@ session working on m68k-rs reproduced 1-6 on upstream master (`c5f6709`),
 checked them against the manual, and filed them the same day with the user's
 approval at <https://github.com/benletchford/m68k-rs>. Links are below.
 
-Issues 8-12 came later that day and are not filed. Issues 1-7 were each reproduced on our pin (`db9cde9`, 0.18.4 plus
-`no_std`) and on the published 0.19.0. The reproductions are the tests in
+Issues 1-7 were each reproduced on our pin (`db9cde9`, 0.18.4 plus `no_std`)
+and on the published 0.19.0. Issues 8-14 came later the same day.
+
+Upstream at the end of 2026-12-23, as the m68k-rs session reports it: #330,
+#331, #332 and #334 are closed as completed. PR #343 (for #329) and PR #342
+(PMOVE) wait for review. Our pin has none of this yet, so the tests below
+still hold.
+
+The reproductions are the tests in
 `mod known_bugs`, `crates/m68k-vp/src/fuzz.rs`:
 
 ```sh
@@ -108,10 +115,10 @@ manual's table (8.2.6). The m68k-rs session reproduced it on `c5f6709` for the
 68020, 68030 and 68040. The fix is going into
 [PR #333](https://github.com/benletchford/m68k-rs/pull/333).
 
-## Floating point (8-12)
+## Floating point (8-14)
 
-Found while building the native FPU, on our pin (`db9cde9`). Not yet tried on
-upstream master, and not filed. All with the default
+Found while building the native FPU, on our pin (`db9cde9`). The m68k-rs session
+reproduced them on upstream master (`5f4899d`) the same day. Not filed. All with the default
 `emulate_unimplemented_040`.
 
 **8. The command word is read as data.**
@@ -132,18 +139,42 @@ FCMP looks at the integer bit of an extended infinity, which means nothing
 there.
 
 **11. FPIAR and an address register.** `fpiar_moves_to_an_address_register`.
-`FMOVE.L An,FPIAR` and `FMOVE.L FPIAR,An` are valid, but taken as Line-F.
+`FMOVE.L An,FPIAR` and `FMOVE.L FPIAR,An` are valid (M68000PRM
+1992, page 5-81), but taken as Line-F.
 
 **12. FMOVEM modes that do not exist.** `fmovem_takes_modes_it_does_not_have`.
 Loads from -(An), stores to (An)+ and stores to PC-relative
-addresses run instead of taking Line-F. Undefined opmodes also change An or
+addresses run instead of taking Line-F (M68000PRM page 5-87; FMOVEM.L of the
+control registers does have the first two, pages 5-92 and 5-93). Undefined opmodes also change An or
 FPIAR before their Line-F.
+
+**13. A NaN stored as an integer has the wrong value.**
+`a_nan_as_an_integer_is_its_significand`. FMOVE to byte, word or long should
+store the top 8, 16 or 32 bits of the significand, with a signaling NaN's quiet bit
+set (M68040UM 9.7.2.2, 9.7.3.2). m68k-rs stores the most negative integer.
+`m68k-vp` did the same, so the fuzz could not see it.
+
+**14. Single and double results have no range of their own.**
+`a_single_result_goes_beyond_single_range`. With single or double rounding, from
+FPCR or as in FSMUL and FDADD, an overflow or underflow should be judged by that
+precision's largest and smallest exponent (FSGLMUL and FSGLDIV excepted).
+m68k-rs rounds the significand and keeps the extended range:
+1E30 squared by FSMUL is 1E60, not infinity with OVFL. Its source lists this
+as not modelled, so it is known. `m68k-vp` did the same until review. Its range now
+matches the host's FPU and the manual (M68040UM 9.7.4 and 9.7.5; M68000PRM
+5-112 and 5-115 for the two exceptions, as the m68k-rs session read them).
 
 ## Not certain, or minor
 
+- **A signaling NaN in the state frame.** From a single or double operand, ETEMP
+  shows it with the quiet bit set, though the comment in `Latched::source`
+  says it stays signaling. The manual's text (9.7.2.2) wants the bit set, so
+  the comment is probably the wrong part. An extended or register operand
+  stays signaling, which that text may not want. Needs hardware.
 - **Reset does not touch the FPU registers**
   (`reset_leaves_the_float_registers`). The manual has reset load FP0-FP7 with
-  NaNs; `CpuCore::reset` leaves them, and they start as zeros.
+  NaNs (9.2.1) and clear FPCR (9.2.2); `CpuCore::reset` does neither.
+  Confirmed on `5f4899d`.
 
 - **Frame for a split access** (part of #329). The manual (8.4.6.4) wants the address and
   size of the whole operand. m68k-rs reports the refused part: `$6000`, word,
@@ -152,18 +183,19 @@ FPIAR before their Line-F.
   not branch.** The same table lists them as traced. m68k-rs traces none of
   them (the m68k-rs session ran one form of each). `m68k-vp` traces all but the
   first three. The comment on m68k-rs's list
-  says it follows WinUAE, so this may be deliberate. Filed as
-  [#334](https://github.com/benletchford/m68k-rs/issues/334).
+  says it follows WinUAE. Filed as
+  [#334](https://github.com/benletchford/m68k-rs/issues/334), fixed in
+  `103439d`.
 - **A traced branch to an odd address.** Both cores take the trace first, then
   the address error. The manual is unclear: Table 8-4 ranks the address error
   higher, 8.2.2 defers it when the instruction raises another exception.
 - **An odd vector 2 or 3** makes m68k-rs raise address errors without end,
   each stacking a frame, until the stack has run over memory. The manual
   (8.2.2) makes it a double bus fault. The m68k-rs session reproduced it on
-  `c5f6709`. Not filed yet.
+  `c5f6709` and filed it as #339, fixed in `5b9d1f0`.
 - **PMOVE with a refused operand** (68030 form) stores zero in the register
   and does not restore it. The m68k-rs session reproduced it on `c5f6709` for
-  TC, SRP, CRP, TT0, TT1 and MMUSR. Not filed yet.
+  TC, SRP, CRP, TT0, TT1 and MMUSR. The fix is in PR #342.
 - **M in user state.** `set_sr` clears M whenever S is clear. We believe a
   68040 keeps it and uses the master stack for the next exception. `m68k-vp`
   does the same as m68k-rs. Check on hardware before reporting.

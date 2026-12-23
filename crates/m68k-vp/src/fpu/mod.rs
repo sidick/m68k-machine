@@ -245,6 +245,7 @@ impl Fpu {
                 2 => 53,
                 _ => 64,
             },
+            wide: false,
             exc: 0,
             raw: None,
         }
@@ -299,11 +300,11 @@ impl Fpu {
             FpKind::Neg => e.round(s.negated()),
             FpKind::Sqrt => e.sqrt(s),
             FpKind::SglDiv => {
-                e.bits = 24;
+                (e.bits, e.wide) = (24, true);
                 e.div(d, s)
             }
             FpKind::SglMul => {
-                e.bits = 24;
+                (e.bits, e.wide) = (24, true);
                 e.mul(d.single_significand(), s.single_significand())
             }
             FpKind::Tst => {
@@ -348,13 +349,20 @@ impl Fpu {
     }
 
     /// A general instruction with a register destination. `src` is already
-    /// extended; `exc` is what converting it raised.
+    /// extended.
     #[inline(always)]
-    fn arithmetic(&mut self, kind: FpKind, cmd: u16, src: X80, exc: u8, pc: u32) {
+    fn arithmetic(&mut self, kind: FpKind, cmd: u16, src: X80, pc: u32) {
         let n = (cmd >> 7 & 7) as usize;
         let before = self.fp[n];
-        let (env, result) = self.compute(kind, cmd & 0x7F, src, before, exc);
+        let (env, result) = self.compute(kind, cmd & 0x7F, src, before, 0);
         self.fpiar = pc;
+        // The frame shows a signaling NaN from memory made quiet (M68040UM
+        // 9.7.2.2). One in extended precision, or from a register, stays as
+        // it was, as m68k-rs has it; the manual may mean those too.
+        let src = match cmd >> 10 {
+            0x11 | 0x15 if src.is_nan() => src.quiet(),
+            _ => src,
+        };
         match self.vector(self.fpsr >> 8) {
             None => self.fp[n] = result,
             Some(vector) => {

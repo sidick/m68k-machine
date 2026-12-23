@@ -192,7 +192,7 @@ impl VpGuest {
         aux.int_level = 0;
         lend_fpu(&cpu.fpu, aux);
 
-        let sp = cpu.r[15];
+        let supervisor_sp = if cpu.supervisor() { cpu.r[15] } else { cpu.isp };
         let result = aux.step(bus);
         *self.called_out.entry(aux.ir as u16 & 0xFFC0).or_default() += 1;
 
@@ -204,10 +204,10 @@ impl VpGuest {
         cpu.isp = aux.sp[4];
         cpu.msp = aux.sp[6];
         let mmu = (aux.mmu_tc, aux.mmu_srp_aptr, aux.mmu_crp_aptr);
-        // A refused access leaves its frame on the stack, 60 bytes long. The
+        // A refused access leaves its frame on the supervisor stack, 60 bytes long. The
         // instruction then never happened, though m68k-rs has already stored
         // what it read, zero, in the register.
-        let refused = aux.dar[15] == sp.wrapping_sub(60);
+        let refused = aux.is_supervisor() && aux.dar[15] == supervisor_sp.wrapping_sub(60);
         if !refused {
             cpu.mmusr = aux.mmu_sr;
         }
@@ -507,6 +507,28 @@ mod tests {
             assert_eq!((cpu.pc, cpu.r[15]), (ROM_BASE + 0x600, 0x18_0000 - 60));
             assert!(!cpu.halted);
         }
+    }
+
+    /// A user's FMOD.X (A0),FP0, refused: m68k-rs has already computed with
+    /// the zero it read, which the restart must not find.
+    #[test]
+    fn a_refused_fmod_changes_no_register() {
+        let guest = run(&[0xF210, 0x4821], &[0x60FE], 1, |cpu| {
+            cpu.r[8] = 0x0200_0000;
+            cpu.fpu.fp[0] = X80::from_i32(3);
+            cpu.isp = cpu.r[15];
+            cpu.sys = 0;
+            cpu.ttr = [0xC000; 4];
+            cpu.srp = 0x10_0000; // no valid descriptor
+            cpu.urp = 0x10_0000;
+            cpu.tc = 0x8000;
+            cpu.mmu_changed();
+        });
+        let cpu = &guest.core.cpu;
+        assert_eq!(guest.called_out.len(), 1);
+        assert_eq!(cpu.r[15], 0x0018_0000 - 60);
+        assert_eq!(cpu.fpu.fp[0], X80::from_i32(3));
+        assert_eq!((cpu.fpu.fpsr, cpu.fpu.fpiar), (0, 0));
     }
 
     /// A called-out instruction works on this core's registers, and leaves

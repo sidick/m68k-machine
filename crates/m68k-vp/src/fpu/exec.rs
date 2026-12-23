@@ -43,11 +43,10 @@ fn write_x80<B: VpBus>(bus: &mut B, at: u32, v: X80) {
     write64(bus, at.wrapping_add(4), v.mant);
 }
 
-/// A source operand, extended, and the exceptions that raised. An immediate
+/// A source operand, extended, which is always exact. An immediate
 /// longer than a long has been put in the temporaries by the decoder.
 #[inline(always)]
-fn source<B: VpBus>(cpu: &mut CpuState, bus: &mut B, ea: Ea, format: u16) -> (X80, u8) {
-    let mut exc = 0;
+fn source<B: VpBus>(cpu: &mut CpuState, bus: &mut B, ea: Ea, format: u16) -> X80 {
     let size = match format {
         FMT_L | FMT_S => Size::L,
         FMT_W => Size::W,
@@ -68,25 +67,23 @@ fn source<B: VpBus>(cpu: &mut CpuState, bus: &mut B, ea: Ea, format: u16) -> (X8
                     (bus.read16(a), read64(bus, a.wrapping_add(4)))
                 }
             };
-            let v = if format == FMT_D {
-                X80::from_f64(tail, &mut exc)
+            return if format == FMT_D {
+                X80::from_f64(tail)
             } else {
                 X80 {
                     se: head,
                     mant: tail,
                 }
             };
-            return (v, exc);
         }
     };
     let v = value(cpu, bus, ea, size);
-    let v = match format {
-        FMT_S => X80::from_f32(v, &mut exc),
+    match format {
+        FMT_S => X80::from_f32(v),
         FMT_L => X80::from_i32(v as i32),
         FMT_W => X80::from_i32(v as i16 as i32),
         _ => X80::from_i32(v as i8 as i32),
-    };
-    (v, exc)
+    }
 }
 
 /// Take the exception an earlier instruction left. With `discard`, one that
@@ -131,14 +128,14 @@ pub(crate) fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr, op: F
             cpu.fpu.null = false;
             report!(cpu, bus, i, true);
             let src = cpu.fpu.fp[(cmd >> 10 & 7) as usize];
-            cpu.fpu.arithmetic(kind, cmd, src, 0, i.pc);
+            cpu.fpu.arithmetic(kind, cmd, src, i.pc);
         }
         FpOp::Load { kind, cmd, src } => {
             cpu.fpu.null = false;
             report!(cpu, bus, i, true);
-            let (v, exc) = source(cpu, bus, src, cmd >> 10 & 7);
+            let v = source(cpu, bus, src, cmd >> 10 & 7);
             if !bus.faulted() {
-                cpu.fpu.arithmetic(kind, cmd, v, exc, i.pc);
+                cpu.fpu.arithmetic(kind, cmd, v, i.pc);
             }
         }
         FpOp::Store { cmd, dst } => {

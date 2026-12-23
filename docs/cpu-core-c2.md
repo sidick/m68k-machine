@@ -52,9 +52,9 @@ configure it, this core never takes those traps: denormals just compute, and
 overflow and underflow trap only if enabled. Once m68k-rs goes, that part needs
 either its own code (m68k-rs's is MIT) or the traps. Not decided.
 
-Limits: FMOVE to memory never raises an exception, as in m68k-rs. FMOVE of a
-NaN to an integer stores the most negative one in both cores; the 68881 manual
-may want the upper bits of the significand. Not checked.
+Limits: FMOVE to memory never raises an exception, as in m68k-rs. A single or
+double denormal result is stored normalized; what a 68040 leaves in the
+register has the same value but may look different.
 
 ## The MMU
 
@@ -113,7 +113,7 @@ Limits:
   bus fault. m68k-rs goes on stacking frames.
 - For an access split by a page end, the frame gives the address and size of
   the refused part, as in m68k-rs. The manual says those of the whole
-  operand. T0 does not trace CINV, CPUSH or STOP,
+  operand, and m68k-rs is about to (its PR #343). T0 does not trace CINV, CPUSH or STOP,
   which the manual says it should.
 - A real 68040 has no 68030-form MMU instructions and takes Line-F. m68k-rs
   accepts them in supervisor state for 68040.library's sake, and so do we, by
@@ -139,9 +139,16 @@ checkpoints; RAM digests, page tables included, at the end.
 |---|---|---|---|---|
 | m68k-machine | 500 | 38,178,510 | 382,439 (every 100) | 0 |
 | m68k-machine | 4400 | 41,871,237 | 43 | 0 |
-| cpubench | 3000 | 195,908,507 | 196 | 0 |
+| cpubench | 3000 | 195,908,507 | 196 | 0 (see below) |
 | devtest | 3000 | 37,954,496 | 38 | 0 |
 | soak | 3000 | 42,859,568 | 43 | 0 |
+
+cpubench now stops at instruction 159,348,861, where m68k-rs is wrong. Its C
+library's software division gives a NaN (`bus-fast-path-plan.md`, section 8), converts
+that to an integer and prints digits from it; m68k-rs stores the wrong integer
+(issue 13 in `m68k-rs-issues.md`). With that one conversion made as
+m68k-rs does, the whole replay is clean. It needs recording again when our pin has
+the fix.
 
 The same five were clean with `--no-mmu` before the MMU was added.
 
@@ -173,8 +180,12 @@ laid out four bytes off, so FRESTORE never restarted anything. A seeded bug
 that went uncaught showed that, and the fixed test found a real one (BSUN from a
 restored frame did not reach the accrued byte). Five bugs seeded in the FPU are
 now each caught. Apart from m68k-rs, `x80.rs` is checked against the host's own
-FPU in single and double precision (5 million pairs), and
-against 64-bit integer arithmetic.
+FPU in single and double precision (5 million pairs, and 200,000 over
+every exponent, for overflow and denormals), and against 64-bit integer arithmetic.
+Three mistakes no comparison with m68k-rs could show, because it shares them
+or is not involved, were found by review and by reading the manual: NaNs stored as
+integers, the range of single and double results, and a restart record one
+write too short for a busy FSAVE.
 
 Directed tests cover what random cases do not reach: a handler that
 supplies the page and restarts, one that takes over the write, and a page
@@ -207,8 +218,8 @@ upstream's published 0.19.0.
 | m68k-machine | 1.47-1.48 s | 1.37-1.39 s | 0.73-0.75 s | 0.72-0.73 s | 2.0x |
 | cpubench | 6.21-6.49 s | 6.18-6.28 s | 2.80-2.88 s | 2.79-2.89 s | 2.2x |
 
-The FPU changed none of this measurably: cpubench took 2.85-3.00 s with it and
-2.81-2.94 s without, eight runs each.
+The FPU changed little of this: cpubench took 2.94-3.00 s with it and
+2.91-2.94 s without, eight runs each: 1%.
 
 With the same MMU setting both cores retire exactly the same instructions.
 Turning translation on costs `vp` 2% or less. Having it in the

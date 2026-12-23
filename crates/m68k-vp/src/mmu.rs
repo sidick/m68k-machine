@@ -93,9 +93,9 @@ const NO_WRITE: Absorbed = Absorbed {
     known: 0,
 };
 
-/// More than any instruction can have refused one at a time: a MOVEM.L of
-/// all registers, one of them split by a page end.
-const MAX_ABSORBED: usize = 25;
+/// The most writes one instruction can have refused one at a time: FSAVE of
+/// a busy frame, 25 longs, one of them split by a page end.
+const MAX_ABSORBED: usize = 26;
 
 /// What an access error left unfinished. An address alone does not say
 /// which instruction is meant: tasks share code, and handlers fault too.

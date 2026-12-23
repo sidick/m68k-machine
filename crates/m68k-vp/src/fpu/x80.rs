@@ -123,6 +123,9 @@ impl Num {
 pub struct Env {
     pub mode: Rounding,
     pub bits: u32,
+    /// Keep the extended format's exponent range whatever the precision, as
+    /// FSGLDIV and FSGLMUL do.
+    pub wide: bool,
     pub exc: u8,
     pub raw: Option<Num>,
 }
@@ -169,7 +172,7 @@ impl X80 {
     fn is_denormal(self) -> bool {
         self.exp() == 0 && self.mant != 0 && self.mant & TOP == 0
     }
-    fn quiet(self) -> X80 {
+    pub fn quiet(self) -> X80 {
         X80 {
             mant: self.mant | TOP >> 1,
             ..self
@@ -226,20 +229,20 @@ impl X80 {
         X80::new(v < 0, (BIAS + 63) as u16 - lead as u16, m << lead)
     }
 
-    pub fn from_f32(bits: u32, exc: &mut u8) -> X80 {
+    pub fn from_f32(bits: u32) -> X80 {
         let frac = (bits as u64 & 0x007F_FFFF) << 40;
-        X80::from_ieee(bits >> 31 != 0, bits >> 23 & 0xFF, 0xFF, frac, exc)
+        X80::from_ieee(bits >> 31 != 0, bits >> 23 & 0xFF, 0xFF, frac)
     }
 
-    pub fn from_f64(bits: u64, exc: &mut u8) -> X80 {
+    pub fn from_f64(bits: u64) -> X80 {
         let frac = (bits & 0x000F_FFFF_FFFF_FFFF) << 11;
         let exp = (bits >> 52) as u32 & 0x7FF;
-        X80::from_ieee(bits >> 63 != 0, exp, 0x7FF, frac, exc)
+        X80::from_ieee(bits >> 63 != 0, exp, 0x7FF, frac)
     }
 
     /// `frac` is the fraction aligned below an integer bit at the top. Always
-    /// exact; a signaling NaN is made quiet and reported.
-    fn from_ieee(neg: bool, exp: u32, max: u32, frac: u64, exc: &mut u8) -> X80 {
+    /// exact; a signaling NaN stays one, for the arithmetic to report.
+    fn from_ieee(neg: bool, exp: u32, max: u32, frac: u64) -> X80 {
         let bias = BIAS as u32 - max / 2;
         match exp {
             0 if frac == 0 => X80::zero(neg),
@@ -248,13 +251,7 @@ impl X80 {
                 X80::new(neg, (bias + 1 - n) as u16, frac << n)
             }
             e if e == max && frac == 0 => X80::infinity(neg),
-            e if e == max => {
-                let v = X80::new(neg, 0x7FFF, TOP | frac);
-                if v.is_signaling() {
-                    *exc |= SNAN;
-                }
-                v.quiet()
-            }
+            e if e == max => X80::new(neg, 0x7FFF, TOP | frac),
             e => X80::new(neg, (bias + e) as u16, TOP | frac),
         }
     }
@@ -287,22 +284,33 @@ impl Env {
         if dst.is_nan() { dst } else { src }.quiet()
     }
 
-    /// Round to this environment's precision, within the extended format's
-    /// exponent range whatever the precision.
+    /// The lowest and highest exponent field of a normalized result.
+    #[inline(always)]
+    fn range(&self) -> (i32, i32) {
+        match self.bits {
+            24 if !self.wide => (BIAS - 126, BIAS + 127),
+            53 if !self.wide => (BIAS - 1022, BIAS + 1023),
+            _ => (0, 0x7FFE),
+        }
+    }
+
+    /// Round to this environment's precision, within its exponent range.
     #[inline(always)]
     fn pack(&mut self, n: Num) -> X80 {
         self.raw = Some(n);
-        if n.exp < 0 {
-            return self.pack_small(n);
+        let (lowest, highest) = self.range();
+        if n.exp < lowest {
+            return self.pack_small(n, lowest);
         }
         let (exp, mant, inexact) = n.rounded(self.mode, self.bits);
         self.exc |= inexact as u8 * INEX2;
-        if exp >= 0x7FFF {
+        if exp > highest {
             self.exc |= OVFL;
             return if self.mode.overflows_to_infinity(n.neg) {
                 X80::infinity(n.neg)
             } else {
-                X80::new(n.neg, 0x7FFE, u64::MAX)
+                let drop = if self.wide { 0 } else { 64 - self.bits };
+                X80::new(n.neg, highest as u16, u64::MAX >> drop << drop)
             };
         }
         X80::new(n.neg, exp as u16, mant)
@@ -310,18 +318,22 @@ impl Env {
 
     /// Below the normalized range: an underflow, exact or not.
     #[cold]
-    fn pack_small(&mut self, n: Num) -> X80 {
+    fn pack_small(&mut self, n: Num, lowest: i32) -> X80 {
         self.exc |= UNFL;
-        let v = shr_sticky((n.mant as u128) << 64 | n.rest as u128, -n.exp as u32);
+        let v = shr_sticky(
+            (n.mant as u128) << 64 | n.rest as u128,
+            (lowest - n.exp) as u32,
+        );
         let n = Num {
-            exp: 0,
+            exp: lowest,
             mant: (v >> 64) as u64,
             rest: v as u64,
             ..n
         };
         let (_, mant, inexact) = n.rounded(self.mode, self.bits);
         self.exc |= inexact as u8 * INEX2;
-        X80::new(n.neg, 0, mant)
+        // A single or double denormal is an ordinary number in a register.
+        X80::new(n.neg, lowest as u16, mant).canonical()
     }
 
     /// FMOVE: only rounds.
@@ -503,13 +515,18 @@ impl Env {
         }
     }
 
-    /// The nearest `size`-bit signed integer, saturating.
+    /// The nearest `size`-bit signed integer, saturating. A NaN gives the top
+    /// bits of its significand (M68040UM 9.7.2.2, 9.7.3.2).
     pub fn int(&mut self, v: X80, size: u32) -> i32 {
         let max = (1i64 << (size - 1)) - 1;
         let min = -max - 1;
-        if v.is_nan() || v.is_inf() {
+        if v.is_nan() {
             self.exc |= OPERR;
-            return if v.is_nan() || v.is_neg() { min } else { max } as i32;
+            return (v.quiet().mant >> (64 - size)) as i32;
+        }
+        if v.is_inf() {
+            self.exc |= OPERR;
+            return if v.is_neg() { min } else { max } as i32;
         }
         if v.is_zero() {
             return 0;
@@ -632,7 +649,7 @@ mod tests {
     #[test]
     fn arithmetic_matches_the_host() {
         let mut seed = 1;
-        let x = |v: f64| X80::from_f64(v.to_bits(), &mut 0);
+        let x = |v: f64| X80::from_f64(v.to_bits());
         for _ in 0..if cfg!(debug_assertions) {
             100_000
         } else {
@@ -642,6 +659,7 @@ mod tests {
             let mut e = Env {
                 mode: Rounding::Nearest,
                 bits: 53,
+                wide: false,
                 exc: 0,
                 raw: None,
             };
@@ -671,6 +689,92 @@ mod tests {
         }
     }
 
+    /// The same over every exponent, so that results overflow, underflow and
+    /// lose bits as denormals, in both precisions.
+    #[test]
+    fn the_range_of_a_precision_matches_the_host() {
+        let mut seed = 5;
+        let x = |v: f64| X80::from_f64(v.to_bits());
+        let (mut over, mut under) = (0, 0);
+        let mut check = |ours: X80, e: &mut Env, host: f64, tiny: bool| {
+            assert_eq!(ours, x(host));
+            assert_eq!(e.exc & OVFL != 0, host.is_infinite());
+            assert!(e.exc & UNFL != 0 || !tiny);
+            over += host.is_infinite() as u32;
+            under += tiny as u32;
+            e.exc = 0;
+        };
+        for _ in 0..200_000 {
+            let mut next = |bits: u32| {
+                double(&mut seed);
+                let v = seed ^ seed >> 29;
+                let exp = (v >> 3) % ((1 << bits) - 1);
+                (
+                    v >> 63,
+                    exp,
+                    double(&mut seed).to_bits() & 0xF_FFFF_FFFF_FFFF,
+                )
+            };
+            let mut e = Env {
+                mode: Rounding::Nearest,
+                bits: 53,
+                wide: false,
+                exc: 0,
+                raw: None,
+            };
+            let [a, b] = [(); 2].map(|()| {
+                let (s, exp, frac) = next(11);
+                f64::from_bits(s << 63 | exp << 52 | frac)
+            });
+            let [c, d] = [(); 2].map(|()| {
+                let (s, exp, frac) = next(8);
+                f32::from_bits((s << 31 | exp << 23 | frac >> 29) as u32)
+            });
+            for (op, host) in [
+                (Env::add as fn(&mut Env, X80, X80) -> X80, a + b),
+                (Env::mul, a * b),
+            ] {
+                let v = op(&mut e, x(a), x(b));
+                check(v, &mut e, host, host.is_subnormal());
+            }
+            if b != 0.0 {
+                let v = e.div(x(a), x(b));
+                check(v, &mut e, a / b, (a / b).is_subnormal());
+            }
+            e.bits = 24;
+            let [xc, xd] = [c, d].map(|v| x(v.into()));
+            let v = e.mul(xc, xd);
+            check(v, &mut e, (c * d).into(), (c * d).is_subnormal());
+            if d != 0.0 {
+                let v = e.div(xc, xd);
+                check(v, &mut e, (c / d).into(), (c / d).is_subnormal());
+            }
+        }
+        assert!(over > 10_000 && under > 10_000, "{over} {under}");
+
+        // Directed rounding stops at the largest number of the precision;
+        // FSGLMUL goes on.
+        let big = x(1e30);
+        for (mode, wide, want) in [
+            (Rounding::Nearest, false, x(f64::INFINITY)),
+            (Rounding::Zero, false, x(f32::MAX.into())),
+            (Rounding::Down, false, x(f32::MAX.into())),
+            (Rounding::Up, false, x(f64::INFINITY)),
+        ] {
+            let mut e = Env {
+                mode,
+                bits: 24,
+                wide,
+                exc: 0,
+                raw: None,
+            };
+            assert_eq!(e.mul(big, big), want);
+            assert_ne!(e.exc & OVFL, 0);
+            (e.wide, e.exc) = (true, 0);
+            assert!(!e.mul(big, big).is_inf() && e.exc & OVFL == 0);
+        }
+    }
+
     /// Integers that need all 64 bits, which no double holds.
     #[test]
     fn extended_results_are_exact_to_the_last_bit() {
@@ -684,6 +788,7 @@ mod tests {
         let mut e = Env {
             mode: Rounding::Nearest,
             bits: 64,
+            wide: false,
             exc: 0,
             raw: None,
         };
