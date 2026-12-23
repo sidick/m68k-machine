@@ -1,6 +1,6 @@
 //! The guest CPU as the bare-metal boards drive it.
 //!
-//! [`Cpu`] is `m68k-rs` or, with the `vp` feature, `m68k-vp`. The two types
+//! [`Cpu`] is `m68k-vp` or, with the `m68k-rs` feature, `m68k-rs`. The two types
 //! have the same methods, and the boards use nothing else of either, so a
 //! board's run loop does not know which it has. (`machine-hosted` has its own,
 //! larger seam, chosen at run time: `docs/cpu-core-trait.md`.)
@@ -11,9 +11,9 @@ use machine_core::MachineBus;
 pub mod m68k_rs;
 pub mod vp;
 
-#[cfg(not(feature = "vp"))]
+#[cfg(feature = "m68k-rs")]
 pub use m68k_rs::{Cpu, Storage};
-#[cfg(feature = "vp")]
+#[cfg(not(feature = "m68k-rs"))]
 pub use vp::{Cpu, Storage};
 
 /// [`MachineBus`] with each core's bus trait on it.

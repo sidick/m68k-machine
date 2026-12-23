@@ -7,9 +7,9 @@ description = "The guest CPU as the bare-metal boards drive it: m68k-rs or m68k-
 publish = false
 
 [features]
-# Which core `board_cpu::Cpu` is. Both are always compiled, so neither can
+# Which core `board_cpu::Cpu` is: m68k-vp without this. Both are always compiled, so neither can
 # rot unnoticed; the linker drops the one not used.
-vp = []
+m68k-rs = []
 
 [dependencies]
 machine-core = { path = "../machine-core" }

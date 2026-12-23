@@ -89,10 +89,10 @@ Written once, byte-identical on both platforms:
 Not a phase in the original plan, which put all performance questions at Phase 4. Recorded here because it changed the machine's defaults and answered part of Phase 4's question early.
 
 - Bus fast path, lazy CIA/beam ticking, per-line device batching, fat LTO (`bus-fast-path-plan.md`).
-- **ADR 0006:** three timing modes. Wall-clock-paced `--cpu-speed max` is the one meant for users (hosted runner only so far); `fixed` is the reproducible one, with record/replay (`replay-log.md`) and a wedge detector (`wedge-detection.md`); `cycle` is still the CLI default and what the QEMU boards run. Making `max` the default is intended and not done. In `max`, boot to Workbench is about four seconds and frame-paced, not CPU-bound.
+- **ADR 0006:** three timing modes. Wall-clock-paced `--cpu-speed max` is the one meant for users (hosted runner only so far); `fixed` is the reproducible one, with record/replay (`replay-log.md`) and a wedge detector (`wedge-detection.md`); `cycle` needs m68k-rs. `max` is the CLI default since 2026-12-23; the QEMU boards tick after every instruction, as `fixed` and `cycle` do. In `max`, boot to Workbench is about four seconds and frame-paced, not CPU-bound.
 - Direct guest-memory mapping (`direct-mapping.md`), about +12% busy throughput.
 - **The CPU core is where the remaining time goes** (C0: m68k-rs is 66–81% of CPU-busy host time). The purpose-built core (`m68k-vp`) measures 2.3–7.5× the fork's interpreter on kernels with correct flags (`cpu-core-c2.md`; the prototype's earlier 3–7× was taken with wrong ones). The fork's own batch and JIT backends were measured too and are not the route to the 150–200 M instr/s floor the experience goal wants.
-- **C2 built 2026-12-23** (`cpu-core-c2.md`): `--cpu-core vp` boots Kickstart 3.2 to Workbench in lockstep with m68k-rs, 2.0–2.2× faster for the whole machine at equal work. Opt-in; AROS and Kickstart also boot on it on the QEMU boards; the 68040 MMU and FPU are included, and it needs nothing from m68k-rs any more. `cpu-core-proposal.md` was accepted the same day; m68k-rs stays the default and selectable for now, and may be dropped later. Next: make it the default. One measurement is still owed either way: the Linux fault cost for direct mapping (needs a Linux host).
+- **C2 built 2026-12-23** (`cpu-core-c2.md`): `--cpu-core vp` boots Kickstart 3.2 to Workbench in lockstep with m68k-rs, 2.0–2.2× faster for the whole machine at equal work. The default core, hosted and on the boards; AROS and Kickstart also boot on it on the QEMU boards; the 68040 MMU and FPU are included, and it needs nothing from m68k-rs any more. `cpu-core-proposal.md` was accepted the same day; m68k-rs stays selectable as the backup, and may be dropped later. One measurement is still owed either way: the Linux fault cost for direct mapping (needs a Linux host).
 
 ## Phase 4 — Real hardware via KVM + AROS gate (medium) — under way
 
@@ -176,7 +176,7 @@ In the order that closes the most for the least, with the owner's open decisions
 
 Decisions that are the owner's and are waiting, none of them blocking 1–4:
 
-- When to make `m68k-vp` the default core, and whether to drop m68k-rs after that.
+- Whether to drop m68k-rs, now that `m68k-vp` is the default core (2026-12-23). It is the only core with cycle counts, and the oracle for the other's tests.
 - Which board Phase 5 targets first, and whether it needs drivers beyond the firmware's. ADR 0001 settled bare metal over a Linux host on 2026-12-23; items 4 and 6 are the evidence for the rest.
 - The fate of `board-qemu-virt`.
 

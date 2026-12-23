@@ -5,8 +5,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 A chipset-less Amiga on modern hardware: one Rust host with a `no_std`
-machine core, the `m68k` crate (a pinned personal fork — by `rev`, never
-`branch`; upstream has no `no_std`) as CPU, booting unmodified Kickstart
+machine core and its own 68040 core (`m68k-vp`; the `m68k` crate, a pinned
+personal fork — by `rev`, never `branch` — is the backup), booting unmodified Kickstart
 3.2 and AROS 68k. Native devices designed for this machine replace
 emulated silicon wherever bootstrapping allows. Read
 `docs/device-ledger.md` before adding or extending any guest-visible
@@ -66,8 +66,9 @@ cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
   arithmetic on every guest-controlled value; hostile input fails
   closed, never panics.
 - `crates/m68k-vp` — `#![no_std]`: the project's own 68040 core (decoder,
-  IR, interpreter, MMU, FPU), meant to replace m68k-rs. Opt-in with
-  `--cpu-core vp`, or the boards' `vp` feature (`docs/cpu-core-c2.md`); needs nothing from m68k-rs. `src/fpu/soft/` is adapted from m68k-rs (MIT). `fuzz.rs` checks it against m68k-rs.
+  IR, interpreter, MMU, FPU), the default since 2026-12-23
+  (`docs/cpu-core-c2.md`). m68k-rs is the backup: `--cpu-core m68k-rs`, the
+  boards' `m68k-rs` feature, and whatever needs cycle counts (`--cpu-speed cycle`). `src/fpu/soft/` is adapted from m68k-rs (MIT). `fuzz.rs` checks it against m68k-rs.
 - `crates/board-cpu` — `#![no_std]`: either CPU core behind one interface
   for the board crates, chosen at build time.
 - `crates/machine-hosted` — std runner: boots real ROMs, hosts the

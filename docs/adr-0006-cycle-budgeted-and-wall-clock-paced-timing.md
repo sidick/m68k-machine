@@ -59,13 +59,15 @@ to machine. A wall-clock-paced guest cannot give that.
 
 Two modes, selected per run, same machine core:
 
-- **Cycle-budgeted** (`--cpu-speed cycle`, the default). Today's
+- **Cycle-budgeted** (`--cpu-speed cycle`, the default until
+  2026-12-23, when `max` became it; needs the m68k-rs core). Today's
   behaviour, unchanged: the CPU is charged cycles per instruction,
   device time is those cycles, runs are bit-reproducible. *Amended
   2026-09-28:* this mode is still supported and still bit-reproducible
   for m68k-rs, but it is no longer the project's definition of
   "deterministic" — see "The reproducible mode" below. Gates are
-  migrating to `fixed`; the QEMU boards stay here for now.
+  migrating to `fixed`; the QEMU boards run at `fixed`'s rate on `m68k-vp`,
+  and here on m68k-rs.
 - **Wall-clock-paced, fastest possible** (`--cpu-speed max`, hosted
   runner first). Device time advances by real elapsed host time; the
   CPU is not charged cycles against the beam at all.

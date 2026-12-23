@@ -82,6 +82,7 @@ fn cycle_mode_multi_instruction_loop_is_detected_as_a_wedge() {
     let rom_path = write_rom();
 
     let output = Command::new(env!("CARGO_BIN_EXE_machine-hosted"))
+        .args(["--cpu-speed", "cycle"])
         .arg("--rom")
         .arg(&rom_path)
         .arg("--max-frames")

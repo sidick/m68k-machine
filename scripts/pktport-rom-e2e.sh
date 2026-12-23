@@ -126,7 +126,7 @@ MAX_INSTRUCTIONS=3000000000
 
 set +e
 OUTPUT=$(cargo run --release -p machine-hosted -- \
-    --rom "$ROM" \
+    --rom "$ROM" --cpu-speed cycle \
     --hostblk "$BOOT_HDF" --hostblk-writable \
     --pktvol "$SERVED_HDF" --pktvol-writable \
     --fast-ram-mb 64 \

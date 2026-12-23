@@ -2,9 +2,10 @@
 
 **Status:** Decoder, IR, interpreter, MMU, FPU and hosted integration built,
 2026-12-23. Boots Kickstart 3.2 to Workbench in lockstep with m68k-rs, with
-address translation on, and AROS, hosted and on the QEMU boards. Opt-in with
-`--cpu-core vp`, or the boards' `vp` feature; m68k-rs is still the default.
-`docs/cpu-core-proposal.md` is accepted. m68k-rs stays selectable for now.
+address translation on, and AROS, hosted and on the QEMU boards. The default
+core since 2026-12-23, hosted and on the boards.
+`docs/cpu-core-proposal.md` is accepted. m68k-rs stays as the
+backup: `--cpu-core m68k-rs`, or the boards' `m68k-rs` feature.
 
 ## What exists
 
@@ -12,15 +13,15 @@ address translation on, and AROS, hosted and on the QEMU boards. Opt-in with
   65,536 opcodes. The block cache's storage is borrowed from the caller.
 - `crates/machine-hosted/src/cpu_vp.rs`: the `GuestCpu` adapter.
 - `crates/board-cpu`: what the bare-metal boards drive, either core behind the
-  same methods, chosen at build time (`--features vp`, or `CPU_CORE=vp` for
+  same methods, chosen at build time (`--features m68k-rs`, or `CPU_CORE=m68k-rs` for
   `scripts/run-qemu-q35.sh`). The boards still tick devices after every
   instruction; under this core at a fixed 424 instructions a raster line, as
   in hosted fixed mode.
 - Two run paths. `run` retires whole blocks and checks interrupts between
   them (max mode). `run_hooked` stops after every instruction with exact
   flags (fixed mode, replay).
-- No cycle model, so `--cpu-core vp` is refused in cycle mode, and with
-  `--cpu-backend batch`.
+- No cycle model and no batch back end, so `--cpu-speed cycle` and
+  `--cpu-backend batch` select m68k-rs, and refuse `--cpu-core vp`.
 
 ## Not implemented
 
@@ -194,6 +195,11 @@ m68k-rs's in fixed mode and in max mode.
 m68k-rs, in about half the time (12 s against 22 s, debug builds). CI runs
 both cores on all three. Kickstart 3.2 boots to Workbench on the ARM UEFI
 board with HVF, its MMU on, to the same picture as on m68k-rs.
+
+**As the default core**: all 62 real-ROM tests pass, those that name no core
+on this one. `max` mode used to lose serial output that the guest wrote faster
+than the host took it, 8% of AROS's boot text on m68k-rs and 63% on this
+core. The bus now asks for a boundary when the buffer is half full.
 
 **Fuzzing** (`crates/m68k-vp/src/fuzz.rs`), against m68k-rs: every opcode
 with random operands, and random straight-line blocks with flag liveness

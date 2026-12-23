@@ -196,12 +196,12 @@ run_config() {
 }
 
 echo "==> running bare (ROM + fast RAM only), --max-frames $FRAMES" >&2
-run_config bare --rom "$ROM" --max-frames "$FRAMES" --max-instructions 0
+run_config bare --cpu-speed cycle --rom "$ROM" --max-frames "$FRAMES" --max-instructions 0
 BARE_WALL="$RUN_WALL"
 BARE_INSTR="$RUN_INSTR"
 
 echo "==> running full (pcibridge + rtgboard + hostblk), --max-frames $FRAMES" >&2
-run_config full --rom "$ROM" --pcibridge --rtgboard 640x480 --hostblk "$HDF" \
+run_config full --cpu-speed cycle --rom "$ROM" --pcibridge --rtgboard 640x480 --hostblk "$HDF" \
     --max-frames "$FRAMES" --max-instructions 0
 FULL_WALL="$RUN_WALL"
 FULL_INSTR="$RUN_INSTR"

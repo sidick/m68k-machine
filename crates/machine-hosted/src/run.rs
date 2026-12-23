@@ -602,7 +602,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             ),
         );
     }
-    if args.cpu_core == crate::cli::CpuCoreKind::Vp
+    if args.core() == crate::cli::CpuCoreKind::Vp
         && (args.cpu_speed == crate::cli::CpuSpeed::Cycle
             || args.cpu_backend == crate::cli::CpuBackend::Batch)
     {
@@ -1353,7 +1353,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     if cpu_speed_max && args.trace {
         return setup_error(
             console,
-            "--trace is incompatible with --cpu-speed max: max mode runs the CPU in hook-free \
+            "--trace is incompatible with --cpu-speed max, the default: use fixed or cycle. Max mode runs the CPU in hook-free \
              batches with no per-instruction point to trace from (see run.rs's module docs and \
              docs/adr-0006-cycle-budgeted-and-wall-clock-paced-timing.md)"
                 .to_string(),
@@ -1477,7 +1477,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             report
         }};
     }
-    let report = match args.cpu_core {
+    let report = match args.core() {
         crate::cli::CpuCoreKind::M68kRs => run_on!(M68kRsCore),
         crate::cli::CpuCoreKind::Vp => run_on!(crate::cpu_vp::VpGuest),
     };

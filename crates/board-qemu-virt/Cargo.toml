@@ -37,12 +37,12 @@ bench = false
 [dependencies]
 machine-core = { path = "../machine-core" }
 
-# The guest CPU, m68k-rs or m68k-vp.
+# The guest CPU, m68k-vp or m68k-rs.
 board-cpu = { path = "../board-cpu" }
 
 [features]
-# Run the project's own CPU core instead of m68k-rs (docs/cpu-core-c2.md).
-vp = ["board-cpu/vp"]
+# Run the guest on m68k-rs instead of the project's own core (docs/cpu-core-c2.md).
+m68k-rs = ["board-cpu/m68k-rs"]
 
 [lints.clippy]
 all = "warn"

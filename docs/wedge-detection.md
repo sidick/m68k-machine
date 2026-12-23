@@ -369,8 +369,7 @@ hatch. The real-ROM run above is the evidence that the detector holds up
 once that escape hatch is actually live.
 
 Run through the compiled `machine-hosted` binary end to end (not a
-library-internal unit test), both under `--cpu-speed cycle` (the
-default) and `--cpu-speed fixed`, with a generous `--max-instructions
+library-internal unit test), both under `--cpu-speed cycle` and `--cpu-speed fixed`, with a generous `--max-instructions
 30000000` fallback (50% above `TIGHT_LOOP_THRESHOLD`) as a safety net
 that should never be reached if the detector works:
 

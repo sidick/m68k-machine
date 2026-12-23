@@ -92,6 +92,7 @@ fn stop_with_unmasked_level_resumes_on_vertb_instead_of_ending_the_run() {
     // handler. Old (buggy) behaviour exits after the very first STOP,
     // frame 0, well under this either way.
     let output = Command::new(env!("CARGO_BIN_EXE_machine-hosted"))
+        .args(["--cpu-speed", "cycle"])
         .arg("--rom")
         .arg(&rom_path)
         .arg("--max-frames")

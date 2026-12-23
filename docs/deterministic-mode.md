@@ -21,7 +21,7 @@ recommendation section at the end of this document is kept as the record
 of what was proposed and why. The owner-recorded preference
 outside this repo (max mode stays the user-facing default) is unaffected
 by any of this -- `fixed` is a third `--cpu-speed` choice, not a change to
-the default (`cycle` still is).
+the default (`cycle` was; `max` is since 2026-12-23).
 
 ## What the mode does
 

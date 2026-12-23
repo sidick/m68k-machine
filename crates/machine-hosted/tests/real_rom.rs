@@ -395,6 +395,8 @@ fn kickstart_3_2_2_a1200() {
         return;
     }
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--max-frames",
@@ -426,6 +428,8 @@ fn kickstart_3_2_2_a1200_introspection_finds_a_healthy_exec_base() {
         return;
     }
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--max-frames",
@@ -469,6 +473,8 @@ fn kickstart_3_2_2_a1200_configures_the_pcibridge_board() {
         return;
     }
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--max-frames",
@@ -536,6 +542,8 @@ fn kickstart_3_2_2_a1200_configures_the_pcie_personality_as_product_7() {
         return;
     }
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--max-frames",
@@ -597,6 +605,8 @@ fn kickstart_3_2_2_a1200_romwack_break_in_reaches_the_debugger() {
         "/../../examples/serial-scripts/romwack-break-in.txt"
     );
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--trigger-illegal-after-frames",
@@ -660,6 +670,8 @@ fn kickstart_3_2_2_a1200_romwack_break_in_reaches_the_debugger_over_tcp() {
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_machine-hosted"))
         .args([
+            "--cpu-speed",
+            "cycle",
             "--rom",
             &rom,
             "--trigger-illegal-after-frames",
@@ -823,6 +835,8 @@ fn kickstart_3_2_2_a1200_screenshot_shows_the_boot_screen() {
     }
     let path = screenshot_path("kickstart");
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--max-frames",
@@ -905,6 +919,8 @@ fn aros_68k_screenshot_shows_boot_screen_content_without_boot_media() {
     );
     let path = screenshot_path("aros");
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         AROS_MAIN,
         "--ext-rom",
@@ -1027,6 +1043,8 @@ fn scripted_double_click_on_the_sys_icon_opens_its_drawer() {
 
     let path = screenshot_path("sys-drawer");
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--hostblk",
@@ -1127,6 +1145,8 @@ fn scripted_typing_in_a_shell_opened_three_double_clicks_deep_is_echoed() {
 
     let path = screenshot_path("shell-type");
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--hostblk",
@@ -1191,6 +1211,8 @@ fn kickstart_3_2_2_a1200_boots_from_hd_to_the_workbench_desktop() {
     }
     let path = screenshot_path("kickstart-hd");
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--hostblk",
@@ -1296,6 +1318,8 @@ fn kickstart_3_2_2_a1200_rtg_workbench_desktop_is_grey_not_blank_or_corrupt() {
     }
     let path = screenshot_path("kickstart-rtg");
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--hostblk",
@@ -1450,6 +1474,8 @@ fn kickstart_3_2_2_a1200_workbench_renders_through_the_rtgboard_card_driver() {
     ));
 
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--hostblk",
@@ -1716,6 +1742,8 @@ fn scripted_pointer_and_double_click_work_on_the_rtgboard_rtg_screen() {
 
     let base_path = screenshot_path("rtgboard-pointer");
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--hostblk",
@@ -1901,6 +1929,8 @@ fn kickstart_3_2_2_a1200_pciprobe_proves_the_prometheus_library_api() {
     ));
 
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--hostblk",
@@ -2021,6 +2051,8 @@ fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layout: &s
     let host = layout == "host";
 
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--hostblk",
@@ -2209,6 +2241,8 @@ fn kickstart_3_2_2_a1200_virtionet_first_packet_round_trip() {
     ));
 
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--hostblk",
@@ -2307,6 +2341,8 @@ fn run_emu68_virtionet(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layo
     let layout_arg = format!("--pcibridge-layout={layout}");
 
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--hostblk",
@@ -2537,6 +2573,8 @@ fn kickstart_3_2_2_a1200_sanaconform_gates_virtionet_device() {
     ));
 
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--hostblk",
@@ -2703,6 +2741,8 @@ fn kickstart_3_2_2_a1200_boots_unattended_to_rtg_workbench_with_input_storage_ne
 
     let base_path = screenshot_path("unattended");
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--hostblk",
@@ -2898,6 +2938,8 @@ fn aros_68k_pair() {
         return;
     }
     let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
         "--rom",
         AROS_MAIN,
         "--ext-rom",
@@ -2927,23 +2969,16 @@ fn aros_68k_pair() {
 /// double that cost for no additional coverage.
 ///
 /// Reuses `scripted_typing_in_a_shell_opened_three_double_clicks_deep_is_echoed`'s
-/// three-double-clicks-deep Shell, then types three separate commands
-/// (`ECHO MARK1 >SER:`, `WAIT 5`, `ECHO MARK2 >SER:`), each submitted with
+/// three-double-clicks-deep Shell, then types four separate commands
+/// (`WAIT 8`, `ECHO MARK1 >SER:`, `WAIT 5`, `ECHO MARK2 >SER:`), each submitted with
 /// its own `Return` -- AmigaDOS's Shell does not treat `;` as a
 /// multi-command separator the way a Unix shell does (a first attempt at
 /// one `;`-joined line just ran `ECHO` with everything after its
 /// redirection folded into its own argument text, so `WAIT`/the second
-/// `ECHO` never ran at all: `MARK2` never appeared on serial). The `SLEEP`
-/// padding between each `TYPE`/`Return` pair is kept as short as this
-/// input-card protocol tolerates (15 frames, ~0.3 s) rather than the
-/// generous padding `scripted_typing_...`'s own single-command test uses,
-/// since every one of those frames between `MARK1` and `WAIT 5` actually
-/// starting inflates the measured gap over the `WAIT 5` command's own 5 s
-/// -- measured empirically at +0.087 s total overhead across both
-/// commands at this padding, comfortably inside the tolerance below.
-/// timer.device's own accuracy is not this test's variable; the
-/// scripting overhead around it is, and this is the smallest that
-/// reliably still lands each keystroke. The child's stdout is read
+/// `ECHO` never ran at all: `MARK2` never appeared on serial). `WAIT 8` is
+/// there so that the rest is typed ahead while it runs. Otherwise a CPU fast
+/// enough to print `MARK1` before `WAIT 5` has been typed adds that typing to
+/// the gap (0.7 s on `m68k-vp`). The child's stdout is read
 /// incrementally (not captured to a string and inspected afterward, like
 /// every other test in this file) so each `GUEST | MARK*` line can be
 /// timestamped the moment it is read -- that gap is the evidence, not
@@ -2967,9 +3002,10 @@ fn max_cpu_speed_boots_to_workbench_and_keeps_real_time_across_wait_5() {
          MOVE 42 73\nSLEEP 10\nBUTTONDOWN LEFT\nBUTTONUP LEFT\nSLEEP 5\nBUTTONDOWN LEFT\nBUTTONUP LEFT\nSLEEP 300\n\
          MOVE 170 84\nSLEEP 10\nBUTTONDOWN LEFT\nBUTTONUP LEFT\nSLEEP 5\nBUTTONDOWN LEFT\nBUTTONUP LEFT\nSLEEP 300\n\
          MOVE 192 108\nSLEEP 10\nBUTTONDOWN LEFT\nBUTTONUP LEFT\nSLEEP 5\nBUTTONDOWN LEFT\nBUTTONUP LEFT\nSLEEP 600\n\
+         TYPE \"WAIT 8\"\nSLEEP 15\nKEYDOWN 0x44\nSLEEP 2\nKEYUP 0x44\nSLEEP 15\n\
          TYPE \"ECHO MARK1 >SER:\"\nSLEEP 15\nKEYDOWN 0x44\nSLEEP 2\nKEYUP 0x44\nSLEEP 15\n\
          TYPE \"WAIT 5\"\nSLEEP 15\nKEYDOWN 0x44\nSLEEP 2\nKEYUP 0x44\nSLEEP 15\n\
-         TYPE \"ECHO MARK2 >SER:\"\nSLEEP 15\nKEYDOWN 0x44\nSLEEP 2\nKEYUP 0x44\nSLEEP 300\n",
+         TYPE \"ECHO MARK2 >SER:\"\nSLEEP 15\nKEYDOWN 0x44\nSLEEP 2\nKEYUP 0x44\nSLEEP 600\n",
     )
     .expect("write input script");
 
@@ -2984,7 +3020,7 @@ fn max_cpu_speed_boots_to_workbench_and_keeps_real_time_across_wait_5() {
             "--cpu-speed",
             "max",
             "--max-frames",
-            "7500",
+            "8300",
             "--max-instructions",
             "2000000000",
         ])
@@ -5104,7 +5140,14 @@ fn vp_core_replays_an_m68k_rs_boot() {
     if !have_fixtures(&[&rom, &hd]) {
         return;
     }
-    let (log_path, _) = replay_gate::record_with(&rom, &hd, 500, "vp-lockstep", Some(10_000), &[]);
+    let (log_path, _) = replay_gate::record_with(
+        &rom,
+        &hd,
+        500,
+        "vp-lockstep",
+        Some(10_000),
+        &["--cpu-core", "m68k-rs"],
+    );
     let (ok, out) = replay_gate::replay_with(&rom, &hd, &log_path, &["--cpu-core", "vp"]);
     let _ = std::fs::remove_file(&log_path);
     eprintln!("{out}");
@@ -5117,6 +5160,26 @@ fn vp_core_replays_an_m68k_rs_boot() {
     assert!(out.contains("cpu-core vp:"), "{out}");
     // Proof that the image's 68040.library had turned translation on.
     assert!(out.contains("TC=0x8000"), "{out}");
+}
+
+/// The default run (`--cpu-speed max`, `vp`) shows all that the guest
+/// writes to its serial port, however fast it does.
+#[test]
+fn aros_serial_output_is_complete_by_default() {
+    let guest_lines = |extra: &[&str]| {
+        let mut args = vec!["--rom", AROS_MAIN, "--ext-rom", AROS_EXT];
+        args.extend(["--max-frames", "100"]);
+        args.extend(extra);
+        let out = run(&args).unwrap().1;
+        assert!(out.contains("cpu-core vp:"), "{out}");
+        out.lines()
+            .filter(|line| line.starts_with("GUEST"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let default = guest_lines(&[]);
+    assert!(default.iter().any(|line| line.contains("callroms done")));
+    assert_eq!(default, guest_lines(&["--cpu-speed", "fixed"]));
 }
 
 /// The same over the AROS ROM pair, which is in the repository, so this runs
@@ -5403,6 +5466,8 @@ fn run_dtprobe(label: &str, extra: &[&str], hd: &str) -> String {
         std::process::id()
     ));
     let mut args = vec![
+        "--cpu-speed",
+        "cycle",
         "--rom",
         &rom,
         "--hostblk",
@@ -5720,6 +5785,8 @@ fn kickstart_3_2_2_a1200_emu68_listdevicetree_walks_the_served_tree() {
         let _ = std::fs::remove_file(&dump);
         let log = tmp.join(format!("machine-hosted-listdt-{tag}.serial.log"));
         let mut args = vec![
+            "--cpu-speed",
+            "cycle",
             "--rom",
             &rom,
             "--hostblk",
@@ -5859,6 +5926,8 @@ fn kickstart_3_2_2_a1200_devicetree_resource_fails_closed_on_hostile_trees() {
             std::process::id()
         ));
         let (status, stdout) = run(&[
+            "--cpu-speed",
+            "cycle",
             "--rom",
             &rom,
             "--dtboard",

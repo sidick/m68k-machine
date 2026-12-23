@@ -265,7 +265,7 @@ Milestones are sequential and each carries the correctness layers from §5.
 - **C3 — aarch64 emitter.** Template JIT with chaining, cache-semantics invalidation and fault-patched I/O sites. Replay lockstep vs interpreter and vs m68k-rs on Linux/aarch64. *Exit: JIT boots both OSes; measured speed recorded against the floor and against C2.*
 - **C4 — Bare-metal RK3588.** (After C3; if C3 is deferred, the interpreter goes bare-metal here first.) Same core, board layer owns page tables and I-cache maintenance. *Exit: both OSes boot unattended bare-metal; lockstep vs interpreter clean.*
 - **C5 — x86-64 emitter.** Linux first, then UEFI. *Exit: parity with C3/C4 on x86.*
-- **C6 — Mainline switch.** `m68k-vp` becomes the default core. m68k-rs stays selectable until the owner decides to drop it, and is the test oracle either way.
+- **C6 — Mainline switch.** `m68k-vp` becomes the default core. m68k-rs stays selectable until the owner decides to drop it, and is the test oracle either way. **Done 2026-12-23**, before the emitters: the interpreter is fast enough to be the better default.
 - **C7 (optional) — riscv64 emitter.** Exists mainly to prove the port cost of a third ISA is one emitter. Done on QEMU virt; a real board only if one is to hand.
 
 ## 9. Risks

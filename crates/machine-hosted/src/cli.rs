@@ -101,7 +101,9 @@ pub struct Args {
     /// what a cycle-table-free core must provide. `--trace` works under
     /// `fixed` the same way it does under `cycle` (both drive a real
     /// per-instruction hook); only `max` forecloses it.
-    #[arg(long, default_value = "cycle")]
+    ///
+    /// `max` is the default; `cycle` needs the `m68k-rs` core.
+    #[arg(long, default_value = "max")]
     pub cpu_speed: CpuSpeed,
 
     /// `--cpu-speed fixed`'s instructions-per-raster-line count (`N` in
@@ -115,18 +117,17 @@ pub struct Args {
     #[arg(long, default_value_t = crate::run::DEFAULT_INSTRUCTIONS_PER_LINE)]
     pub instructions_per_line: u32,
 
-    /// Which 68040 executes the guest: `m68k-rs` (the default), or `vp`,
-    /// the project's own core (`docs/cpu-core-c2.md`), which is still
-    /// being brought up. `vp` has no cycle model, so it needs
-    /// `--cpu-speed max` or `fixed`; it replays logs an m68k-rs run
-    /// recorded.
-    #[arg(long, default_value = "m68k-rs")]
-    pub cpu_core: CpuCoreKind,
+    /// Which 68040 executes the guest: `vp`, the project's own core
+    /// (`docs/cpu-core-c2.md`), or `m68k-rs`. The default is `vp`, except
+    /// with `--cpu-speed cycle` or `--cpu-backend batch`, which only
+    /// `m68k-rs` can do. Either replays a log that the other recorded.
+    #[arg(long)]
+    pub cpu_core: Option<CpuCoreKind>,
 
     /// Leave 68040 address translation out: TC and the root pointers still
     /// read back as written, but every address is physical and no
     /// descriptor's U or M bit is set. 68030-form MMU instructions, which
-    /// are otherwise accepted, trap as Line-F. For measuring what translation
+    /// `m68k-rs` otherwise accepts, trap as Line-F. For measuring what translation
     /// costs. A log replays only under the setting it was recorded with.
     #[arg(long)]
     pub no_mmu: bool,
@@ -635,6 +636,24 @@ mod rtgboard_cli_tests {
     use super::*;
 
     #[test]
+    fn the_core_follows_the_mode_unless_named() {
+        use clap::Parser;
+        use CpuCoreKind::{M68kRs, Vp};
+        for (extra, core) in [
+            (&[][..], Vp),
+            (&["--cpu-speed", "fixed"], Vp),
+            (&["--cpu-speed", "cycle"], M68kRs),
+            (&["--cpu-backend", "batch"], M68kRs),
+            (&["--cpu-core", "m68k-rs"], M68kRs),
+            // Refused by `run`, not silently changed.
+            (&["--cpu-speed", "cycle", "--cpu-core", "vp"], Vp),
+        ] {
+            let args = ["machine-hosted", "--rom", "x"].iter().chain(extra);
+            assert_eq!(Args::parse_from(args).core(), core, "{extra:?}");
+        }
+    }
+
+    #[test]
     fn parses_a_well_formed_geometry() {
         assert_eq!(parse_rtgboard_geometry("640x480"), Ok((640, 480)));
     }
@@ -681,9 +700,9 @@ impl From<FloppyArg> for machine_core::cia::FloppyPresence {
 /// and `docs/adr-0006-cycle-budgeted-and-wall-clock-paced-timing.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum CpuSpeed {
-    /// Cycle-budgeted, deterministic, today's behaviour -- the default.
+    /// Cycle-budgeted, deterministic. Needs the `m68k-rs` core.
     Cycle,
-    /// Wall-clock-paced, unbudgeted CPU, "fastest possible".
+    /// Wall-clock-paced, unbudgeted CPU, "fastest possible" -- the default.
     Max,
     /// Fixed instructions retired per raster line, deterministic without
     /// any per-instruction cycle accounting (`docs/cpu-core-proposal.md`
@@ -701,6 +720,19 @@ pub enum CpuBackend {
     /// `m68k::CpuCore::run_batch`, with a `FastMem` window over fast RAM
     /// when one is available.
     Batch,
+}
+
+impl Args {
+    /// The core to run: the one asked for, or the one the mode needs.
+    pub fn core(&self) -> CpuCoreKind {
+        self.cpu_core.unwrap_or(
+            if self.cpu_speed == CpuSpeed::Cycle || self.cpu_backend == CpuBackend::Batch {
+                CpuCoreKind::M68kRs
+            } else {
+                CpuCoreKind::Vp
+            },
+        )
+    }
 }
 
 /// `--cpu-core`'s choices.
