@@ -1,17 +1,20 @@
 //! `m68k-vp` behind the [`GuestCpu`] seam (`--cpu-core vp`,
 //! `docs/cpu-core-c2.md`).
 //!
-//! The core surfaces an instruction it does not implement (FPU, CAS2,
-//! 030-form PMMU probes) with its state untouched. This
-//! adapter runs that one instruction on an m68k-rs core that otherwise
-//! sits idle and holds the FPU registers, and counts it by opcode family,
-//! so what is still missing is measured rather than guessed.
+//! The core surfaces an instruction it does not implement (what a 68040
+//! leaves to its floating-point software package, CAS2, 030-form PMMU
+//! probes) with its state untouched. This adapter lends that state to an
+//! m68k-rs core that otherwise sits idle, runs the one instruction there, and
+//! counts it by opcode family, so what is still missing is measured rather
+//! than guessed.
 
 use std::collections::BTreeMap;
 
+use m68k::core::memory::LinearMemoryBus;
 use m68k::core::types::StepResult;
 use m68k::AddressBus;
-use m68k_vp::cpu::{VEC_ALINE, VEC_FLINE, VEC_ILLEGAL, VEC_TRAP};
+use m68k_vp::cpu::{SR_S, VEC_ALINE, VEC_FLINE, VEC_ILLEGAL, VEC_TRAP};
+use m68k_vp::fpu::{Fpu, X80};
 use m68k_vp::{BlockCache, BlockSlot, IrInstr, VpBus, VpCore, VpCpu, VpExit};
 
 use crate::bus::Bus;
@@ -108,11 +111,58 @@ impl HookCpu for VpCpu {
 
 pub struct VpGuest {
     core: VpCore<'static>,
-    /// Executes what `core` surfaces as unimplemented; owns the FPU state.
+    /// Executes what `core` surfaces as unimplemented.
     aux: Box<m68k::CpuCore>,
     called_out: BTreeMap<u16, u64>,
     retired: u64,
     pending_ipl: Option<(u64, u8)>,
+}
+
+fn lend_fpu(fpu: &Fpu, aux: &mut m68k::CpuCore) {
+    for (to, from) in aux.fpr.iter_mut().zip(&fpu.fp) {
+        (to.sign_exp, to.mantissa) = (from.se, from.mant);
+    }
+    (aux.fpcr, aux.fpsr, aux.fpiar) = (fpu.fpcr, fpu.fpsr, fpu.fpiar);
+    aux.fpu_just_reset = fpu.null;
+    // The core has already dealt with an exception held from before.
+    aux.fpu_040 = Default::default();
+}
+
+/// Take the registers back, and the frame of an exception the instruction
+/// left to be taken by the next. m68k-rs only shows that to FSAVE, so
+/// run one on a memory of its own.
+fn return_fpu(aux: &mut m68k::CpuCore, fpu: &mut Fpu) {
+    for (to, from) in fpu.fp.iter_mut().zip(&aux.fpr) {
+        *to = X80 {
+            se: from.sign_exp,
+            mant: from.mantissa,
+        };
+    }
+    (fpu.fpcr, fpu.fpsr, fpu.fpiar) = (aux.fpcr, aux.fpsr, aux.fpiar);
+    fpu.null = aux.fpu_just_reset;
+    if aux.fpu_040.is_idle() || aux.is_halted() {
+        return;
+    }
+    const AT: usize = 0x10;
+    let mut scratch = vec![0u8; 0x100];
+    scratch[..2].copy_from_slice(&[0xF3, 0x10]); // FSAVE (A0)
+    let mut scratch = LinearMemoryBus::from_vec(scratch);
+    aux.set_sr_noint_nosp(SR_S | 0x0700);
+    aux.dar[8] = AT as u32;
+    aux.pc = 0;
+    aux.pmmu_enabled = false;
+    aux.step(&mut scratch);
+    let long = |n: usize| {
+        let at = AT + 4 * n;
+        u32::from_be_bytes(
+            scratch.as_slice()[at..at + 4]
+                .try_into()
+                .expect("four bytes"),
+        )
+    };
+    let size = Fpu::frame_size(long(0)).expect("m68k-rs writes a 68040's frames");
+    let state: Vec<u32> = (1..=size).map(long).collect();
+    fpu.restore_frame(long(0), &state);
 }
 
 impl VpGuest {
@@ -140,6 +190,7 @@ impl VpGuest {
         aux.mmu_crp_aptr = cpu.urp;
         aux.atc.flush_all();
         aux.int_level = 0;
+        lend_fpu(&cpu.fpu, aux);
 
         let sp = cpu.r[15];
         let result = aux.step(bus);
@@ -165,11 +216,15 @@ impl VpGuest {
             (cpu.tc, cpu.srp, cpu.urp) = mmu;
             cpu.mmu_changed();
         }
-        if aux.is_halted() {
+        let halted = aux.is_halted();
+        let (ppc, pc) = (aux.ppc, aux.pc);
+        if !refused {
+            return_fpu(aux, &mut cpu.fpu);
+        }
+        if halted {
             (cpu.halted, cpu.stopped) = (true, true);
         }
-        cpu.ppc = aux.ppc;
-        cpu.pc = aux.pc;
+        (cpu.ppc, cpu.pc) = (ppc, pc);
         match result {
             StepResult::Ok { .. } => None,
             StepResult::Stopped => Some(GuestExit::Stopped),
@@ -387,17 +442,23 @@ mod tests {
     const SRP: u16 = 0x4800;
     const MMUSR: u16 = 0x6000;
 
-    /// Run a PMOVE from (A0), as `ext` says, with translation on. Only the low 16 MB is
-    /// mapped, by the transparent translation registers.
-    fn pmove(ext: u16, a0: u32) -> VpGuest {
-        const CODE: usize = 0x400;
-        const HANDLER: u32 = ROM_BASE + 0x600;
+    const CODE: usize = 0x400;
+    const HANDLER: usize = 0x600;
+
+    /// Run at least `steps` instructions of `code`, with every exception vector up to
+    /// 63 leading to `handler`, on a CPU that `set_up` has prepared.
+    fn run(code: &[u16], handler: &[u16], steps: i32, set_up: impl FnOnce(&mut VpCpu)) -> VpGuest {
         let mut rom = vec![0u8; ROM_WINDOW_SIZE];
+        for vector in 2..64 {
+            rom[vector * 4..][..4].copy_from_slice(&(ROM_BASE + HANDLER as u32).to_be_bytes());
+        }
         rom[..4].copy_from_slice(&0x0018_0000u32.to_be_bytes());
         rom[4..8].copy_from_slice(&(ROM_BASE + CODE as u32).to_be_bytes());
-        rom[8..12].copy_from_slice(&HANDLER.to_be_bytes());
-        rom[CODE..CODE + 2].copy_from_slice(&[0xF0, 0x10]);
-        rom[CODE + 2..CODE + 4].copy_from_slice(&ext.to_be_bytes());
+        for (at, words) in [(CODE, code), (HANDLER, handler)] {
+            for (n, w) in words.iter().enumerate() {
+                rom[at + 2 * n..][..2].copy_from_slice(&w.to_be_bytes());
+            }
+        }
         let mut chip: Box<[u8; CHIP_RAM_SIZE]> = vec![0u8; CHIP_RAM_SIZE]
             .into_boxed_slice()
             .try_into()
@@ -409,15 +470,23 @@ mod tests {
         guest.set_cpu_model(CpuModel::M68040);
         guest.set_mmu(true);
         guest.reset(&mut bus);
-        let cpu = &mut guest.core.cpu;
-        cpu.r[8] = a0;
-        cpu.ttr = [0xC000; 4];
-        cpu.srp = 0x10_0000; // no valid descriptor
-        cpu.tc = 0x8000;
-        cpu.mmusr = 0x1234;
-        cpu.mmu_changed();
-        let r = guest.run_for_cycles(&mut bus, 1);
-        assert_eq!(r.instructions, 1);
+        set_up(&mut guest.core.cpu);
+        let r = guest.run_for_cycles(&mut bus, steps);
+        assert!(r.instructions >= steps as u32);
+        guest
+    }
+
+    /// Run a PMOVE from (A0), as `ext` says, with translation on. Only the
+    /// low 16 MB is mapped, by the transparent translation registers.
+    fn pmove(ext: u16, a0: u32) -> VpGuest {
+        let guest = run(&[0xF010, ext], &[], 1, |cpu| {
+            cpu.r[8] = a0;
+            cpu.ttr = [0xC000; 4];
+            cpu.srp = 0x10_0000; // no valid descriptor
+            cpu.tc = 0x8000;
+            cpu.mmusr = 0x1234;
+            cpu.mmu_changed();
+        });
         assert_eq!(guest.called_out.len(), 1);
         guest
     }
@@ -438,5 +507,33 @@ mod tests {
             assert_eq!((cpu.pc, cpu.r[15]), (ROM_BASE + 0x600, 0x18_0000 - 60));
             assert!(!cpu.halted);
         }
+    }
+
+    /// A called-out instruction works on this core's registers, and leaves
+    /// its exception for this core's next floating-point instruction.
+    #[test]
+    fn a_called_out_fsin_holds_its_exception() {
+        let code = [
+            0xF23C, 0x4000, 0x0000, 0x0001, // FMOVE.L #1,FP0
+            0xF23C, 0x9000, 0x0000, 0x0200, // FMOVE.L #$200,FPCR: INEX2
+            0xF200, 0x008E, // FSIN.X FP0,FP1
+            0x7E01, // MOVEQ #1,D7
+            0xF201, 0x6480, // FMOVE.S FP1,D1, which is interrupted
+            0x7E02, // MOVEQ #2,D7
+        ];
+        let handler = [
+            0xF327, // FSAVE -(A7)
+            0x2017, // MOVE.L (A7),D0
+            0xF23C, 0x9000, 0x0000, 0x0000, // FMOVE.L #0,FPCR
+            0xF201, 0x6480, // FMOVE.S FP1,D1
+            0x60FE, // BRA.S *
+        ];
+        let guest = run(&code, &handler, 9, |_| {});
+        let cpu = &guest.core.cpu;
+        assert_eq!((cpu.r[7], cpu.r[0]), (1, 0x4160_0000));
+        assert_eq!(cpu.r[1], 1f32.sin().to_bits());
+        assert_eq!(cpu.fpu.fpiar, ROM_BASE + HANDLER as u32 + 12);
+        let total: u64 = guest.called_out.values().sum();
+        assert_eq!(total, 1, "only FSIN");
     }
 }

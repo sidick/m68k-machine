@@ -181,7 +181,7 @@ Full 68040 exception model as far as AmigaOS and AROS exercise it: privilege vio
 
 ### 4.9 FPU
 
-68881/68040-compatible FPU implemented as a call-out slow path, correct before fast. Never allowed to complicate the integer core.
+68881/68040-compatible FPU implemented as a call-out slow path, correct before fast. Never allowed to complicate the integer core. Built 2026-12-23 with 80-bit extended precision in software (`docs/cpu-core-c2.md`).
 
 ## 5. Correctness strategy
 
@@ -260,7 +260,7 @@ Milestones are sequential and each carries the correctness layers from §5.
   **Status (2026-09-30): complete except one host-bound item.** Trait in both timing modes: done (`docs/cpu-core-trait.md`). Deterministic mode with N=424 measured, gates converted — every convertible gate passes under it, two are max-only by design (`docs/deterministic-mode.md`, ADR 0006 as amended). Direct mapping, page-type table, open-bus pages: done and default-on in release, ~+12% busy MIPS (`docs/direct-mapping.md`). Record/replay: done for fixed mode with self-replay and five seeded divergences detected, §5.3's corrections above (`docs/replay-log.md`). **Fault cost: measured and recorded on macOS/arm64 only — the Linux figure this bullet asks for is still outstanding** (no Linux host was available; the macOS numbers are labelled as such everywhere and the hand-off is in `docs/direct-mapping.md`). The macOS result, for what it decides: a serviced fault costs ~1,823 ns against an inline page-type check below measurement noise, so inline dispatch is unambiguously right there and fault-driven I/O is affordable only in §4.6's patch-once form; the split decision stays open pending the Linux number, exactly as §4.6 specifies. C2 is unblocked: the oracle harness it needs exists and has demonstrated teeth. What C2 must still add to it: per-opcode undefined-flag masking, and snapshot bisection if RAM-divergence localization proves needed.
 - **C2 — Decoder + IR + interpreter.** no_std crate, instruction suites pass (plus the 020+ vector set if §5.1's open item requires it), replay lockstep vs m68k-rs clean over both boots. *Exit: IR interpreter boots both OSes on Linux; speed vs m68k-rs recorded.*
 
-  **Status (2026-12-23): Kickstart half done, on macOS, MMU included** (`docs/cpu-core-c2.md`). Left: the FPU and CAS2, which still run on m68k-rs, and an AROS boot (handy, not a gate).
+  **Status (2026-12-23): Kickstart half done, on macOS, MMU included** (`docs/cpu-core-c2.md`). Left: CAS2 and the floating point a 68040 leaves to software, which still run on m68k-rs, and an AROS boot (handy, not a gate).
 - **Decision point after C2.** The floor is at least twice a 68060; faster is better. If C2's interpreter meets the floor, the machine is acceptable without a JIT, and C3 is scheduled on C2's measured gap and workload evidence rather than as a rescue. If it falls short, C3 is required. The interpreter is a permanent tier either way.
 - **C3 — aarch64 emitter.** Template JIT with chaining, cache-semantics invalidation and fault-patched I/O sites. Replay lockstep vs interpreter and vs m68k-rs on Linux/aarch64. *Exit: JIT boots both OSes; measured speed recorded against the floor and against C2.*
 - **C4 — Bare-metal RK3588.** (After C3; if C3 is deferred, the interpreter goes bare-metal here first.) Same core, board layer owns page tables and I-cache maintenance. *Exit: both OSes boot unattended bare-metal; lockstep vs interpreter clean.*
@@ -282,7 +282,7 @@ Milestones are sequential and each carries the correctness layers from §5.
 
 - Heat threshold and whether to translate straight-line OS code eagerly at boot (Kickstart is small enough to pre-translate).
 - Whether the 68040 `MOVE16` and the 060-only instructions should be present for software that probes for them.
-- FPU precision model (extended-precision emulation vs host double) — affects some Amiga software noticeably.
+- ~~FPU precision model (extended-precision emulation vs host double)~~ — decided 2026-12-23: 80-bit extended precision, in software.
 - Whether the IR block format should be stable enough to serialise for offline debugging tools, or kept purely in-memory.
 - Whether a 68020+ SingleStepTests set exists (§5.1).
 - The measured instructions-per-line default for the deterministic mode (§5.2), and whether any existing frame-count test depends on cycle-exact behaviour that the new definition changes.

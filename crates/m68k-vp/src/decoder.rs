@@ -5,6 +5,7 @@
 //! m68k-rs for every opcode.
 
 use crate::bus::VpBus;
+use crate::fpu;
 use crate::ir::*;
 use crate::passes;
 
@@ -951,7 +952,10 @@ impl<B: VpBus> Dec<'_, B> {
                     dst: Ea::Post(8 + (ext >> 12 & 7) as u8, 16),
                 }
             }
-            0xF200..=0xF3FF => Op::Callout, // FPU
+            0xF200..=0xF3FF => {
+                self.line_fpu(op);
+                return Ok(());
+            }
             // 030-form PMMU probes. The real part takes Line-F, but
             // 68040.library issues some, so the host chooses.
             0xF000..=0xF1FF => Op::Callout,
@@ -959,6 +963,174 @@ impl<B: VpBus> Dec<'_, B> {
         };
         self.emit(o);
         Ok(())
+    }
+
+    /// An undefined floating-point encoding is a Line-F, not illegal.
+    fn line_fpu(&mut self, op: u16) {
+        if self.fpu(op).is_err() {
+            self.n = 0;
+            self.emit(Op::Fline);
+        }
+    }
+
+    fn fpu(&mut self, op: u16) -> Res<()> {
+        let mode = mode_bit(op >> 3 & 7, op & 7);
+        let o = match op >> 6 & 7 {
+            0 => return self.fpu_general(op, mode),
+            1 if op & 0x3F >= 0x3A => {
+                let cond = self.w() as u8 & 0x3F;
+                match op & 7 {
+                    2 => _ = self.w(),
+                    3 => _ = self.l(),
+                    4 => {}
+                    _ => return Err(Bad),
+                }
+                FpOp::Trapcc { cond }
+            }
+            1 => {
+                let cond = self.w() as u8 & 0x3F;
+                if mode == class::AN {
+                    let base = self.cur;
+                    FpOp::Dbcc {
+                        cond,
+                        reg: (op & 7) as u8,
+                        target: base.wrapping_add(self.w() as i16 as u32),
+                    }
+                } else {
+                    let dst = self.ea(op, Size::B, class::DATA_ALT)?;
+                    FpOp::Scc { cond, dst }
+                }
+            }
+            2 | 3 => {
+                let base = self.cur;
+                let disp = if op & 0x40 == 0 {
+                    self.w() as i16 as u32
+                } else {
+                    self.l()
+                };
+                FpOp::Bcc {
+                    cond: op as u8 & 0x3F,
+                    target: base.wrapping_add(disp),
+                }
+            }
+            4 => {
+                let ea = self.ea(op, Size::L, class::CTRL_ALT | class::PRE)?;
+                self.emit_privileged(Op::Fp(FpOp::Save { ea }));
+                return Ok(());
+            }
+            5 => {
+                let ea = self.ea(op, Size::L, class::CTRL | class::POST)?;
+                self.emit_privileged(Op::Fp(FpOp::Restore { ea }));
+                return Ok(());
+            }
+            _ => return Err(Bad),
+        };
+        self.emit(Op::Fp(o));
+        Ok(())
+    }
+
+    /// The instructions with a command word.
+    fn fpu_general(&mut self, op: u16, mode: u16) -> Res<()> {
+        let cmd = self.w();
+        let format = cmd >> 10 & 7;
+        let opmode = cmd & 0x7F;
+        let kind = fpu::hardware(opmode);
+        // Operands of up to four bytes may be in a data register.
+        let class = |all: u16| {
+            if matches!(format, FMT_L | FMT_S | FMT_W | FMT_B) {
+                all
+            } else {
+                all & !class::DN
+            }
+        };
+        let o = match (cmd >> 13, kind) {
+            (0, Some(kind)) => FpOp::Reg { kind, cmd },
+            (0, None) if fpu::software(opmode) => FpOp::Callout,
+            (2, _) if format == 7 => FpOp::Callout, // FMOVECR
+            (2, _) if mode & class(class::DATA) == 0 => return Err(Bad),
+            (2, Some(kind)) if format != FMT_P => FpOp::Load {
+                kind,
+                cmd,
+                src: self.fpu_ea(op, format)?,
+            },
+            (2, _) if kind.is_some() || fpu::software(opmode) => FpOp::Callout,
+            (3, _) if mode & class(class::DATA_ALT) == 0 => return Err(Bad),
+            (3, _) if matches!(format, FMT_P | 7) => FpOp::Callout,
+            (3, _) => FpOp::Store {
+                cmd,
+                dst: self.fpu_ea(op, format)?,
+            },
+            (4 | 5, _) => FpOp::Ctl {
+                cmd,
+                ea: self.fpu_control_ea(op, cmd, mode)?,
+            },
+            (6, _) => FpOp::Movem {
+                cmd,
+                ea: self.ea(op, Size::L, class::CTRL | class::POST)?,
+            },
+            (7, _) => FpOp::Movem {
+                cmd,
+                ea: self.ea(op, Size::L, class::CTRL_ALT | class::PRE)?,
+            },
+            _ => return Err(Bad),
+        };
+        self.emit(Op::Fp(o));
+        Ok(())
+    }
+
+    /// An operand in a memory format, of a mode already checked.
+    fn fpu_ea(&mut self, op: u16, format: u16) -> Res<Ea> {
+        let size = match format {
+            FMT_L | FMT_S => Size::L,
+            FMT_W => Size::W,
+            FMT_B => Size::B,
+            _ => return self.long_ea(op, if format == FMT_D { 2 } else { 3 }),
+        };
+        self.ea(op, size, class::DATA)
+    }
+
+    /// An operand of several longs.
+    fn long_ea(&mut self, op: u16, longs: u8) -> Res<Ea> {
+        if op & 0x3F == 0x3C {
+            for n in 0..longs {
+                let imm = self.l();
+                self.emit(Op::MovImm {
+                    dst: R_TMP_ADDR + n,
+                    imm,
+                    fl: 0,
+                });
+            }
+            return Ok(Ea::Reg(R_TMP_ADDR));
+        }
+        Ok(match self.ea(op, Size::L, class::DATA)? {
+            Ea::Post(an, _) => Ea::Post(an, 4 * longs),
+            Ea::Pre(an, _) => Ea::Pre(an, 4 * longs),
+            ea => ea,
+        })
+    }
+
+    fn fpu_control_ea(&mut self, op: u16, cmd: u16, mode: u16) -> Res<Ea> {
+        let count = (cmd >> 10 & 7).count_ones() as u8;
+        let mut allowed = if cmd & 0x2000 != 0 {
+            class::DATA_ALT
+        } else {
+            class::DATA
+        };
+        if count != 1 {
+            allowed &= !class::DN;
+        }
+        // An address register can only hold FPIAR.
+        if mode == class::AN && cmd >> 10 & 7 == 1 {
+            return Ok(Ea::Reg(8 + (op & 7) as u8));
+        }
+        if mode & allowed == 0 {
+            return Err(Bad);
+        }
+        if count == 1 {
+            self.ea(op, Size::L, allowed)
+        } else {
+            self.long_ea(op, count)
+        }
     }
 
     fn one(&mut self) -> Res<()> {

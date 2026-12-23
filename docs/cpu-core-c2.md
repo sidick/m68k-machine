@@ -1,6 +1,6 @@
 # `m68k-vp` as a working core: C2 status
 
-**Status:** Decoder, IR, interpreter, MMU and hosted integration built,
+**Status:** Decoder, IR, interpreter, MMU, FPU and hosted integration built,
 2026-12-23. Boots Kickstart 3.2 to Workbench in lockstep with m68k-rs, with
 address translation on. Opt-in with `--cpu-core vp`; m68k-rs is still the
 default everywhere, and the board crates do not use this core.
@@ -21,14 +21,40 @@ default everywhere, and the board crates do not use this core.
 
 | Missing | What happens instead |
 |---|---|
-| FPU, 030-form PMMU probes, CAS2 | the adapter runs that one instruction on an m68k-rs core and counts it by opcode family (end-of-run `cpu-core vp:` line) |
+| Floating point a 68040 leaves to software (transcendentals, FMOVECR, FINT, FINTRZ, FMOD, FREM, FSCALE, packed decimal), 030-form PMMU probes, CAS2 | the adapter runs that one instruction on an m68k-rs core and counts it by opcode family (end-of-run `cpu-core vp:` line) |
 | Code changed without a cache flush | the old translation keeps running. Only CINV/CPUSH naming the instruction cache, or MOVEC to CACR, discards code. The proposal's §4.7 source check is not built |
 | Bus errors | only the MMU raises them; absent memory is open bus |
 
 The callout means the core cannot yet run without m68k-rs, so it cannot
-yet replace the fork on bare metal. A 4,400-frame boot makes 9,813
-callouts in 41.9 million instructions, all of them FPU, nearly all
-`$F300`/`$F340` (FSAVE/FRESTORE).
+yet replace the fork on bare metal. A 4,400-frame boot makes none in 41.9
+million instructions; cpubench makes three. (Before the FPU was built the boot
+made 9,813, nearly all FSAVE and FRESTORE.)
+
+## The FPU
+
+`crates/m68k-vp/src/fpu/`. Everything the 68040 has in hardware, with 80-bit
+extended precision computed in software:
+
+- `x80.rs`: the arithmetic, on integers, with one place that rounds. Written
+  for this core, not taken from m68k-rs, so that comparing the two means
+  something.
+- `mod.rs`: registers, condition codes, exceptions and the state frames of
+  FSAVE and FRESTORE, including a frame that asks for its instruction to be
+  run again.
+- `exec.rs`: the instructions. None changes floating-point state before its
+  last memory access is known to have worked, so an access error needs
+  nothing undone.
+
+For the software part the adapter lends the registers to m68k-rs for one
+instruction and takes them back, with the frame of any exception it left.
+A 68040 would trap instead, for 68040.library to do the work. Like m68k-rs as we
+configure it, this core never takes those traps: denormals just compute, and
+overflow and underflow trap only if enabled. Once m68k-rs goes, that part needs
+either its own code (m68k-rs's is MIT) or the traps. Not decided.
+
+Limits: FMOVE to memory never raises an exception, as in m68k-rs. FMOVE of a
+NaN to an integer stores the most negative one in both cores; the 68881 manual
+may want the upper bits of the significand. Not checked.
 
 ## The MMU
 
@@ -80,14 +106,14 @@ Limits:
   place, with the same stack, can later revive the restart and lose a write.
   And a handler that has had one write skipped, then returns from the next
   fault through a frame other than format 7, loses the record of the first.
-  Exceptions: an FPU store, which m68k-rs runs, would fault again; and a
+  Exceptions: a packed decimal store, which m68k-rs runs, would fault again; and a
   write over the instruction's own pointer (memory indirect) or over the source of an
   ADDX, ABCD or the like is not undone for the restart.
 - An odd vector for an address or access error halts the CPU, as a double
   bus fault. m68k-rs goes on stacking frames.
 - For an access split by a page end, the frame gives the address and size of
   the refused part, as in m68k-rs. The manual says those of the whole
-  operand. T0 does not trace CINV, CPUSH, STOP or some FPU instructions,
+  operand. T0 does not trace CINV, CPUSH or STOP,
   which the manual says it should.
 - A real 68040 has no 68030-form MMU instructions and takes Line-F. m68k-rs
   accepts them in supervisor state for 68040.library's sake, and so do we, by
@@ -138,6 +164,18 @@ proposal's §5.1 layer 1. Seeds 101-103 together, no failures:
 | MMU on | 3.7 million | 2.1 million | 3.7 million |
 
 Ten bugs seeded on purpose, seven of them in the MMU, were each caught.
+
+The FPU has a third fuzz: sequences of six floating-point instructions with
+random registers, FPCR and state frames, and a handler that saves and restores
+the state. With seed 9, 18.8 million instructions, 2.5 million exceptions and 1.0
+million frames matched. It first passed for a bad reason: its frames were
+laid out four bytes off, so FRESTORE never restarted anything. A seeded bug
+that went uncaught showed that, and the fixed test found a real one (BSUN from a
+restored frame did not reach the accrued byte). Five bugs seeded in the FPU are
+now each caught. Apart from m68k-rs, `x80.rs` is checked against the host's own
+FPU in single and double precision (5 million pairs), and
+against 64-bit integer arithmetic.
+
 Directed tests cover what random cases do not reach: a handler that
 supplies the page and restarts, one that takes over the write, and a page
 of data and code remapped with only a PFLUSHA.
@@ -151,6 +189,8 @@ Under translation these differences from m68k-rs are allowed, not matched:
   and how much of an illegal or privileged one is fetched there;
 - LINK.L after a refused push: m68k-rs goes on fetching;
 - three trace cases, split writes and odd fault vectors, where m68k-rs is wrong;
+- the FPU issues in `docs/m68k-rs-issues.md`, and how far an undefined FPU
+  encoding gets before it is recognized;
 - blocks that end in a fault: registers and PC are compared, not the frame.
 
 m68k-rs is the only oracle here. A mistake both cores share is invisible
@@ -166,6 +206,9 @@ upstream's published 0.19.0.
 |---|---|---|---|---|---|
 | m68k-machine | 1.47-1.48 s | 1.37-1.39 s | 0.73-0.75 s | 0.72-0.73 s | 2.0x |
 | cpubench | 6.21-6.49 s | 6.18-6.28 s | 2.80-2.88 s | 2.79-2.89 s | 2.2x |
+
+The FPU changed none of this measurably: cpubench took 2.85-3.00 s with it and
+2.81-2.94 s without, eight runs each.
 
 With the same MMU setting both cores retire exactly the same instructions.
 Turning translation on costs `vp` 2% or less. Having it in the

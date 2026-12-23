@@ -9,6 +9,7 @@
 
 use crate::bus::VpBus;
 use crate::cpu::*;
+use crate::fpu;
 use crate::ir::*;
 use crate::mmu::{access_error, MmuBus};
 
@@ -172,7 +173,7 @@ pub struct VpCore<'a> {
     pub cache: BlockCache<'a>,
 }
 
-enum Flow {
+pub(crate) enum Flow {
     Next,
     Jump(u32),
     Exit(VpExit),
@@ -612,6 +613,12 @@ fn syncs(op: &Op, jumped: bool) -> bool {
                 | Op::Pflush
                 | Op::Ptest { .. }
                 | Op::Moves { .. }
+                | Op::Fp(
+                    FpOp::Movem { .. }
+                        | FpOp::Dbcc { .. }
+                        | FpOp::Save { .. }
+                        | FpOp::Restore { .. }
+                )
         )
 }
 
@@ -657,7 +664,7 @@ fn index(cpu: &CpuState, idx: Reg, sc: u8) -> u32 {
 
 /// Address of a memory operand, applying `(An)+` / `-(An)`.
 #[inline(always)]
-fn addr(cpu: &mut CpuState, ea: Ea) -> u32 {
+pub(crate) fn addr(cpu: &mut CpuState, ea: Ea) -> u32 {
     match ea {
         Ea::Ind(n) => r!(cpu, n),
         Ea::Post(n, step) => {
@@ -691,7 +698,7 @@ fn addr(cpu: &mut CpuState, ea: Ea) -> u32 {
 /// Operand value, in the low bits; bits above `size` are unspecified for
 /// registers.
 #[inline(always)]
-fn value<B: VpBus>(cpu: &mut CpuState, bus: &mut B, ea: Ea, size: Size) -> u32 {
+pub(crate) fn value<B: VpBus>(cpu: &mut CpuState, bus: &mut B, ea: Ea, size: Size) -> u32 {
     match ea {
         Ea::Reg(n) => r!(cpu, n),
         Ea::Imm(v) => v,
@@ -703,7 +710,7 @@ fn value<B: VpBus>(cpu: &mut CpuState, bus: &mut B, ea: Ea, size: Size) -> u32 {
 }
 
 #[inline(always)]
-fn set_reg(cpu: &mut CpuState, n: Reg, v: u32, size: Size) {
+pub(crate) fn set_reg(cpu: &mut CpuState, n: Reg, v: u32, size: Size) {
     let m = size.mask();
     let slot = &mut r!(cpu, n);
     *slot = *slot & !m | v & m;
@@ -711,7 +718,7 @@ fn set_reg(cpu: &mut CpuState, n: Reg, v: u32, size: Size) {
 
 /// Write a result to a register or memory operand not read beforehand.
 #[inline(always)]
-fn store<B: VpBus>(cpu: &mut CpuState, bus: &mut B, ea: Ea, v: u32, size: Size) {
+pub(crate) fn store<B: VpBus>(cpu: &mut CpuState, bus: &mut B, ea: Ea, v: u32, size: Size) {
     if let Ea::Reg(n) = ea {
         set_reg(cpu, n, v, size);
     } else {
@@ -1199,7 +1206,13 @@ fn rte<B: VpBus>(cpu: &mut CpuState, bus: &mut B, instr: &IrInstr) -> Flow {
 }
 
 #[cold]
-fn raise<B: VpBus>(cpu: &mut CpuState, bus: &mut B, vec: u8, pc: u32, instr: Option<u32>) -> Flow {
+pub(crate) fn raise<B: VpBus>(
+    cpu: &mut CpuState,
+    bus: &mut B,
+    vec: u8,
+    pc: u32,
+    instr: Option<u32>,
+) -> Flow {
     cpu.exception(bus, vec, pc, instr);
     Flow::Jump(cpu.pc)
 }
@@ -1692,6 +1705,7 @@ fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Flow {
         Op::Aline => return Flow::Exit(VpExit::Aline),
         Op::Fline => return Flow::Exit(VpExit::Fline),
         Op::Callout => return Flow::Exit(VpExit::Unimplemented),
+        Op::Fp(op) => return fpu::exec::exec(cpu, bus, i, op),
         Op::Privileged => privileged!(cpu, bus, i),
         Op::MoveFromSr { dst } => {
             privileged!(cpu, bus, i);

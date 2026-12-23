@@ -503,6 +503,89 @@ pub enum Op {
     },
     /// Implemented by the 68040 but not by this core yet.
     Callout,
+    /// Anything for the FPU.
+    Fp(FpOp),
+}
+
+/// What the FPU has in hardware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpKind {
+    Move,
+    Sqrt,
+    Abs,
+    Neg,
+    Div,
+    Add,
+    Mul,
+    SglDiv,
+    SglMul,
+    Sub,
+    Cmp,
+    Tst,
+}
+
+/// Memory formats, as the command word numbers them.
+pub const FMT_L: u16 = 0;
+pub const FMT_S: u16 = 1;
+pub const FMT_X: u16 = 2;
+pub const FMT_P: u16 = 3;
+pub const FMT_W: u16 = 4;
+pub const FMT_D: u16 = 5;
+pub const FMT_B: u16 = 6;
+
+/// `cmd` is the instruction's command word. An immediate longer than a long
+/// is loaded into the temporaries first, and `Ea::Reg` names the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpOp {
+    /// FPm to FPn.
+    Reg {
+        kind: FpKind,
+        cmd: u16,
+    },
+    Load {
+        kind: FpKind,
+        cmd: u16,
+        src: Ea,
+    },
+    Store {
+        cmd: u16,
+        dst: Ea,
+    },
+    /// Data registers. The step of `Post` and `Pre` is left to execution.
+    Movem {
+        cmd: u16,
+        ea: Ea,
+    },
+    /// Control registers.
+    Ctl {
+        cmd: u16,
+        ea: Ea,
+    },
+    Bcc {
+        cond: u8,
+        target: u32,
+    },
+    Scc {
+        cond: u8,
+        dst: Ea,
+    },
+    Dbcc {
+        cond: u8,
+        reg: Reg,
+        target: u32,
+    },
+    Trapcc {
+        cond: u8,
+    },
+    /// Both privileged. The step is left to execution here too.
+    Save {
+        ea: Ea,
+    },
+    Restore {
+        ea: Ea,
+    },
+    /// The software package's part, run by the host.
+    Callout,
 }
 
 impl Op {
@@ -538,6 +621,7 @@ impl Op {
                 | Ptest { .. }
                 | Moves { .. }
                 | Callout
+                | Fp(FpOp::Bcc { .. } | FpOp::Dbcc { .. } | FpOp::Trapcc { .. } | FpOp::Callout)
         )
     }
 }

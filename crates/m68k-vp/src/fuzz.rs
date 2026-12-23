@@ -13,6 +13,9 @@ use std::string::String;
 use std::vec::Vec;
 use std::{format, vec};
 
+mod fp;
+use fp::FpRegs;
+
 use crate::bus::VpBus;
 use crate::cpu::*;
 use crate::decoder::decode_block;
@@ -72,6 +75,7 @@ struct Case {
     mem_seed: u64,
     pc: u32,
     mmu: Option<Mapping>,
+    fpu: FpRegs,
 }
 
 /// A random but mostly usable address space.
@@ -278,13 +282,19 @@ impl Case {
             mem_seed: rng.next() as u64,
             pc: CODE,
             mmu: None,
+            fpu: FpRegs::random(rng),
         }
     }
 
     /// The same with translation on, sometimes running across a page end.
     fn random_mapped(rng: &mut Rng, code: Vec<u16>) -> Case {
         let mut case = Case::random(rng, code);
-        case.mmu = Some(Mapping::random(rng));
+        let mut mmu = Mapping::random(rng);
+        if case.code.iter().any(|w| w & 0xFFC0 == 0xF200) {
+            // m68k-rs reads the FPU's command word as data (`known_bugs`).
+            (mmu.ttr[2], mmu.ttr[3]) = (mmu.ttr[0], mmu.ttr[1]);
+        }
+        case.mmu = Some(mmu);
         case.pc = match rng.next() % 4 {
             0 => 0x3FF0 + (rng.next() & 0xE),
             _ => (rng.next() & 0x3F_F000) | 0x800,
@@ -322,6 +332,7 @@ impl Case {
         }
         cpu.sp[6] = 0x1E00;
         cpu.pc = self.pc;
+        self.fpu.give(&mut cpu);
         if let Some(m) = &self.mmu {
             cpu.mmu_tc = m.tc;
             [cpu.itt0, cpu.itt1, cpu.dtt0, cpu.dtt1] = m.ttr;
@@ -348,6 +359,7 @@ impl Case {
         }
         core.cpu.msp = 0x1E00;
         core.cpu.pc = self.pc;
+        self.fpu.load(&mut core.cpu.fpu);
         if let Some(m) = &self.mmu {
             let cpu = &mut core.cpu;
             (cpu.tc, cpu.ttr, cpu.srp, cpu.urp) = (m.tc, m.ttr, m.srp, m.urp);
@@ -407,6 +419,9 @@ fn diff(o: &Oracle, core: &VpCore, mem: &[u8], mask: u8, frame: Option<u32>) -> 
             o.cpu.get_usp()
         ));
     }
+    if mem == o.bus.as_slice() {
+        return None;
+    }
     for (i, (x, y)) in mem.iter().zip(o.bus.as_slice()).enumerate() {
         // A stacked SR carries the undefined bits into memory.
         let m = if frame == Some(i as u32) { mask } else { 0 };
@@ -440,6 +455,7 @@ fn early_privilege(case: &Case) -> bool {
         && (op & 0xFF00 == 0x0E00
             || op & 0xFFC0 == 0x40C0
             || op & 0xFFC0 == 0x46C0
+            || op & 0xFF80 == 0xF300
             || matches!(op, 0x007C | 0x027C | 0x0A7C | 0x4E72 | 0x4E7A | 0x4E7B))
 }
 
@@ -530,7 +546,17 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
         // before noticing they are not instructions.
         return Ok(false);
     }
-    let illegal = r.exit == VpExit::Illegal || matches!(rs, StepResult::IllegalInstruction { .. });
+    let float = case.code[0] & 0xFE00 == 0xF200;
+    if float && r.exit == VpExit::Fline {
+        // By the time m68k-rs finds out it may have used the operand, and so
+        // have left traces in the page tables or taken an access error.
+        if case.mmu.is_some() || fp::not_an_ea(&case.code) || o.cpu.dar != case.regs {
+            return Ok(false);
+        }
+    }
+    let illegal = r.exit == VpExit::Illegal
+        || matches!(rs, StepResult::IllegalInstruction { .. })
+        || (float && matches!(rs, StepResult::FlineTrap { .. }));
     if illegal && at_page_end(case) {
         // How many extension words an illegal instruction fetches before
         // it is recognized decides whether the next page is touched, and
@@ -541,6 +567,9 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
         // m68k-rs takes some malformed encodings' exception internally
         // rather than surfacing it; the architectural result must agree.
         core.cpu.exception(&mut mem, VEC_ILLEGAL, case.pc, None);
+    } else if case.code[0] & 0xFFF8 == 0xF208 && r.exit == VpExit::BudgetExhausted {
+        // An address register and FPIAR, which m68k-rs refuses (`known_bugs`).
+        return Ok(false);
     } else if !same_exit(r.exit, rs) {
         return Err(format!("exit vp={:?} rs={rs:?}", r.exit));
     } else {
@@ -560,6 +589,9 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
                 VpExit::Aline => o.cpu.take_aline_exception(&mut o.bus),
                 _ => o.cpu.take_fline_exception(&mut o.bus),
             };
+            if r.exit == VpExit::Fline {
+                fp::no_instruction(&mut o.cpu, &core.cpu.fpu);
+            }
         }
     }
     let withheld = core.cpu.mmu.withheld;
@@ -599,7 +631,15 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
     let ovf = core.cpu.ccr & F_V != 0 && o.cpu.get_sr() & F_V as u16 != 0;
     let mask = undefined_flags(case.code[0], ovf);
     let frame = (core.cpu.pc != case.pc).then(|| stacked_ccr(core, buf));
-    match diff(&o, core, buf, mask, frame) {
+    let float = if core.cpu.halted {
+        None
+    } else if access_error_at(core, buf, core.cpu.r[15]) {
+        // Undone. m68k-rs keeps what it computed from the refused operand.
+        fp::disturbed(&case.fpu, &core.cpu.fpu).then(|| "refused, but changed the FPU".into())
+    } else {
+        fp::diff_fpu(&o.cpu, &core.cpu.fpu)
+    };
+    match diff(&o, core, buf, mask, frame).or(float) {
         // At a page end m68k-rs reads operands before the last extension
         // words, this core after, so a different fault can win.
         Some(_) if at_page_end(case) && faulted => Ok(false),
@@ -615,6 +655,9 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
         {
             Ok(false)
         }
+        // The manual has T0 trace these; m68k-rs does not.
+        Some(_) if case.sr & (SR_T1 | SR_T0) == SR_T0 && fp::synchronizes(&case.code) => Ok(false),
+        Some(_) if fp::early_bsun(case, &o.cpu) => Ok(false),
         Some(_) if trace_double_fault(case, core, &o) || odd_vector(core, buf, &o) => Ok(false),
         Some(d) => Err(d),
         None => Ok(true),
@@ -693,8 +736,11 @@ fn random_block(rng: &mut Rng) -> Vec<u16> {
         words.extend((0..11).map(|_| rng.operand() as u16));
         let op = words[0];
         let divide = op & 0xF0C0 == 0x80C0 || op & 0xFFC0 == 0x4C40;
-        if undefined_flags(op, true) != 0 && !divide {
+        if undefined_flags(op, true) != 0 && !divide || fp::not_an_ea(&words) {
             continue;
+        }
+        if op & 0xFFF8 == 0xF208 {
+            continue; // FPIAR and an address register: see `known_bugs`;
         }
         let mut bytes = vec![0u8; 32];
         for (b, w) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(&words) {
@@ -814,18 +860,22 @@ fn blocks(mapped: bool) {
             skipped += 1;
             continue;
         }
-        if trace_double_fault(&case, &core, &o) || odd_vector(&mut core, &buf, &o) {
+        let untraced =
+            case.sr & (SR_T1 | SR_T0) == SR_T0 && case.code.windows(2).any(fp::synchronizes);
+        if untraced || trace_double_fault(&case, &core, &o) || odd_vector(&mut core, &buf, &o) {
             skipped += 1;
             continue;
         }
-        match diff(
+        let found = diff(
             &o,
             &core,
             &buf,
             if frame.is_some() { F_ALL } else { 0 },
             frame,
-        ) {
+        );
+        match found.or_else(|| fp::diff_fpu(&o.cpu, &core.cpu.fpu)) {
             None => ran += 1,
+            Some(_) if fp::early_bsun(&case, &o.cpu) => skipped += 1,
             Some(d) => failures.push(format!(
                 "{:04x?} sr={:04x} pc={:x}: {d}",
                 case.code, case.sr, case.pc
@@ -875,6 +925,8 @@ struct End {
     r: [u32; 16],
     pc: u32,
     halted: bool,
+    /// Ended at a Line-F instruction, which is the caller's to take.
+    line_f: bool,
     mem: Vec<u8>,
 }
 
@@ -923,6 +975,7 @@ impl Program<'_> {
                 sfc: 0,
                 dfc: 0,
             }),
+            fpu: FpRegs::RESET,
         };
         let patch = |mem: &mut [u8]| {
             for vector in [2, 3, 9] {
@@ -950,20 +1003,26 @@ impl Program<'_> {
             patch(&mut buf);
             let mut mem = VpMemory::new(&mut buf);
             let batch = if self.irq.is_some() { 1 } else { STEPS };
+            let mut line_f = false;
             for _ in 0..STEPS / batch {
                 if core.cpu.pc == 0x1000 && Some(core.cpu.r[7]) == self.irq {
                     core.cpu.irq_level = 7;
                 }
-                if hooked {
-                    core.run_hooked(&mut mem, batch, |_, _| true);
+                let r = if hooked {
+                    core.run_hooked(&mut mem, batch, |_, _| true)
                 } else {
-                    core.run(&mut mem, batch, &[]);
+                    core.run(&mut mem, batch, &[])
+                };
+                line_f = r.exit == VpExit::Fline;
+                if line_f {
+                    break;
                 }
             }
             End {
                 r: core.cpu.r[..16].try_into().unwrap(),
                 pc: core.cpu.pc,
                 halted: core.cpu.halted,
+                line_f,
                 mem: buf,
             }
         });
@@ -972,13 +1031,13 @@ impl Program<'_> {
         assert_eq!(differs.map(|i| (i, vp.mem[i], by_block.mem[i])), None);
         let mut o = case.oracle();
         patch(o.bus.as_mut_slice());
-        for _ in 0..STEPS {
-            o.cpu.step(&mut o.bus);
-        }
+        let line_f =
+            (0..STEPS).any(|_| matches!(o.cpu.step(&mut o.bus), StepResult::FlineTrap { .. }));
         let rs = End {
             r: o.cpu.dar,
             pc: o.cpu.pc,
             halted: o.cpu.is_halted(),
+            line_f,
             mem: o.bus.as_slice().to_vec(),
         };
         (vp, rs)
@@ -1237,6 +1296,114 @@ fn an_odd_fault_vector_halts() {
     }
 }
 
+/// A handler that supplies the page, for every kind of floating-point access:
+/// the restarted instruction must find the registers it started with.
+#[test]
+fn a_float_access_can_be_restarted() {
+    let supply = &[
+        0x5287, // ADDQ.L #1,D7
+        0x00A9, 0x0000, 0x0001, 0x0014, // ORI.L #1,(5*4,A1)
+        0xF518, // PFLUSHA
+        0x4E73, // RTE
+    ];
+    let (vp, _) = Program {
+        code: &[
+            0x7203, // MOVEQ #3,D1
+            0xF201, 0x4000, // FMOVE.L D1,FP0
+            0xF218, 0x4023, // FMUL.L (A0)+,FP0
+            0x02A9, 0xFFFF, 0xFFFE, 0x0014, // ANDI.L #~1,(5*4,A1)
+            0xF518, // PFLUSHA
+            0xF218, 0xD080, // FMOVEM.X (A0)+,FP0 (after 18 is stored below)
+            0x02A9, 0xFFFF, 0xFFFE, 0x0014, // ANDI.L #~1,(5*4,A1)
+            0xF518, // PFLUSHA
+            0xF210, 0x6800, // FMOVE.X FP0,(A0)
+            0xF200, 0x6000, // FMOVE.L FP0,D0
+            0x60FE, // BRA.S *
+        ],
+        handler: supply,
+        data: &[
+            (0x5000, 2),
+            (0x5004, 0x4001_0000), // 7
+            (0x5008, 0xE000_0000),
+            (0x500C, 0),
+        ],
+        ..PROGRAM
+    }
+    .run();
+    assert_eq!((vp.r[7], vp.r[0], vp.r[8]), (3, 7, 0x5010));
+    assert_eq!(
+        (vp.long(0x5010), vp.long(0x5014)),
+        (0x4001_0000, 0xE000_0000)
+    );
+}
+
+/// Division by zero is reported by the next floating-point instruction, not
+/// by the integer one between them, and the destination is unchanged.
+#[test]
+fn a_float_exception_waits_for_the_next_float_instruction() {
+    let end = Program {
+        code: &[
+            0x7205, // MOVEQ #5,D1
+            0xF201, 0x4000, // FMOVE.L D1,FP0
+            0xF23C, 0x9000, 0x0000, 0x0400, // FMOVE.L #$400,FPCR: DZ
+            0xF202, 0x4020, // FDIV.L D2,FP0, with D2 = 0
+            0x7601, // MOVEQ #1,D3
+            0xF200, 0x6000, // FMOVE.L FP0,D0: interrupted
+            0x7602, // MOVEQ #2,D3
+        ],
+        data: &[
+            (50 * 4, 0x3000),
+            (0x3000, 0x282F_0002), // MOVE.L (2,A7),D4
+            (0x3004, 0xF327_F200), // FSAVE -(A7)
+            (0x3008, 0x6000_60FE), // FMOVE.L FP0,D0; BRA.S *
+        ],
+        ..PROGRAM
+    }
+    .agreed();
+    assert_eq!((end.r[3], end.r[4], end.r[0]), (1, 0x1014, 5));
+}
+
+#[test]
+fn a_bad_float_frame_is_a_format_error() {
+    let end = Program {
+        code: &[
+            0xF352, // FRESTORE (A2)
+            0x60FE, // BRA.S *
+        ],
+        data: &[
+            (0x6000, 0x4112_0000),
+            (14 * 4, 0x3000),
+            (0x3000, 0x7401_60FE), // MOVEQ #1,D2; BRA.S *
+        ],
+        ..PROGRAM
+    }
+    .agreed();
+    assert_eq!(end.r[2], 1);
+}
+
+/// A comparison that complains about NaNs, and then has its write refused,
+/// has not complained yet when the handler looks.
+#[test]
+fn a_refused_fscc_leaves_the_status_alone() {
+    let (vp, _) = Program {
+        code: &[
+            0xF23C, 0x8800, 0x0100, 0x0000, // FMOVE.L #$01000000,FPSR: NaN
+            0xF250, 0x0012, // FSGT (A0)
+            0xF204, 0xA800, // FMOVE.L FPSR,D4
+            0x60FE, // BRA.S *
+        ],
+        handler: &[
+            0xF205, 0xA800, // FMOVE.L FPSR,D5
+            0x00A9, 0x0000, 0x0001, 0x0014, // ORI.L #1,(5*4,A1)
+            0xF518, // PFLUSHA
+            0x4E73, // RTE
+        ],
+        ..PROGRAM
+    }
+    .run();
+    assert_eq!((vp.r[5], vp.r[4]), (0x0100_0000, 0x0100_8080));
+}
+
 /// Where m68k-rs is wrong and this core is not. Each test pins what m68k-rs
 /// does, so it fails when a new version fixes it: then update
 /// `docs/m68k-rs-issues.md`, which describes them.
@@ -1421,6 +1588,129 @@ mod known_bugs {
         // Stacked at the logical address used as a physical one.
         assert_eq!(rs.long(0x3FFC), 0x1100);
         assert_ne!((rs.r[4], rs.r[3]), (0x200C, 0x1100));
+    }
+
+    /// Page 10 is page 11 for instructions, but itself for data.
+    #[test]
+    fn a_float_command_word_is_read_as_data() {
+        let (vp, rs) = Program {
+            code: &[
+                0x7201, // MOVEQ #1,D1
+                0x243C, 0x0000, 0xC000, // MOVE.L #$C000,D2
+                0x4E7B, 0x2006, // MOVEC D2,DTT0
+                0x4EF9, 0x0000, 0xA000, // JMP $A000.L
+            ],
+            pages: &[(10, 0xB001)],
+            data: &[
+                (0xB000, 0xF201_4000), // FMOVE.L D1,FP0
+                (0xB004, 0xF200_6000), // FMOVE.L FP0,D0
+                (0xB008, 0x60FE_0000), // BRA.S *
+                (0xA000, 0xF201_4400), // FMOVE.S D1,FP0
+                (0xA004, 0xF200_6000),
+            ],
+            ..PROGRAM
+        }
+        .run();
+        assert_eq!((vp.r[0], rs.r[0]), (1, 0));
+    }
+
+    #[test]
+    fn a_refused_float_access_changes_registers() {
+        let supply = &[
+            0x5287, // ADDQ.L #1,D7
+            0x00A9, 0x0000, 0x0001, 0x0014, // ORI.L #1,(5*4,A1)
+            0xF518, // PFLUSHA
+            0x4E73, // RTE
+        ];
+        for (op, cmd, data, right) in [
+            (0xF210, 0x4023, 2, 6),           // FMUL.L (A0),FP0
+            (0xF350, 0x4E71, 0x4100_0000, 3), // FRESTORE (A0), an idle frame; NOP
+        ] {
+            let (vp, rs) = Program {
+                code: &[
+                    0x7203, // MOVEQ #3,D1
+                    0xF201, 0x4000, // FMOVE.L D1,FP0
+                    op, cmd, 0xF200, 0x6000, // FMOVE.L FP0,D0
+                    0x60FE, // BRA.S *
+                ],
+                handler: supply,
+                data: &[(0x5000, data)],
+                ..PROGRAM
+            }
+            .run();
+            assert_eq!((vp.r[7], vp.r[0]), (1, right));
+            assert_eq!(rs.r[7], 1);
+            assert_ne!(rs.r[0], right);
+        }
+    }
+
+    #[test]
+    fn equal_infinities_compare_different() {
+        let (vp, rs) = Program {
+            code: &[
+                0xF21A, 0x4800, // FMOVE.X (A2)+,FP0
+                0xF212, 0x4838, // FCMP.X (A2),FP0
+                0xF240, 0x0001, // FSEQ D0
+                0x60FE, // BRA.S *
+            ],
+            data: &[
+                (0x6000, 0x7FFF_0000),
+                (0x6004, 0x8000_0000),
+                (0x6008, 0),
+                (0x600C, 0x7FFF_0000),
+                (0x6010, 0),
+                (0x6014, 0),
+            ],
+            ..PROGRAM
+        }
+        .run();
+        assert_eq!((vp.r[0], rs.r[0]), (0xFF, 0));
+    }
+
+    #[test]
+    fn fpiar_moves_to_an_address_register() {
+        let (vp, rs) = Program {
+            code: &[
+                0xF20A, 0x8400, // FMOVE.L A2,FPIAR
+                0xF200, 0xA400, // FMOVE.L FPIAR,D0
+                0x60FE, // BRA.S *
+            ],
+            ..PROGRAM
+        }
+        .run();
+        assert_eq!((vp.r[0], vp.line_f), (0x6000, false));
+        assert!(rs.line_f);
+    }
+
+    #[test]
+    fn fmovem_takes_modes_it_does_not_have() {
+        for (op, cmd) in [
+            (0xF223, 0xD080), // FMOVEM.X -(A3),FP0
+            (0xF21A, 0xF080), // FMOVEM.X FP0,(A2)+
+            (0xF23A, 0xF080), // FMOVEM.X FP0,(d16,PC)
+        ] {
+            let (vp, rs) = Program {
+                code: &[op, cmd, 0x0100, 0x60FE],
+                ..PROGRAM
+            }
+            .run();
+            assert_eq!((vp.line_f, rs.line_f), (true, false), "{op:04x} {cmd:04x}");
+        }
+    }
+
+    /// The manual (1.3) has reset load the registers with NaNs.
+    #[test]
+    fn reset_leaves_the_float_registers() {
+        let mut cpu = CpuCore::new();
+        cpu.set_cpu_type(m68k::CpuType::M68040);
+        cpu.fpr[0].sign_exp = 0x3FFF;
+        cpu.fpr[0].mantissa = 1 << 63;
+        cpu.reset(&mut m68k::core::memory::LinearMemoryBus::from_vec(vec![
+            0;
+            64
+        ]));
+        assert_eq!(cpu.fpr[0].sign_exp, 0x3FFF);
+        assert!(crate::fpu::Fpu::new().fp.iter().all(|v| v.is_nan()));
     }
 }
 

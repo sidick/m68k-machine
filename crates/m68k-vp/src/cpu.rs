@@ -1,6 +1,7 @@
 //! Architectural state, status register and exception entry.
 
 use crate::bus::VpBus;
+use crate::fpu::Fpu;
 use crate::ir::REGS;
 use crate::mmu::{Mmu, MmuBus};
 
@@ -66,6 +67,7 @@ pub struct CpuState {
     /// An exception was taken by the current instruction, which cancels
     /// its trace on the 68040.
     pub(crate) took_exception: bool,
+    pub fpu: Fpu,
 }
 
 /// The CPU as a host sees it: [`CpuState`], by deref, and its MMU.
@@ -245,10 +247,11 @@ impl CpuState {
             mmu_present: true,
             halted: false,
             took_exception: false,
+            fpu: Fpu::new(),
         }
     }
 
-    /// 68k RESET: registers survive, control state does not, and SSP/PC
+    /// 68k RESET: integer registers survive, the rest does not, and SSP/PC
     /// come from the vectors at address zero.
     pub fn reset<B: VpBus>(&mut self, bus: &mut B) {
         self.vbr = 0;
@@ -260,6 +263,7 @@ impl CpuState {
         self.flush_pending = true;
         self.mmu_pending = true;
         self.halted = false;
+        self.fpu = Fpu::new();
         self.ccr = crate::ir::F_Z;
         self.bank_out();
         self.sys = SR_S | 0x0700;

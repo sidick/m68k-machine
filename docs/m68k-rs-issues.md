@@ -5,7 +5,7 @@ session working on m68k-rs reproduced 1-6 on upstream master (`c5f6709`),
 checked them against the manual, and filed them the same day with the user's
 approval at <https://github.com/benletchford/m68k-rs>. Links are below.
 
-Issues 1-7 were each reproduced on our pin (`db9cde9`, 0.18.4 plus
+Issues 8-12 came later that day and are not filed. Issues 1-7 were each reproduced on our pin (`db9cde9`, 0.18.4 plus
 `no_std`) and on the published 0.19.0. The reproductions are the tests in
 `mod known_bugs`, `crates/m68k-vp/src/fuzz.rs`:
 
@@ -108,15 +108,50 @@ manual's table (8.2.6). The m68k-rs session reproduced it on `c5f6709` for the
 68020, 68030 and 68040. The fix is going into
 [PR #333](https://github.com/benletchford/m68k-rs/pull/333).
 
+## Floating point (8-12)
+
+Found while building the native FPU, on our pin (`db9cde9`). Not yet tried on
+upstream master, and not filed. All with the default
+`emulate_unimplemented_040`.
+
+**8. The command word is read as data.**
+`a_float_command_word_is_read_as_data`. The second word of an FPU instruction
+goes through the data side of the MMU (DTT registers), not the
+instruction side. Where the two map a page differently, another instruction
+runs.
+
+**9. A refused access leaves FPU state changed.**
+`a_refused_float_access_changes_registers`. `FMUL.L (A0),FP0` from an invalid
+page multiplies FP0 by the zero the refused read returned. The integer
+registers are put back, FP0 is not, so the restart after the handler's RTE
+gives 0. FRESTORE takes a refused read of the frame header as a null frame and
+resets the FPU.
+
+**10. Equal infinities compare unequal.** `equal_infinities_compare_different`.
+FCMP looks at the integer bit of an extended infinity, which means nothing
+there.
+
+**11. FPIAR and an address register.** `fpiar_moves_to_an_address_register`.
+`FMOVE.L An,FPIAR` and `FMOVE.L FPIAR,An` are valid, but taken as Line-F.
+
+**12. FMOVEM modes that do not exist.** `fmovem_takes_modes_it_does_not_have`.
+Loads from -(An), stores to (An)+ and stores to PC-relative
+addresses run instead of taking Line-F. Undefined opmodes also change An or
+FPIAR before their Line-F.
+
 ## Not certain, or minor
+
+- **Reset does not touch the FPU registers**
+  (`reset_leaves_the_float_registers`). The manual has reset load FP0-FP7 with
+  NaNs; `CpuCore::reset` leaves them, and they start as zeros.
 
 - **Frame for a split access** (part of #329). The manual (8.4.6.4) wants the address and
   size of the whole operand. m68k-rs reports the refused part: `$6000`, word,
   for a long at `$5FFE`. `m68k-vp` does the same as m68k-rs.
 - **T0 and CINV, CPUSH, STOP, FSAVE, FRESTORE, FMOVEM, and an FDBcc that does
   not branch.** The same table lists them as traced. m68k-rs traces none of
-  them (the m68k-rs session ran one form of each). `m68k-vp` does not trace the
-  first three and leaves the rest to m68k-rs. The comment on m68k-rs's list
+  them (the m68k-rs session ran one form of each). `m68k-vp` traces all but the
+  first three. The comment on m68k-rs's list
   says it follows WinUAE, so this may be deliberate. Filed as
   [#334](https://github.com/benletchford/m68k-rs/issues/334).
 - **A traced branch to an odd address.** Both cores take the trace first, then

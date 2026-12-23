@@ -16,6 +16,7 @@
 pub mod bus;
 pub mod cpu;
 pub mod decoder;
+pub mod fpu;
 pub mod interp;
 pub mod ir;
 pub mod mem;
