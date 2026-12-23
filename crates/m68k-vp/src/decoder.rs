@@ -961,9 +961,8 @@ impl<B: VpBus> Dec<'_, B> {
                 self.line_fpu(op);
                 return Ok(());
             }
-            // 030-form PMMU probes. The real part takes Line-F, but
-            // 68040.library issues some, so the host chooses.
-            0xF000..=0xF1FF => Op::Callout,
+            // Among them the 68030's MMU instructions, $F0xx, which m68k-rs
+            // accepts and a 68040 does not have.
             _ => Op::Fline,
         };
         self.emit(o);

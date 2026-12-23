@@ -156,9 +156,6 @@ pub enum VpExit {
     Trap(u8),
     Breakpoint(u8),
     Illegal,
-    /// A real 68040 instruction this core does not implement. PC and all
-    /// other state are as they were before it.
-    Unimplemented,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -585,10 +582,6 @@ fn settle_exit(cpu: &mut CpuState, instr: &IrInstr, exit: VpExit) -> u32 {
         VpExit::Stopped => {
             cpu.pc = instr.next_pc();
             1
-        }
-        VpExit::Unimplemented => {
-            cpu.pc = instr.pc;
-            0
         }
         _ => {
             cpu.pc = instr.pc.wrapping_add(2);
@@ -1732,7 +1725,6 @@ fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Flow {
         Op::Illegal => return Flow::Exit(VpExit::Illegal),
         Op::Aline => return Flow::Exit(VpExit::Aline),
         Op::Fline => return Flow::Exit(VpExit::Fline),
-        Op::Callout => return Flow::Exit(VpExit::Unimplemented),
         Op::Fp(op) => return fpu::exec::exec(cpu, bus, i, op),
         Op::Privileged => privileged!(cpu, bus, i),
         Op::MoveFromSr { dst } => {

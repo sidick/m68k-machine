@@ -446,7 +446,7 @@ fn same_exit(vp: VpExit, rs: StepResult) -> bool {
 }
 
 /// Run one instruction on both cores. `Ok(true)` when this core executed
-/// it, `Ok(false)` when it called out.
+/// it, `Ok(false)` when they may differ.
 /// A privileged instruction with extension words, in user state: m68k-rs
 /// checks privilege before fetching them.
 fn early_privilege(case: &Case) -> bool {
@@ -529,11 +529,12 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
     core.cpu.mmu.withheld.1 = 0;
     let mut mem = VpMemory::new(buf);
     let r = core.run_hooked(&mut mem, 1, |_, _| true);
-    if r.exit == VpExit::Unimplemented {
-        return if core.cpu.pc == case.pc && core.cpu.r[..16] == case.regs {
+    // A 68030's MMU instructions, which m68k-rs accepts.
+    if case.code[0] & 0xFE00 == 0xF000 && r.exit == VpExit::Fline {
+        return if core.cpu.pc == case.pc.wrapping_add(2) && core.cpu.r[..16] == case.regs {
             Ok(false)
         } else {
-            Err("callout disturbed state".into())
+            Err("Line-F disturbed state".into())
         };
     }
     let rs = o.cpu.step(&mut o.bus);
@@ -691,7 +692,7 @@ fn opcodes(mapped: bool) {
     let mut core = store.core();
     let mut buf = vec![0u8; if mapped { MAPPED_MEM } else { MEM }];
     let mut bad: BTreeMap<u16, (u32, String)> = BTreeMap::new();
-    let (mut ran, mut called_out, mut failures) = (0u64, 0u64, 0u64);
+    let (mut ran, mut skipped, mut failures) = (0u64, 0u64, 0u64);
     // An unoptimized build takes every seventh opcode, which still reaches
     // every family and register.
     let step = if cfg!(debug_assertions) { 7 } else { 1 };
@@ -707,7 +708,7 @@ fn opcodes(mapped: bool) {
             };
             match single(&case, &mut core, &mut buf) {
                 Ok(true) => ran += 1,
-                Ok(false) => called_out += 1,
+                Ok(false) => skipped += 1,
                 Err(e) => {
                     failures += 1;
                     let what = format!(
@@ -721,7 +722,7 @@ fn opcodes(mapped: bool) {
             }
         }
     }
-    std::println!("fuzz: {ran} matched, {called_out} called out, {failures} failed");
+    std::println!("fuzz: {ran} matched, {skipped} skipped, {failures} failed");
     for (n, what) in bad.values().take(80) {
         std::println!("  x{n:<4} {what}");
     }

@@ -1,18 +1,9 @@
 //! `m68k-vp` behind the [`GuestCpu`] seam (`--cpu-core vp`,
 //! `docs/cpu-core-c2.md`).
-//!
-//! The core surfaces an instruction it does not implement (68030-form PMMU
-//! probes) with its state untouched. This adapter lends that state to an
-//! m68k-rs core that otherwise sits idle, runs the one instruction there, and
-//! counts it by opcode family, so what is still missing is measured rather
-//! than guessed.
 
-use std::collections::BTreeMap;
-
-use m68k::core::types::StepResult;
 use m68k::AddressBus;
 use m68k_vp::cpu::{VEC_ALINE, VEC_FLINE, VEC_ILLEGAL, VEC_TRAP};
-use m68k_vp::{BlockCache, BlockSlot, IrInstr, VpBus, VpCore, VpCpu, VpExit};
+use m68k_vp::{BlockCache, BlockSlot, IrInstr, VpBus, VpCore, VpCpu, VpExit, VpRunResult};
 
 use crate::bus::Bus;
 use crate::cli::CpuModel;
@@ -108,82 +99,16 @@ impl HookCpu for VpCpu {
 
 pub struct VpGuest {
     core: VpCore<'static>,
-    /// Executes what `core` surfaces as unimplemented.
-    aux: Box<m68k::CpuCore>,
-    called_out: BTreeMap<u16, u64>,
     retired: u64,
     pending_ipl: Option<(u64, u8)>,
 }
 
 impl VpGuest {
-    /// Run the instruction at PC on the m68k-rs core. `None` when it
-    /// completed (possibly by taking an exception), else the exit it
-    /// surfaced.
-    fn call_out(&mut self, bus: &mut Bus) -> Option<GuestExit> {
-        let (cpu, aux) = (&mut self.core.cpu, &mut *self.aux);
-        aux.set_sr_noint_nosp(cpu.sr());
-        aux.dar.copy_from_slice(&cpu.r[..16]);
-        aux.sp[0] = cpu.usp;
-        aux.sp[4] = cpu.isp;
-        aux.sp[6] = cpu.msp;
-        aux.pc = cpu.pc;
-        aux.vbr = cpu.vbr;
-        aux.sfc = cpu.sfc;
-        aux.dfc = cpu.dfc;
-        aux.cacr = cpu.cacr;
-        aux.mmu_sr = cpu.mmusr;
-        // It translates for itself, from the same registers and tables.
-        aux.mmu_tc = cpu.tc;
-        aux.pmmu_enabled = cpu.tc & 0x8000 != 0;
-        [aux.itt0, aux.itt1, aux.dtt0, aux.dtt1] = cpu.ttr;
-        aux.mmu_srp_aptr = cpu.srp;
-        aux.mmu_crp_aptr = cpu.urp;
-        aux.atc.flush_all();
-        aux.int_level = 0;
-
-        // These are privileged: a user's takes an exception with a shorter frame.
-        let supervisor_sp = if cpu.supervisor() { cpu.r[15] } else { cpu.isp };
-        let result = aux.step(bus);
-        *self.called_out.entry(aux.ir as u16 & 0xFFC0).or_default() += 1;
-
-        cpu.r[..16].copy_from_slice(&aux.dar);
-        // The banks are set directly: `dar` already holds the active A7.
-        cpu.sys = aux.get_sr() & 0xFF00;
-        cpu.ccr = aux.get_sr() as u8;
-        cpu.usp = aux.sp[0];
-        cpu.isp = aux.sp[4];
-        cpu.msp = aux.sp[6];
-        let mmu = (aux.mmu_tc, aux.mmu_srp_aptr, aux.mmu_crp_aptr);
-        // A refused access leaves its 60-byte frame on the stack. The
-        // instruction then never happened, though m68k-rs has already stored
-        // what it read, zero, in the register.
-        let refused = aux.dar[15] == supervisor_sp.wrapping_sub(60);
-        if !refused {
-            cpu.mmusr = aux.mmu_sr;
-        }
-        if mmu != (cpu.tc, cpu.srp, cpu.urp) && !refused {
-            // A 68030's PMOVE to one of them, which m68k-rs accepts.
-            (cpu.tc, cpu.srp, cpu.urp) = mmu;
-            cpu.mmu_changed();
-        }
-        let halted = aux.is_halted();
-        let (ppc, pc) = (aux.ppc, aux.pc);
-        if halted {
-            (cpu.halted, cpu.stopped) = (true, true);
-        }
-        (cpu.ppc, cpu.pc) = (ppc, pc);
-        match result {
-            StepResult::Ok { .. } => None,
-            StepResult::Stopped => Some(GuestExit::Stopped),
-            StepResult::AlineTrap { opcode } => Some(GuestExit::AlineTrap { opcode }),
-            StepResult::FlineTrap { opcode } => Some(GuestExit::FlineTrap { opcode }),
-            StepResult::TrapInstruction { trap_num } => {
-                Some(GuestExit::TrapInstruction { trap_num })
-            }
-            StepResult::Breakpoint { bp_num } => Some(GuestExit::Breakpoint { bp_num }),
-            StepResult::IllegalInstruction { opcode } => {
-                Some(GuestExit::IllegalInstruction { opcode })
-            }
+    fn batch_result(&mut self, r: VpRunResult, bus: &mut Bus) -> GuestBatchResult {
+        GuestBatchResult {
+            cycles: r.instructions as i32,
+            instructions: r.instructions,
+            exit: self.map_exit(r.exit, bus),
         }
     }
 
@@ -198,9 +123,7 @@ impl VpGuest {
             VpExit::Illegal => GuestExit::IllegalInstruction { opcode: opcode() },
             VpExit::Trap(trap_num) => GuestExit::TrapInstruction { trap_num },
             VpExit::Breakpoint(bp_num) => GuestExit::Breakpoint { bp_num },
-            VpExit::WatchedPc(_) | VpExit::Unimplemented => {
-                unreachable!("no watch list is passed, and callouts are handled before mapping")
-            }
+            VpExit::WatchedPc(_) => unreachable!("no watch list is passed"),
         }
     }
 }
@@ -253,25 +176,20 @@ impl GuestCpu for VpGuest {
         );
         VpGuest {
             core: VpCore::new(cache),
-            aux: Box::new(m68k::CpuCore::new()),
-            called_out: BTreeMap::new(),
             retired: 0,
             pending_ipl: None,
         }
     }
 
-    fn set_cpu_model(&mut self, model: CpuModel) {
-        self.aux.set_cpu_type(model.into());
-    }
+    /// Always a 68040, the only model there is to choose.
+    fn set_cpu_model(&mut self, _: CpuModel) {}
 
     fn set_mmu(&mut self, on: bool) {
         self.core.cpu.set_mmu_present(on);
-        self.aux.has_pmmu &= on;
     }
 
     fn reset(&mut self, bus: &mut Bus) {
         self.core.cpu.reset(bus);
-        self.aux.reset_soft();
         self.retired = 0;
         self.pending_ipl = None;
     }
@@ -300,82 +218,27 @@ impl GuestCpu for VpGuest {
         F: FnMut(&mut VpCpu, &mut Bus, i32) -> HookControl,
     {
         let budget = cycle_budget.max(0) as u32;
-        let mut n = 0u32;
-        let exit = loop {
-            let (retired, pending) = (&mut self.retired, &mut self.pending_ipl);
-            let mut hooked = |cpu: &mut VpCpu, bus: &mut Bus| {
-                *retired += 1;
-                if let Some((_, level)) = pending.take_if(|(at, _)| *retired >= *at) {
-                    cpu.set_irq(level);
-                }
-                hook(cpu, bus, 1) == HookControl::Continue
-            };
-            let r = self.core.run_hooked(bus, budget - n, &mut hooked);
-            n += r.instructions;
-            if r.exit != VpExit::Unimplemented {
-                break self.map_exit(r.exit, bus);
-            }
-            if let Some(exit) = self.call_out(bus) {
-                break exit;
-            }
-            n += 1;
-            let (retired, pending) = (&mut self.retired, &mut self.pending_ipl);
+        let (retired, pending) = (&mut self.retired, &mut self.pending_ipl);
+        let r = self.core.run_hooked(bus, budget, |cpu, bus| {
             *retired += 1;
             if let Some((_, level)) = pending.take_if(|(at, _)| *retired >= *at) {
-                self.core.cpu.set_irq(level);
+                cpu.set_irq(level);
             }
-            if hook(&mut self.core.cpu, bus, 1) == HookControl::Return {
-                break GuestExit::BoundaryRequested;
-            }
-            if n >= budget {
-                break GuestExit::BudgetExhausted;
-            }
-        };
-        GuestBatchResult {
-            cycles: n as i32,
-            instructions: n,
-            exit,
-        }
+            hook(cpu, bus, 1) == HookControl::Continue
+        });
+        self.batch_result(r, bus)
     }
 
     fn run_for_cycles(&mut self, bus: &mut Bus, cycle_budget: i32) -> GuestBatchResult {
-        let budget = cycle_budget.max(0) as u32;
-        let mut n = 0u32;
-        let exit = loop {
-            let r = self.core.run(bus, budget.saturating_sub(n), &[]);
-            n += r.instructions;
-            if r.exit != VpExit::Unimplemented {
-                break self.map_exit(r.exit, bus);
-            }
-            if let Some(exit) = self.call_out(bus) {
-                break exit;
-            }
-            n += 1;
-        };
-        self.retired += u64::from(n);
-        GuestBatchResult {
-            cycles: n as i32,
-            instructions: n,
-            exit,
-        }
+        let r = self.core.run(bus, cycle_budget.max(0) as u32, &[]);
+        self.retired += u64::from(r.instructions);
+        self.batch_result(r, bus)
     }
 
     fn report(&self) -> Option<String> {
-        let total: u64 = self.called_out.values().sum();
-        let mut families: Vec<_> = self.called_out.iter().collect();
-        families.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
-        let list: Vec<String> = families
-            .iter()
-            .take(12)
-            .map(|(op, n)| format!("{op:04x}:{n}"))
-            .collect();
         Some(format!(
-            "cpu-core vp: {} blocks decoded, {} cache flushes, {total} instructions called out \
-             to m68k-rs [{}], TC={:#06x}",
-            self.core.cache.decodes,
-            self.core.cache.flushes,
-            list.join(" "),
-            self.core.cpu.tc,
+            "cpu-core vp: {} blocks decoded, {} cache flushes, TC={:#06x}",
+            self.core.cache.decodes, self.core.cache.flushes, self.core.cpu.tc,
         ))
     }
 }
@@ -385,16 +248,23 @@ mod tests {
     use super::*;
     use machine_core::{MachineBus, CHIP_RAM_SIZE, ROM_BASE, ROM_WINDOW_SIZE};
 
-    /// Extension words of PMOVE to these registers.
-    const SRP: u16 = 0x4800;
-    const MMUSR: u16 = 0x6000;
-
     const CODE: usize = 0x400;
     const HANDLER: usize = 0x600;
 
     /// Run at least `steps` instructions of `code`, with every exception vector up to
     /// 63 leading to `handler`, on a CPU that `set_up` has prepared.
     fn run(code: &[u16], handler: &[u16], steps: i32, set_up: impl FnOnce(&mut VpCpu)) -> VpGuest {
+        let (guest, exit) = run_to_exit(code, handler, steps, set_up);
+        assert!(matches!(exit, GuestExit::BudgetExhausted));
+        guest
+    }
+
+    fn run_to_exit(
+        code: &[u16],
+        handler: &[u16],
+        steps: i32,
+        set_up: impl FnOnce(&mut VpCpu),
+    ) -> (VpGuest, GuestExit) {
         let mut rom = vec![0u8; ROM_WINDOW_SIZE];
         for vector in 2..64 {
             rom[vector * 4..][..4].copy_from_slice(&(ROM_BASE + HANDLER as u32).to_be_bytes());
@@ -419,47 +289,33 @@ mod tests {
         guest.reset(&mut bus);
         set_up(&mut guest.core.cpu);
         let r = guest.run_for_cycles(&mut bus, steps);
-        assert!(r.instructions >= steps as u32);
-        guest
+        (guest, r.exit)
     }
 
-    /// Run a PMOVE from (A0), as `ext` says, with translation on. Only the
-    /// low 16 MB is mapped, by the transparent translation registers.
-    fn pmove(ext: u16, a0: u32) -> VpGuest {
-        let guest = run(&[0xF010, ext], &[], 1, |cpu| {
-            cpu.r[8] = a0;
-            cpu.ttr = [0xC000; 4];
-            cpu.srp = 0x10_0000; // no valid descriptor
-            cpu.tc = 0x8000;
-            cpu.mmusr = 0x1234;
-            cpu.mmu_changed();
-        });
-        assert_eq!(guest.called_out.len(), 1);
-        guest
-    }
-
+    /// A 68030's MMU instruction is a Line-F here, and touches nothing.
     #[test]
-    fn a_called_out_pmove_sets_the_root_pointer() {
-        let guest = pmove(SRP, 0x11_0000);
-        assert_eq!(guest.core.cpu.srp, 0x12_0000);
-        assert_eq!(guest.core.cpu.pc, ROM_BASE + 0x404);
-    }
-
-    #[test]
-    fn a_refused_pmove_changes_no_register() {
-        for ext in [SRP, MMUSR] {
-            let guest = pmove(ext, 0x0100_0000);
-            let cpu = &guest.core.cpu;
-            assert_eq!((cpu.srp, cpu.tc, cpu.mmusr), (0x10_0000, 0x8000, 0x1234));
-            assert_eq!((cpu.pc, cpu.r[15]), (ROM_BASE + 0x600, 0x18_0000 - 60));
-            assert!(!cpu.halted);
+    fn a_pmove_takes_the_line_f_trap() {
+        let mut guest = None;
+        for sys in [0x2700, 0] {
+            let (g, exit) = run_to_exit(&[0xF010, 0x4800], &[], 1, |cpu| {
+                cpu.r[8] = 0x11_0000;
+                cpu.srp = 0x10_0000;
+                cpu.isp = cpu.r[15];
+                cpu.sys = sys;
+            });
+            assert!(matches!(exit, GuestExit::FlineTrap { opcode: 0xF010 }));
+            let cpu = &g.core.cpu;
+            assert_eq!((cpu.srp, cpu.tc), (0x10_0000, 0));
+            assert_eq!(cpu.ppc, ROM_BASE + CODE as u32);
+            guest = Some(g);
         }
+        assert_eq!(guest.map(|g| g.retired), Some(0));
     }
 
     /// What a 68040 leaves to software runs here too, and leaves its
     /// exception for the next floating-point instruction.
     #[test]
-    fn fsin_holds_its_exception_without_a_callout() {
+    fn fsin_holds_its_exception() {
         let code = [
             0xF23C, 0x4000, 0x0000, 0x0001, // FMOVE.L #1,FP0
             0xF23C, 0x9000, 0x0000, 0x0200, // FMOVE.L #$200,FPCR: INEX2
@@ -480,6 +336,5 @@ mod tests {
         assert_eq!((cpu.r[7], cpu.r[0]), (1, 0x4160_0000));
         assert_eq!(cpu.r[1], 1f32.sin().to_bits());
         assert_eq!(cpu.fpu.fpiar, ROM_BASE + HANDLER as u32 + 12);
-        assert!(guest.called_out.is_empty());
     }
 }

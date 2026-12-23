@@ -21,14 +21,12 @@ default everywhere, and the board crates do not use this core.
 
 | Missing | What happens instead |
 |---|---|
-| 68030-form PMMU instructions | the adapter runs that one instruction on an m68k-rs core and counts it by opcode family (end-of-run `cpu-core vp:` line) |
 | Code changed without a cache flush | the old translation keeps running. Only CINV/CPUSH naming the instruction cache, or MOVEC to CACR, discards code. The proposal's §4.7 source check is not built |
 | Bus errors | only the MMU raises them; absent memory is open bus |
 
-The first is all that still needs m68k-rs, and only for software that probes
-for a 68030's MMU. None of our images does: a 4,400-frame boot, cpubench, devtest
-and soak make no callout at all. (Before the FPU was built the boot made 9,813,
-nearly all FSAVE and FRESTORE.)
+Nothing is handed to m68k-rs any more, and the adapter no longer contains one.
+(Before the FPU was built a boot handed over 9,813 instructions, nearly all FSAVE and
+FRESTORE.)
 
 ## The FPU
 
@@ -121,14 +119,15 @@ Limits:
   the refused part, as in m68k-rs. The manual says those of the whole
   operand, and m68k-rs is about to (its PR #343). T0 does not trace CINV, CPUSH or STOP,
   which the manual says it should.
-- A real 68040 has no 68030-form MMU instructions and takes Line-F. m68k-rs
-  accepts them in supervisor state for 68040.library's sake, and so do we, by
-  handing them to it. To be decided when m68k-rs goes.
+- The 68030's MMU instructions (`$F0xx`: PMOVE, and its PFLUSH and PTEST) take
+  Line-F, as on a real 68040; Emu68 does the same. The owner's decision,
+  2026-12-23. m68k-rs accepts them in supervisor state, so a guest that uses
+  one behaves differently on the two cores. None of our images does.
 - The M bit is dropped in user state, as in m68k-rs. A 68040 is believed to
   keep it, and use the master stack for the next exception. Neither exec nor
   AROS runs that way.
 
-`--no-mmu` turns translation off in either core. It also makes the
+`--no-mmu` turns translation off in either core. On m68k-rs it also makes the
 68030-form MMU probes trap instead of being ignored. A log replays only under
 the setting it was recorded with.
 

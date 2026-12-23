@@ -510,8 +510,6 @@ pub enum Op {
         reg: Reg,
         store: bool,
     },
-    /// Implemented by the 68040 but not by this core yet.
-    Callout,
     /// Anything for the FPU.
     Fp(FpOp),
 }
@@ -645,7 +643,6 @@ impl Op {
                 | Pflush
                 | Ptest { .. }
                 | Moves { .. }
-                | Callout
                 | Fp(FpOp::Bcc { .. } | FpOp::Dbcc { .. } | FpOp::Trapcc { .. })
         )
     }

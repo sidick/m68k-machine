@@ -526,9 +526,6 @@ fn float_sequences_match_m68k_rs() {
             // Both cores decode afresh, so code may be written over.
             core.flush_cache();
             let r = core.run_hooked(&mut VpMemory::new(&mut buf), 1, |_, _| true);
-            if r.exit == VpExit::Unimplemented {
-                break;
-            }
             let rs = o.cpu.step(&mut o.bus);
             if r.exit == VpExit::Fline && matches!(rs, StepResult::Ok { .. }) {
                 // m68k-rs takes a held exception before noticing that this is
