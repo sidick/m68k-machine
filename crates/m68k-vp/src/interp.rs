@@ -230,6 +230,11 @@ impl<'a> VpCore<'a> {
                     exit: VpExit::BudgetExhausted,
                 };
             }
+            if pc & 1 != 0 {
+                self.address_error(bus);
+                n += 1;
+                continue;
+            }
             if self.cpu.mmu.on {
                 let exit = self.run_mapped_block(bus, &mut n);
                 if exit == Some(VpExit::Stopped) && self.cpu.irq_serviceable() {
@@ -371,6 +376,17 @@ impl<'a> VpCore<'a> {
                     exit: VpExit::BudgetExhausted,
                 };
             }
+            if self.cpu.pc & 1 != 0 {
+                self.address_error(bus);
+                n += 1;
+                if !hook(&mut self.cpu, bus) || bus.take_boundary_request() {
+                    return VpRunResult {
+                        instructions: n,
+                        exit: VpExit::BoundaryRequested,
+                    };
+                }
+                continue;
+            }
             let cpu = &mut self.cpu;
             let on = cpu.mmu.on;
             let mut undo = if on { Undo::new(cpu) } else { Undo::NONE };
@@ -425,6 +441,11 @@ impl<'a> VpCore<'a> {
                     Flow::Next if !instr.retire => continue,
                     Flow::Next => (instr.next_pc(), false),
                     Flow::Jump(pc) => (pc, true),
+                    Flow::Exit(VpExit::Stopped) if trace & SR_T1 != 0 => {
+                        // The trace exception ends the stopped state.
+                        cpu.stopped = false;
+                        (instr.next_pc(), false)
+                    }
                     Flow::Exit(e) => {
                         cpu.ppc = instr.pc;
                         n += settle_exit(cpu, instr, e);
@@ -472,6 +493,16 @@ impl<'a> VpCore<'a> {
                 }
             }
         }
+    }
+
+    /// A change of flow went to an odd address. As in m68k-rs, the frame's
+    /// PC is that address and its extra long the same with bit 0 clear.
+    #[cold]
+    #[inline(never)]
+    fn address_error<B: VpBus>(&mut self, bus: &mut B) {
+        let pc = self.cpu.pc;
+        self.cpu.ppc = pc;
+        self.cpu.exception(bus, VEC_ADDRESS, pc, Some(pc & !1));
     }
 
     /// Work due between blocks: a pending code flush, then interrupts.
@@ -697,6 +728,7 @@ fn modify<B: VpBus>(
     } else {
         let a = addr(cpu, ea);
         let old = read(bus, a, size);
+        bus.note_operand(a, size.bytes(), old as u64);
         let v = f(cpu, old);
         write(bus, a, v, size);
     }
@@ -1037,6 +1069,7 @@ fn bitfield<B: VpBus>(cpu: &mut CpuState, bus: &mut B, op: BfOp, ea: Ea, ext: u1
             4 => bus.read32(a) as u64,
             _ => (bus.read32(a) as u64) << 8 | bus.read8(a.wrapping_add(4)) as u64,
         };
+        bus.note_operand(a, nbytes, whole);
         (a, nbytes, whole, nbytes * 8 - bit - width)
     };
     let field = (whole >> down) as u32 & ones;
@@ -1070,15 +1103,8 @@ fn bitfield<B: VpBus>(cpu: &mut CpuState, bus: &mut B, op: BfOp, ea: Ea, ext: u1
         0 => r!(cpu, base) = (whole as u32).rotate_right(offset & 31),
         1 => bus.write8(base, whole as u8),
         2 => bus.write16(base, whole as u16),
-        3 => {
-            bus.write16(base, (whole >> 8) as u16);
-            bus.write8(base.wrapping_add(2), whole as u8);
-        }
         4 => bus.write32(base, whole as u32),
-        _ => {
-            bus.write32(base, (whole >> 8) as u32);
-            bus.write8(base.wrapping_add(4), whole as u8);
-        }
+        _ => bus.write_odd(base, nbytes, whole),
     }
 }
 
@@ -1130,9 +1156,9 @@ fn movem_load<B: VpBus>(cpu: &mut CpuState, bus: &mut B, mask: u16, size: Size, 
 fn rte<B: VpBus>(cpu: &mut CpuState, bus: &mut B, instr: &IrInstr) -> Flow {
     loop {
         let sp = cpu.r[15];
+        let format = bus.read16(sp.wrapping_add(6)) >> 12;
         let sr = bus.read16(sp);
         let pc = bus.read32(sp.wrapping_add(2));
-        let format = bus.read16(sp.wrapping_add(6)) >> 12;
         let size = match format {
             0 | 1 => 8,
             2 | 3 => 12,
@@ -1149,6 +1175,11 @@ fn rte<B: VpBus>(cpu: &mut CpuState, bus: &mut B, instr: &IrInstr) -> Flow {
             }
             _ => return raise(cpu, bus, VEC_FORMAT, instr.pc, None),
         };
+        if bus.faulted() {
+            // Before the SR, which could switch and so change a stack
+            // pointer that undoing the instruction does not restore.
+            return Flow::Jump(pc);
+        }
         cpu.r[15] = sp.wrapping_add(size);
         cpu.set_sr(sr);
         if format != 1 {
@@ -1275,6 +1306,7 @@ fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Flow {
             let b = value(cpu, bus, src, size);
             let a = addr(cpu, dst);
             let old = read(bus, a, size);
+            bus.note_operand(a, size.bytes(), old as u64);
             let v = alu(cpu, op, old, b, size, fl);
             if op != AluOp::Cmp {
                 write(bus, a, v, size);
@@ -1588,12 +1620,9 @@ fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Flow {
         }
 
         Op::Bcc { cond: cc, target } => {
-            let next = if cond(cpu.ccr, cc) {
-                target
-            } else {
-                i.next_pc()
-            };
-            return Flow::Jump(next);
+            if cond(cpu.ccr, cc) {
+                return Flow::Jump(target);
+            }
         }
         Op::Bra { target } => return Flow::Jump(target),
         Op::Dbcc {

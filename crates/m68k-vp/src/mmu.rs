@@ -69,15 +69,23 @@ pub(crate) struct Fault {
     tail: bool,
     /// Raised by exception entry itself: a double bus fault.
     pub(crate) fatal: bool,
+    /// What a read-modify-write had read from there.
+    old: Option<u32>,
 }
 
-/// A write whose fault handler cleared WB3S.V: the instruction at `pc` is
-/// restarted, but its write to `addr` is taken as done.
+/// A write whose fault handler cleared WB3S.V. The instruction is restarted
+/// but this write is taken as done, and the instruction reads there what it
+/// read the first time, not what the handler may have stored since.
 #[derive(Clone, Copy, Debug)]
 struct Absorbed {
-    pc: u32,
     addr: u32,
+    size: u32,
+    old: Option<u32>,
 }
+
+/// More than any instruction can have refused one at a time: a MOVEM.L of
+/// all registers, one of them split by a page end.
+const MAX_ABSORBED: usize = 20;
 
 #[derive(Clone, Debug)]
 pub struct Mmu {
@@ -98,9 +106,22 @@ pub struct Mmu {
     tail: bool,
     in_exception: bool,
     pub(crate) fault: Option<Fault>,
-    absorbed: Option<Absorbed>,
+    /// Writes absorbed so far for the instruction at `absorbed_pc`. They
+    /// are kept until it completes: each later refusal restarts it.
+    absorbed: [Absorbed; MAX_ABSORBED],
+    absorbed_n: usize,
+    absorbed_pc: u32,
     /// `absorbed` applies to the instruction now running.
     absorbing: bool,
+    /// The latest refused write and its instruction, for RTE to recognize.
+    refused: Option<(u32, Absorbed)>,
+    /// What this instruction read from an operand it is going to write:
+    /// address, size (0 for none) and value.
+    operand: (u32, u32, u64),
+    /// Parts of a split write that were allowed when a later one was not:
+    /// physical address, value and size. m68k-rs stores them.
+    #[cfg(test)]
+    pub(crate) withheld: ([(u32, u32, u32); 4], usize),
 
     /// While decoding: the page the block started in, whether this is its
     /// first instruction (the only one allowed to leave that page), where
@@ -128,8 +149,18 @@ impl Mmu {
             tail: false,
             in_exception: false,
             fault: None,
-            absorbed: None,
+            absorbed: [Absorbed {
+                addr: 0,
+                size: 0,
+                old: None,
+            }; MAX_ABSORBED],
+            absorbed_n: 0,
+            absorbed_pc: 0,
             absorbing: false,
+            refused: None,
+            operand: (0, 0, 0),
+            #[cfg(test)]
+            withheld: ([(0, 0, 0); 4], 0),
             home: 0,
             first: false,
             second: None,
@@ -163,9 +194,10 @@ impl Mmu {
         self.supervisor = supervisor;
         self.in_exception = false;
         self.mode = if supervisor { VALID | SUPER } else { VALID };
-        if self.locked || self.absorbed.is_some() {
+        self.operand.1 = 0;
+        if self.locked || self.absorbed_n != 0 {
             self.locked = false;
-            self.absorbing = self.absorbed.is_some_and(|a| a.pc == pc);
+            self.absorbing = self.absorbed_n != 0 && self.absorbed_pc == pc;
             self.set_mode();
         }
     }
@@ -175,12 +207,62 @@ impl Mmu {
     pub(crate) fn retired(&mut self) {
         if self.absorbing {
             self.absorbing = false;
-            self.absorbed = None;
+            self.absorbed_n = 0;
         }
     }
 
     pub(crate) fn absorb_write(&mut self, pc: u32, addr: u32) {
-        self.absorbed = Some(Absorbed { pc, addr });
+        if self.absorbed_pc != pc {
+            self.absorbed_n = 0;
+        }
+        self.absorbed_pc = pc;
+        let write = match self.refused {
+            Some((at, w)) if at == pc && w.addr == addr => w,
+            // Something else faulted in between: only the address is known.
+            _ => Absorbed {
+                addr,
+                size: 0,
+                old: None,
+            },
+        };
+        if self.absorbed_n < MAX_ABSORBED {
+            self.absorbed[self.absorbed_n] = write;
+            self.absorbed_n += 1;
+        }
+    }
+
+    fn is_absorbed(&self, addr: u32) -> bool {
+        self.absorbing
+            && self.absorbed[..self.absorbed_n]
+                .iter()
+                .any(|a| a.addr == addr)
+    }
+
+    /// `v`, just read from memory, with any absorbed write's bytes as they
+    /// were before its handler ran.
+    fn before_absorbed(&self, addr: u32, size: u32, mut v: u32) -> u32 {
+        for a in &self.absorbed[..self.absorbed_n] {
+            let Some(old) = a.old else { continue };
+            for i in 0..size {
+                let k = addr.wrapping_add(i).wrapping_sub(a.addr);
+                if k < a.size {
+                    let byte = old >> ((a.size - 1 - k) * 8) & 0xFF;
+                    let shift = (size - 1 - i) * 8;
+                    v = v & !(0xFF << shift) | byte << shift;
+                }
+            }
+        }
+        v
+    }
+
+    /// The part of the noted operand at `addr`, if it covers that.
+    fn operand_part(&self, addr: u32, size: u32) -> Option<u32> {
+        let (base, len, v) = self.operand;
+        let k = addr.wrapping_sub(base);
+        (k < len && k + size <= len).then(|| {
+            let v = v >> ((len - k - size) * 8);
+            (v & ((1 << (size * 8)) - 1)) as u32
+        })
     }
 
     fn page_mask(&self) -> u32 {
@@ -331,6 +413,11 @@ impl<B: VpBus> MmuBus<'_, B> {
             locked: self.mmu.locked,
             tail: self.mmu.tail,
             fatal: self.mmu.in_exception,
+            old: if write {
+                self.mmu.operand_part(addr, size)
+            } else {
+                None
+            },
         });
         self.mmu.set_mode();
     }
@@ -360,24 +447,44 @@ impl<B: VpBus> MmuBus<'_, B> {
             let lo = self.tail(|b| b.slow_read(addr.wrapping_add(half), half));
             return hi << (half * 8) | lo;
         }
-        match (self.operand(addr, size, false, 0), size) {
-            (None, _) => 0,
+        let v = match (self.operand(addr, size, false, 0), size) {
+            (None, _) => return 0,
             (Some(p), 1) => self.bus.read8(p) as u32,
             (Some(p), 2) => self.bus.read16(p) as u32,
             (Some(p), _) => self.bus.read32(p),
+        };
+        if self.mmu.absorbing {
+            self.mmu.before_absorbed(addr, size, v)
+        } else {
+            v
         }
     }
 
     #[cold]
     #[inline(never)]
     fn slow_write(&mut self, addr: u32, v: u32, size: u32) {
+        #[cfg(test)]
+        if !self.mmu.in_exception && self.mmu.fault.is_none() {
+            self.mmu.withheld.1 = 0;
+        }
+        // Check every part before storing any. A read-modify-write that is
+        // restarted must not find its own first half already changed.
+        if self.crosses(addr, size) {
+            self.write_parts(addr, v, size, false);
+        }
+        self.write_parts(addr, v, size, true);
+    }
+
+    /// Store each part that lies within a page, or only see whether it may
+    /// be stored.
+    fn write_parts(&mut self, addr: u32, v: u32, size: u32, store: bool) {
         if self.mmu.fault.is_some() {
             return;
         }
         if size > 1 && self.crosses(addr, size) {
             let half = size / 2;
-            self.slow_write(addr, v >> (half * 8), half);
-            self.tail(|b| b.slow_write(addr.wrapping_add(half), v, half));
+            self.write_parts(addr, v >> (half * 8), half, store);
+            self.tail(|b| b.write_parts(addr.wrapping_add(half), v, half, store));
             return;
         }
         let v = if size < 4 {
@@ -385,15 +492,25 @@ impl<B: VpBus> MmuBus<'_, B> {
         } else {
             v
         };
-        if self.mmu.absorbing && self.mmu.absorbed.is_some_and(|a| a.addr == addr) {
-            self.mmu.absorbed = None;
+        if self.mmu.is_absorbed(addr) {
             return;
         }
-        match (self.operand(addr, size, true, v), size) {
-            (None, _) => {}
-            (Some(p), 1) => self.bus.write8(p, v as u8),
-            (Some(p), 2) => self.bus.write16(p, v as u16),
-            (Some(p), _) => self.bus.write32(p, v),
+        let Some(p) = self.operand(addr, size, true, v) else {
+            return;
+        };
+        if !store {
+            #[cfg(test)]
+            if !self.mmu.in_exception {
+                let (parts, n) = &mut self.mmu.withheld;
+                parts[*n] = (p, v, size);
+                *n += 1;
+            }
+            return;
+        }
+        match size {
+            1 => self.bus.write8(p, v as u8),
+            2 => self.bus.write16(p, v as u16),
+            _ => self.bus.write32(p, v),
         }
     }
 
@@ -526,6 +643,25 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
         self.mmu.space = fc;
         self.mmu.set_mode();
     }
+    #[inline(always)]
+    fn note_operand(&mut self, addr: u32, size: u32, value: u64) {
+        self.mmu.operand = (addr, size, value);
+    }
+    fn write_odd(&mut self, addr: u32, size: u32, value: u64) {
+        let last = addr.wrapping_add(size - 1);
+        #[cfg(test)]
+        if !self.mmu.in_exception && self.mmu.fault.is_none() {
+            self.mmu.withheld.1 = 0;
+        }
+        for store in [false, true] {
+            self.write_parts(addr, (value >> 8) as u32, size - 1, store);
+            self.write_parts(last, value as u32, 1, store);
+        }
+    }
+    #[inline(always)]
+    fn faulted(&self) -> bool {
+        self.mmu.fault.is_some()
+    }
     fn absorb_write(&mut self, pc: u32, addr: u32) {
         if self.mmu.fault.is_none() {
             self.mmu.absorb_write(pc, addr);
@@ -567,6 +703,14 @@ pub(crate) fn access_error<B: VpBus>(cpu: &mut CpuState, t: &mut MmuBus<'_, B>) 
     if f.fatal {
         cpu.halt();
         return;
+    }
+    if f.write {
+        let write = Absorbed {
+            addr: f.addr,
+            size: f.size,
+            old: f.old,
+        };
+        t.mmu.refused = Some((cpu.ppc, write));
     }
     let sr = cpu.sr();
     cpu.enter_supervisor();

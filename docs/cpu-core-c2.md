@@ -69,10 +69,20 @@ Limits:
   flags that no later instruction in the block reads. A handler that
   restarts the instruction cannot tell. One that skips it could.
 - A handler may clear WB3S.V to say it has done the refused write itself.
-  That is honoured, except for an FPU store, which m68k-rs runs: that one
-  would fault again.
+  The instruction is restarted without that write, and reads there what it
+  read the first time. Two exceptions: an FPU store, which m68k-rs runs,
+  would fault again; and if another write was refused before the handler
+  returned, a read-modify-write reads memory as it now is.
+- For an access split by a page end, the frame gives the address and size of
+  the refused part, as in m68k-rs. The manual says those of the whole
+  operand. T0 does not trace CINV, CPUSH, STOP or some FPU instructions,
+  which the manual says it should.
+- The M bit is dropped in user state, as in m68k-rs. A 68040 is believed to
+  keep it, and use the master stack for the next exception. Neither exec nor
+  AROS runs that way.
 
-`--no-mmu` turns translation off in either core. A log replays only under
+`--no-mmu` turns translation off in either core. It also makes the
+68030-form MMU probes trap instead of being ignored. A log replays only under
 the setting it was recorded with.
 
 ## Evidence
@@ -125,9 +135,13 @@ Under translation these differences from m68k-rs are allowed, not matched:
 - which fault wins when an instruction near a page end has more than one,
   and how much of an illegal or privileged one is fetched there;
 - LINK.L after a refused push: m68k-rs goes on fetching;
+- three trace cases and split writes, where m68k-rs is wrong;
 - blocks that end in a fault: registers and PC are compared, not the frame.
 
-m68k-rs is the only oracle here. A mistake both cores share is invisible.
+m68k-rs is the only oracle here. A mistake both cores share is invisible
+to it. Review found several of those; `docs/m68k-rs-issues.md` lists the
+ones to take upstream, with reproductions. The fuzz also passes against
+upstream's published 0.19.0.
 
 ## Speed
 
@@ -171,6 +185,8 @@ The kernels use flat memory, not the machine's bus.
 - The prototype never set the condition codes for several instruction
   classes, and dropped flags that were live across a block's end. Its gate
   did not compare SR, so it could not see either.
+- Jumping to an odd address, and tracing STOP, were both missing until
+  review; T0 also wrongly traced branches that were not taken.
 - STOP must not stop when its new mask admits an interrupt already pending.
 - The replay log recorded instruction fetches from boards' boot ROMs as
   device reads, which only a core with m68k-rs's exact fetch pattern could

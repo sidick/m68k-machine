@@ -60,6 +60,27 @@ pub trait VpBus {
     /// MOVES: use this function code instead of the CPU state's.
     #[doc(hidden)]
     fn set_space(&mut self, _fc: Option<u8>) {}
+    /// The instruction read `value` from the `size` bytes at `addr` and is
+    /// about to write there.
+    #[doc(hidden)]
+    fn note_operand(&mut self, _addr: u32, _size: u32, _value: u64) {}
+    /// Store the low `size` bytes (3 or 5) of `value`: all but the last
+    /// byte in one access, then that.
+    #[doc(hidden)]
+    fn write_odd(&mut self, addr: u32, size: u32, value: u64) {
+        if size == 3 {
+            self.write16(addr, (value >> 8) as u16);
+        } else {
+            self.write32(addr, (value >> 8) as u32);
+        }
+        self.write8(addr.wrapping_add(size - 1), value as u8);
+    }
+    /// An access of the current instruction was refused, so everything it
+    /// has read since is meaningless.
+    #[doc(hidden)]
+    fn faulted(&self) -> bool {
+        false
+    }
     /// RTE from an access error whose handler disposed of the write.
     #[doc(hidden)]
     fn absorb_write(&mut self, _pc: u32, _addr: u32) {}

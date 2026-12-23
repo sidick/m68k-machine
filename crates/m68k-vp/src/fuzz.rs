@@ -258,6 +258,11 @@ impl Case {
             regs,
             other_sp: 0x1700 + (rng.next() & 0x03FC),
             sr: (rng.next() as u16 & 0x071F)
+                | if rng.next().is_multiple_of(8) {
+                    (rng.next() as u16 & 3) << 14
+                } else {
+                    0
+                }
                 | if rng.next().is_multiple_of(4) {
                     0
                 } else {
@@ -425,7 +430,16 @@ fn same_exit(vp: VpExit, rs: StepResult) -> bool {
 /// checks privilege before fetching them.
 fn early_privilege(case: &Case) -> bool {
     let op = case.code[0];
-    case.sr & SR_S == 0 && (op & 0xFF00 == 0x0E00 || op & 0xFFC0 == 0x40C0 || op & 0xFFC0 == 0x46C0)
+    case.sr & SR_S == 0
+        && (op & 0xFF00 == 0x0E00
+            || op & 0xFFC0 == 0x40C0
+            || op & 0xFFC0 == 0x46C0
+            || matches!(op, 0x007C | 0x027C | 0x0A7C | 0x4E72 | 0x4E7A | 0x4E7B))
+}
+
+/// The frame of a trace exception could not be stacked.
+fn trace_double_fault(case: &Case, core: &VpCore, o: &Oracle) -> bool {
+    case.sr & (SR_T1 | SR_T0) != 0 && core.cpu.halted && !o.cpu.is_halted()
 }
 
 fn at_page_end(case: &Case) -> bool {
@@ -479,6 +493,7 @@ fn stacked(core: &mut VpCore, buf: &[u8], at: u32) -> u32 {
 fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String> {
     let mut o = case.oracle();
     case.load(core, buf);
+    core.cpu.mmu.withheld.1 = 0;
     let mut mem = VpMemory::new(buf);
     let r = core.run_hooked(&mut mem, 1, |_, _| true);
     if r.exit == VpExit::Unimplemented {
@@ -530,6 +545,15 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
             };
         }
     }
+    let withheld = core.cpu.mmu.withheld;
+    if access_error_at(core, buf, core.cpu.r[15]) {
+        // m68k-rs stores what it can of a split write before the refusal.
+        let (parts, n) = withheld;
+        for (at, v, size) in &parts[..n] {
+            let at = *at as usize % buf.len();
+            buf[at..][..*size as usize].copy_from_slice(&v.to_be_bytes()[4 - *size as usize..]);
+        }
+    }
     let bitfield = case.code[0] & 0xF8C0 == 0xE8C0;
     if fetch_fault(core, &o) || bitfield && access_error_at(core, buf, core.cpu.r[15]) {
         // The size of a refused instruction fetch: m68k-rs reports how its
@@ -565,6 +589,16 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
         // m68k-rs's LINK.L fetches its displacement even after the push was
         // refused, from the handler it is about to enter.
         Some(_) if case.code[0] & 0xFFF8 == 0x4808 && faulted => Ok(false),
+        // Which part of a missing frame RTE reads first.
+        Some(_) if case.code[0] == 0x4E73 && faulted => Ok(false),
+        // See `known_bugs` for these two.
+        Some(_)
+            if (case.code[0] & 0xF0F8 == 0x50C8 || case.code[0] == 0x4E73)
+                && case.sr & (SR_T1 | SR_T0) == SR_T0 =>
+        {
+            Ok(false)
+        }
+        Some(_) if trace_double_fault(case, core, &o) => Ok(false),
         Some(d) => Err(d),
         None => Ok(true),
     }
@@ -763,6 +797,10 @@ fn blocks(mapped: bool) {
             skipped += 1;
             continue;
         }
+        if trace_double_fault(&case, &core, &o) {
+            skipped += 1;
+            continue;
+        }
         match diff(
             &o,
             &core,
@@ -791,94 +829,161 @@ fn blocks(mapped: bool) {
     );
 }
 
-/// Run a program whose pages map to themselves, except that logical page 5
-/// is invalid, on both cores, `vp` both one instruction and one block at a
-/// time. The access error handler is `handler`. D7 counts how often it ran.
-fn program(code: &[u16], handler: &[u16], steps: u32) -> VpCpu {
-    const ROOT: u32 = TABLES;
-    let mut tables = vec![(ROOT, 0x8202), (ROOT + 0x200, 0x8402)];
-    for page in 0..16 {
-        let valid = (page != 5) as u32;
-        tables.push((ROOT + 0x400 + page * 4, page << 12 | valid));
+/// A program whose pages map to themselves, except as `pages` says, with
+/// one handler for access errors, address errors and traces.
+struct Program<'a> {
+    sr: u16,
+    code: &'a [u16],
+    handler: &'a [u16],
+    /// (page number, descriptor)
+    pages: &'a [(u32, u32)],
+    /// (address, long)
+    data: &'a [(usize, u32)],
+}
+
+const PROGRAM: Program = Program {
+    sr: SR_S,
+    code: &[],
+    handler: &[],
+    pages: &[(5, 0x5000)],
+    data: &[],
+};
+
+/// What a program left behind.
+struct End {
+    r: [u32; 16],
+    pc: u32,
+    halted: bool,
+    mem: Vec<u8>,
+}
+
+impl End {
+    fn long(&self, at: usize) -> u32 {
+        u32::from_be_bytes(self.mem[at..at + 4].try_into().unwrap())
     }
-    let mut regs = [0; 16];
-    regs[8] = 0x5000; // A0: the invalid page
-    regs[9] = ROOT + 0x400; // A1: the page descriptors
-    regs[10] = 0x6000; // A2, A3: two ordinary pages
-    regs[11] = 0x7000;
-    regs[15] = 0x4000;
-    let case = Case {
-        regs,
-        other_sp: 0x3F00,
-        sr: 0x2000,
-        code: code.to_vec(),
-        mem_seed: 1,
-        pc: 0x1000,
-        mmu: Some(Mapping {
-            tc: 0x8000,
-            ttr: [0; 4],
-            tables,
-            srp: ROOT,
-            urp: ROOT,
-            sfc: 0,
-            dfc: 0,
-        }),
-    };
-    let patch = |mem: &mut [u8]| {
-        mem[8..12].copy_from_slice(&0x2000u32.to_be_bytes());
-        for (at, words) in [
-            (0x2000, handler),
-            // Two versions of a subroutine: MOVEQ #1/#2,D1; RTS.
-            (0x6100, &[0x7201, 0x4E75][..]),
-            (0x7100, &[0x7202, 0x4E75][..]),
-        ] {
-            for (i, w) in words.iter().enumerate() {
-                mem[at + i * 2..][..2].copy_from_slice(&w.to_be_bytes());
-            }
+}
+
+impl Program<'_> {
+    /// Run on `vp`, one instruction and one block at a time, which must
+    /// agree, and on m68k-rs, which the caller compares.
+    fn run(&self) -> (End, End) {
+        self.run_with_d0(0)
+    }
+
+    fn run_with_d0(&self, d0: u32) -> (End, End) {
+        const STEPS: u32 = 40;
+        const ROOT: u32 = TABLES;
+        let mut tables = vec![(ROOT, 0x8202), (ROOT + 0x200, 0x8402)];
+        for page in 0..16 {
+            let desc = self.pages.iter().find(|p| p.0 == page);
+            let desc = desc.map_or(page << 12 | 1, |p| p.1);
+            tables.push((ROOT + 0x400 + page * 4, desc));
         }
-    };
-    let mut end = None;
-    for hooked in [true, false] {
+        let mut regs = [0; 16];
+        regs[0] = d0;
+        regs[8] = 0x5000; // A0: by default the invalid page
+        regs[9] = ROOT + 0x400; // A1: the page descriptors
+        regs[10] = 0x6000; // A2, A3: two ordinary pages
+        regs[11] = 0x7000;
+        regs[15] = 0x4000;
+        let case = Case {
+            regs,
+            other_sp: 0x3F00,
+            sr: self.sr,
+            code: self.code.to_vec(),
+            mem_seed: 1,
+            pc: 0x1000,
+            mmu: Some(Mapping {
+                tc: 0x8000,
+                ttr: [0; 4],
+                tables,
+                srp: ROOT,
+                urp: ROOT,
+                sfc: 0,
+                dfc: 0,
+            }),
+        };
+        let patch = |mem: &mut [u8]| {
+            for vector in [2, 3, 9] {
+                mem[vector * 4..][..4].copy_from_slice(&0x2000u32.to_be_bytes());
+            }
+            for (at, words) in [
+                (0x2000, self.handler),
+                // Two versions of a subroutine: MOVEQ #1/#2,D1; RTS.
+                (0x6100, &[0x7201, 0x4E75][..]),
+                (0x7100, &[0x7202, 0x4E75][..]),
+            ] {
+                for (i, w) in words.iter().enumerate() {
+                    mem[at + i * 2..][..2].copy_from_slice(&w.to_be_bytes());
+                }
+            }
+            for &(at, v) in self.data {
+                mem[at..at + 4].copy_from_slice(&v.to_be_bytes());
+            }
+        };
+        let [vp, by_block] = [true, false].map(|hooked| {
+            let mut store = Storage::new();
+            let mut core = store.core();
+            let mut buf = vec![0; MAPPED_MEM];
+            case.load(&mut core, &mut buf);
+            patch(&mut buf);
+            let mut mem = VpMemory::new(&mut buf);
+            if hooked {
+                core.run_hooked(&mut mem, STEPS, |_, _| true);
+            } else {
+                core.run(&mut mem, STEPS, &[]);
+            }
+            End {
+                r: core.cpu.r[..16].try_into().unwrap(),
+                pc: core.cpu.pc,
+                halted: core.cpu.halted,
+                mem: buf,
+            }
+        });
+        assert_eq!((vp.r, vp.pc), (by_block.r, by_block.pc));
+        assert!(vp.mem == by_block.mem);
         let mut o = case.oracle();
         patch(o.bus.as_mut_slice());
-        let mut store = Storage::new();
-        let mut core = store.core();
-        let mut buf = vec![0; MAPPED_MEM];
-        case.load(&mut core, &mut buf);
-        patch(&mut buf);
-        let mut mem = VpMemory::new(&mut buf);
-        let r = if hooked {
-            core.run_hooked(&mut mem, steps, |_, _| true)
-        } else {
-            core.run(&mut mem, steps, &[])
-        };
-        assert_eq!(r.exit, VpExit::BudgetExhausted);
-        for _ in 0..r.instructions {
+        for _ in 0..STEPS {
             o.cpu.step(&mut o.bus);
         }
-        assert_eq!(diff(&o, &core, &buf, 0, None), None, "hooked: {hooked}");
-        end = Some(core.cpu.clone());
+        let rs = End {
+            r: o.cpu.dar,
+            pc: o.cpu.pc,
+            halted: o.cpu.is_halted(),
+            mem: o.bus.as_slice().to_vec(),
+        };
+        (vp, rs)
     }
-    end.unwrap()
+
+    /// Run where the two cores must agree on everything.
+    fn agreed(&self) -> End {
+        let (vp, rs) = self.run();
+        assert_eq!((vp.r, vp.pc, vp.halted), (rs.r, rs.pc, rs.halted));
+        let differs = (0..vp.mem.len()).find(|&i| vp.mem[i] != rs.mem[i]);
+        assert_eq!(differs.map(|i| (i, vp.mem[i], rs.mem[i])), None);
+        vp
+    }
 }
 
 /// The handler makes the page valid and RTE restarts the instruction.
 #[test]
 fn a_handler_can_supply_the_page() {
-    let cpu = program(
-        &[
+    let cpu = Program {
+        code: &[
             0x20FC, 0x1234, 0x5678, // MOVE.L #$12345678,(A0)+
             0x2020, // MOVE.L -(A0),D0
             0x60FE, // BRA.S *
         ],
-        &[
+        handler: &[
             0x5287, // ADDQ.L #1,D7
             0x00A9, 0x0000, 0x0001, 0x0014, // ORI.L #1,(5*4,A1)
             0xF518, // PFLUSHA
             0x4E73, // RTE
         ],
-        20,
-    );
+        ..PROGRAM
+    }
+    .agreed();
     assert_eq!((cpu.r[0], cpu.r[7], cpu.r[8]), (0x1234_5678, 1, 0x5000));
 }
 
@@ -886,19 +991,20 @@ fn a_handler_can_supply_the_page() {
 /// instruction still happens, and the next write faults afresh.
 #[test]
 fn a_handler_can_take_over_the_write() {
-    let cpu = program(
-        &[
+    let cpu = Program {
+        code: &[
             0x20FC, 0x1234, 0x5678, // MOVE.L #$12345678,(A0)+
             0x30FC, 0x0001, // MOVE.W #1,(A0)+
             0x60FE, // BRA.S *
         ],
-        &[
+        handler: &[
             0x5287, // ADDQ.L #1,D7
             0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
             0x4E73, // RTE
         ],
-        20,
-    );
+        ..PROGRAM
+    }
+    .agreed();
     assert_eq!((cpu.r[7], cpu.r[8]), (2, 0x5006));
 }
 
@@ -906,8 +1012,8 @@ fn a_handler_can_take_over_the_write() {
 /// with no instruction cache flush: a 68040's caches are physical.
 #[test]
 fn a_remapped_page_takes_effect() {
-    let cpu = program(
-        &[
+    let cpu = Program {
+        code: &[
             0x246A, 0x0100, // MOVEA.L ($100,A2),A2
             0x4EB8, 0x6100, // JSR $6100.W
             0x2401, // MOVE.L D1,D2
@@ -917,13 +1023,226 @@ fn a_remapped_page_takes_effect() {
             0x2638, 0x6100, // MOVE.L $6100.W,D3
             0x60FE, // BRA.S *
         ],
-        &[0x4E73],
-        20,
-    );
+        handler: &[0x4E73],
+        ..PROGRAM
+    }
+    .agreed();
     assert_eq!(
         (cpu.r[2], cpu.r[1], cpu.r[3], cpu.r[10]),
         (1, 2, 0x7202_4E75, 0x7201_4E75)
     );
+}
+
+/// A jump to an odd address: vector 3, format $2.
+#[test]
+fn an_odd_target_is_an_address_error() {
+    let end = Program {
+        code: &[0x4EF8, 0x1101], // JMP $1101.W
+        handler: &[
+            0x5287, // ADDQ.L #1,D7
+            0x382F, 0x0006, // MOVE.W (6,A7),D4
+            0x262F, 0x0008, // MOVE.L (8,A7),D3
+            0x60FE, // BRA.S *
+        ],
+        ..PROGRAM
+    }
+    .run()
+    .0;
+    assert_eq!((end.r[7], end.r[4], end.r[3]), (1, 0x200C, 0x1100));
+}
+
+/// RTE through a throwaway frame to a master stack that is not there yet.
+#[test]
+fn a_refused_second_frame_leaves_the_master_stack_alone() {
+    let end = Program {
+        code: &[
+            0x4E7B, 0x8803, // MOVEC A0,MSP
+            0x3F3C, 0x1000, // MOVE.W #$1000,-(A7)
+            0x4878, 0x1100, // PEA $1100.W
+            0x3F3C, 0x3000, // MOVE.W #$3000,-(A7)
+            0x4E73, // RTE
+        ],
+        handler: &[
+            0x5287, // ADDQ.L #1,D7
+            0x00A9, 0x0000, 0x0001, 0x0014, // ORI.L #1,(5*4,A1)
+            0xF518, // PFLUSHA
+            0x4E73, // RTE
+        ],
+        data: &[
+            (0x5000, 0x2000_0000), // SR $2000, PC $00001100, format 0
+            (0x5004, 0x1100_0000),
+            (0x1100, 0x4E7A_3803), // MOVEC MSP,D3
+            (0x1104, 0x60FE_0000), // BRA.S *
+        ],
+        ..PROGRAM
+    }
+    .agreed();
+    assert_eq!((end.r[7], end.r[3]), (1, 0x5008));
+}
+
+/// Where m68k-rs is wrong and this core is not. Each test pins what m68k-rs
+/// does, so it fails when a new version fixes it: then update
+/// `docs/m68k-rs-issues.md`, which describes them.
+mod known_bugs {
+    use super::*;
+
+    /// Count, and say the refused write has been dealt with.
+    const TAKE_OVER: &[u16] = &[
+        0x5287, // ADDQ.L #1,D7
+        0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
+        0x4E73, // RTE
+    ];
+
+    /// A real 68040 may repeat a MOVEM's earlier writes too (it has a
+    /// continuation bit for it); a MOVEP has no such excuse.
+    #[test]
+    fn several_absorbed_writes_in_one_instruction() {
+        let (vp, rs) = Program {
+            code: &[
+                0x01C8, 0x0000, // MOVEP.L D0,(0,A0)
+                0x7401, // MOVEQ #1,D2
+                0x60FE, // BRA.S *
+            ],
+            handler: TAKE_OVER,
+            ..PROGRAM
+        }
+        .run();
+        assert_eq!((vp.r[7], vp.r[2]), (4, 1));
+        // Refused for ever: never gets past the MOVEP.
+        assert!(rs.r[7] > 5 && rs.r[2] == 0, "D7={} D2={}", rs.r[7], rs.r[2]);
+    }
+
+    #[test]
+    fn read_modify_write_after_the_handler_wrote() {
+        let (vp, rs) = Program {
+            code: &[
+                0x5390, // SUBQ.L #1,(A0)
+                0x57C2, // SEQ D2
+                0x60FE, // BRA.S *
+            ],
+            handler: &[
+                0x23EF, 0x001C, 0x0000, 0xA000, // MOVE.L (WB3D,A7),$A000.L
+                0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
+                0x4E73, // RTE
+            ],
+            // Page 5 is write-protected; page 10 is a writable alias.
+            pages: &[(5, 0x5005), (10, 0x5001)],
+            data: &[(0x5000, 2)],
+            ..PROGRAM
+        }
+        .run();
+        // 2 - 1 is not zero.
+        assert_eq!((vp.long(0x5000), vp.r[2]), (1, 0));
+        assert_eq!((rs.long(0x5000), rs.r[2]), (1, 0xFF));
+    }
+
+    #[test]
+    fn half_a_split_write_stored_before_the_refusal() {
+        let (vp, rs) = Program {
+            code: &[
+                0x52AB, 0xFFFE, // ADDQ.L #1,(-2,A3)
+                0x60FE, // BRA.S *
+            ],
+            handler: &[
+                0x5287, // ADDQ.L #1,D7
+                0x02A9, 0xFFFF, 0xFFFB, 0x001C, // ANDI.L #~4,(7*4,A1)
+                0xF518, // PFLUSHA
+                0x4E73, // RTE
+            ],
+            pages: &[(7, 0x7005)],
+            data: &[(0x6FFE, 0xFFFF)],
+            ..PROGRAM
+        }
+        .run();
+        assert_eq!((vp.r[7], vp.long(0x6FFE)), (1, 0x1_0000));
+        assert_eq!((rs.r[7], rs.long(0x6FFE)), (1, 0x2_0000));
+    }
+
+    #[test]
+    fn a_taken_dbcc_is_a_change_of_flow() {
+        let (vp, rs) = Program {
+            sr: SR_S | SR_T0,
+            code: &[
+                0x51C8, 0x0002, // DBF D0,*+4, with D0 = 0 below
+                0x60FE, // BRA.S *
+            ],
+            handler: &[0x5287, 0x60FE], // ADDQ.L #1,D7; BRA.S *
+            ..PROGRAM
+        }
+        .run();
+        // D0 is 0, so this DBF expires: no change of flow, then the BRA.
+        assert_eq!((vp.r[7], rs.r[7]), (1, 1));
+        let program = Program {
+            sr: SR_S | SR_T0,
+            code: &[
+                0x51C8, 0x0002, // DBF D0,*+4
+                0x7401, // MOVEQ #1,D2
+                0x4E71, // NOP, which T0 also traces
+                0x60FE,
+            ],
+            handler: &[0x5287, 0x60FE],
+            ..PROGRAM
+        };
+        let (vp, rs) = program.run_with_d0(1);
+        // Traced at the DBF; m68k-rs runs on to the NOP.
+        assert_eq!((vp.r[7], vp.r[2]), (1, 0));
+        assert_eq!((rs.r[7], rs.r[2]), (1, 1));
+    }
+
+    #[test]
+    fn rte_is_a_change_of_flow() {
+        let (vp, rs) = Program {
+            sr: SR_S,
+            code: &[
+                0x42A7, // CLR.L -(A7): format 0
+                0x4878, 0x1100, // PEA $1100.W
+                0x3F3C, 0x2000, // MOVE.W #$2000,-(A7)
+                0x46FC, 0x6000, // MOVE.W #$6000,SR: T0 on
+                0x4E73, // RTE
+            ],
+            handler: &[0x5287, 0x60FE],     // ADDQ.L #1,D7; BRA.S *
+            data: &[(0x1100, 0x7401_60FE)], // MOVEQ #1,D2; BRA.S *
+            ..PROGRAM
+        }
+        .run();
+        assert_eq!((vp.r[7], vp.r[2]), (1, 0));
+        assert_eq!((rs.r[7], rs.r[2]), (0, 1));
+    }
+
+    #[test]
+    fn a_refused_trace_frame_undoes_a_finished_instruction() {
+        let (vp, rs) = Program {
+            sr: SR_S | SR_T1,
+            code: &[0x4FF8, 0x5800], // LEA $5800.W,A7, into the invalid page
+            handler: &[0x5287, 0x60FE],
+            ..PROGRAM
+        }
+        .run();
+        // No stack for either frame: a double bus fault.
+        assert!(vp.halted);
+        assert!(!rs.halted && rs.r[7] == 1 && rs.r[15] == 0x4000 - 60);
+    }
+
+    #[test]
+    fn an_address_error_frame_goes_through_the_mmu() {
+        let (vp, rs) = Program {
+            code: &[0x4EF8, 0x1101], // JMP $1101.W
+            handler: &[
+                0x382F, 0x0006, // MOVE.W (6,A7),D4
+                0x262F, 0x0008, // MOVE.L (8,A7),D3
+                0x60FE, // BRA.S *
+            ],
+            // The stack's page is somewhere else in memory.
+            pages: &[(3, 0xB001)],
+            data: &[(0x3FF4, 0), (0x3FF8, 0), (0x3FFC, 0)],
+            ..PROGRAM
+        }
+        .run();
+        assert_eq!((vp.r[4], vp.r[3], vp.long(0x3FFC)), (0x200C, 0x1100, 0));
+        // Stacked at the logical address used as a physical one.
+        assert_eq!(rs.long(0x3FFC), 0x1100);
+        assert_ne!((rs.r[4], rs.r[3]), (0x200C, 0x1100));
+    }
 }
 
 fn env(name: &str, default: u64) -> u64 {

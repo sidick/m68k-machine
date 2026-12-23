@@ -4,6 +4,7 @@ use crate::bus::VpBus;
 use crate::ir::REGS;
 use crate::mmu::{Mmu, MmuBus};
 
+pub const VEC_ADDRESS: u8 = 3;
 pub const VEC_ILLEGAL: u8 = 4;
 pub const VEC_ZERO_DIVIDE: u8 = 5;
 pub const VEC_CHK: u8 = 6;

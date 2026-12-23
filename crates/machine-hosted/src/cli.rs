@@ -125,7 +125,8 @@ pub struct Args {
 
     /// Leave 68040 address translation out: TC and the root pointers still
     /// read back as written, but every address is physical and no
-    /// descriptor's U or M bit is set. For measuring what translation
+    /// descriptor's U or M bit is set. 68030-form MMU instructions, which
+    /// are otherwise accepted, trap as Line-F. For measuring what translation
     /// costs. A log replays only under the setting it was recorded with.
     #[arg(long)]
     pub no_mmu: bool,

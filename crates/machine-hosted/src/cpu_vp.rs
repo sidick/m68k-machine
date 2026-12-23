@@ -152,9 +152,10 @@ impl VpGuest {
         cpu.isp = aux.sp[4];
         cpu.msp = aux.sp[6];
         cpu.mmusr = aux.mmu_sr;
-        if aux.mmu_tc != cpu.tc {
-            // A 68030's PMOVE to TC, which m68k-rs accepts.
-            cpu.tc = aux.mmu_tc;
+        let mmu = (aux.mmu_tc, aux.mmu_srp_aptr, aux.mmu_crp_aptr);
+        if mmu != (cpu.tc, cpu.srp, cpu.urp) {
+            // A 68030's PMOVE to one of them, which m68k-rs accepts.
+            (cpu.tc, cpu.srp, cpu.urp) = mmu;
             cpu.mmu_changed();
         }
         if aux.is_halted() {
