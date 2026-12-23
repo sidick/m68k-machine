@@ -88,6 +88,8 @@ fn new_vp_mem(buf: &mut [u8]) -> VpMemory<'_> {
 
 fn prepare_vp(core: &mut VpCore, kernel: &KernelMeta, iterations: u32) {
     core.cpu = crate::VpCpu::new();
+    core.cpu.cacr = crate::cpu::CACR_IE;
+    core.cpu.flush_pending = true;
     core.cpu.pc = kernel.entry;
     core.cpu.r[0] = iterations;
     core.cpu.r[15] = STACK_TOP;
@@ -280,7 +282,8 @@ fn data_cache_push_keeps_translations() {
         let mut core = store.core();
         core.cpu.set_sr(0x2700);
         core.cpu.pc = 0x1000;
-        // The first is the pending one, of nothing.
+        core.cpu.cacr = crate::cpu::CACR_IE;
+        core.cpu.flush_pending = true; // of nothing, which is not counted
         let before = core.cache.flushes;
         core.run(&mut mem, 4, &[]);
         assert_eq!(core.cache.flushes - before, flushes, "opcode {op:04x}");
@@ -309,6 +312,7 @@ fn changed_code_runs_at_once_with_the_cache_off() {
             let mut store = Storage::new();
             let mut core = store.core();
             core.cpu.cacr = cacr;
+            core.cpu.flush_pending = true;
             core.cpu.pc = 0x1000;
             core.cpu.r[15] = 0x3000;
             core.cpu.r[0] = 0x7402; // MOVEQ #2,D2

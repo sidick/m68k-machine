@@ -220,11 +220,7 @@ impl Storage {
         }
     }
     pub(super) fn core(&mut self) -> VpCore<'_> {
-        let mut core = VpCore::new(BlockCache::new(&mut self.slots, &mut self.ops));
-        // With the instruction cache off there are no blocks.
-        core.cpu.cacr = 0x8000;
-        core.cpu.flush_pending = true;
-        core
+        VpCore::new(BlockCache::new(&mut self.slots, &mut self.ops))
     }
 }
 
@@ -354,6 +350,9 @@ impl Case {
         fill(mem, self);
         core.flush_cache();
         core.cpu = VpCpu::new();
+        // With the instruction cache off there are no blocks.
+        core.cpu.cacr = CACR_IE;
+        core.cpu.flush_pending = true;
         core.cpu.set_sr(self.sr);
         core.cpu.r[..16].copy_from_slice(&self.regs);
         if self.sr & SR_S != 0 {
@@ -848,6 +847,8 @@ fn blocks(mapped: bool) {
     let mut core = store.core();
     let mut buf = vec![0u8; if mapped { MAPPED_MEM } else { MEM }];
     let (mut ran, mut skipped, mut faults, mut failures) = (0u32, 0u32, 0u32, Vec::new());
+    // Runs of more than one instruction, which only a cached block gives.
+    let mut whole = 0u32;
     'case: for _ in 0..rounds {
         let code = random_block(&mut rng);
         let case = if mapped {
@@ -876,6 +877,7 @@ fn blocks(mapped: bool) {
         case.load(&mut core, &mut buf);
         let mut mem = VpMemory::new(&mut buf);
         let r = core.run(&mut mem, 1, &[]);
+        whole += u32::from(r.instructions > 1);
         if r.exit != VpExit::BudgetExhausted && !core.cpu.halted {
             failures.push(format!("{:04x?}: exit {:?}", case.code, r.exit));
             continue;
@@ -972,6 +974,7 @@ fn blocks(mapped: bool) {
         std::println!("  {f}");
     }
     assert!(failures.is_empty());
+    assert!(whole as u64 > rounds / 4, "only {whole} real blocks");
     assert!(
         (ran + faults) as u64 > rounds / 2,
         "most cases were skipped"

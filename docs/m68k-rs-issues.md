@@ -8,10 +8,12 @@ approval at <https://github.com/benletchford/m68k-rs>. Links are below.
 Issues 1-7 were each reproduced on our pin (`db9cde9`, 0.18.4 plus `no_std`)
 and on the published 0.19.0. Issues 8-16 came later the same day.
 
-Upstream at the end of 2026-12-23, as the m68k-rs session reports it: #330,
-#331, #332 and #334 are closed as completed. PR #343 (for #329) and PR #342
-(PMOVE) wait for review. Our pin has none of this yet, so the tests below
-still hold.
+Upstream at the end of 2026-12-23 (`2de671b`), as the m68k-rs session reports
+it: #330, #331, #332, #334 and #344-#350 are closed with fixes merged
+(#351-#357), and PR #342 (PMOVE) is merged. PR #343 (for #329) is still open.
+#358 (FETOXM1, issue 15; FATAN and FSINH, issue 16) and #359 (FLOG2, issue
+16; the session found the same in FLOG10) are filed. Our pin has none of this
+yet, so the tests below still hold.
 
 The reproductions are the tests in
 `mod known_bugs`, `crates/m68k-vp/src/fuzz.rs`:
