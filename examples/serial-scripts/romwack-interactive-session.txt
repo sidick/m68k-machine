@@ -13,11 +13,11 @@
 #     --max-frames 600 --inspect
 #
 # Flood DEL across the break-in poll (see romwack-break-in.txt for why
-# this is a flood and not one precisely-timed SEND), then wait for the
+# this is eight and not one precisely-timed SEND), then wait for the
 # `rom-wack` banner before typing anything -- ROMWack's line editor has
 # no notion of a receive buffer to hold input typed before it's ready,
 # so a SEND that races the banner would just be lost.
-REPEAT 400 SEND \x7f
+REPEAT 8 SEND \x7f
 WAIT rom-wack 120
 
 # `regs` re-prints the same PC/SR/USP/SSP/XCPT/TASK/DR/AR/SF block the

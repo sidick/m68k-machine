@@ -41,12 +41,10 @@
 //!   non-`REPEAT`) directive that follows on the same line. Exists for
 //!   the ROMWack break-in script: the 47.115 ROM's break-in poll
 //!   (`docs/serial-debugging.md`) only samples `SERDATR` six times before
-//!   giving up, so a reliable break-in floods DEL across that window
-//!   rather than timing one send -- `REPEAT 400 SEND \x7f` says that
-//!   without 400 near-duplicate lines in the committed script (a real
-//!   maintenance hazard: a stray edit to one of 400 identical lines would
-//!   be invisible in review). Nesting is rejected rather than silently
-//!   flattened -- `REPEAT` inside `REPEAT` has no use this crate needs
+//!   giving up, so the script has several DELs waiting for it rather than
+//!   timing one send -- `REPEAT 8 SEND \x7f` says how many at a glance,
+//!   where near-duplicate lines would have to be counted. Nesting is
+//!   rejected rather than silently flattened -- `REPEAT` inside `REPEAT` has no use this crate needs
 //!   yet, so it's simpler to reject it now than to define its semantics
 //!   speculatively.
 //!

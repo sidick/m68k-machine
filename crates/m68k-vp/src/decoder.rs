@@ -1049,10 +1049,6 @@ impl<B: VpBus> Dec<'_, B> {
         };
         let o = match (cmd >> 13, kind) {
             (0, Some(kind)) => FpOp::Reg { kind, cmd },
-            (0, None) if opmode == fpu::MOVECR => FpOp::Constant {
-                cmd,
-                offset: format,
-            },
             (0, None) if fpu::software(opmode) => FpOp::SoftReg { cmd },
             (2, _) if format == 7 => FpOp::Constant {
                 cmd,

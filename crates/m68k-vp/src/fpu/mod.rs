@@ -70,6 +70,8 @@ mod at {
     pub const FPIARCU: usize = 0x28;
     pub const CMDREG3B: usize = 0x34;
     pub const NMNEXC: usize = 0x38;
+    /// Overflow in bit 6. Frames saved by a real 68040 have it set beside E3
+    /// (m68k-rs PR #328).
     pub const NMCEXC: usize = 0x39;
     /// Source tag; WBTEMP's guard and round bits.
     pub const STAG: usize = 0x3C;
@@ -201,10 +203,6 @@ pub(crate) fn hardware(opmode: u16) -> Option<FpKind> {
         _ => return None,
     })
 }
-
-/// FMOVECR in a register's clothing, as m68k-rs has it: the source register
-/// is the offset.
-pub(crate) const MOVECR: u16 = 0x17;
 
 /// Opmodes left to software (M68040UM table 9-10, and FLOG2).
 pub(crate) fn software(opmode: u16) -> bool {
@@ -488,6 +486,9 @@ impl Fpu {
         } else {
             f.kind = FrameKind::Busy;
             f.set_byte(at::FLAGS, E3);
+            if vector == VEC_OVFL && kind.is_some() {
+                f.set_byte(at::NMCEXC, 0x40);
+            }
             let e15 = tag(result) & E15;
             let (se, mant, rest, e15) = shown.unwrap_or((result.se, result.mant, 0, e15));
             f.set_extended(at::WBTEMP, se, mant);

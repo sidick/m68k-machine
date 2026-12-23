@@ -451,7 +451,7 @@ impl<'a> VpCore<'a> {
                     Flow::Next if !instr.retire => continue,
                     Flow::Next => (instr.next_pc(), false),
                     Flow::Jump(pc) => (pc, true),
-                    Flow::Exit(VpExit::Stopped) if trace & SR_T1 != 0 => {
+                    Flow::Exit(VpExit::Stopped) if trace != 0 => {
                         // The trace exception ends the stopped state.
                         cpu.stopped = false;
                         (instr.next_pc(), false)
@@ -602,7 +602,8 @@ fn settle_exit(cpu: &mut CpuState, instr: &IrInstr, exit: VpExit) -> u32 {
 }
 
 /// Whether T0 traces this instruction: changes of flow, plus the 68040's
-/// pipeline-synchronizing instructions.
+/// pipeline-synchronizing instructions (M68040UM 8.2.6).
+/// FMOVEM includes the control registers, however many.
 fn syncs(op: &Op, jumped: bool) -> bool {
     jumped && !matches!(op, Op::Trapcc { .. })
         || matches!(
@@ -617,9 +618,12 @@ fn syncs(op: &Op, jumped: bool) -> bool {
                 | Op::Un { op: UnOp::Tas, .. }
                 | Op::Pflush
                 | Op::Ptest { .. }
+                | Op::CacheOp { .. }
+                | Op::Stop { .. }
                 | Op::Moves { .. }
                 | Op::Fp(
                     FpOp::Movem { .. }
+                        | FpOp::Ctl { .. }
                         | FpOp::Dbcc { .. }
                         | FpOp::Save { .. }
                         | FpOp::Restore { .. }

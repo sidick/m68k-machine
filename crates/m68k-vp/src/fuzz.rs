@@ -462,22 +462,6 @@ fn early_privilege(case: &Case) -> bool {
             || matches!(op, 0x007C | 0x027C | 0x0A7C | 0x4E72 | 0x4E7A | 0x4E7B))
 }
 
-/// A fault whose vector is odd, because `fill` was overruled by code there or
-/// VBR moved. This core halts, m68k-rs goes on to an address error.
-fn odd_vector(core: &mut VpCore, buf: &[u8], o: &Oracle) -> bool {
-    core.cpu.halted
-        && !o.cpu.is_halted()
-        && [0x0B, 0x0F].into_iter().any(|low| {
-            let at = stacked(core, buf, core.cpu.vbr.wrapping_add(low));
-            buf[at as usize] & 1 != 0
-        })
-}
-
-/// The frame of a trace exception could not be stacked.
-fn trace_double_fault(case: &Case, core: &VpCore, o: &Oracle) -> bool {
-    case.sr & (SR_T1 | SR_T0) != 0 && core.cpu.halted && !o.cpu.is_halted()
-}
-
 fn at_page_end(case: &Case) -> bool {
     case.mmu.is_some() && case.pc & 0xFFF > 0xFE8
 }
@@ -571,9 +555,6 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
         // m68k-rs takes some malformed encodings' exception internally
         // rather than surfacing it; the architectural result must agree.
         core.cpu.exception(&mut mem, VEC_ILLEGAL, case.pc, None);
-    } else if case.code[0] & 0xFFF8 == 0xF208 && r.exit == VpExit::BudgetExhausted {
-        // An address register and FPIAR, which m68k-rs refuses (`known_bugs`).
-        return Ok(false);
     } else if !same_exit(r.exit, rs) {
         return Err(format!("exit vp={:?} rs={rs:?}", r.exit));
     } else {
@@ -652,21 +633,9 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
         Some(_) if case.code[0] & 0xFFF8 == 0x4808 && faulted => Ok(false),
         // Which part of a missing frame RTE reads first.
         Some(_) if case.code[0] == 0x4E73 && faulted => Ok(false),
-        // See `known_bugs` for these two.
-        Some(_)
-            if (case.code[0] & 0xF0F8 == 0x50C8 || case.code[0] == 0x4E73)
-                && case.sr & (SR_T1 | SR_T0) == SR_T0 =>
-        {
-            Ok(false)
-        }
-        // The manual has T0 trace these; m68k-rs does not.
-        Some(_) if case.sr & (SR_T1 | SR_T0) == SR_T0 && fp::synchronizes(&case.code) => Ok(false),
         Some(_) if fp::early_bsun(case, &o.cpu) => Ok(false),
-        Some(_) if fp::nan_to_integer(&case.code, &o.cpu) => Ok(false),
-        Some(_) if fp::out_of_range(&case.code, &o.cpu) => Ok(false),
         Some(_) if fp::huge_etoxm1(&case.code, &o.cpu) => Ok(false),
         Some(_) if fp::inexact_kernel(&case.code, &o.cpu) => Ok(false),
-        Some(_) if trace_double_fault(case, core, &o) || odd_vector(core, buf, &o) => Ok(false),
         Some(d) => Err(d),
         None => Ok(true),
     }
@@ -803,9 +772,6 @@ fn random_block(rng: &mut Rng) -> Vec<u16> {
         if undefined_flags(op, true) != 0 && !divide || fp::not_an_ea(&words) {
             continue;
         }
-        if op & 0xFFF8 == 0xF208 {
-            continue; // FPIAR and an address register: see `known_bugs`;
-        }
         let mut bytes = vec![0u8; 32];
         for (b, w) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(&words) {
             b.copy_from_slice(&w.to_be_bytes());
@@ -884,24 +850,13 @@ fn blocks(mapped: bool) {
         }
         for _ in 0..r.instructions {
             let i = o.cpu.pc.wrapping_sub(case.pc) as usize / 2;
-            if case
-                .code
-                .get(i..)
-                .is_some_and(|w| !w.is_empty() && fp::nan_to_integer(w, &o.cpu))
-            {
-                skipped += 1;
-                continue 'case;
-            }
             let divide = {
                 let op = case.code.get(i).copied().unwrap_or(0);
                 op & 0xF0C0 == 0x80C0 || op & 0xFFC0 == 0x4C40
             };
             o.cpu.step(&mut o.bus);
             if case.code.get(i..).is_some_and(|w| {
-                !w.is_empty()
-                    && (fp::out_of_range(w, &o.cpu)
-                        || fp::huge_etoxm1(w, &o.cpu)
-                        || fp::inexact_kernel(w, &o.cpu))
+                !w.is_empty() && (fp::huge_etoxm1(w, &o.cpu) || fp::inexact_kernel(w, &o.cpu))
             }) {
                 skipped += 1;
                 continue 'case;
@@ -941,12 +896,6 @@ fn blocks(mapped: bool) {
             }
         }
         if at_page_end(&case) && early_privilege(&case) {
-            skipped += 1;
-            continue;
-        }
-        let untraced =
-            case.sr & (SR_T1 | SR_T0) == SR_T0 && case.code.windows(2).any(fp::synchronizes);
-        if untraced || trace_double_fault(&case, &core, &o) || odd_vector(&mut core, &buf, &o) {
             skipped += 1;
             continue;
         }
@@ -1130,8 +1079,16 @@ impl Program<'_> {
 
     /// Run where the two cores must agree on everything.
     fn agreed(&self) -> End {
-        let (vp, rs) = self.run();
-        assert_eq!((vp.r, vp.pc, vp.halted), (rs.r, rs.pc, rs.halted));
+        self.agreed_with_d0(0)
+    }
+
+    fn agreed_with_d0(&self, d0: u32) -> End {
+        let (vp, rs) = self.run_with_d0(d0);
+        assert_eq!((vp.halted, vp.line_f), (rs.halted, rs.line_f));
+        if vp.halted {
+            return vp; // as in `diff`
+        }
+        assert_eq!((vp.r, vp.pc), (rs.r, rs.pc));
         let differs = (0..vp.mem.len()).find(|&i| vp.mem[i] != rs.mem[i]);
         assert_eq!(differs.map(|i| (i, vp.mem[i], rs.mem[i])), None);
         vp
@@ -1533,6 +1490,294 @@ fn a_refused_fscc_leaves_the_status_alone() {
     assert_eq!((vp.r[5], vp.r[4]), (0x0100_0000, 0x0100_8080));
 }
 
+/// T0 traces the instructions that synchronize the pipeline (M68040UM 8.2.6).
+#[test]
+fn t0_traces_cache_operations_stop_and_control_registers() {
+    for code in [
+        &[0xF498, 0x7401, 0x60FE][..],     // CINVA IC
+        &[0xF478, 0x7401, 0x60FE],         // CPUSHA DC
+        &[0x4E72, 0x6000, 0x7401, 0x60FE], // STOP #$6000
+        &[0xF200, 0xA800, 0x7401, 0x60FE], // FMOVE.L FPSR,D0
+        &[0xF212, 0xB800, 0x7401, 0x60FE], // FMOVEM.L FPCR/FPSR,(A2)
+    ] {
+        let end = Program {
+            sr: SR_S | SR_T0,
+            code,
+            handler: &[0x5287, 0x60FE], // ADDQ.L #1,D7; BRA.S *
+            ..PROGRAM
+        }
+        .agreed();
+        // Traced, and before the MOVEQ #1,D2.
+        assert_eq!((end.r[7], end.r[2]), (1, 0), "{code:04x?}");
+    }
+}
+
+/// Opmode $17 is not in the manual's tables.
+#[test]
+fn an_undefined_float_opmode_is_line_f() {
+    let end = Program {
+        code: &[0xF200, 0x0017, 0x60FE],
+        ..PROGRAM
+    }
+    .agreed();
+    assert!(end.line_f);
+}
+
+#[test]
+fn a_signaling_nan_as_an_integer_is_snan() {
+    for (mant, exc) in [(0x9234_5678, 0x4080), (0xD234_5678, 0x2080)] {
+        let end = Program {
+            code: &[
+                0xF212, 0xD080, // FMOVEM.X (A2),FP0
+                0xF200, 0x6000, // FMOVE.L FP0,D0
+                0xF201, 0xA800, // FMOVE.L FPSR,D1
+                0x60FE, // BRA.S *
+            ],
+            data: &[(0x6000, 0x7FFF_0000), (0x6004, mant), (0x6008, 0)],
+            ..PROGRAM
+        }
+        .agreed();
+        assert_eq!((end.r[0], end.r[1]), (0xD234_5678, exc));
+    }
+}
+
+// m68k-rs had these wrong before `2de671b` (`docs/m68k-rs-issues.md`).
+
+#[test]
+fn t0_traces_a_taken_dbcc() {
+    let vp = Program {
+        sr: SR_S | SR_T0,
+        code: &[
+            0x51C8, 0x0002, // DBF D0,*+4, with D0 = 0 below
+            0x60FE, // BRA.S *
+        ],
+        handler: &[0x5287, 0x60FE], // ADDQ.L #1,D7; BRA.S *
+        ..PROGRAM
+    }
+    .agreed();
+    // D0 is 0, so this DBF expires: no change of flow, then the BRA.
+    assert_eq!(vp.r[7], 1);
+    let program = Program {
+        sr: SR_S | SR_T0,
+        code: &[
+            0x51C8, 0x0002, // DBF D0,*+4
+            0x7401, // MOVEQ #1,D2
+            0x4E71, // NOP, which T0 also traces
+            0x60FE,
+        ],
+        handler: &[0x5287, 0x60FE],
+        ..PROGRAM
+    };
+    let vp = program.agreed_with_d0(1);
+    // Traced at the DBF, not at the NOP.
+    assert_eq!((vp.r[7], vp.r[2]), (1, 0));
+}
+
+#[test]
+fn t0_traces_rte() {
+    let vp = Program {
+        sr: SR_S,
+        code: &[
+            0x42A7, // CLR.L -(A7): format 0
+            0x4878, 0x1100, // PEA $1100.W
+            0x3F3C, 0x2000, // MOVE.W #$2000,-(A7)
+            0x46FC, 0x6000, // MOVE.W #$6000,SR: T0 on
+            0x4E73, // RTE
+        ],
+        handler: &[0x5287, 0x60FE],     // ADDQ.L #1,D7; BRA.S *
+        data: &[(0x1100, 0x7401_60FE)], // MOVEQ #1,D2; BRA.S *
+        ..PROGRAM
+    }
+    .agreed();
+    assert_eq!((vp.r[7], vp.r[2]), (1, 0));
+}
+
+#[test]
+fn a_refused_trace_frame_is_a_double_fault() {
+    let vp = Program {
+        sr: SR_S | SR_T1,
+        code: &[0x4FF8, 0x5800], // LEA $5800.W,A7, into the invalid page
+        handler: &[0x5287, 0x60FE],
+        ..PROGRAM
+    }
+    .agreed();
+    // No stack for either frame: a double bus fault.
+    assert!(vp.halted);
+}
+
+#[test]
+fn an_address_error_frame_goes_through_the_mmu() {
+    let vp = Program {
+        code: &[0x4EF8, 0x1101], // JMP $1101.W
+        handler: &[
+            0x382F, 0x0006, // MOVE.W (6,A7),D4
+            0x262F, 0x0008, // MOVE.L (8,A7),D3
+            0x60FE, // BRA.S *
+        ],
+        // The stack's page is somewhere else in memory.
+        pages: &[(3, 0xB001)],
+        data: &[(0x3FF4, 0), (0x3FF8, 0), (0x3FFC, 0)],
+        ..PROGRAM
+    }
+    .agreed();
+    assert_eq!((vp.r[4], vp.r[3], vp.long(0x3FFC)), (0x200C, 0x1100, 0));
+}
+
+/// Page 10 is page 11 for instructions, but itself for data.
+#[test]
+fn a_float_command_word_is_an_instruction_fetch() {
+    let vp = Program {
+        code: &[
+            0x7201, // MOVEQ #1,D1
+            0x243C, 0x0000, 0xC000, // MOVE.L #$C000,D2
+            0x4E7B, 0x2006, // MOVEC D2,DTT0
+            0x4EF9, 0x0000, 0xA000, // JMP $A000.L
+        ],
+        pages: &[(10, 0xB001)],
+        data: &[
+            (0xB000, 0xF201_4000), // FMOVE.L D1,FP0
+            (0xB004, 0xF200_6000), // FMOVE.L FP0,D0
+            (0xB008, 0x60FE_0000), // BRA.S *
+            (0xA000, 0xF201_4400), // FMOVE.S D1,FP0
+            (0xA004, 0xF200_6000),
+        ],
+        ..PROGRAM
+    }
+    .agreed();
+    assert_eq!(vp.r[0], 1);
+}
+
+#[test]
+fn a_refused_float_access_changes_nothing() {
+    let supply = &[
+        0x5287, // ADDQ.L #1,D7
+        0x00A9, 0x0000, 0x0001, 0x0014, // ORI.L #1,(5*4,A1)
+        0xF518, // PFLUSHA
+        0x4E73, // RTE
+    ];
+    for (op, cmd, data, right) in [
+        (0xF210, 0x4023, 2, 6),           // FMUL.L (A0),FP0
+        (0xF350, 0x4E71, 0x4100_0000, 3), // FRESTORE (A0), an idle frame; NOP
+    ] {
+        let vp = Program {
+            code: &[
+                0x7203, // MOVEQ #3,D1
+                0xF201, 0x4000, // FMOVE.L D1,FP0
+                op, cmd, 0xF200, 0x6000, // FMOVE.L FP0,D0
+                0x60FE, // BRA.S *
+            ],
+            handler: supply,
+            data: &[(0x5000, data)],
+            ..PROGRAM
+        }
+        .agreed();
+        assert_eq!((vp.r[7], vp.r[0]), (1, right));
+    }
+}
+
+#[test]
+fn a_nan_as_an_integer_is_its_significand() {
+    let vp = Program {
+        code: &[
+            0xF212, 0xD080, // FMOVEM.X (A2),FP0
+            0xF200, 0x6000, // FMOVE.L FP0,D0
+            0xF201, 0x7000, // FMOVE.W FP0,D1
+            0xF202, 0x7800, // FMOVE.B FP0,D2
+            0x60FE, // BRA.S *
+        ],
+        // A signaling NaN: its quiet bit, bit 62, gets set.
+        data: &[(0x6000, 0x7FFF_0000), (0x6004, 0x9234_5678), (0x6008, 0)],
+        ..PROGRAM
+    }
+    .agreed();
+    assert_eq!((vp.r[0], vp.r[1], vp.r[2]), (0xD234_5678, 0xD234, 0xD2));
+}
+
+#[test]
+fn a_single_result_has_single_range() {
+    let vp = Program {
+        code: &[
+            0xF23C, 0x4400, 0x7149, 0xF2CA, // FMOVE.S #1E30,FP0
+            0xF200, 0x0063, // FSMUL.X FP0,FP0
+            0xF200, 0xA800, // FMOVE.L FPSR,D0
+            0xF212, 0x6800, // FMOVE.X FP0,(A2)
+            0x60FE, // BRA.S *
+        ],
+        ..PROGRAM
+    }
+    .agreed();
+    // Infinity, with OVFL and INEX2.
+    assert_eq!((vp.r[0], vp.long(0x6000)), (0x0200_1248, 0x7FFF_0000));
+}
+
+#[test]
+fn equal_infinities_compare_equal() {
+    let vp = Program {
+        code: &[
+            0xF21A, 0x4800, // FMOVE.X (A2)+,FP0
+            0xF212, 0x4838, // FCMP.X (A2),FP0
+            0xF240, 0x0001, // FSEQ D0
+            0x60FE, // BRA.S *
+        ],
+        data: &[
+            (0x6000, 0x7FFF_0000),
+            (0x6004, 0x8000_0000),
+            (0x6008, 0),
+            (0x600C, 0x7FFF_0000),
+            (0x6010, 0),
+            (0x6014, 0),
+        ],
+        ..PROGRAM
+    }
+    .agreed();
+    assert_eq!(vp.r[0], 0xFF);
+}
+
+#[test]
+fn fpiar_moves_to_an_address_register() {
+    let vp = Program {
+        code: &[
+            0xF20A, 0x8400, // FMOVE.L A2,FPIAR
+            0xF200, 0xA400, // FMOVE.L FPIAR,D0
+            0x60FE, // BRA.S *
+        ],
+        ..PROGRAM
+    }
+    .agreed();
+    assert_eq!((vp.r[0], vp.line_f), (0x6000, false));
+}
+
+#[test]
+fn fmovem_refuses_modes_it_does_not_have() {
+    for (op, cmd) in [
+        (0xF223, 0xD080), // FMOVEM.X -(A3),FP0
+        (0xF21A, 0xF080), // FMOVEM.X FP0,(A2)+
+        (0xF23A, 0xF080), // FMOVEM.X FP0,(d16,PC)
+    ] {
+        let vp = Program {
+            code: &[op, cmd, 0x0100, 0x60FE],
+            ..PROGRAM
+        }
+        .agreed();
+        assert!(vp.line_f, "{op:04x} {cmd:04x}");
+    }
+}
+
+/// The manual (1.3) has reset load the registers with NaNs.
+#[test]
+fn reset_makes_the_float_registers_nans() {
+    let mut cpu = CpuCore::new();
+    cpu.set_cpu_type(m68k::CpuType::M68040);
+    cpu.fpr[0].sign_exp = 0x3FFF;
+    cpu.fpr[0].mantissa = 1 << 63;
+    cpu.reset(&mut m68k::core::memory::LinearMemoryBus::from_vec(vec![
+        0;
+        64
+    ]));
+    assert!(cpu.fpr.iter().all(|v| v.is_nan()));
+    assert!(crate::fpu::Fpu::new().fp.iter().all(|v| v.is_nan()));
+}
+
 /// Where m68k-rs is wrong and this core is not. Each test pins what m68k-rs
 /// does, so it fails when a new version fixes it: then update
 /// `docs/m68k-rs-issues.md`, which describes them.
@@ -1634,165 +1879,6 @@ mod known_bugs {
     }
 
     #[test]
-    fn a_taken_dbcc_is_a_change_of_flow() {
-        let (vp, rs) = Program {
-            sr: SR_S | SR_T0,
-            code: &[
-                0x51C8, 0x0002, // DBF D0,*+4, with D0 = 0 below
-                0x60FE, // BRA.S *
-            ],
-            handler: &[0x5287, 0x60FE], // ADDQ.L #1,D7; BRA.S *
-            ..PROGRAM
-        }
-        .run();
-        // D0 is 0, so this DBF expires: no change of flow, then the BRA.
-        assert_eq!((vp.r[7], rs.r[7]), (1, 1));
-        let program = Program {
-            sr: SR_S | SR_T0,
-            code: &[
-                0x51C8, 0x0002, // DBF D0,*+4
-                0x7401, // MOVEQ #1,D2
-                0x4E71, // NOP, which T0 also traces
-                0x60FE,
-            ],
-            handler: &[0x5287, 0x60FE],
-            ..PROGRAM
-        };
-        let (vp, rs) = program.run_with_d0(1);
-        // Traced at the DBF; m68k-rs runs on to the NOP.
-        assert_eq!((vp.r[7], vp.r[2]), (1, 0));
-        assert_eq!((rs.r[7], rs.r[2]), (1, 1));
-    }
-
-    #[test]
-    fn rte_is_a_change_of_flow() {
-        let (vp, rs) = Program {
-            sr: SR_S,
-            code: &[
-                0x42A7, // CLR.L -(A7): format 0
-                0x4878, 0x1100, // PEA $1100.W
-                0x3F3C, 0x2000, // MOVE.W #$2000,-(A7)
-                0x46FC, 0x6000, // MOVE.W #$6000,SR: T0 on
-                0x4E73, // RTE
-            ],
-            handler: &[0x5287, 0x60FE],     // ADDQ.L #1,D7; BRA.S *
-            data: &[(0x1100, 0x7401_60FE)], // MOVEQ #1,D2; BRA.S *
-            ..PROGRAM
-        }
-        .run();
-        assert_eq!((vp.r[7], vp.r[2]), (1, 0));
-        assert_eq!((rs.r[7], rs.r[2]), (0, 1));
-    }
-
-    #[test]
-    fn a_refused_trace_frame_undoes_a_finished_instruction() {
-        let (vp, rs) = Program {
-            sr: SR_S | SR_T1,
-            code: &[0x4FF8, 0x5800], // LEA $5800.W,A7, into the invalid page
-            handler: &[0x5287, 0x60FE],
-            ..PROGRAM
-        }
-        .run();
-        // No stack for either frame: a double bus fault.
-        assert!(vp.halted);
-        assert!(!rs.halted && rs.r[7] == 1 && rs.r[15] == 0x4000 - 60);
-    }
-
-    #[test]
-    fn an_address_error_frame_goes_through_the_mmu() {
-        let (vp, rs) = Program {
-            code: &[0x4EF8, 0x1101], // JMP $1101.W
-            handler: &[
-                0x382F, 0x0006, // MOVE.W (6,A7),D4
-                0x262F, 0x0008, // MOVE.L (8,A7),D3
-                0x60FE, // BRA.S *
-            ],
-            // The stack's page is somewhere else in memory.
-            pages: &[(3, 0xB001)],
-            data: &[(0x3FF4, 0), (0x3FF8, 0), (0x3FFC, 0)],
-            ..PROGRAM
-        }
-        .run();
-        assert_eq!((vp.r[4], vp.r[3], vp.long(0x3FFC)), (0x200C, 0x1100, 0));
-        // Stacked at the logical address used as a physical one.
-        assert_eq!(rs.long(0x3FFC), 0x1100);
-        assert_ne!((rs.r[4], rs.r[3]), (0x200C, 0x1100));
-    }
-
-    /// Page 10 is page 11 for instructions, but itself for data.
-    #[test]
-    fn a_float_command_word_is_read_as_data() {
-        let (vp, rs) = Program {
-            code: &[
-                0x7201, // MOVEQ #1,D1
-                0x243C, 0x0000, 0xC000, // MOVE.L #$C000,D2
-                0x4E7B, 0x2006, // MOVEC D2,DTT0
-                0x4EF9, 0x0000, 0xA000, // JMP $A000.L
-            ],
-            pages: &[(10, 0xB001)],
-            data: &[
-                (0xB000, 0xF201_4000), // FMOVE.L D1,FP0
-                (0xB004, 0xF200_6000), // FMOVE.L FP0,D0
-                (0xB008, 0x60FE_0000), // BRA.S *
-                (0xA000, 0xF201_4400), // FMOVE.S D1,FP0
-                (0xA004, 0xF200_6000),
-            ],
-            ..PROGRAM
-        }
-        .run();
-        assert_eq!((vp.r[0], rs.r[0]), (1, 0));
-    }
-
-    #[test]
-    fn a_refused_float_access_changes_registers() {
-        let supply = &[
-            0x5287, // ADDQ.L #1,D7
-            0x00A9, 0x0000, 0x0001, 0x0014, // ORI.L #1,(5*4,A1)
-            0xF518, // PFLUSHA
-            0x4E73, // RTE
-        ];
-        for (op, cmd, data, right) in [
-            (0xF210, 0x4023, 2, 6),           // FMUL.L (A0),FP0
-            (0xF350, 0x4E71, 0x4100_0000, 3), // FRESTORE (A0), an idle frame; NOP
-        ] {
-            let (vp, rs) = Program {
-                code: &[
-                    0x7203, // MOVEQ #3,D1
-                    0xF201, 0x4000, // FMOVE.L D1,FP0
-                    op, cmd, 0xF200, 0x6000, // FMOVE.L FP0,D0
-                    0x60FE, // BRA.S *
-                ],
-                handler: supply,
-                data: &[(0x5000, data)],
-                ..PROGRAM
-            }
-            .run();
-            assert_eq!((vp.r[7], vp.r[0]), (1, right));
-            assert_eq!(rs.r[7], 1);
-            assert_ne!(rs.r[0], right);
-        }
-    }
-
-    #[test]
-    fn a_nan_as_an_integer_is_its_significand() {
-        let (vp, rs) = Program {
-            code: &[
-                0xF212, 0xD080, // FMOVEM.X (A2),FP0
-                0xF200, 0x6000, // FMOVE.L FP0,D0
-                0xF201, 0x7000, // FMOVE.W FP0,D1
-                0xF202, 0x7800, // FMOVE.B FP0,D2
-                0x60FE, // BRA.S *
-            ],
-            // A signaling NaN: its quiet bit, bit 62, gets set.
-            data: &[(0x6000, 0x7FFF_0000), (0x6004, 0x9234_5678), (0x6008, 0)],
-            ..PROGRAM
-        }
-        .run();
-        assert_eq!((vp.r[0], vp.r[1], vp.r[2]), (0xD234_5678, 0xD234, 0xD2));
-        assert_eq!((rs.r[0], rs.r[1], rs.r[2]), (0x8000_0000, 0x8000, 0x80));
-    }
-
-    #[test]
     fn etoxm1_of_a_large_number() {
         let (vp, rs) = Program {
             code: &[
@@ -1810,6 +1896,52 @@ mod known_bugs {
         assert_eq!((rs.r[0] & 0x7FFF_FFFF, rs.r[1]), (0x7FFF_FFFF, 0xBF80_0000));
         // INEX2: it is not exactly -1.
         assert_eq!((vp.r[2] & 0x200, rs.r[2] & 0x200), (0x200, 0));
+    }
+
+    /// FTAN of 2^-140 in single precision. Below single range, so UNFL.
+    #[test]
+    fn a_tiny_operand_loses_its_underflow() {
+        let (vp, rs) = Program {
+            code: &[
+                0xF23C, 0x9000, 0x0000, 0x0040, // FMOVE.L #$40,FPCR: single
+                0xF212, 0x480F, // FTAN.X (A2),FP0
+                0xF200, 0xA800, // FMOVE.L FPSR,D0
+                0x60FE, // BRA.S *
+            ],
+            data: &[(0x6000, 0x3F73_0000), (0x6004, 0x8000_0000), (0x6008, 0)],
+            ..PROGRAM
+        }
+        .run();
+        // UNFL and INEX2, with their accrued bits; then only INEX2.
+        assert_eq!((vp.r[0], rs.r[0]), (0x0A28, 0x0208));
+    }
+
+    #[test]
+    fn log10_of_a_thousand_is_not_three() {
+        let (vp, rs) = Program {
+            code: &[
+                0xF23C, 0x9000, 0x0000, 0x0010, // FMOVE.L #$10,FPCR: to zero
+                0xF23C, 0x4015, 0x0000, 0x03E8, // FLOG10.L #1000,FP0
+                0xF200, 0x6000, // FMOVE.L FP0,D0
+                0x60FE, // BRA.S *
+            ],
+            ..PROGRAM
+        }
+        .run();
+        assert_eq!((vp.r[0], rs.r[0]), (3, 2));
+    }
+
+    #[test]
+    fn a_store_takes_a_pc_relative_address() {
+        // FMOVE.P FP0,(d16,PC){#0}; FMOVE.L FPSR,(d16,PC)
+        for cmd in [0x6C00, 0xA800] {
+            let (vp, rs) = Program {
+                code: &[0xF23A, cmd, 0x0100, 0x60FE],
+                ..PROGRAM
+            }
+            .run();
+            assert_eq!((vp.line_f, rs.line_f), (true, false), "{cmd:04x}");
+        }
     }
 
     /// FATAN, FSINH and FLOG2 where the kernels' double-double fails them.
@@ -1835,93 +1967,6 @@ mod known_bugs {
         // Down from the largest number is infinity.
         const INFINITE: u32 = 1 << 25;
         assert_eq!((vp.r[1] & INFINITE, rs.r[1] & INFINITE), (INFINITE, 0));
-    }
-
-    #[test]
-    fn a_single_result_goes_beyond_single_range() {
-        let (vp, rs) = Program {
-            code: &[
-                0xF23C, 0x4400, 0x7149, 0xF2CA, // FMOVE.S #1E30,FP0
-                0xF200, 0x0063, // FSMUL.X FP0,FP0
-                0xF200, 0xA800, // FMOVE.L FPSR,D0
-                0xF212, 0x6800, // FMOVE.X FP0,(A2)
-                0x60FE, // BRA.S *
-            ],
-            ..PROGRAM
-        }
-        .run();
-        // Infinity, with OVFL and INEX2; m68k-rs has 1E60 and only INEX2.
-        assert_eq!((vp.r[0], vp.long(0x6000)), (0x0200_1248, 0x7FFF_0000));
-        assert_eq!((rs.r[0], rs.long(0x6000)), (0x0000_0208, 0x40C6_0000));
-    }
-
-    #[test]
-    fn equal_infinities_compare_different() {
-        let (vp, rs) = Program {
-            code: &[
-                0xF21A, 0x4800, // FMOVE.X (A2)+,FP0
-                0xF212, 0x4838, // FCMP.X (A2),FP0
-                0xF240, 0x0001, // FSEQ D0
-                0x60FE, // BRA.S *
-            ],
-            data: &[
-                (0x6000, 0x7FFF_0000),
-                (0x6004, 0x8000_0000),
-                (0x6008, 0),
-                (0x600C, 0x7FFF_0000),
-                (0x6010, 0),
-                (0x6014, 0),
-            ],
-            ..PROGRAM
-        }
-        .run();
-        assert_eq!((vp.r[0], rs.r[0]), (0xFF, 0));
-    }
-
-    #[test]
-    fn fpiar_moves_to_an_address_register() {
-        let (vp, rs) = Program {
-            code: &[
-                0xF20A, 0x8400, // FMOVE.L A2,FPIAR
-                0xF200, 0xA400, // FMOVE.L FPIAR,D0
-                0x60FE, // BRA.S *
-            ],
-            ..PROGRAM
-        }
-        .run();
-        assert_eq!((vp.r[0], vp.line_f), (0x6000, false));
-        assert!(rs.line_f);
-    }
-
-    #[test]
-    fn fmovem_takes_modes_it_does_not_have() {
-        for (op, cmd) in [
-            (0xF223, 0xD080), // FMOVEM.X -(A3),FP0
-            (0xF21A, 0xF080), // FMOVEM.X FP0,(A2)+
-            (0xF23A, 0xF080), // FMOVEM.X FP0,(d16,PC)
-        ] {
-            let (vp, rs) = Program {
-                code: &[op, cmd, 0x0100, 0x60FE],
-                ..PROGRAM
-            }
-            .run();
-            assert_eq!((vp.line_f, rs.line_f), (true, false), "{op:04x} {cmd:04x}");
-        }
-    }
-
-    /// The manual (1.3) has reset load the registers with NaNs.
-    #[test]
-    fn reset_leaves_the_float_registers() {
-        let mut cpu = CpuCore::new();
-        cpu.set_cpu_type(m68k::CpuType::M68040);
-        cpu.fpr[0].sign_exp = 0x3FFF;
-        cpu.fpr[0].mantissa = 1 << 63;
-        cpu.reset(&mut m68k::core::memory::LinearMemoryBus::from_vec(vec![
-            0;
-            64
-        ]));
-        assert_eq!(cpu.fpr[0].sign_exp, 0x3FFF);
-        assert!(crate::fpu::Fpu::new().fp.iter().all(|v| v.is_nan()));
     }
 }
 

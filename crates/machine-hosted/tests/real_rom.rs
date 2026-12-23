@@ -579,9 +579,9 @@ fn kickstart_3_2_2_a1200_configures_the_pcie_personality_as_product_7() {
 
 /// The ROMWack break-in this test documents (`docs/serial-debugging.md`):
 /// forcing an illegal-instruction exception opens Kickstart's alert/LED-
-/// blink loop, and flooding DEL across its six-poll break-in window
+/// blink loop, and having DELs wait for its six-poll break-in window
 /// (`examples/serial-scripts/romwack-break-in.txt` has the disassembly
-/// and the reasoning for a flood over one precisely-timed send) reaches
+/// and the reasoning for eight over one precisely-timed send) reaches
 /// the ROM's own `rom-wack` debugger. This is Phase 1's strongest
 /// evidence yet that a stock Kickstart *can* narrate over serial -- see
 /// the doc's "Phase 1 exit criterion" section for why that is not the
@@ -650,16 +650,9 @@ fn kickstart_3_2_2_a1200_romwack_break_in_reaches_the_debugger() {
 /// own frame-by-frame clock), a byte sent from this test's separate
 /// process has to cross real wall-clock time to arrive -- so instead of
 /// one precisely-timed send this test does the same thing the script
-/// does for the same reason (`romwack-break-in.txt`'s own doc comment):
-/// flood DEL continuously from the moment the socket connects, so the
-/// guest's 32-byte receive queue is already sitting full of DEL well
-/// before frame ~29 (where the break-in poll actually runs -- see the
-/// other test's doc comment) regardless of exactly when that lands in
-/// real time. This works because this crate has no wall-clock pacing at
-/// all: `cargo test`'s debug build reaches frame 29 roughly 1.4s into the
-/// run (measured from the sibling test's own "~20s for 400 frames" note),
-/// which is ample time for a same-host TCP connection and a flooding
-/// thread to be running well ahead of it.
+/// does (`romwack-break-in.txt`'s own comment): send eight as soon as the
+/// socket connects, so that they wait in the guest's receive queue well
+/// before the break-in poll runs, whenever that is in real time.
 #[test]
 #[ignore = "requires a user-supplied Kickstart ROM on disk; run with --ignored"]
 fn kickstart_3_2_2_a1200_romwack_break_in_reaches_the_debugger_over_tcp() {
@@ -712,30 +705,13 @@ fn kickstart_3_2_2_a1200_romwack_break_in_reaches_the_debugger_over_tcp() {
     let addr = addr.expect("never saw the --serial-tcp listening address in stdout");
     eprintln!("connecting to {addr}");
 
-    let client = TcpStream::connect(&addr).expect("connect to --serial-tcp bridge");
+    let mut client = TcpStream::connect(&addr).expect("connect to --serial-tcp bridge");
     client
         .set_write_timeout(Some(Duration::from_secs(2)))
         .unwrap();
 
-    // Flood DEL from a dedicated thread for the same reason
-    // `romwack-break-in.txt` floods it across 400 scripted frames -- see
-    // this test's own doc comment. Stops itself once the main thread
-    // below has seen the debugger banner, or after a generous ceiling so
-    // a failed break-in doesn't leave a thread spinning forever.
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flood_stop = std::sync::Arc::clone(&stop);
-    let flooder = std::thread::spawn(move || {
-        let mut flood_client = client;
-        for _ in 0..20_000 {
-            if flood_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            if flood_client.write_all(&[0x7f]).is_err() {
-                return; // guest side closed -- run ended
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    });
+    // As many DELs as `romwack-break-in.txt` sends, and no more: see there.
+    client.write_all(&[0x7f; 8]).expect("send DEL");
 
     // Read the rest of the child's output until it exits (bounded by
     // `--max-frames 500` above regardless of whether the break-in
@@ -749,8 +725,6 @@ fn kickstart_3_2_2_a1200_romwack_break_in_reaches_the_debugger_over_tcp() {
             Err(_) => break,
         }
     }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = flooder.join();
     let status = child.wait().expect("wait for machine-hosted");
 
     let stdout_text = lines.join("\n");
@@ -4206,30 +4180,13 @@ fn kickstart_3_2_2_a1200_romwack_break_in_reaches_the_debugger_over_tcp_fixed_mo
     let addr = addr.expect("never saw the --serial-tcp listening address in stdout");
     eprintln!("connecting to {addr}");
 
-    let client = TcpStream::connect(&addr).expect("connect to --serial-tcp bridge");
+    let mut client = TcpStream::connect(&addr).expect("connect to --serial-tcp bridge");
     client
         .set_write_timeout(Some(Duration::from_secs(2)))
         .unwrap();
 
-    // Flood DEL from a dedicated thread for the same reason
-    // `romwack-break-in.txt` floods it across 400 scripted frames -- see
-    // this test's own doc comment. Stops itself once the main thread
-    // below has seen the debugger banner, or after a generous ceiling so
-    // a failed break-in doesn't leave a thread spinning forever.
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flood_stop = std::sync::Arc::clone(&stop);
-    let flooder = std::thread::spawn(move || {
-        let mut flood_client = client;
-        for _ in 0..20_000 {
-            if flood_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            if flood_client.write_all(&[0x7f]).is_err() {
-                return; // guest side closed -- run ended
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    });
+    // As many DELs as `romwack-break-in.txt` sends, and no more: see there.
+    client.write_all(&[0x7f; 8]).expect("send DEL");
 
     // Read the rest of the child's output until it exits (bounded by
     // `--max-frames 500` above regardless of whether the break-in
@@ -4243,8 +4200,6 @@ fn kickstart_3_2_2_a1200_romwack_break_in_reaches_the_debugger_over_tcp_fixed_mo
             Err(_) => break,
         }
     }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = flooder.join();
     let status = child.wait().expect("wait for machine-hosted");
 
     let stdout_text = lines.join("\n");
