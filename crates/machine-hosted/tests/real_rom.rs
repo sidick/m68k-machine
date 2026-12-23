@@ -5119,6 +5119,31 @@ fn vp_core_replays_an_m68k_rs_boot() {
     assert!(out.contains("TC=0x8000"), "{out}");
 }
 
+/// The same over the AROS ROM pair, which is in the repository, so this runs
+/// in CI. AROS changes a library jump and calls it before it has turned the
+/// instruction cache on, which `vp` once got wrong.
+#[test]
+fn vp_core_replays_an_m68k_rs_aros_boot() {
+    let log = std::env::temp_dir().join(format!("vp-aros-{}.log", std::process::id()));
+    let log_arg = log.to_str().unwrap();
+    let run_with = |extra: &[&str]| {
+        let mut args = vec!["--rom", AROS_MAIN, "--ext-rom", AROS_EXT];
+        args.extend(["--cpu-speed", "fixed", "--max-instructions", "0"]);
+        args.extend(["--max-frames", "200"]);
+        args.extend(extra);
+        run(&args).unwrap().1
+    };
+    let recorded = run_with(&["--cpu-core", "m68k-rs", "--record", log_arg]);
+    let out = run_with(&["--cpu-core", "vp", "--replay", log_arg]);
+    let _ = std::fs::remove_file(&log);
+    assert!(recorded.contains("callroms done"), "{recorded}");
+    assert!(
+        out.contains("REPLAY CLEAN") && out.contains("zero divergences"),
+        "vp diverged from m68k-rs:\n{out}"
+    );
+    assert!(out.contains("cpu-core vp:"), "{out}");
+}
+
 /// Seeded divergence (a): perturbing one logged `IoRead` value. Detection
 /// is indirect (see `Log::perturb_io_read_value`'s own doc comment): the
 /// player itself never validates a read's *value*, only that it serves

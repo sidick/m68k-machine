@@ -280,10 +280,50 @@ fn data_cache_push_keeps_translations() {
         let mut core = store.core();
         core.cpu.set_sr(0x2700);
         core.cpu.pc = 0x1000;
-        core.cpu.flush_pending = false;
+        // The first is the pending one, of nothing.
         let before = core.cache.flushes;
         core.run(&mut mem, 4, &[]);
         assert_eq!(core.cache.flushes - before, flushes, "opcode {op:04x}");
+    }
+}
+
+/// With the instruction cache off, code may be changed and run at once, even
+/// the next instruction. With it on, the old code runs until a flush.
+#[test]
+fn changed_code_runs_at_once_with_the_cache_off() {
+    #[rustfmt::skip]
+    let code: [u16; 9] = [
+        0x4EB8, 0x2000,         // JSR $2000
+        0x31C0, 0x2000,         // MOVE.W D0,$2000
+        0x4EB8, 0x2000,         // JSR $2000
+        0x31C1, 0x1010,         // MOVE.W D1,$1010 (the next instruction)
+        0x4E71,                 // NOP
+    ];
+    for (cacr, d2, d3) in [(0, 2, 5), (0x8000, 1, 0)] {
+        for hooked in [false, true] {
+            let mut buf = std::vec![0u8; BUS_SIZE];
+            let mut mem = VpMemory::new(&mut buf);
+            let bytes: std::vec::Vec<u8> = code.iter().flat_map(|w| w.to_be_bytes()).collect();
+            mem.load(0x1000, &bytes);
+            mem.load(0x2000, &[0x74, 1, 0x4E, 0x75]); // MOVEQ #1,D2 ; RTS
+            let mut store = Storage::new();
+            let mut core = store.core();
+            core.cpu.cacr = cacr;
+            core.cpu.pc = 0x1000;
+            core.cpu.r[15] = 0x3000;
+            core.cpu.r[0] = 0x7402; // MOVEQ #2,D2
+            core.cpu.r[1] = 0x7605; // MOVEQ #5,D3
+            if hooked {
+                core.run_hooked(&mut mem, 9, |_, _| true);
+            } else {
+                core.run(&mut mem, 9, &[]);
+            }
+            assert_eq!(
+                (core.cpu.r[2], core.cpu.r[3]),
+                (d2, d3),
+                "{cacr:x} {hooked}"
+            );
+        }
     }
 }
 

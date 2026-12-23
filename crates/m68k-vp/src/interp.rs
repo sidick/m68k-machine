@@ -43,6 +43,9 @@ pub struct BlockCache<'a> {
     ops: &'a mut [IrInstr],
     used: usize,
     liveness: bool,
+    /// The guest's instruction cache is on. While it is off nothing decoded
+    /// is kept: code may change without a flush, and be run at once.
+    keep: bool,
     pub decodes: u64,
     pub flushes: u64,
 }
@@ -61,6 +64,7 @@ impl<'a> BlockCache<'a> {
             ops,
             used: 0,
             liveness: true,
+            keep: false,
             decodes: 0,
             flushes: 0,
         }
@@ -112,7 +116,9 @@ impl<'a> BlockCache<'a> {
             }
             s.phys = phys;
             s.second = t.second_page();
-            self.slots[i] = s;
+            if self.keep {
+                self.slots[i] = s;
+            }
         }
         Some(&self.ops[s.start as usize..(s.start + s.len) as usize])
     }
@@ -123,7 +129,9 @@ impl<'a> BlockCache<'a> {
         if self.used + MAX_OPS > self.ops.len() {
             self.flush();
         }
-        let out = &mut self.ops[self.used..self.used + MAX_OPS];
+        // Not kept means one instruction at a time: it may change the next.
+        let room = if self.keep { MAX_OPS } else { MAX_EXPANSION };
+        let out = &mut self.ops[self.used..self.used + room];
         let len = crate::decoder::decode_block(bus, pc, out, self.liveness);
         let slot = BlockSlot {
             pc,
@@ -132,8 +140,10 @@ impl<'a> BlockCache<'a> {
             phys: 0,
             second: None,
         };
-        self.used += len;
-        self.slots[i] = slot;
+        if self.keep {
+            self.used += len;
+            self.slots[i] = slot;
+        }
         self.decodes += 1;
         slot
     }
@@ -520,6 +530,7 @@ impl<'a> VpCore<'a> {
         if self.cpu.flush_pending {
             self.cpu.flush_pending = false;
             self.cache.flush();
+            self.cache.keep = self.cpu.cacr & CACR_IE != 0;
         }
         if self.cpu.irq_level != 0 && self.cpu.irq_serviceable() && !self.cpu.restarting() {
             self.cpu.service_irq(bus);

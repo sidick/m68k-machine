@@ -20,6 +20,8 @@ pub const VEC_TRAP: u8 = 32;
 
 pub const SR_T1: u16 = 0x8000;
 pub const SR_T0: u16 = 0x4000;
+/// CACR: the instruction cache is on.
+pub const CACR_IE: u32 = 0x8000;
 pub const SR_S: u16 = 0x2000;
 pub const SR_M: u16 = 0x1000;
 /// Bits the 68040 implements.

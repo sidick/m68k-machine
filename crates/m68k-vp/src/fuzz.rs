@@ -220,7 +220,11 @@ impl Storage {
         }
     }
     pub(super) fn core(&mut self) -> VpCore<'_> {
-        VpCore::new(BlockCache::new(&mut self.slots, &mut self.ops))
+        let mut core = VpCore::new(BlockCache::new(&mut self.slots, &mut self.ops));
+        // With the instruction cache off there are no blocks.
+        core.cpu.cacr = 0x8000;
+        core.cpu.flush_pending = true;
+        core
     }
 }
 
