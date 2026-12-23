@@ -94,8 +94,9 @@ const NO_WRITE: Absorbed = Absorbed {
 };
 
 /// The most writes one instruction can have refused one at a time: FSAVE of
-/// a busy frame, 25 longs, one of them split by a page end.
-const MAX_ABSORBED: usize = 26;
+/// a busy frame, 25 longs, one of them split in three by a page end because
+/// its address is odd.
+const MAX_ABSORBED: usize = 27;
 
 /// What an access error left unfinished. An address alone does not say
 /// which instruction is meant: tasks share code, and handlers fault too.

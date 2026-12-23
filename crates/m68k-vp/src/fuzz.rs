@@ -962,7 +962,7 @@ impl Program<'_> {
     }
 
     fn run_with_d0(&self, d0: u32) -> (End, End) {
-        const STEPS: u32 = 100;
+        const STEPS: u32 = 200;
         const ROOT: u32 = TABLES;
         let mut tables = vec![(ROOT, 0x8202), (ROOT + 0x200, 0x8402)];
         for page in 0..16 {
@@ -1397,6 +1397,32 @@ fn control_registers_load_downwards_and_store_upwards() {
     assert!(!end.line_f);
     assert_eq!((end.r[10], end.r[11]), (0x6008, 0x6FF8));
     assert_eq!((end.long(0x6000), end.long(0x6004)), (0x10, 0x1234_5678));
+}
+
+/// The most writes an instruction can have refused one at a time: a busy
+/// FSAVE whose thirteenth long takes three, around a page end.
+#[test]
+fn every_write_of_a_busy_fsave_can_be_taken_over() {
+    let (vp, _) = Program {
+        code: &[
+            0xF352, // FRESTORE (A2)
+            0x41F8, 0x4FCF, // LEA $4FCF.W,A0
+            0xF310, // FSAVE (A0)
+            0x7401, // MOVEQ #1,D2
+            0x60FE, // BRA.S *
+        ],
+        handler: &[
+            0x5287, // ADDQ.L #1,D7
+            0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
+            0x4E73, // RTE
+        ],
+        pages: &[(4, 0x4005), (5, 0x5005)],
+        // A busy frame with an exception that FPCR does not enable.
+        data: &[(0x6000, 0x4160_0000), (0x6048, 0x0200_0000)],
+        ..PROGRAM
+    }
+    .run();
+    assert_eq!((vp.r[7], vp.r[2]), (27, 1));
 }
 
 #[test]
