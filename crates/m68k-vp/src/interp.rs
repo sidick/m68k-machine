@@ -1189,10 +1189,8 @@ fn rte<B: VpBus>(cpu: &mut CpuState, bus: &mut B, instr: &IrInstr) -> Flow {
         }
         cpu.r[15] = sp.wrapping_add(size);
         cpu.set_sr(sr);
-        if format == 7 {
-            bus.restart(cpu.supervisor(), pc, cpu.r[15], absorbed);
-        }
         if format != 1 {
+            bus.restart(cpu.supervisor(), pc, cpu.r[15], absorbed);
             return Flow::Jump(pc);
         }
         bus.set_supervisor(cpu.supervisor());

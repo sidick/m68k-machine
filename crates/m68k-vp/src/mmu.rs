@@ -111,10 +111,6 @@ struct Context {
 #[derive(Clone, Copy, Debug)]
 struct Restart {
     context: Option<Context>,
-    /// RTE went back to it and it has not run since. Without that, the same
-    /// instruction in the same context is a new one: the handler gave up on
-    /// the old.
-    armed: bool,
     refused: Option<Absorbed>,
     writes: [Absorbed; MAX_ABSORBED],
     n: usize,
@@ -124,7 +120,6 @@ struct Restart {
 
 const NO_RESTART: Restart = Restart {
     context: None,
-    armed: false,
     refused: None,
     writes: [NO_WRITE; MAX_ABSORBED],
     n: 0,
@@ -157,8 +152,10 @@ pub struct Mmu {
     restarts: [Restart; MAX_RESTARTS],
     /// Restarts made so far.
     made: u64,
-    /// Some restart is armed.
-    armed: bool,
+    /// The restart an RTE has just gone back to. Only the very next
+    /// instruction may continue it. If an exception gets there first, it
+    /// takes another RTE; without one, the handler gave up on it.
+    armed: Option<usize>,
     /// The one the instruction now running continues.
     live: Option<usize>,
     /// What this instruction read from an operand it is going to write:
@@ -197,7 +194,7 @@ impl Mmu {
             fault: None,
             restarts: [NO_RESTART; MAX_RESTARTS],
             made: 0,
-            armed: false,
+            armed: None,
             live: None,
             operand: (0, 0, 0),
             #[cfg(test)]
@@ -245,7 +242,7 @@ impl Mmu {
     #[inline(always)]
     pub(crate) fn begin_instruction(&mut self, supervisor: bool, pc: u32, sp: u32) {
         self.begin(supervisor);
-        if self.armed {
+        if self.armed.is_some() {
             self.resume(supervisor, pc, sp);
         }
     }
@@ -253,21 +250,18 @@ impl Mmu {
     #[cold]
     #[inline(never)]
     fn resume(&mut self, supervisor: bool, pc: u32, sp: u32) {
-        self.live = self.armed_for(supervisor, pc, sp);
+        if !self.armed_for(supervisor, pc, sp) {
+            self.armed = None;
+        }
+        self.live = self.armed;
         self.set_mode();
     }
 
-    /// The armed restart of the instruction at `pc`. No interrupt may be
-    /// taken before it: that could switch tasks, and if this one never came
-    /// back, another with the same stack and code would find the record.
-    pub(crate) fn armed_for(&self, supervisor: bool, pc: u32, sp: u32) -> Option<usize> {
-        if !self.armed {
-            return None;
-        }
-        let context = Some(self.context(supervisor, pc, sp));
-        self.restarts
-            .iter()
-            .position(|r| r.armed && r.context == context)
+    /// Whether the instruction at `pc` continues the armed restart. No
+    /// interrupt may be taken before it: that could switch tasks for good.
+    pub(crate) fn armed_for(&self, supervisor: bool, pc: u32, sp: u32) -> bool {
+        self.armed
+            .is_some_and(|i| self.restarts[i].context == Some(self.context(supervisor, pc, sp)))
     }
 
     fn context(&self, supervisor: bool, pc: u32, sp: u32) -> Context {
@@ -283,28 +277,22 @@ impl Mmu {
     #[inline(always)]
     pub(crate) fn retired(&mut self) {
         if let Some(i) = self.live.take() {
-            self.forget(i);
+            self.armed = None;
+            self.restarts[i].context = None;
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn forget(&mut self, i: usize) {
-        self.restarts[i].context = None;
-        self.restarts[i].armed = false;
-        self.armed = self.restarts.iter().any(|r| r.armed);
     }
 
     /// The instruction in `context` was refused an access: `write`, unless
     /// it was a read.
     fn suspend(&mut self, context: Context, write: Option<Absorbed>) {
+        self.armed = None;
         let i = match self.live.take() {
             Some(i) => i,
             None => {
                 // Anything left from an earlier run of it is stale.
                 let stale = |r: &Restart| r.context == Some(context);
                 if let Some(i) = self.restarts.iter().position(stale) {
-                    self.forget(i);
+                    self.restarts[i].context = None;
                 }
                 if write.is_none() {
                     return;
@@ -323,12 +311,10 @@ impl Mmu {
         let r = &mut self.restarts[i];
         r.context = Some(context);
         r.refused = write;
-        r.armed = false;
-        self.armed = self.restarts.iter().any(|r| r.armed);
     }
 
-    /// RTE from an access error to `context`. `absorbed` is the address of
-    /// a write the handler disposed of.
+    /// RTE to `context`. `absorbed` is the address of a write that an access
+    /// error handler disposed of.
     fn restart(&mut self, context: Context, absorbed: Option<u32>) {
         let known = |r: &Restart| r.context == Some(context);
         let i = match (self.restarts.iter().position(known), absorbed) {
@@ -354,17 +340,16 @@ impl Mmu {
         }
         r.refused = None;
         if r.n == 0 {
-            self.forget(i);
+            r.context = None;
         } else {
-            r.armed = true;
-            self.armed = true;
+            self.armed = Some(i);
         }
     }
 
     /// The processor was reset: nothing will be returned to.
     pub(crate) fn reset(&mut self) {
         self.restarts = [NO_RESTART; MAX_RESTARTS];
-        self.armed = false;
+        self.armed = None;
         self.live = None;
     }
 
@@ -934,6 +919,25 @@ mod tests {
         mmu.suspend(at(101), Some(WRITE));
         let kept = mmu.restarts.map(|r| r.context.map_or(0, |c| c.pc));
         assert_eq!(kept, [100, 101, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn only_the_next_instruction_continues_a_restart() {
+        let mut mmu = Mmu::new();
+        mmu.suspend(at(8), Some(WRITE));
+        mmu.restart(at(8), Some(WRITE.addr));
+        // An exception comes first, and its handler returns.
+        assert!(!skips(&mut mmu, 2));
+        mmu.restart(at(8), None);
+        assert!(skips(&mut mmu, 8));
+        // Being refused again, with a later RTE, keeps it.
+        mmu.suspend(at(8), Some(WRITE));
+        assert!(!skips(&mut mmu, 8));
+        mmu.restart(at(8), None);
+        // Something else runs first: whoever comes to 8 now is not it.
+        assert!(!skips(&mut mmu, 2));
+        assert!(!skips(&mut mmu, 8));
+        assert_eq!(mmu.armed, None);
     }
 
     #[test]

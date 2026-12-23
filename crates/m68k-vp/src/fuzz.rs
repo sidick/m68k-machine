@@ -1193,6 +1193,32 @@ fn no_interrupt_comes_before_a_restart() {
     assert_eq!((vp.r[7], vp.r[5]), (1, 0x1002));
 }
 
+/// The handler's RTE is traced, which comes before the restart. When the
+/// trace handler returns too, the instruction goes on where it was.
+#[test]
+fn a_traced_return_keeps_the_restart() {
+    let (vp, _) = Program {
+        code: &[
+            0x48D0, 0x0003, // MOVEM.L D0-D1,(A0)
+            0x7401, // MOVEQ #1,D2
+            0x60FE, // BRA.S *
+        ],
+        handler: &[
+            0x5287, // ADDQ.L #1,D7
+            0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
+            0x007C, 0x8000, // ORI.W #$8000,SR
+            0x4E73, // RTE
+        ],
+        data: &[
+            (9 * 4, 0x3000),
+            (0x3000, 0x5286_4E73), // ADDQ.L #1,D6; RTE
+        ],
+        ..PROGRAM
+    }
+    .run();
+    assert_eq!((vp.r[7], vp.r[6], vp.r[2]), (2, 2, 1));
+}
+
 /// An odd vector for the exception an odd address, or a refused access,
 /// raises: a double bus fault.
 #[test]

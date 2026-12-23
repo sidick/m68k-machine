@@ -153,8 +153,7 @@ impl VpCpu {
     #[inline(never)]
     pub(crate) fn restarting(&self) -> bool {
         let cpu = &self.state;
-        let next = self.mmu.armed_for(cpu.supervisor(), cpu.pc, cpu.r[15]);
-        self.mmu.on && next.is_some()
+        self.mmu.on && self.mmu.armed_for(cpu.supervisor(), cpu.pc, cpu.r[15])
     }
 
     /// Reload the MMU if anything about translation changed.
