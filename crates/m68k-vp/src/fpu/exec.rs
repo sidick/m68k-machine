@@ -6,10 +6,10 @@
 //! access is known to have worked.
 
 use super::x80::X80;
-use super::{Fpu, FrameKind, FPCR_MASK, FPSR_MASK, VEC_BSUN};
+use super::{hardware, soft, Fpu, FrameKind, FPCR_MASK, FPSR_MASK, VEC_BSUN};
 use crate::bus::VpBus;
 use crate::cpu::{CpuState, VEC_FORMAT, VEC_PRIVILEGE, VEC_TRAPV};
-use crate::interp::{addr, raise, set_reg, store, value, Flow, VpExit};
+use crate::interp::{addr, raise, set_reg, store, value, Flow};
 use crate::ir::*;
 
 /// Registers of a list, first in memory first, and its length in bytes.
@@ -86,6 +86,15 @@ fn source<B: VpBus>(cpu: &mut CpuState, bus: &mut B, ea: Ea, format: u16) -> X80
     }
 }
 
+/// A packed decimal operand, as [`source`] finds one of its length.
+fn three_longs<B: VpBus>(cpu: &mut CpuState, bus: &mut B, ea: Ea) -> [u32; 3] {
+    if let Ea::Reg(_) = ea {
+        return core::array::from_fn(|n| cpu.r[R_TMP_ADDR as usize + n]);
+    }
+    let a = addr(cpu, ea);
+    core::array::from_fn(|n| bus.read32(a.wrapping_add(4 * n as u32)))
+}
+
 /// Take the exception an earlier instruction left. With `discard`, one that
 /// is not to be taken is dropped, as this instruction overwrites its state.
 #[inline(always)]
@@ -128,14 +137,14 @@ pub(crate) fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr, op: F
             cpu.fpu.null = false;
             report!(cpu, bus, i, true);
             let src = cpu.fpu.fp[(cmd >> 10 & 7) as usize];
-            cpu.fpu.arithmetic(kind, cmd, src, i.pc);
+            cpu.fpu.arithmetic(kind, cmd, src, 0, i.pc);
         }
         FpOp::Load { kind, cmd, src } => {
             cpu.fpu.null = false;
             report!(cpu, bus, i, true);
             let v = source(cpu, bus, src, cmd >> 10 & 7);
             if !bus.faulted() {
-                cpu.fpu.arithmetic(kind, cmd, v, i.pc);
+                cpu.fpu.arithmetic(kind, cmd, v, 0, i.pc);
             }
         }
         FpOp::Store { cmd, dst } => {
@@ -268,9 +277,53 @@ pub(crate) fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr, op: F
             }
             return restore(cpu, bus, i, ea);
         }
-        FpOp::Callout => {
+        FpOp::Constant { cmd, offset } => {
+            cpu.fpu.null = false;
             report!(cpu, bus, i, true);
-            return Flow::Exit(VpExit::Unimplemented);
+            cpu.fpu.constant(cmd, offset, i.pc);
+        }
+        FpOp::SoftReg { cmd } => {
+            cpu.fpu.null = false;
+            report!(cpu, bus, i, true);
+            let src = cpu.fpu.fp[(cmd >> 10 & 7) as usize];
+            cpu.fpu.software(cmd, src, 0, i.pc);
+        }
+        FpOp::SoftLoad { cmd, src } => {
+            cpu.fpu.null = false;
+            report!(cpu, bus, i, true);
+            let (v, exc) = match cmd >> 10 & 7 {
+                FMT_P => soft::from_packed(three_longs(cpu, bus, src)),
+                format => (source(cpu, bus, src, format), 0),
+            };
+            if bus.faulted() {
+                return Flow::Next;
+            }
+            match hardware(cmd & 0x7F) {
+                Some(kind) => cpu.fpu.arithmetic(kind, cmd, v, exc, i.pc),
+                None => cpu.fpu.software(cmd, v, exc, i.pc),
+            }
+        }
+        FpOp::StorePacked { cmd, dst } => {
+            cpu.fpu.null = false;
+            report!(cpu, bus, i, true);
+            // The k-factor is in the instruction or in a data register, and
+            // that is read before the address moves.
+            let k = if cmd >> 10 & 7 == FMT_P {
+                cmd as u8
+            } else {
+                cpu.r[(cmd >> 4 & 7) as usize] as u8
+            };
+            let v = cpu.fpu.fp[(cmd >> 7 & 7) as usize].canonical();
+            let mut env = cpu.fpu.env();
+            let longs = soft::to_packed(&mut env, v, k);
+            let a = addr(cpu, dst);
+            for (n, long) in longs.into_iter().enumerate() {
+                bus.write32(a.wrapping_add(4 * n as u32), long);
+            }
+            if !bus.faulted() {
+                cpu.fpu.set_exceptions(env.exc);
+                cpu.fpu.fpiar = i.pc;
+            }
         }
     }
     Flow::Next

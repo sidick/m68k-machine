@@ -21,19 +21,19 @@ default everywhere, and the board crates do not use this core.
 
 | Missing | What happens instead |
 |---|---|
-| Floating point a 68040 leaves to software (transcendentals, FMOVECR, FINT, FINTRZ, FMOD, FREM, FSCALE, packed decimal), 030-form PMMU probes | the adapter runs that one instruction on an m68k-rs core and counts it by opcode family (end-of-run `cpu-core vp:` line) |
+| 68030-form PMMU instructions | the adapter runs that one instruction on an m68k-rs core and counts it by opcode family (end-of-run `cpu-core vp:` line) |
 | Code changed without a cache flush | the old translation keeps running. Only CINV/CPUSH naming the instruction cache, or MOVEC to CACR, discards code. The proposal's §4.7 source check is not built |
 | Bus errors | only the MMU raises them; absent memory is open bus |
 
-The callout means the core cannot yet run without m68k-rs, so it cannot
-yet replace the fork on bare metal. A 4,400-frame boot makes none in 41.9
-million instructions; cpubench makes three. (Before the FPU was built the boot
-made 9,813, nearly all FSAVE and FRESTORE.)
+The first is all that still needs m68k-rs, and only for software that probes
+for a 68030's MMU. None of our images does: a 4,400-frame boot, cpubench, devtest
+and soak make no callout at all. (Before the FPU was built the boot made 9,813,
+nearly all FSAVE and FRESTORE.)
 
 ## The FPU
 
-`crates/m68k-vp/src/fpu/`. Everything the 68040 has in hardware, with 80-bit
-extended precision computed in software:
+`crates/m68k-vp/src/fpu/`. Everything the 68040 has in hardware and everything
+it leaves to software, with 80-bit extended precision computed on integers:
 
 - `x80.rs`: the arithmetic, on integers, with one place that rounds. Written
   for this core, not taken from m68k-rs, so that comparing the two means
@@ -45,12 +45,18 @@ extended precision computed in software:
   last memory access is known to have worked, so an access error needs
   nothing undone.
 
-For the software part the adapter lends the registers to m68k-rs for one
-instruction and takes them back, with the frame of any exception it left.
-A 68040 would trap instead, for 68040.library to do the work. Like m68k-rs as we
-configure it, this core never takes those traps: denormals just compute, and
-overflow and underflow trap only if enabled. Once m68k-rs goes, that part needs
-either its own code (m68k-rs's is MIT) or the traps. Not decided.
+- `soft/`: the transcendentals, FMOVECR's constants, FMOD, FREM and packed
+  decimal, copied from m68k-rs (MIT, with its notice in
+  `soft/LICENSE-m68k-rs`; the owner's decision, 2026-12-23) and changed to run on
+  `x80.rs` and without an allocator. FINT, FINTRZ, FSCALE, FGETEXP and
+  FGETMAN are our own, in `x80.rs`.
+
+A 68040 would trap for the software part, and 68040.library would do the
+work. Like m68k-rs as we configure it, this core never takes those traps:
+denormals just compute, and overflow and underflow trap only if enabled.
+
+The transcendentals are within one unit in the last place, not bit for bit what
+Motorola's package or a 68882 gives.
 
 Limits: FMOVE to memory never raises an exception, as in m68k-rs. A single or
 double denormal result is stored normalized; what a 68040 leaves in the
@@ -106,7 +112,7 @@ Limits:
   place, with the same stack, can later revive the restart and lose a write.
   And a handler that has had one write skipped, then returns from the next
   fault through a frame other than format 7, loses the record of the first.
-  Exceptions: a packed decimal store, which m68k-rs runs, would fault again; and a
+  Exception: a
   write over the instruction's own pointer (memory indirect) or over the source of an
   ADDX, ABCD or the like is not undone for the restart.
 - An odd vector for an address or access error halts the CPU, as a double
@@ -142,6 +148,17 @@ checkpoints; RAM digests, page tables included, at the end.
 | cpubench | 3000 | 195,908,507 | 196 | 0 (see below) |
 | devtest | 3000 | 37,954,496 | 38 | 0 |
 | soak | 3000 | 42,859,568 | 43 | 0 |
+
+The software floating point is checked in three ways. The third fuzz now includes
+all of it, with packed operands and k-factors: 21.0 million instructions, 2.8 million
+exceptions and 1.1 million frames matched over four seeds. That tests what
+surrounds the copied code and the arithmetic below it, not the copied
+code itself, which is the same on both sides. For that, every function is
+compared with the host's mathematics library over every exponent of a double
+(4,000 values each, all within 7e-16), and the copied tests bring reference
+values computed at high precision. It found one bug in the copied code by its
+NaN's sign: FETOXM1 of a large number (issue 15 in `m68k-rs-issues.md`),
+corrected here. Seven bugs seeded in the surrounding code were each caught.
 
 cpubench now stops at instruction 159,348,861, where m68k-rs is wrong. Its C
 library's software division gives a NaN (`bus-fast-path-plan.md`, section 8), converts

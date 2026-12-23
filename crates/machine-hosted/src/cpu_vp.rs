@@ -1,19 +1,17 @@
 //! `m68k-vp` behind the [`GuestCpu`] seam (`--cpu-core vp`,
 //! `docs/cpu-core-c2.md`).
 //!
-//! The core surfaces an instruction it does not implement (what a 68040
-//! leaves to its floating-point software package, 030-form PMMU probes) with its state untouched. This adapter lends that state to an
+//! The core surfaces an instruction it does not implement (68030-form PMMU
+//! probes) with its state untouched. This adapter lends that state to an
 //! m68k-rs core that otherwise sits idle, runs the one instruction there, and
 //! counts it by opcode family, so what is still missing is measured rather
 //! than guessed.
 
 use std::collections::BTreeMap;
 
-use m68k::core::memory::LinearMemoryBus;
 use m68k::core::types::StepResult;
 use m68k::AddressBus;
-use m68k_vp::cpu::{SR_S, VEC_ALINE, VEC_FLINE, VEC_ILLEGAL, VEC_TRAP};
-use m68k_vp::fpu::{Fpu, X80};
+use m68k_vp::cpu::{VEC_ALINE, VEC_FLINE, VEC_ILLEGAL, VEC_TRAP};
 use m68k_vp::{BlockCache, BlockSlot, IrInstr, VpBus, VpCore, VpCpu, VpExit};
 
 use crate::bus::Bus;
@@ -117,53 +115,6 @@ pub struct VpGuest {
     pending_ipl: Option<(u64, u8)>,
 }
 
-fn lend_fpu(fpu: &Fpu, aux: &mut m68k::CpuCore) {
-    for (to, from) in aux.fpr.iter_mut().zip(&fpu.fp) {
-        (to.sign_exp, to.mantissa) = (from.se, from.mant);
-    }
-    (aux.fpcr, aux.fpsr, aux.fpiar) = (fpu.fpcr, fpu.fpsr, fpu.fpiar);
-    aux.fpu_just_reset = fpu.null;
-    // The core has already dealt with an exception held from before.
-    aux.fpu_040 = Default::default();
-}
-
-/// Take the registers back, and the frame of an exception the instruction
-/// left to be taken by the next. m68k-rs only shows that to FSAVE, so
-/// run one on a memory of its own.
-fn return_fpu(aux: &mut m68k::CpuCore, fpu: &mut Fpu) {
-    for (to, from) in fpu.fp.iter_mut().zip(&aux.fpr) {
-        *to = X80 {
-            se: from.sign_exp,
-            mant: from.mantissa,
-        };
-    }
-    (fpu.fpcr, fpu.fpsr, fpu.fpiar) = (aux.fpcr, aux.fpsr, aux.fpiar);
-    fpu.null = aux.fpu_just_reset;
-    if aux.fpu_040.is_idle() || aux.is_halted() {
-        return;
-    }
-    const AT: usize = 0x10;
-    let mut scratch = vec![0u8; 0x100];
-    scratch[..2].copy_from_slice(&[0xF3, 0x10]); // FSAVE (A0)
-    let mut scratch = LinearMemoryBus::from_vec(scratch);
-    aux.set_sr_noint_nosp(SR_S | 0x0700);
-    aux.dar[8] = AT as u32;
-    aux.pc = 0;
-    aux.pmmu_enabled = false;
-    aux.step(&mut scratch);
-    let long = |n: usize| {
-        let at = AT + 4 * n;
-        u32::from_be_bytes(
-            scratch.as_slice()[at..at + 4]
-                .try_into()
-                .expect("four bytes"),
-        )
-    };
-    let size = Fpu::frame_size(long(0)).expect("m68k-rs writes a 68040's frames");
-    let state: Vec<u32> = (1..=size).map(long).collect();
-    fpu.restore_frame(long(0), &state);
-}
-
 impl VpGuest {
     /// Run the instruction at PC on the m68k-rs core. `None` when it
     /// completed (possibly by taking an exception), else the exit it
@@ -189,8 +140,8 @@ impl VpGuest {
         aux.mmu_crp_aptr = cpu.urp;
         aux.atc.flush_all();
         aux.int_level = 0;
-        lend_fpu(&cpu.fpu, aux);
 
+        // These are privileged: a user's takes an exception with a shorter frame.
         let supervisor_sp = if cpu.supervisor() { cpu.r[15] } else { cpu.isp };
         let result = aux.step(bus);
         *self.called_out.entry(aux.ir as u16 & 0xFFC0).or_default() += 1;
@@ -203,10 +154,10 @@ impl VpGuest {
         cpu.isp = aux.sp[4];
         cpu.msp = aux.sp[6];
         let mmu = (aux.mmu_tc, aux.mmu_srp_aptr, aux.mmu_crp_aptr);
-        // A refused access leaves its frame on the supervisor stack, 60 bytes long. The
+        // A refused access leaves its 60-byte frame on the stack. The
         // instruction then never happened, though m68k-rs has already stored
         // what it read, zero, in the register.
-        let refused = aux.is_supervisor() && aux.dar[15] == supervisor_sp.wrapping_sub(60);
+        let refused = aux.dar[15] == supervisor_sp.wrapping_sub(60);
         if !refused {
             cpu.mmusr = aux.mmu_sr;
         }
@@ -217,9 +168,6 @@ impl VpGuest {
         }
         let halted = aux.is_halted();
         let (ppc, pc) = (aux.ppc, aux.pc);
-        if !refused {
-            return_fpu(aux, &mut cpu.fpu);
-        }
         if halted {
             (cpu.halted, cpu.stopped) = (true, true);
         }
@@ -508,32 +456,10 @@ mod tests {
         }
     }
 
-    /// A user's FMOD.X (A0),FP0, refused: m68k-rs has already computed with
-    /// the zero it read, which the restart must not find.
+    /// What a 68040 leaves to software runs here too, and leaves its
+    /// exception for the next floating-point instruction.
     #[test]
-    fn a_refused_fmod_changes_no_register() {
-        let guest = run(&[0xF210, 0x4821], &[0x60FE], 1, |cpu| {
-            cpu.r[8] = 0x0200_0000;
-            cpu.fpu.fp[0] = X80::from_i32(3);
-            cpu.isp = cpu.r[15];
-            cpu.sys = 0;
-            cpu.ttr = [0xC000; 4];
-            cpu.srp = 0x10_0000; // no valid descriptor
-            cpu.urp = 0x10_0000;
-            cpu.tc = 0x8000;
-            cpu.mmu_changed();
-        });
-        let cpu = &guest.core.cpu;
-        assert_eq!(guest.called_out.len(), 1);
-        assert_eq!(cpu.r[15], 0x0018_0000 - 60);
-        assert_eq!(cpu.fpu.fp[0], X80::from_i32(3));
-        assert_eq!((cpu.fpu.fpsr, cpu.fpu.fpiar), (0, 0));
-    }
-
-    /// A called-out instruction works on this core's registers, and leaves
-    /// its exception for this core's next floating-point instruction.
-    #[test]
-    fn a_called_out_fsin_holds_its_exception() {
+    fn fsin_holds_its_exception_without_a_callout() {
         let code = [
             0xF23C, 0x4000, 0x0000, 0x0001, // FMOVE.L #1,FP0
             0xF23C, 0x9000, 0x0000, 0x0200, // FMOVE.L #$200,FPCR: INEX2
@@ -554,7 +480,6 @@ mod tests {
         assert_eq!((cpu.r[7], cpu.r[0]), (1, 0x4160_0000));
         assert_eq!(cpu.r[1], 1f32.sin().to_bits());
         assert_eq!(cpu.fpu.fpiar, ROM_BASE + HANDLER as u32 + 12);
-        let total: u64 = guest.called_out.values().sum();
-        assert_eq!(total, 1, "only FSIN");
+        assert!(guest.called_out.is_empty());
     }
 }

@@ -6,7 +6,7 @@ checked them against the manual, and filed them the same day with the user's
 approval at <https://github.com/benletchford/m68k-rs>. Links are below.
 
 Issues 1-7 were each reproduced on our pin (`db9cde9`, 0.18.4 plus `no_std`)
-and on the published 0.19.0. Issues 8-14 came later the same day.
+and on the published 0.19.0. Issues 8-15 came later the same day.
 
 Upstream at the end of 2026-12-23, as the m68k-rs session reports it: #330,
 #331, #332 and #334 are closed as completed. PR #343 (for #329) and PR #342
@@ -115,7 +115,7 @@ manual's table (8.2.6). The m68k-rs session reproduced it on `c5f6709` for the
 68020, 68030 and 68040. The fix is going into
 [PR #333](https://github.com/benletchford/m68k-rs/pull/333).
 
-## Floating point (8-14)
+## Floating point (8-15)
 
 Found while building the native FPU, on our pin (`db9cde9`). The m68k-rs session
 reproduced them on upstream master (`5f4899d`) the same day. Not filed. All with the default
@@ -163,6 +163,17 @@ m68k-rs rounds the significand and keeps the extended range:
 as not modelled, so it is known. `m68k-vp` did the same until review. Its range now
 matches the host's FPU and the manual (M68040UM 9.7.4 and 9.7.5; M68000PRM
 5-112 and 5-115 for the two exceptions, as the m68k-rs session read them).
+
+**15. FETOXM1 of a large number.** `etoxm1_of_a_large_number`
+
+Above about 11,334, where the result should soon overflow, `expm1` gives a NaN and
+no OVFL. Far below zero (seen at -20,000) it gives exactly -1 without INEX2, in every
+rounding mode, though e^x - 1 is never exactly -1. `exp`, `sinh` and `cosh` in
+`transcendental.rs` check `EXP_RANGE_LIMIT` first; `expm1` does not, so the 2^k
+of `exp_dd` overflows (in `dd::split`) or vanishes. `m68k-vp`'s copy of
+the file has the missing checks. Related and minor: `tanh` above 32 returns 1
+in every rounding mode, where rounding toward zero should give the number
+below. `m68k-vp` does that too.
 
 ## Not certain, or minor
 

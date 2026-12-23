@@ -126,7 +126,38 @@ const OPS: [u16; 28] = [
     0x58, 0x5A, 0x5C, 0x5E, 0x60, 0x62, 0x63, 0x64, 0x66, 0x67, 0x68, 0x6C,
 ];
 
-/// One instruction, mostly valid and mostly in hardware.
+/// Opmodes left to software.
+const SOFT: [u16; 35] = [
+    0x01, 0x02, 0x03, 0x06, 0x08, 0x09, 0x0A, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x14, 0x15,
+    0x16, 0x19, 0x1C, 0x1D, 0x1E, 0x1F, 0x21, 0x25, 0x26, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36,
+    0x37, 0x21, 0x25,
+];
+
+/// The same instructions, and what a 68040 leaves to software.
+fn soft_instruction(pick: &mut impl FnMut(u32) -> u16, ea: u16) -> (u16, u16) {
+    let to = pick(8) << 7;
+    match pick(8) {
+        0 | 1 => (0xF200, pick(8) << 10 | to | SOFT[pick(35) as usize]),
+        2 | 3 => (
+            0xF200 | ea,
+            0x4000 | [0, 1, 2, 4, 5, 6][pick(6) as usize] << 10 | to | SOFT[pick(35) as usize],
+        ),
+        4 => {
+            let op = [&OPS[..], &SOFT[..]][pick(2) as usize];
+            (
+                0xF200 | ea,
+                0x4C00 | to | op[pick(op.len() as u32) as usize],
+            )
+        }
+        // FMOVECR in both its forms.
+        5 if pick(4) == 0 => (0xF200, pick(8) << 10 | to | 0x17),
+        5 => (0xF200, 0x5C00 | to | pick(128)),
+        // Static and dynamic k-factors.
+        _ => (0xF200 | ea, 0x6C00 | pick(2) << 12 | to | pick(128)),
+    }
+}
+
+/// One instruction, mostly valid.
 fn instruction(rng: &mut Rng) -> Vec<u16> {
     let mut pick = |n: u32| (rng.next() % n) as u16;
     // Dn, (An), (An)+, -(An), (d16,An), #imm
@@ -135,7 +166,8 @@ fn instruction(rng: &mut Rng) -> Vec<u16> {
         2 => 0x3C,
         n => 0x10 + (n - 3) % 4 * 8 + pick(6),
     };
-    let (op, cmd) = match pick(16) {
+    let (op, cmd) = match pick(20) {
+        16.. => soft_instruction(&mut pick, ea),
         0..=5 => (
             0xF200 | ea,
             0x4000
@@ -182,7 +214,30 @@ fn furnish(mem: &mut [u8], seed: u64) {
     for slot in 0..0x40 {
         let at = DATA + slot * 12;
         let (se, mant) = extended(&mut rng);
-        match rng.next() % 4 {
+        match rng.next() % 5 {
+            // Packed decimal, some of it with digits above nine.
+            4 => {
+                let sloppy = rng.next().is_multiple_of(8);
+                let mut digits = |n: u32| {
+                    (0..n).fold(0, |v, _| {
+                        let d = rng.next() & 15;
+                        v << 4 | if sloppy { d } else { d % 10 }
+                    })
+                };
+                let (exp, tail) = (digits(3), [digits(8), digits(8)]);
+                let first = digits(1);
+                // Mostly small exponents, or few numbers would be normal.
+                let exp = exp >> [0, 4, 8][rng.next() as usize % 3];
+                let signs = match rng.next() % 16 {
+                    0 => 0x7FFF_0000,
+                    _ => exp << 16 | (rng.next() & 3) << 30,
+                };
+                put(at, &(signs | first).to_be_bytes());
+                for (k, v) in tail.into_iter().enumerate() {
+                    let v = if rng.next() & 1 == 0 { v } else { 0 };
+                    put(at + 4 + 4 * k as u32, &v.to_be_bytes());
+                }
+            }
             0 => {
                 put(at, &(se as u32).to_be_bytes());
                 put(at, &se.to_be_bytes());
@@ -349,7 +404,11 @@ pub(super) fn nan_to_integer(words: &[u16], rs: &CpuCore) -> bool {
 /// for most of these has the wrong value too. Looks at m68k-rs's result.
 pub(super) fn out_of_range(words: &[u16], rs: &CpuCore) -> bool {
     let (op, cmd) = (words[0], words.get(1).copied().unwrap_or(0));
-    let opmode = cmd & 0x7F;
+    let opmode = match cmd {
+        // FMOVECR, whose offset is no opmode.
+        0x5C00..=0x5FFF => 0x17,
+        _ => cmd & 0x7F,
+    };
     let (lowest, highest) = match (opmode & 0x44, rs.fpcr >> 6 & 3) {
         (0x40, _) => (0x3F81, 0x407E),
         (0x44, _) => (0x3C01, 0x43FE),
@@ -361,10 +420,24 @@ pub(super) fn out_of_range(words: &[u16], rs: &CpuCore) -> bool {
     let v = rs.fpr[(cmd >> 7 & 7) as usize];
     op & 0xFFC0 == 0xF200
         && cmd & 0xA000 == 0
+        // The rest are not rounded to that precision.
         && !matches!(opmode, 0x24 | 0x27 | 0x38 | 0x3A)
+        && !matches!(opmode, 0x01 | 0x03 | 0x1E | 0x1F | 0x21 | 0x25)
         && !v.is_zero()
         && !(lowest + 1..=highest).contains(&(v.sign_exp & 0x7FFF))
         && v.sign_exp & 0x7FFF != 0x7FFF
+}
+
+/// FETOXM1 of a number so large that m68k-rs gets a NaN, or below zero
+/// exactly -1 (`known_bugs`). Looks at m68k-rs's result.
+pub(super) fn huge_etoxm1(words: &[u16], rs: &CpuCore) -> bool {
+    let (op, cmd) = (words[0], words.get(1).copied().unwrap_or(0));
+    let v = rs.fpr[(cmd >> 7 & 7) as usize];
+    op & 0xFFC0 == 0xF200
+        && cmd & 0xA07F == 8
+        && !(0x5C00..0x6000).contains(&cmd)
+        && ((v.sign_exp | 0x8000, v.mantissa) == (0xFFFF, u64::MAX)
+            || (v.sign_exp, v.mantissa) == (0xBFFF, 1 << 63))
 }
 
 /// An FScc that raised BSUN. m68k-rs does that before it fetches the rest of
@@ -389,6 +462,8 @@ fn float_sequences_match_m68k_rs() {
     let mut core = store.core();
     let mut buf = vec![0u8; MEM];
     let (mut ran, mut taken, mut frames, mut failures) = (0u64, 0u64, 0u64, 0u64);
+    // How often each software opmode, FMOVECR ($40) and packed store ($41) ran.
+    let mut soft = [0u32; 0x42];
     let mut bad: BTreeMap<String, (u32, String)> = BTreeMap::new();
     for _ in 0..rounds {
         let mut code = Vec::new();
@@ -441,6 +516,7 @@ fn float_sequences_match_m68k_rs() {
             if infinities_differ(&words, &o.cpu, &core.cpu.fpu)
                 || nan_to_integer(&words, &o.cpu)
                 || out_of_range(&words, &o.cpu)
+                || huge_etoxm1(&words, &o.cpu)
             {
                 break;
             }
@@ -476,6 +552,14 @@ fn float_sequences_match_m68k_rs() {
                 break;
             }
             ran += 1;
+            if words[0] & 0xFFC0 == 0xF200 && r.exit != VpExit::Fline {
+                match (words[1] >> 13, words[1] >> 10 & 7, words[1] & 0x7F) {
+                    (0, _, 0x17) | (2, 7, _) => soft[0x40] += 1,
+                    (0 | 2, _, op) if crate::fpu::software(op) => soft[op as usize] += 1,
+                    (3, 3 | 7, _) => soft[0x41] += 1,
+                    _ => {}
+                }
+            }
             last += &format!(" {:04x}.{:04x}", words[0], words[1]);
             taken += (core.cpu.pc == HANDLER) as u64;
             frames += (words[0] == 0xF327 && buf[core.cpu.r[15] as usize + 1] >= 0x30) as u64;
@@ -489,4 +573,8 @@ fn float_sequences_match_m68k_rs() {
         std::println!("  x{n:<4} {what}");
     }
     assert_eq!(failures, 0);
+    let covered = |op: usize| op >= 0x40 || crate::fpu::software(op as u16);
+    for (op, &n) in soft.iter().enumerate().filter(|(op, _)| covered(*op)) {
+        assert!(rounds < 10_000 || n > 50, "opmode {op:#x} ran {n} times");
+    }
 }

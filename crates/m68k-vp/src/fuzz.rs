@@ -660,6 +660,7 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
         Some(_) if fp::early_bsun(case, &o.cpu) => Ok(false),
         Some(_) if fp::nan_to_integer(&case.code, &o.cpu) => Ok(false),
         Some(_) if fp::out_of_range(&case.code, &o.cpu) => Ok(false),
+        Some(_) if fp::huge_etoxm1(&case.code, &o.cpu) => Ok(false),
         Some(_) if trace_double_fault(case, core, &o) || odd_vector(core, buf, &o) => Ok(false),
         Some(d) => Err(d),
         None => Ok(true),
@@ -888,11 +889,9 @@ fn blocks(mapped: bool) {
                 op & 0xF0C0 == 0x80C0 || op & 0xFFC0 == 0x4C40
             };
             o.cpu.step(&mut o.bus);
-            if case
-                .code
-                .get(i..)
-                .is_some_and(|w| !w.is_empty() && fp::out_of_range(w, &o.cpu))
-            {
+            if case.code.get(i..).is_some_and(|w| {
+                !w.is_empty() && (fp::out_of_range(w, &o.cpu) || fp::huge_etoxm1(w, &o.cpu))
+            }) {
                 skipped += 1;
                 continue 'case;
             }
@@ -1779,6 +1778,26 @@ mod known_bugs {
         .run();
         assert_eq!((vp.r[0], vp.r[1], vp.r[2]), (0xD234_5678, 0xD234, 0xD2));
         assert_eq!((rs.r[0], rs.r[1], rs.r[2]), (0x8000_0000, 0x8000, 0x80));
+    }
+
+    #[test]
+    fn etoxm1_of_a_large_number() {
+        let (vp, rs) = Program {
+            code: &[
+                0xF23C, 0x4008, 0x0000, 0x4E20, // FETOXM1.L #20000,FP0
+                0xF200, 0x6400, // FMOVE.S FP0,D0
+                0xF23C, 0x4008, 0xFFFF, 0xB1E0, // FETOXM1.L #-20000,FP0
+                0xF202, 0xA800, // FMOVE.L FPSR,D2
+                0xF201, 0x6400, // FMOVE.S FP0,D1
+                0x60FE, // BRA.S *
+            ],
+            ..PROGRAM
+        }
+        .run();
+        assert_eq!((vp.r[0], vp.r[1]), (0x7F80_0000, 0xBF80_0000));
+        assert_eq!((rs.r[0] & 0x7FFF_FFFF, rs.r[1]), (0x7FFF_FFFF, 0xBF80_0000));
+        // INEX2: it is not exactly -1.
+        assert_eq!((vp.r[2] & 0x200, rs.r[2] & 0x200), (0x200, 0));
     }
 
     #[test]

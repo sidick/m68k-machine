@@ -593,8 +593,24 @@ pub enum FpOp {
     Restore {
         ea: Ea,
     },
-    /// The software package's part, run by the host.
-    Callout,
+    /// FMOVECR.
+    Constant {
+        cmd: u16,
+        offset: u16,
+    },
+    /// What a 68040 leaves to software: some operations, FPm to FPn...
+    SoftReg {
+        cmd: u16,
+    },
+    /// ...or from memory, and any operation on packed decimal.
+    SoftLoad {
+        cmd: u16,
+        src: Ea,
+    },
+    StorePacked {
+        cmd: u16,
+        dst: Ea,
+    },
 }
 
 impl Op {
@@ -630,7 +646,7 @@ impl Op {
                 | Ptest { .. }
                 | Moves { .. }
                 | Callout
-                | Fp(FpOp::Bcc { .. } | FpOp::Dbcc { .. } | FpOp::Trapcc { .. } | FpOp::Callout)
+                | Fp(FpOp::Bcc { .. } | FpOp::Dbcc { .. } | FpOp::Trapcc { .. })
         )
     }
 }

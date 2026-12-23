@@ -83,7 +83,7 @@ fn shr_sticky(v: u128, n: u32) -> u128 {
 
 impl Num {
     /// `v` scaled so that its top bit weighs `exp`.
-    fn new(neg: bool, exp: i32, v: u128) -> Num {
+    pub fn new(neg: bool, exp: i32, v: u128) -> Num {
         debug_assert!(v != 0);
         let lead = v.leading_zeros();
         let v = v << lead;
@@ -143,10 +143,10 @@ impl X80 {
             mant,
         }
     }
-    const fn zero(neg: bool) -> X80 {
+    pub const fn zero(neg: bool) -> X80 {
         X80::new(neg, 0, 0)
     }
-    const fn infinity(neg: bool) -> X80 {
+    pub const fn infinity(neg: bool) -> X80 {
         X80::new(neg, 0x7FFF, 0)
     }
 
@@ -165,11 +165,11 @@ impl X80 {
     pub fn is_zero(self) -> bool {
         self.exp() != 0x7FFF && self.mant == 0
     }
-    fn is_signaling(self) -> bool {
+    pub fn is_signaling(self) -> bool {
         self.is_nan() && self.mant & TOP >> 1 == 0
     }
     /// Too small to be normalized. Only meaningful after `canonical`.
-    fn is_denormal(self) -> bool {
+    pub fn is_denormal(self) -> bool {
         self.exp() == 0 && self.mant != 0 && self.mant & TOP == 0
     }
     pub fn quiet(self) -> X80 {
@@ -221,12 +221,21 @@ impl X80 {
     }
 
     pub fn from_i32(v: i32) -> X80 {
+        X80::from_u64(v.unsigned_abs() as u64, v < 0)
+    }
+
+    /// Exact, with the sign given separately.
+    pub fn from_u64(v: u64, neg: bool) -> X80 {
         if v == 0 {
-            return X80::zero(false);
+            return X80::zero(neg);
         }
-        let m = v.unsigned_abs() as u64;
-        let lead = m.leading_zeros();
-        X80::new(v < 0, (BIAS + 63) as u16 - lead as u16, m << lead)
+        let lead = v.leading_zeros();
+        X80::new(neg, (BIAS + 63) as u16 - lead as u16, v << lead)
+    }
+
+    /// The exponent of a finite nonzero number's top significant bit.
+    pub fn exponent(self) -> i32 {
+        self.num().exp - BIAS
     }
 
     pub fn from_f32(bits: u32) -> X80 {
@@ -258,7 +267,7 @@ impl X80 {
 
     /// A finite nonzero value taken apart.
     #[inline(always)]
-    fn num(self) -> Num {
+    pub fn num(self) -> Num {
         let lead = self.mant.leading_zeros();
         Num {
             neg: self.is_neg(),
@@ -277,7 +286,7 @@ impl Env {
 
     /// The destination's NaN wins over the source's (M68040UM 9.5.2).
     #[cold]
-    fn nan(&mut self, dst: X80, src: X80) -> X80 {
+    pub fn nan(&mut self, dst: X80, src: X80) -> X80 {
         if dst.is_signaling() || src.is_signaling() {
             self.exc |= SNAN;
         }
@@ -296,7 +305,7 @@ impl Env {
 
     /// Round to this environment's precision, within its exponent range.
     #[inline(always)]
-    fn pack(&mut self, n: Num) -> X80 {
+    pub fn pack(&mut self, n: Num) -> X80 {
         self.raw = Some(n);
         let (lowest, highest) = self.range();
         if n.exp < lowest {
@@ -532,23 +541,97 @@ impl Env {
             return 0;
         }
         let n = v.num();
-        // Fixed point with 64 fraction bits. Anything from 2^63 on is far
-        // out of range and exact.
-        let shift = BIAS + 63 - n.exp;
-        let mag = if shift <= 0 {
-            u64::MAX >> 1
-        } else {
-            let fixed = shr_sticky((n.mant as u128) << 64, shift as u32);
-            let (whole, rest) = ((fixed >> 64) as u64, fixed as u64);
-            self.exc |= (rest != 0) as u8 * INEX2;
-            let up = self.mode.away(n.neg, whole & 1 != 0, rest);
-            (whole + up as u64).min(u64::MAX >> 1)
-        } as i64;
+        // Anything from 2^63 on is far out of range.
+        let mag = self.integer(n).unwrap_or(u64::MAX).min(u64::MAX >> 1) as i64;
         let v = if n.neg { -mag } else { mag };
         if !(min..=max).contains(&v) {
             self.exc |= OPERR;
         }
         v.clamp(min, max) as i32
+    }
+
+    /// The magnitude rounded to an integer. From 2^63 on it is one already,
+    /// and `None`.
+    fn integer(&mut self, n: Num) -> Option<u64> {
+        let shift = BIAS + 63 - n.exp;
+        if shift <= 0 {
+            return None;
+        }
+        // Fixed point with 64 fraction bits.
+        let fixed = shr_sticky((n.mant as u128) << 64, shift as u32);
+        let (whole, rest) = ((fixed >> 64) as u64, fixed as u64);
+        self.exc |= (rest != 0) as u8 * INEX2;
+        Some(whole + self.mode.away(n.neg, whole & 1 != 0, rest) as u64)
+    }
+
+    /// FINT: an integer in extended precision, whatever the FPCR's.
+    pub fn whole(&mut self, v: X80) -> X80 {
+        if v.is_nan() {
+            return self.nan(v, v);
+        }
+        if v.is_inf() || v.is_zero() {
+            return v;
+        }
+        match self.integer(v.num()) {
+            Some(mag) => X80::from_u64(mag, v.is_neg()),
+            None => v,
+        }
+    }
+
+    /// FGETEXP.
+    pub fn get_exponent(&mut self, v: X80) -> X80 {
+        if v.is_nan() {
+            self.nan(v, v)
+        } else if v.is_inf() {
+            self.invalid()
+        } else if v.is_zero() {
+            v
+        } else {
+            X80::from_i32(v.exponent())
+        }
+    }
+
+    /// FGETMAN: at least 1 and below 2.
+    pub fn get_significand(&mut self, v: X80) -> X80 {
+        if v.is_nan() {
+            self.nan(v, v)
+        } else if v.is_inf() {
+            self.invalid()
+        } else if v.is_zero() {
+            v
+        } else {
+            X80::new(v.is_neg(), BIAS as u16, v.num().mant)
+        }
+    }
+
+    /// FSCALE: `v` times two to the power of `by`, whose fraction is cut off
+    /// without being reported.
+    pub fn scale(&mut self, v: X80, by: X80) -> X80 {
+        if v.is_nan() || by.is_nan() {
+            return self.nan(v, by);
+        }
+        if by.is_inf() {
+            return self.invalid();
+        }
+        let mut cut = Env {
+            mode: Rounding::Zero,
+            ..*self
+        };
+        let by = cut.int(by, 32);
+        self.scale_by(v, by)
+    }
+
+    pub fn scale_by(&mut self, v: X80, by: i32) -> X80 {
+        if v.is_nan() {
+            return self.nan(v, v);
+        }
+        if v.is_inf() || v.is_zero() {
+            return v;
+        }
+        // Far outside the range either way.
+        let mut n = v.num();
+        n.exp += by.clamp(-100_000, 100_000);
+        self.pack(n)
     }
 
     pub fn single(&mut self, v: X80) -> u32 {

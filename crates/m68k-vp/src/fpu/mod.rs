@@ -3,7 +3,7 @@
 //! `exec.rs` the instructions.
 //!
 //! What the hardware leaves to software (the transcendentals, FMOVECR,
-//! packed decimal) is called out to the host, which does it at once. So
+//! packed decimal) is done here at once, by `soft`. So
 //! that division never shows: denormalized numbers just work, and an
 //! overflow or underflow stores its result and traps only if enabled, as
 //! after a pass through Motorola's support package (M68040UM 9.7).
@@ -13,6 +13,7 @@
 //! that has done anything.
 
 pub(crate) mod exec;
+mod soft;
 mod x80;
 
 pub use x80::X80;
@@ -201,8 +202,11 @@ pub(crate) fn hardware(opmode: u16) -> Option<FpKind> {
     })
 }
 
-/// Opmodes left to software (M68040UM table 9-10, and FLOG2). $17 is
-/// FMOVECR in a register's clothing, as m68k-rs has it.
+/// FMOVECR in a register's clothing, as m68k-rs has it: the source register
+/// is the offset.
+pub(crate) const MOVECR: u16 = 0x17;
+
+/// Opmodes left to software (M68040UM table 9-10, and FLOG2).
 pub(crate) fn software(opmode: u16) -> bool {
     matches!(
         opmode,
@@ -210,7 +214,7 @@ pub(crate) fn software(opmode: u16) -> bool {
             | 0x06
             | 0x08..=0x0A
             | 0x0C..=0x12
-            | 0x14..=0x17
+            | 0x14..=0x16
             | 0x19
             | 0x1C..=0x1F
             | 0x21
@@ -349,12 +353,12 @@ impl Fpu {
     }
 
     /// A general instruction with a register destination. `src` is already
-    /// extended.
+    /// extended, which raised `exc`.
     #[inline(always)]
-    fn arithmetic(&mut self, kind: FpKind, cmd: u16, src: X80, pc: u32) {
+    fn arithmetic(&mut self, kind: FpKind, cmd: u16, src: X80, exc: u8, pc: u32) {
         let n = (cmd >> 7 & 7) as usize;
         let before = self.fp[n];
-        let (env, result) = self.compute(kind, cmd & 0x7F, src, before, 0);
+        let (env, result) = self.compute(kind, cmd & 0x7F, src, before, exc);
         self.fpiar = pc;
         // The frame shows a signaling NaN from memory made quiet (M68040UM
         // 9.7.2.2). One in extended precision, or from a register, stays as
@@ -366,21 +370,78 @@ impl Fpu {
         match self.vector(self.fpsr >> 8) {
             None => self.fp[n] = result,
             Some(vector) => {
-                if self.hold(vector, kind, cmd, (src, before), env.raw, result, pc) {
+                if self.hold(vector, Some(kind), cmd, (src, before), env.raw, result, pc) {
                     self.fp[n] = result;
                 }
             }
         }
     }
 
+    /// An instruction the hardware leaves to software. `exc` is as for
+    /// [`Fpu::arithmetic`].
+    #[cold]
+    fn software(&mut self, cmd: u16, src: X80, exc: u8, pc: u32) {
+        let mut e = self.env();
+        e.exc = exc;
+        let n = (cmd >> 7 & 7) as usize;
+        let outcome = soft::run(&mut e, cmd & 0x7F, self.fp[n].canonical(), src.canonical());
+        if let Some(q) = outcome.quotient {
+            self.fpsr = self.fpsr & !0x00FF_0000 | (q as u32) << 16;
+        }
+        // With one register for both, the sine wins.
+        let cosine = outcome.cosine.map(|v| ((cmd & 7) as usize, v));
+        self.finish(cmd, src, e.exc, outcome.value, cosine, pc);
+    }
+
+    /// FMOVECR.
+    #[cold]
+    fn constant(&mut self, cmd: u16, offset: u16, pc: u32) {
+        let mut e = self.env();
+        let v = soft::constant(&mut e, offset);
+        self.finish(cmd, X80::zero(false), e.exc, v, None, pc);
+    }
+
+    fn finish(
+        &mut self,
+        cmd: u16,
+        src: X80,
+        exc: u8,
+        result: X80,
+        cosine: Option<(usize, X80)>,
+        pc: u32,
+    ) {
+        let n = (cmd >> 7 & 7) as usize;
+        self.set_cc(result);
+        self.set_exceptions(exc);
+        self.fpiar = pc;
+        let store = match self.vector(self.fpsr >> 8) {
+            None => true,
+            Some(vector) => {
+                // As in `arithmetic`.
+                let src = match cmd >> 10 {
+                    0x11 | 0x15 if src.is_nan() => src.quiet(),
+                    _ => src,
+                };
+                self.hold(vector, None, cmd, (src, self.fp[n]), None, result, pc)
+            }
+        };
+        if store {
+            if let Some((c, v)) = cosine {
+                self.fp[c] = v;
+            }
+            self.fp[n] = result;
+        }
+    }
+
     /// Hold an exception for the next instruction, with its frame (M68040UM
-    /// table 9-16). Returns whether the result is stored all the same.
+    /// table 9-16). An instruction left to software has no `kind`, and no
+    /// `raw` result to show, only what it stored. Returns whether the result is stored all the same.
     #[cold]
     #[allow(clippy::too_many_arguments)]
     fn hold(
         &mut self,
         vector: u8,
-        kind: FpKind,
+        kind: Option<FpKind>,
         cmd: u16,
         (src, dst): (X80, X80),
         raw: Option<Num>,
@@ -390,7 +451,7 @@ impl Fpu {
         let operands = matches!(vector, VEC_SNAN | VEC_OPERR | VEC_DZ);
         let moves = matches!(
             kind,
-            FpKind::Move | FpKind::Abs | FpKind::Neg | FpKind::Cmp | FpKind::Tst
+            Some(FpKind::Move | FpKind::Abs | FpKind::Neg | FpKind::Cmp | FpKind::Tst)
         );
         let mut f = Frame::IDLE;
         f.pending = true;
@@ -440,9 +501,9 @@ impl Fpu {
     }
 
     /// Significand bits `cmd` rounds to.
-    fn precision(&self, kind: FpKind, cmd: u16) -> u32 {
+    fn precision(&self, kind: Option<FpKind>, cmd: u16) -> u32 {
         match (kind, cmd & 0x44) {
-            (FpKind::SglDiv | FpKind::SglMul, _) | (_, 0x40) => 24,
+            (Some(FpKind::SglDiv | FpKind::SglMul), _) | (_, 0x40) => 24,
             (_, 0x44) => 53,
             _ => self.env().bits,
         }
@@ -549,7 +610,7 @@ impl Fpu {
             None => true,
             Some(vector) => {
                 let pc = f.long(at::FPIARCU);
-                self.hold(vector, kind, cmd, (src, dst), env.raw, result, pc)
+                self.hold(vector, Some(kind), cmd, (src, dst), env.raw, result, pc)
             }
         };
         if store && !matches!(kind, FpKind::Cmp | FpKind::Tst) {

@@ -1050,17 +1050,30 @@ impl<B: VpBus> Dec<'_, B> {
         };
         let o = match (cmd >> 13, kind) {
             (0, Some(kind)) => FpOp::Reg { kind, cmd },
-            (0, None) if fpu::software(opmode) => FpOp::Callout,
-            (2, _) if format == 7 => FpOp::Callout, // FMOVECR
+            (0, None) if opmode == fpu::MOVECR => FpOp::Constant {
+                cmd,
+                offset: format,
+            },
+            (0, None) if fpu::software(opmode) => FpOp::SoftReg { cmd },
+            (2, _) if format == 7 => FpOp::Constant {
+                cmd,
+                offset: opmode,
+            },
             (2, _) if mode & class(class::DATA) == 0 => return Err(Bad),
             (2, Some(kind)) if format != FMT_P => FpOp::Load {
                 kind,
                 cmd,
                 src: self.fpu_ea(op, format)?,
             },
-            (2, _) if kind.is_some() || fpu::software(opmode) => FpOp::Callout,
+            (2, _) if kind.is_some() || fpu::software(opmode) => FpOp::SoftLoad {
+                cmd,
+                src: self.fpu_ea(op, format)?,
+            },
             (3, _) if mode & class(class::DATA_ALT) == 0 => return Err(Bad),
-            (3, _) if matches!(format, FMT_P | 7) => FpOp::Callout,
+            (3, _) if matches!(format, FMT_P | 7) => FpOp::StorePacked {
+                cmd,
+                dst: self.fpu_ea(op, format)?,
+            },
             (3, _) => FpOp::Store {
                 cmd,
                 dst: self.fpu_ea(op, format)?,
