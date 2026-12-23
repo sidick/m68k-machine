@@ -399,6 +399,13 @@ impl Chipset {
         self.serial_len != 0
     }
 
+    /// Whether the buffer is at least half full: with nobody to push back on
+    /// the guest, the host has to empty it soon or lose bytes.
+    #[inline]
+    pub(crate) fn serial_backlog(&self) -> bool {
+        self.serial_len >= SERIAL_BUF_CAP / 2
+    }
+
     /// Take the next byte the guest wrote to `SERDAT`, oldest first, or
     /// `None` if the debug channel is empty.
     pub fn take_serial_byte(&mut self) -> Option<u8> {

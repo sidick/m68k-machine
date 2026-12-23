@@ -563,7 +563,9 @@ pub struct MachineBus<'a> {
     /// Set whenever a bus access (device write, or a device read whose
     /// side effect can raise an interrupt) changes
     /// [`Self::pending_irq_level`]'s answer, cleared by
-    /// [`Self::take_boundary_request`]. `--cpu-speed max`'s only consumer
+    /// [`Self::take_boundary_request`]. Also set while the serial output
+    /// waiting for the host is half its buffer or more, so that the host
+    /// takes it before any is lost. `--cpu-speed max`'s only consumer
     /// (`docs/adr-0006-cycle-budgeted-and-wall-clock-paced-timing.md`,
     /// "Guest writes that raise or unmask an interrupt"): cycle mode never
     /// reads this at all (`machine-hosted`'s `Bus::take_boundary_request`
@@ -1964,7 +1966,7 @@ impl<'a> MachineBus<'a> {
         // `write_custom_word`'s own already-mandatory `flush()` below.
         let level_before = self.chipset.pending_level();
         self.write_custom_word_inner(address, value);
-        if self.chipset.pending_level() != level_before {
+        if self.chipset.pending_level() != level_before || self.chipset.serial_backlog() {
             self.boundary_request = true;
         }
     }
@@ -5295,6 +5297,24 @@ mod tests {
             vpos_of(before),
             "the deadline clock itself did not cross the line boundary"
         );
+    }
+
+    #[test]
+    fn serial_output_asks_to_be_taken_before_it_is_lost() {
+        let mut ram = boxed_chip_ram();
+        let rom = [0u8; ROM_WINDOW_SIZE];
+        let mut bus = new_bus(&mut ram, &rom);
+        let mut taken = 0;
+        for n in 0..1000u32 {
+            bus.write_word(CUSTOM_BASE + u32::from(chipset::reg::SERDAT), n as u16);
+            if bus.take_boundary_request() {
+                while let Some(byte) = bus.chipset.take_serial_byte() {
+                    assert_eq!(byte, taken as u8);
+                    taken += 1;
+                }
+            }
+        }
+        assert!(taken > 980, "{taken}");
     }
 
     /// A write that changes `pending_irq_level()` (here, unmasking an
