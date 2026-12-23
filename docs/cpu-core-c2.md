@@ -295,6 +295,32 @@ of three runs, no translation:
 
 The kernels use flat memory, not the machine's bus.
 
+**In the guest**: `CPUBench` under Kickstart 3.2.2, `--cpu-speed max`, on the
+development Mac, 2026-12-23. Mean of two runs of each core, taken in turn. M
+instructions/s unless stated.
+
+| kernel | `m68k-vp` | m68k-rs | ratio |
+|---|---|---|---|
+| reg_addq_bra | 386.0 | 62.5 | 6.2x |
+| reg_tst_bne | 387.0 | 45.5 | 8.5x |
+| reg_mix | 348.8 | 49.8 | 7.0x |
+| cmp_branchy | 337.3 | 53.1 | 6.4x |
+| mem_fill | 256.7 | 34.7 | 7.4x |
+| struct_walk | 232.8 | 32.8 | 7.1x |
+| bitfield_ops | 152.8 | 41.8 | 3.7x |
+| jsr_rts_chain | 204.5 | 54.4 | 3.8x |
+| mem_copy | 179.6 | 37.1 | 4.8x |
+| movem_saverestore | 95.4 | 27.7 | 3.4x |
+| muldiv_mix | 383.5 | 52.9 | 7.3x |
+| **CoreMark (iterations/s)** | **829** | **138** | **6.0x** |
+
+That is 11 times the CoreMark of the 68060 at 50 MHz measured in Copperline
+(74.4, `docs/bus-fast-path-plan.md`), which ran without its branch cache or
+superscalar dispatch. A real one at that speed, in an Atari Hades, is listed
+at [121.8](https://github.com/czietz/coremark/wiki/Results), from a different
+build of CoreMark: about 7 times. Either way it is past the floor of twice a
+68060.
+
 ## Found on the way
 
 - The prototype never set the condition codes for several instruction

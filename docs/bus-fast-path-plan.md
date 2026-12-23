@@ -1020,6 +1020,10 @@ we lose outright on the memory-access-heavy kernels (`mem_fill`,
 is not met, consistent with the ratio table's conclusion that the
 remaining gap is the interpreter plus the machine's memory path.
 
+*Since 2026-12-23 the default core is `m68k-vp`, which does meet it: CoreMark
+829, and at least 5 times the 060 column on every kernel
+(`docs/cpu-core-c2.md`, "Speed").*
+
 ### Gates run for this step
 
 - `cargo fmt --all -- --check`: clean.
