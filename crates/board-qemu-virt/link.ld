@@ -26,10 +26,11 @@ MEMORY
    * (`machine_core::display::MAX_WIDTH * MAX_HEIGHT` `u32`s), and a
    * ~7.3 MB host framebuffer at `ramfb::HOST_WIDTH * HOST_HEIGHT` (see
    * that constant's doc comment for why that resolution). Total usage is
-   * now ~19-20M; QEMU virt is configured with 512M (`-m 512M` in
-   * scripts/run-qemu-virt.sh), so 32M leaves generous headroom without
+   * ~19-20M, and m68k-vp's translation storage (`board-cpu`) adds about
+   * 10M; QEMU virt is configured with 512M (`-m 512M` in
+   * scripts/run-qemu-virt.sh), so 64M leaves generous headroom without
    * reserving a meaningful fraction of real guest-visible RAM. */
-  RAM (rwx) : ORIGIN = 0x40080000, LENGTH = 32M
+  RAM (rwx) : ORIGIN = 0x40080000, LENGTH = 64M
 }
 
 SECTIONS

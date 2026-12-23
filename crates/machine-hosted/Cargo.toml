@@ -33,6 +33,9 @@ machine-core = { path = "../machine-core" }
 # with machine-core's dev-dependency and board-qemu-virt's dependency.
 m68k = { workspace = true }
 
+# The project's own core, selected with `--cpu-core vp` (docs/cpu-core-c2.md).
+m68k-vp = { path = "../m68k-vp" }
+
 # clap over hand-rolling: this binary has seven flags including a couple
 # of optional paths and numeric limits with defaults, which is exactly the
 # case clap's derive macro removes the most boilerplate (and bug surface —

@@ -1,81 +1,112 @@
-//! The two passes §4.3 allows: flag liveness, then peepholes. Nothing
-//! else -- if a third pass ever looks necessary, that's a signal to
-//! measure first, not to add one (§4.3's own rule).
+//! Flag liveness (docs/cpu-core-proposal.md §4.3), the one pass that has
+//! earned its place by measurement.
+//!
+//! Everything is live at the end of a block: the successor is not known
+//! here, and an interrupt taken at the boundary stacks the whole SR. Every
+//! op that can raise an exception, or that exposes the CCR as data, is a
+//! full read for the same reason. The prototype treated block ends as
+//! dead, which is unsound; see docs/cpu-core-c2.md.
 
-use crate::ir::{Ea, IrBlock, Op, F_NONE, F_Z};
+use crate::ir::{IrInstr, Op, F_ALL, F_C, F_N, F_NZVC, F_V, F_X, F_Z};
 
-/// Backward flag-liveness scan. The decoder emits every flag-producing op
-/// requesting `F_ALL` (conservative); this pass narrows each one down to
-/// only the flag bits a later op in the same block actually reads before
-/// the next flag-producing op overwrites them.
-///
-/// This kernel set makes the effect stark rather than subtle: every block
-/// ends in exactly one `bne` reading Z, set by the `subq` immediately
-/// before it. Every *other* flag-producing op in the block (the ALU mix
-/// in `reg_mix`, the loads/stores that touch NZVC in `mem_copy`, etc.) has
-/// its flags fully dead -- nothing in this basic block or its successor
-/// (itself, for every kernel here: they're single-block loops) ever reads
-/// them, because the next flag-producing op overwrites the CCR wholesale
-/// before anything looks at it. So the pass reduces to: the last
-/// flag-producing op before each `bne` keeps `F_Z` (only, not the rest of
-/// F_ALL -- `bne` doesn't read N/V/C/X); everything else drops to
-/// `F_NONE`. That is the entire "dead flag" saving §4.3 attributes to
-/// this pass, measured directly by whatever speed difference disabling it
-/// would show (this PoC doesn't ship a toggle to A/B that, but the
-/// mechanism is exactly this narrowing -- see
-/// docs/cpu-core-poc-results.md's liveness-pass note).
-pub fn flag_liveness(block: &mut IrBlock) {
-    let mut needed: u8 = F_NONE;
-    for i in (0..block.count).rev() {
-        match &mut block.instrs[i].op {
-            Op::Bne { .. } => {
-                needed = F_Z;
-            }
-            Op::AluBinReg { flags, .. }
-            | Op::AluImm { flags, .. }
-            | Op::AluUnary { flags, .. }
-            | Op::Shift { flags, .. } => {
-                *flags &= needed;
-                needed = F_NONE;
-            }
-            // MulDiv, Bitfield, moves, calls and returns don't produce or
-            // consume CCR flags in this IR (§4.2's front end never emits
-            // an op that reads a prior flags-producing op's output; the
-            // one exception, `bne`, is handled above), so they leave
-            // `needed` unchanged as the scan passes through them.
-            _ => {}
-        }
+/// CCR bits a condition code reads.
+pub fn cond_reads(cond: u8) -> u8 {
+    match cond & 15 {
+        0 | 1 => 0,
+        2 | 3 => F_C | F_Z,
+        4 | 5 => F_C,
+        6 | 7 => F_Z,
+        8 | 9 => F_V,
+        10 | 11 => F_N,
+        12 | 13 => F_N | F_V,
+        _ => F_N | F_V | F_Z,
     }
 }
 
-/// Peepholes. §4.3 names three examples (`MOVE`+`TST` fusion, constant
-/// folding on immediate address arithmetic, `LEA`/`PEA` simplification);
-/// none of the three has an occurrence in this kernel set to fold (see
-/// docs/cpu-core-poc-results.md's "Spec issues found" -- worth recording
-/// as an observation, not a defect). What *does* occur, repeatedly, is an
-/// artifact of how `kernels.s` got assembled: every zero-displacement
-/// conditional branch (`reg_tst_bne`, `cmp_branchy`) that vasm could not
-/// encode in 8 bits got replaced with `lea (An),An` -- a real instruction
-/// that changes no architectural state (`decoder.rs`'s module comment has
-/// the discovery). Folding that specific self-referential `lea` into a
-/// true no-op is cheap, safe (it still retires exactly one instruction,
-/// matching the calibration gate) and, for those two kernels, the only
-/// peephole this workload actually exercises.
-pub fn peephole(block: &mut IrBlock) {
-    for instr in &mut block.instrs[..block.count] {
-        if let Op::Lea {
-            dst,
-            ea: Ea::Ind(base),
-        } = instr.op
-        {
-            if base == dst {
-                instr.op = Op::Nop;
-            }
+/// `(reads, wanted-mask slot, bits certainly overwritten)`. The kill set
+/// is smaller than the written set where an instruction may leave a flag
+/// alone depending on its operands.
+fn flags_of(op: &mut Op) -> (u8, Option<&mut u8>, u8) {
+    use crate::ir::{ShKind, UnOp, XOp};
+    match op {
+        Op::MovImm { fl, .. }
+        | Op::MovRR { fl, .. }
+        | Op::Load { fl, .. }
+        | Op::Store { fl, .. }
+        | Op::MovMM { fl, .. }
+        | Op::AluRR { fl, .. }
+        | Op::AluRI { fl, .. }
+        | Op::AluRM { fl, .. }
+        | Op::AluM { fl, .. }
+        | Op::AluA { fl, .. }
+        | Op::CmpM { fl, .. }
+        | Op::Ext { fl, .. }
+        | Op::Swap { fl, .. }
+        | Op::MulW { fl, .. }
+        | Op::MulL { fl, .. }
+        | Op::Bf { fl, .. }
+        | Op::Bit { fl, .. }
+        | Op::Cas { fl, .. }
+        | Op::Cas2 { fl, .. } => {
+            let k = *fl;
+            (0, Some(fl), k)
         }
+        Op::Un { op, fl, .. } => {
+            let k = *fl;
+            let r = if matches!(op, UnOp::NegX | UnOp::Nbcd) {
+                F_X | F_Z
+            } else {
+                0
+            };
+            (r, Some(fl), k)
+        }
+        Op::X { op, fl, .. } => {
+            let _: &mut XOp = op;
+            let k = *fl;
+            (F_X | F_Z, Some(fl), k)
+        }
+        Op::ShiftI { kind, fl, .. } | Op::ShiftM { kind, fl, .. } => {
+            let k = *fl;
+            let r = if *kind == ShKind::RotX { F_X } else { 0 };
+            (r, Some(fl), k)
+        }
+        // A register count may be zero, which leaves X alone.
+        Op::ShiftR { kind, fl, .. } => {
+            let r = if *kind == ShKind::RotX { F_X } else { 0 };
+            (r, Some(fl), F_NZVC)
+        }
+        Op::Scc { cond, .. } => (cond_reads(*cond), None, 0),
+        // Can trap, and the trap stacks the CCR.
+        Op::DivW { fl, .. } | Op::DivL { fl, .. } | Op::Cmp2 { fl, .. } => (F_ALL, Some(fl), 0),
+        Op::Chk { .. } | Op::MoveFromCcr { .. } | Op::LogicCcr { .. } => (F_ALL, None, 0),
+        Op::MoveToCcr { .. } => (0, None, F_ALL),
+        Op::Nop
+        | Op::EaMem { .. }
+        | Op::LoadTmp { .. }
+        | Op::MoveA { .. }
+        | Op::Lea { .. }
+        | Op::Pea { .. }
+        | Op::Exg { .. }
+        | Op::MovemStore { .. }
+        | Op::MovemLoad { .. }
+        | Op::Movep { .. }
+        | Op::Move16 { .. }
+        | Op::Pack { .. }
+        | Op::Unpk { .. }
+        | Op::Link { .. }
+        | Op::Unlk { .. } => (0, None, 0),
+        // Block terminators: live-out is everything already.
+        _ => (F_ALL, None, 0),
     }
 }
 
-pub fn run_passes(block: &mut IrBlock) {
-    flag_liveness(block);
-    peephole(block);
+pub fn flag_liveness(block: &mut [IrInstr]) {
+    let mut live = F_ALL;
+    for instr in block.iter_mut().rev() {
+        let (reads, wanted, kills) = flags_of(&mut instr.op);
+        if let Some(fl) = wanted {
+            *fl &= live;
+        }
+        live = (live & !kills) | reads;
+    }
 }

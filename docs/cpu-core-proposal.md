@@ -1,9 +1,9 @@
 # m68k-machine CPU Core Proposal
 
 **Working title:** `m68k-vp` (virtual processor) — name deferred
-**Status:** Draft, September 2026. Not accepted: the ADR changes in §12 are what acceptance would require, and none of them has been made.
+**Status:** Accepted 2026-12-23, after C2 ran (`docs/cpu-core-c2.md`), with two changes by the owner: the 68040 MMU is in scope (§3, §4.8), and m68k-rs stays a selectable core for now rather than being retired at C6. Dropping it entirely is a later decision. §12's changes were made in the accepting commit. Drafted September 2026.
 **Relates to:** m68k-machine-proposal.md, combined-roadmap.md, bus-fast-path-plan.md, ADR 0001, ADR 0006
-**Evidence:** `docs/cpu-core-c0-profile.md` (C0's profile and go/no-go), `docs/cpu-core-poc-results.md` (a C2-shaped prototype of §4.1–§4.4, measured against m68k-rs). Corrections made to this document on 2026-09-28 from those two are marked inline with that date. The status line above is unchanged: prototype evidence is not acceptance.
+**Evidence:** `docs/cpu-core-c0-profile.md` (C0's profile and go/no-go), `docs/cpu-core-poc-results.md` (a C2-shaped prototype of §4.1–§4.4, measured against m68k-rs). Corrections made to this document on 2026-09-28 from those two are marked inline with that date.
 
 ## 1. Summary
 
@@ -12,7 +12,7 @@ Replace the general-purpose `m68k` crate (m68k-rs) as the mainline CPU core of m
 1. A **decoder** that turns 68040-class instructions into a small, m68k-shaped intermediate form (the IR).
 2. An **IR interpreter** for cold code and a **template JIT** that lowers hot IR blocks to native code, with one emitter per host architecture (aarch64 first, x86-64 second, RISC-V as the proof that a third target is cheap).
 
-m68k-rs is retained as a reference oracle for lockstep differential testing on the Linux backend only. It is never required to be no_std and never ships in a bare-metal image.
+m68k-rs is retained as the reference oracle for lockstep differential testing, and for now as a selectable core. The long-term intent is that it is not required to be no_std and does not ship in a bare-metal image; when that happens is the owner's call (§8, C6).
 
 The intent is a core that is (a) materially faster than any interpreter, (b) native on every target the machine runs on, including bare-metal RK3588 and UEFI x86, and (c) portable to a new host ISA by writing one emitter.
 
@@ -36,7 +36,7 @@ Built on m68k-rs, the machine reads to an outsider as "Copperline with the chips
 
 The machine already runs on bare metal, and it does so on a personal `no_std` fork of m68k-rs, pinned by `rev` and not upstreamed (`docs/phase0-findings.md`). That fork is a standing liability: every upstream change has to be re-merged by hand, the crate's own JIT stays `std`-only regardless, and the pin means bare-metal CPU semantics can only move when someone deliberately rebases the fork. It was the right Phase 0 decision and it is the wrong thing to build the next five years on.
 
-The techniques that make the proposed core fast (direct address-space mapping, host condition flags, pinned registers, template emission) are the same techniques that make it hardware-native. None of them need an allocator, `std`, or a hosted interpreter design. With this core the fork is retired: m68k-rs returns to being an ordinary, unpinned, hosted-only dev-dependency used as a test oracle, and the bare-metal port becomes "swap the board layer", which is where the porting cost was always meant to sit.
+The techniques that make the proposed core fast (direct address-space mapping, host condition flags, pinned registers, template emission) are the same techniques that make it hardware-native. None of them need an allocator, `std`, or a hosted interpreter design. Once this core covers what the boards need, the fork can be retired: m68k-rs returns to being an ordinary, unpinned, hosted-only dev-dependency used as a test oracle, and the bare-metal port becomes "swap the board layer", which is where the porting cost was always meant to sit.
 
 ### 2.4 Portability to new hosts
 
@@ -47,6 +47,7 @@ The IR is the layer that makes a third host cheap. Amiga DE (Tao Elate/intent) u
 **Goals**
 
 - 68040-class integer core (68020+ addressing modes, supervisor/user, full exception and interrupt model as AmigaOS and AROS use it).
+- The 68040's paged MMU: table search, transparent translation, U and M history bits, access errors with restartable instructions, PTEST and PFLUSH. *Added 2026-12-23.* The draft had this as a non-goal because "neither OS needs it"; the reference image's 68040.library turns translation on, and reads the history bits back. The 68030's PMMU stays out.
 - `#![no_std]` core with a bounded static memory footprint from the first commit.
 - Runs on: Linux/KVM (bring-up and desktop board layer), bare-metal RK3588, UEFI x86-64. RISC-V as a later validation of portability.
 - Passes the same acceptance gates as the rest of the machine: Kickstart 3.2 and AROS 68k boot to Workbench unattended, on every backend.
@@ -56,7 +57,6 @@ The IR is the layer that makes a third host cheap. Amiga DE (Tao Elate/intent) u
 
 - 68000/010/020/030 quirk emulation (prefetch, address errors, model-specific timing).
 - Cycle accuracy of any kind. Timers derive from the host clock — this is ADR 0006's max mode, and the core slots into that timing model unchanged. This proposal redefines the reproducible mode for tests and gates without cycle tables; see §5.2.
-- MMU. Neither OS needs it; debugging tools that do are out of scope.
 - A general-purpose optimising compiler above the IR. No SSA, no register allocator, no scheduling.
 - Games, chipset code, anything Copperline is for.
 
@@ -177,11 +177,11 @@ Kickstart is copied into RAM at boot and executed from the mapped copy, so ROM t
 
 ### 4.8 Exceptions and interrupts
 
-Full 68040 exception model as far as AmigaOS and AROS exercise it: privilege violation, trap, illegal, line-A/line-F, division by zero, CHK, and bus error only where the real machine raises one — unmapped regions are open bus and read `$FF` (§4.6). Stack frame formats 0, 2 and 7 as the OS expects. Interrupt levels 1–7 with the board layer presenting an Emu68-style virtual controller so paravirtual devices raise INT2/INT6 cheaply.
+Full 68040 exception model as far as AmigaOS and AROS exercise it: privilege violation, trap, illegal, line-A/line-F, division by zero, CHK, and access errors from the MMU (§3). Bus errors otherwise only where the real machine raises one — unmapped regions are open bus and read `$FF` (§4.6). Stack frame formats 0, 2 and 7 as the OS expects. Interrupt levels 1–7 with the board layer presenting an Emu68-style virtual controller so paravirtual devices raise INT2/INT6 cheaply.
 
 ### 4.9 FPU
 
-68881/68040-compatible FPU implemented as a call-out slow path, correct before fast. Never allowed to complicate the integer core.
+68881/68040-compatible FPU implemented as a call-out slow path, correct before fast. Never allowed to complicate the integer core. Built 2026-12-23 with 80-bit extended precision in software (`docs/cpu-core-c2.md`).
 
 ## 5. Correctness strategy
 
@@ -189,7 +189,7 @@ Correctness is what makes a second core affordable.
 
 ### 5.1 Layers
 
-1. **Instruction-level suites** — the SingleStepTests 68000 set, run against the IR interpreter and each JIT emitter. *Open item:* confirm whether a 68020+ set exists. If it does not, the 020+ addressing modes and instructions (scaled index, memory-indirect, bitfields, `CAS`, 32-bit `MUL`/`DIV`) rest on lockstep alone, and a small hand-written 020+ vector set generated from m68k-rs becomes a C2 task.
+1. **Instruction-level suites** — the SingleStepTests 68000 set, run against the IR interpreter and each JIT emitter. *Answered (2026-12-23):* no published 68020+ set was found; `crates/m68k-vp/src/fuzz.rs` checks every opcode against m68k-rs instead, SR included (`docs/cpu-core-c2.md`). *Open item as first written:* confirm whether a 68020+ set exists. If it does not, the 020+ addressing modes and instructions (scaled index, memory-indirect, bitfields, `CAS`, 32-bit `MUL`/`DIV`) rest on lockstep alone, and a small hand-written 020+ vector set generated from m68k-rs becomes a C2 task.
 
   *This open item got more pressing on 2026-09-28, not less.* The prototype's own differential gate compared registers, PC and all of guest RAM, but **not SR** — so its flag formulas are unverified by anything — and its kernels never reach the `DIVU`/`DIVS` overflow path specified in §4.2. Those are precisely the two classes this layer exists to catch, and both are invisible to a lockstep run over ordinary code that happens not to exercise them. Resolving whether a 68020+ suite exists is therefore on the critical path to C2, not a footnote to it.
 2. **Record/replay lockstep vs m68k-rs** — see §5.3.
@@ -259,11 +259,13 @@ Milestones are sequential and each carries the correctness layers from §5.
 
   **Status (2026-09-30): complete except one host-bound item.** Trait in both timing modes: done (`docs/cpu-core-trait.md`). Deterministic mode with N=424 measured, gates converted — every convertible gate passes under it, two are max-only by design (`docs/deterministic-mode.md`, ADR 0006 as amended). Direct mapping, page-type table, open-bus pages: done and default-on in release, ~+12% busy MIPS (`docs/direct-mapping.md`). Record/replay: done for fixed mode with self-replay and five seeded divergences detected, §5.3's corrections above (`docs/replay-log.md`). **Fault cost: measured and recorded on macOS/arm64 only — the Linux figure this bullet asks for is still outstanding** (no Linux host was available; the macOS numbers are labelled as such everywhere and the hand-off is in `docs/direct-mapping.md`). The macOS result, for what it decides: a serviced fault costs ~1,823 ns against an inline page-type check below measurement noise, so inline dispatch is unambiguously right there and fault-driven I/O is affordable only in §4.6's patch-once form; the split decision stays open pending the Linux number, exactly as §4.6 specifies. C2 is unblocked: the oracle harness it needs exists and has demonstrated teeth. What C2 must still add to it: per-opcode undefined-flag masking, and snapshot bisection if RAM-divergence localization proves needed.
 - **C2 — Decoder + IR + interpreter.** no_std crate, instruction suites pass (plus the 020+ vector set if §5.1's open item requires it), replay lockstep vs m68k-rs clean over both boots. *Exit: IR interpreter boots both OSes on Linux; speed vs m68k-rs recorded.*
+
+  **Status (2026-12-23): done, on macOS, MMU included** (`docs/cpu-core-c2.md`). The FPU is complete, with what a 68040 leaves to software. Nothing runs on m68k-rs any more. Both Kickstart and AROS boot, also on the QEMU boards.
 - **Decision point after C2.** The floor is at least twice a 68060; faster is better. If C2's interpreter meets the floor, the machine is acceptable without a JIT, and C3 is scheduled on C2's measured gap and workload evidence rather than as a rescue. If it falls short, C3 is required. The interpreter is a permanent tier either way.
 - **C3 — aarch64 emitter.** Template JIT with chaining, cache-semantics invalidation and fault-patched I/O sites. Replay lockstep vs interpreter and vs m68k-rs on Linux/aarch64. *Exit: JIT boots both OSes; measured speed recorded against the floor and against C2.*
 - **C4 — Bare-metal RK3588.** (After C3; if C3 is deferred, the interpreter goes bare-metal here first.) Same core, board layer owns page tables and I-cache maintenance. *Exit: both OSes boot unattended bare-metal; lockstep vs interpreter clean.*
 - **C5 — x86-64 emitter.** Linux first, then UEFI. *Exit: parity with C3/C4 on x86.*
-- **C6 — Mainline switch.** m68k-rs demoted to oracle-only; not linked into shipping images.
+- **C6 — Mainline switch.** `m68k-vp` becomes the default core. m68k-rs stays selectable until the owner decides to drop it, and is the test oracle either way. **Done 2026-12-23**, before the emitters: the interpreter is fast enough to be the better default.
 - **C7 (optional) — riscv64 emitter.** Exists mainly to prove the port cost of a third ISA is one emitter. Done on QEMU virt; a real board only if one is to hand.
 
 ## 9. Risks
@@ -280,7 +282,7 @@ Milestones are sequential and each carries the correctness layers from §5.
 
 - Heat threshold and whether to translate straight-line OS code eagerly at boot (Kickstart is small enough to pre-translate).
 - Whether the 68040 `MOVE16` and the 060-only instructions should be present for software that probes for them.
-- FPU precision model (extended-precision emulation vs host double) — affects some Amiga software noticeably.
+- ~~FPU precision model (extended-precision emulation vs host double)~~ — decided 2026-12-23: 80-bit extended precision, in software.
 - Whether the IR block format should be stable enough to serialise for offline debugging tools, or kept purely in-memory.
 - Whether a 68020+ SingleStepTests set exists (§5.1).
 - The measured instructions-per-line default for the deterministic mode (§5.2), and whether any existing frame-count test depends on cycle-exact behaviour that the new definition changes.
@@ -295,11 +297,11 @@ The neutrality decisions in §4.2 exist for these. None is scheduled; each is a 
 
 ## 12. Relation to other project documents
 
-None of the changes below has been made. They are what accepting this proposal would require, and each is made in the commit that accepts it, not before.
+Made in the commit that accepted this proposal (2026-12-23), except ADR 0006's, which was made on 2026-09-28.
 
-- **ADR 0001 (bare metal vs Linux host).** This proposal makes the bare-metal SBC a deliverable, which is option A in all but name. On acceptance, ADR 0001 records that decision as accepted, citing this proposal as the reason, rather than leaving it implied here.
-- **ADR 0006 (timing).** On acceptance, amended to define fixed-instructions-per-line as the reproducible mode for tests and gates (§5.2); cycle-budgeted timing remains available for m68k-rs but stops being the definition of "deterministic".
-- **m68k-machine-proposal.md.** On acceptance, the "Cranelift as the single JIT upgrade path" line is superseded; Cranelift moves to "optional experiment on Linux". The combined roadmap's Cranelift trace JIT item is replaced by this proposal's C3.
+- **ADR 0001 (bare metal vs Linux host).** This proposal makes the bare-metal SBC a deliverable, which is option A in all but name. ADR 0001 records that decision as accepted, citing this proposal as the reason, rather than leaving it implied here.
+- **ADR 0006 (timing).** Amended to define fixed-instructions-per-line as the reproducible mode for tests and gates (§5.2); cycle-budgeted timing remains available for m68k-rs but stops being the definition of "deterministic".
+- **m68k-machine-proposal.md.** The "Cranelift as the single JIT upgrade path" line is superseded; Cranelift moves to "optional experiment on Linux". The combined roadmap's Cranelift trace JIT item is replaced by this proposal's C3.
 - **Board-layer contract** (machine proposal) gains: building the direct map and page-type table from AUTOCONFIG placements at configuration time and on every placement change; open-bus pages; I-cache maintenance after emission; fault dispatch and site patching for I/O; the virtual interrupt controller.
-- **Device protocol documents** (hostblk, pktport, virtionet, rtgboard) each gain the rule that their m68k driver flushes caches after DMA into memory that may hold code (§4.7).
+- **Device protocol documents** (hostblk, pktport, virtionet, rtgboard) each gain the rule about flushing caches after DMA into memory that may hold code (§4.7).
 - **bus-fast-path-plan.md** supplies C0's numbers; C1's direct mapping subsumes its RAM fast path.

@@ -1,43 +1,34 @@
-//! The IR: a flat, fixed-size array of ops per basic block.
+//! The IR: a flat run of fixed-width ops per basic block.
 //!
-//! Follows docs/cpu-core-proposal.md §4.2's shape where the kernel
-//! instruction surface (m68k/cpubench/kernels.s) exercises it, and departs
-//! from it in a few documented, narrow ways -- see
-//! docs/cpu-core-poc-results.md's "Spec issues found" section for the
-//! reasoning, not repeated here. In short: this PoC's ops sit at roughly
-//! one-m68k-instruction granularity (a `MoveMem`/`LoadReg` op resolves its
-//! own addressing-mode side effects, e.g. `(An)+`) rather than the
-//! proposal's fully decomposed load/compute/store shape, because decomposing
-//! further added op-dispatch count without changing what this PoC measures
-//! (interpreter dispatch and flag-liveness cost) -- except for `movem`,
-//! which *is* expanded into one micro-op per register exactly as the task
-//! brief requires, with `retire` marking only the last micro-op of each
-//! source instruction so retired-instruction accounting stays at
-//! real-68k-instruction granularity regardless of IR shape (`interp.rs`).
+//! Granularity is one op per 68k instruction, with two exceptions that use
+//! the temporaries of docs/cpu-core-proposal.md §4.2: a memory-indirect
+//! addressing mode becomes an [`Op::EaMem`] that leaves the final address
+//! in a temporary, and a MOVE whose *destination* is memory-indirect first
+//! loads its source into another (the source access must come first, and
+//! its `(An)+` must be visible to the destination's address calculation).
+//! `movem` is one op here, not one per register: the interpreter's tight
+//! loop over a decoded list is the mitigation §4.2 asks for, and an
+//! emitter can expand it when it lowers.
 //!
-//! Register file: unified index 0..16, 0..8 = D0-D7, 8..16 = A0-A7 -- the
-//! front end declares this shape per §4.2's "register file is declared by
-//! the front end" neutrality decision. Flags-wanted mask per op (the `flags`
-//! field on flag-producing ops) is written conservatively by the decoder
-//! (`F_ALL`) and narrowed by the backward liveness pass (`passes.rs`).
+//! Register slots: 0..8 = D0-D7, 8..16 = A0-A7, 16 always reads zero (the
+//! suppressed base or index of a full-format EA), 24..28 temporaries.
+//!
+//! Flag-producing ops carry a wanted mask in CCR bit positions. The
+//! decoder writes the full set the instruction defines and `passes.rs`
+//! narrows it.
 
-/// Registers 0..=7 are D0..=D7; 8..=15 are A0..=A7.
 pub type Reg = u8;
 
-#[inline]
-pub const fn dreg(n: u8) -> Reg {
-    n
-}
+pub const R_ZERO: Reg = 16;
+pub const R_TMP_ADDR: Reg = 24;
+pub const R_TMP_ADDR2: Reg = 25;
+pub const R_TMP_VAL: Reg = 26;
+/// Register-file slots. A power of two above every slot in use, so an
+/// index masked with `REGS - 1` needs no bounds check.
+pub const REGS: usize = 32;
 
-#[inline]
-pub const fn areg(n: u8) -> Reg {
-    8 + n
-}
-
-/// Operand size. Only what the kernels use: byte/word loads into a
-/// register (`struct_walk`), word multiply/divide operands, and long
-/// everywhere else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Size {
     B,
     W,
@@ -45,196 +36,621 @@ pub enum Size {
 }
 
 impl Size {
-    #[inline]
+    #[inline(always)]
     pub const fn bytes(self) -> u32 {
-        match self {
-            Size::B => 1,
-            Size::W => 2,
-            Size::L => 4,
-        }
+        1 << self as u32
     }
-
-    #[inline]
+    #[inline(always)]
+    pub const fn bits(self) -> u32 {
+        8 << self as u32
+    }
+    #[inline(always)]
     pub const fn mask(self) -> u32 {
-        match self {
-            Size::B => 0xFF,
-            Size::W => 0xFFFF,
-            Size::L => 0xFFFF_FFFF,
-        }
+        u32::MAX >> self.shift()
     }
-
-    #[inline]
-    pub const fn sign_bit(self) -> u32 {
-        match self {
-            Size::B => 0x80,
-            Size::W => 0x8000,
-            Size::L => 0x8000_0000,
-        }
+    /// Left shift that puts an operand of this size at the top of a u32.
+    #[inline(always)]
+    pub const fn shift(self) -> u32 {
+        32 - self.bits()
     }
 }
 
-/// Flags-wanted mask bits, CCR-encoded (matches the real 68k CCR bit
-/// positions -- not required for correctness here since the differential
-/// gate compares D/A/PC/RAM, not SR, but it costs nothing and makes the
-/// liveness pass's output legible against a disassembly).
 pub const F_C: u8 = 1 << 0;
 pub const F_V: u8 = 1 << 1;
 pub const F_Z: u8 = 1 << 2;
 pub const F_N: u8 = 1 << 3;
 pub const F_X: u8 = 1 << 4;
-pub const F_ALL: u8 = F_C | F_V | F_Z | F_N | F_X;
-pub const F_NONE: u8 = 0;
+pub const F_NZVC: u8 = F_C | F_V | F_Z | F_N;
+pub const F_ALL: u8 = F_NZVC | F_X;
 
-/// A memory effective address, already classified by the decoder into one
-/// of the modes the kernels use (docs/cpu-core-poc-results.md's decoder
-/// coverage section has the exhaustive list). `PostInc`/`PreDec` carry
-/// their own address-register side effect; the interpreter applies it as
-/// part of resolving the address (`interp.rs::resolve_ea`).
-#[derive(Clone, Copy, Debug)]
+/// An operand. PC-relative modes do not appear: the decoder folds the PC
+/// in, giving `Abs`, or `Idx` with a zero base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ea {
-    /// `(An)`
-    Ind(Reg),
-    /// `(An)+`
-    PostInc(Reg),
-    /// `-(An)`
-    PreDec(Reg),
-    /// `d16(An)`
-    Disp(Reg, i16),
-}
-
-/// A `MoveMem` source: a resolved memory address, a register's current
-/// value, or an immediate materialized at decode time.
-#[derive(Clone, Copy, Debug)]
-pub enum Source {
-    Ea(Ea),
     Reg(Reg),
     Imm(u32),
+    Ind(Reg),
+    /// `(An)+` and `-(An)` with their step, so the byte-access-to-A7
+    /// special case is settled at decode time.
+    Post(Reg, u8),
+    Pre(Reg, u8),
+    Disp(Reg, i16),
+    Abs(u32),
+    /// `base + index * scale + disp`; `sc` is the scale shift in bits 0-1
+    /// and "index is long" in bit 2.
+    Idx {
+        base: Reg,
+        idx: Reg,
+        sc: u8,
+        disp: i32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AluBin {
+pub enum AluOp {
     Add,
     Sub,
     And,
     Or,
     Eor,
-    /// Compares only; does not write `dst`.
+    /// Flags only.
     Cmp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AluUn {
-    Not,
+pub enum UnOp {
     Neg,
+    NegX,
+    Not,
+    Clr,
     Tst,
-    /// Sign-extend the low word of `dst` to a long (the only `ext` form
-    /// the kernels use -- `ext.w` byte->word never appears).
-    ExtL,
+    Nbcd,
+    Tas,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MulDiv {
-    MulU,
-    MulS,
-    DivU,
-    DivS,
+pub enum ShKind {
+    Arith,
+    Logic,
+    RotX,
+    Rot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitOp {
+    Tst,
+    Chg,
+    Clr,
+    Set,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BfOp {
+    Tst,
     ExtU,
+    Chg,
+    ExtS,
+    Clr,
+    Ffo,
+    Set,
     Ins,
 }
 
-/// One IR op. Kept as a single flat enum (no separate metadata side
-/// table) with `pc`/`len`/`retire` carried on the wrapping `IrInstr`
-/// (below), per §4.2's "per-op source PC and byte length" requirement.
-#[derive(Clone, Copy, Debug)]
+/// Two-operand forms sharing the "both registers or both `-(An)`" shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XOp {
+    AddX,
+    SubX,
+    Abcd,
+    Sbcd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
-    /// `moveq #imm,Dn`
-    MoveqImm { dst: Reg, imm: i32 },
-    /// `movea.l An,An` (register-direct copy; also used for the plain
-    /// register-to-register moves this workload never actually needs
-    /// beyond movea, kept general for robustness).
-    RegMove { dst: Reg, src: Reg },
-    /// `move.{b,w,l} <ea>,Dn` -- ea is always a memory operand for the
-    /// kernels (`struct_walk`); also used for the per-register load half
-    /// of an expanded `movem` restore.
-    LoadReg { dst: Reg, src: Ea, size: Size },
-    /// `move.{b,w,l} <src>,<ea>` -- src is a memory operand or an
-    /// immediate (`mem_copy`, `mem_fill`); also used for the per-register
-    /// store half of an expanded `movem` save.
-    MoveMem { src: Source, dst: Ea, size: Size },
-    /// `lea <ea>,An`
-    Lea { dst: Reg, ea: Ea },
-    /// `add/sub/and/or/eor/cmp <ea-as-Dn>,Dn` register-direct dyadic ALU,
-    /// always in the proposal's degenerate `dst == src2` three-operand
-    /// form: `dst = dst OP src` (`Cmp` computes flags only).
-    AluBinReg {
-        op: AluBin,
+    Nop,
+    /// `tmp <- [base + bd + (pre-index)] + (post-index) + od`.
+    EaMem {
+        dst: Reg,
+        base: Reg,
+        idx: Reg,
+        sc: u8,
+        post: bool,
+        bd: i32,
+        od: i32,
+    },
+    /// Load a value into a temporary, no flags.
+    LoadTmp {
+        src: Ea,
+        size: Size,
+    },
+
+    MovImm {
+        dst: Reg,
+        imm: u32,
+        fl: u8,
+    },
+    /// Register source and data-register destination.
+    MovRR {
         dst: Reg,
         src: Reg,
         size: Size,
-        flags: u8,
+        fl: u8,
     },
-    /// `addq/subq #imm,Dn`
-    AluImm {
-        op: AluBin,
+    /// Memory to data register.
+    Load {
         dst: Reg,
-        imm: i32,
+        src: Ea,
         size: Size,
-        flags: u8,
+        fl: u8,
     },
-    /// `not/neg/tst/ext Dn`
-    AluUnary {
-        op: AluUn,
+    /// Register to memory.
+    Store {
+        src: Reg,
+        dst: Ea,
+        size: Size,
+        fl: u8,
+    },
+    /// Memory or immediate to memory.
+    MovMM {
+        src: Ea,
+        dst: Ea,
+        size: Size,
+        fl: u8,
+    },
+    MoveA {
         dst: Reg,
+        src: Ea,
         size: Size,
-        flags: u8,
     },
-    /// `asl/lsr #count,Dn` (immediate shift count only -- register-count
-    /// shifts never appear in the kernels).
-    Shift {
+    Lea {
+        dst: Reg,
+        ea: Ea,
+    },
+    Pea {
+        ea: Ea,
+    },
+
+    AluRR {
+        op: AluOp,
+        dst: Reg,
+        src: Reg,
+        size: Size,
+        fl: u8,
+    },
+    AluRI {
+        op: AluOp,
+        dst: Reg,
+        imm: u32,
+        size: Size,
+        fl: u8,
+    },
+    /// Memory source, data-register destination.
+    AluRM {
+        op: AluOp,
+        dst: Reg,
+        src: Ea,
+        size: Size,
+        fl: u8,
+    },
+    /// Register or immediate source, memory destination.
+    AluM {
+        op: AluOp,
+        src: Ea,
+        dst: Ea,
+        size: Size,
+        fl: u8,
+    },
+    /// ADDA/SUBA (no flags) and CMPA; the source is sign-extended.
+    AluA {
+        op: AluOp,
+        dst: Reg,
+        src: Ea,
+        size: Size,
+        fl: u8,
+    },
+    CmpM {
+        ay: Ea,
+        ax: Ea,
+        size: Size,
+        fl: u8,
+    },
+    X {
+        op: XOp,
+        src: Ea,
+        dst: Ea,
+        size: Size,
+        fl: u8,
+    },
+    Un {
+        op: UnOp,
+        dst: Ea,
+        size: Size,
+        fl: u8,
+    },
+    /// Sign-extend: `from` B or W, writing `to` W or L.
+    Ext {
+        dst: Reg,
+        from: Size,
+        to: Size,
+        fl: u8,
+    },
+    Swap {
+        dst: Reg,
+        fl: u8,
+    },
+    Exg {
+        a: Reg,
+        b: Reg,
+    },
+    MulW {
+        signed: bool,
+        dst: Reg,
+        src: Ea,
+        fl: u8,
+    },
+    DivW {
+        signed: bool,
+        dst: Reg,
+        src: Ea,
+        fl: u8,
+    },
+    /// `ext` is the instruction's own extension word.
+    MulL {
+        src: Ea,
+        ext: u16,
+        fl: u8,
+    },
+    DivL {
+        src: Ea,
+        ext: u16,
+        fl: u8,
+    },
+    ShiftI {
+        kind: ShKind,
         left: bool,
-        arith: bool,
         dst: Reg,
         count: u8,
         size: Size,
-        flags: u8,
+        fl: u8,
     },
-    /// `mulu.w/muls.w/divu.w/divs.w Dn,Dn`
-    MulDivOp { op: MulDiv, dst: Reg, src: Reg },
-    /// `bfextu (An){off:width},Dn` / `bfins Dn,(An){off:width}` -- base is
-    /// always `(An)` (register-indirect, no displacement) and offset/width
-    /// are always immediates in this workload.
-    Bitfield {
+    ShiftR {
+        kind: ShKind,
+        left: bool,
+        dst: Reg,
+        count: Reg,
+        size: Size,
+        fl: u8,
+    },
+    /// Memory word, by one.
+    ShiftM {
+        kind: ShKind,
+        left: bool,
+        dst: Ea,
+        fl: u8,
+    },
+    /// `num` is `Reg` or `Imm`. A register destination is 32 bits wide,
+    /// memory is a byte.
+    Bit {
+        op: BitOp,
+        dst: Ea,
+        num: Ea,
+        fl: u8,
+    },
+    Bf {
         op: BfOp,
-        base: Reg,
-        reg: Reg,
-        offset: u8,
-        width: u8,
+        ea: Ea,
+        ext: u16,
+        fl: u8,
     },
-    /// `bsr` -- pushes the return address (this op's own `pc + len`) and
-    /// jumps to `target`. Block-terminating.
-    Bsr { target: u32 },
-    /// `bne` -- block-terminating; `fallthrough` is `pc + len` of this op.
-    Bne { target: u32, fallthrough: u32 },
-    /// `rts` -- pops the return address off the guest stack into PC.
-    /// Block-terminating.
+    Scc {
+        cond: u8,
+        dst: Ea,
+    },
+    MovemStore {
+        mask: u16,
+        size: Size,
+        ea: Ea,
+    },
+    MovemLoad {
+        mask: u16,
+        size: Size,
+        ea: Ea,
+    },
+    Movep {
+        reg: Reg,
+        an: Reg,
+        disp: i16,
+        size: Size,
+        to_mem: bool,
+    },
+    Move16 {
+        src: Ea,
+        dst: Ea,
+    },
+    Cas {
+        size: Size,
+        ea: Ea,
+        dc: Reg,
+        du: Reg,
+        fl: u8,
+    },
+    /// Two of them at once, or neither: address, compare and update register
+    /// of each.
+    Cas2 {
+        size: Size,
+        an: [Reg; 2],
+        dc: [Reg; 2],
+        du: [Reg; 2],
+        fl: u8,
+    },
+    /// CMP2/CHK2. Only Z and C are architecturally defined.
+    Cmp2 {
+        size: Size,
+        ea: Ea,
+        reg: Reg,
+        trap: bool,
+        fl: u8,
+    },
+    Chk {
+        size: Size,
+        src: Ea,
+        reg: Reg,
+    },
+    Pack {
+        src: Ea,
+        dst: Ea,
+        adj: u16,
+    },
+    Unpk {
+        src: Ea,
+        dst: Ea,
+        adj: u16,
+    },
+    Link {
+        reg: Reg,
+        disp: i32,
+    },
+    Unlk {
+        reg: Reg,
+    },
+    MoveFromCcr {
+        dst: Ea,
+    },
+    MoveToCcr {
+        src: Ea,
+    },
+    LogicCcr {
+        op: AluOp,
+        imm: u8,
+    },
+
+    // Everything below ends its block.
+    Bcc {
+        cond: u8,
+        target: u32,
+    },
+    Bra {
+        target: u32,
+    },
+    Dbcc {
+        cond: u8,
+        reg: Reg,
+        target: u32,
+    },
+    Bsr {
+        target: u32,
+    },
+    Jmp {
+        ea: Ea,
+    },
+    Jsr {
+        ea: Ea,
+    },
     Rts,
-    /// A true no-op that still retires one instruction -- decode target
-    /// for the `nop` opcode (0x4E71, never actually emitted by this
-    /// benchmark's assembled blob, see decoder.rs) and for the
-    /// `lea (An),An` self-reference peephole (passes.rs).
-    Nop,
+    Rtd {
+        disp: i16,
+    },
+    Rtr,
+    Rte,
+    /// TRAPcc and TRAPV.
+    Trapcc {
+        cond: u8,
+    },
+    Trap {
+        n: u8,
+    },
+    Bkpt {
+        n: u8,
+    },
+    Illegal,
+    Aline,
+    Fline,
+    /// Privilege violation unless in supervisor state, ahead of the rest of
+    /// a privileged instruction.
+    Privileged,
+    MoveFromSr {
+        dst: Ea,
+    },
+    MoveToSr {
+        src: Ea,
+    },
+    LogicSr {
+        op: AluOp,
+        imm: u16,
+    },
+    MoveUsp {
+        an: Reg,
+        to_usp: bool,
+    },
+    Movec {
+        ext: u16,
+        to_ctl: bool,
+    },
+    Reset,
+    Stop {
+        sr: u16,
+    },
+    /// CINV/CPUSH. `code`: the instruction cache is named, which is the
+    /// point at which translated code is discarded. A data-cache push does
+    /// not make new code visible on a 68040 either.
+    CacheOp {
+        code: bool,
+    },
+    /// PFLUSH: privileged. Every form empties the whole translation cache.
+    Pflush,
+    /// Search the tables for `an` in DFC's space; the result goes to MMUSR.
+    Ptest {
+        an: Reg,
+        write: bool,
+    },
+    /// Move to DFC's space or from SFC's. `reg` counts A0-A7 as 8-15.
+    Moves {
+        size: Size,
+        ea: Ea,
+        reg: Reg,
+        store: bool,
+    },
+    /// Anything for the FPU.
+    Fp(FpOp),
 }
 
-/// One slot in an `IrBlock`: the op plus the metadata the proposal
-/// requires per op (§4.2: "source PC, byte length"), plus `retire`, this
-/// PoC's mechanism for keeping retired-instruction accounting at
-/// real-68k-instruction granularity when one instruction (`movem`)
-/// expands to several IR ops -- only the last micro-op of a source
-/// instruction retires.
+/// What the FPU has in hardware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpKind {
+    Move,
+    Sqrt,
+    Abs,
+    Neg,
+    Div,
+    Add,
+    Mul,
+    SglDiv,
+    SglMul,
+    Sub,
+    Cmp,
+    Tst,
+}
+
+/// Memory formats, as the command word numbers them.
+pub const FMT_L: u16 = 0;
+pub const FMT_S: u16 = 1;
+pub const FMT_X: u16 = 2;
+pub const FMT_P: u16 = 3;
+pub const FMT_W: u16 = 4;
+pub const FMT_D: u16 = 5;
+pub const FMT_B: u16 = 6;
+
+/// `cmd` is the instruction's command word. An immediate longer than a long
+/// is loaded into the temporaries first, and `Ea::Reg` names the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpOp {
+    /// FPm to FPn.
+    Reg {
+        kind: FpKind,
+        cmd: u16,
+    },
+    Load {
+        kind: FpKind,
+        cmd: u16,
+        src: Ea,
+    },
+    Store {
+        cmd: u16,
+        dst: Ea,
+    },
+    /// Data registers. The step of `Post` and `Pre` is left to execution.
+    Movem {
+        cmd: u16,
+        ea: Ea,
+    },
+    /// Control registers.
+    Ctl {
+        cmd: u16,
+        ea: Ea,
+    },
+    Bcc {
+        cond: u8,
+        target: u32,
+    },
+    Scc {
+        cond: u8,
+        dst: Ea,
+    },
+    Dbcc {
+        cond: u8,
+        reg: Reg,
+        target: u32,
+    },
+    Trapcc {
+        cond: u8,
+    },
+    /// Both privileged. The step is left to execution here too.
+    Save {
+        ea: Ea,
+    },
+    Restore {
+        ea: Ea,
+    },
+    /// FMOVECR.
+    Constant {
+        cmd: u16,
+        offset: u16,
+    },
+    /// What a 68040 leaves to software: some operations, FPm to FPn...
+    SoftReg {
+        cmd: u16,
+    },
+    /// ...or from memory, and any operation on packed decimal.
+    SoftLoad {
+        cmd: u16,
+        src: Ea,
+    },
+    StorePacked {
+        cmd: u16,
+        dst: Ea,
+    },
+}
+
+impl Op {
+    pub fn ends_block(&self) -> bool {
+        use Op::*;
+        matches!(
+            self,
+            Bcc { .. }
+                | Bra { .. }
+                | Dbcc { .. }
+                | Bsr { .. }
+                | Jmp { .. }
+                | Jsr { .. }
+                | Rts
+                | Rtd { .. }
+                | Rtr
+                | Rte
+                | Trapcc { .. }
+                | Trap { .. }
+                | Bkpt { .. }
+                | Illegal
+                | Aline
+                | Fline
+                | MoveFromSr { .. }
+                | MoveToSr { .. }
+                | LogicSr { .. }
+                | MoveUsp { .. }
+                | Movec { .. }
+                | Reset
+                | Stop { .. }
+                | CacheOp { .. }
+                | Pflush
+                | Ptest { .. }
+                | Moves { .. }
+                | Fp(FpOp::Bcc { .. } | FpOp::Dbcc { .. } | FpOp::Trapcc { .. })
+        )
+    }
+}
+
+/// An op plus §4.2's per-op metadata. `len` is the whole source
+/// instruction's length on every op of an expanded instruction; `retire`
+/// is set on the last one only.
 #[derive(Clone, Copy, Debug)]
 pub struct IrInstr {
     pub op: Op,
@@ -244,51 +660,21 @@ pub struct IrInstr {
 }
 
 impl IrInstr {
-    pub const fn nop_retiring(pc: u32, len: u8) -> Self {
-        IrInstr {
-            op: Op::Nop,
-            pc,
-            len,
-            retire: true,
-        }
+    pub const EMPTY: IrInstr = IrInstr {
+        op: Op::Nop,
+        pc: 0,
+        len: 0,
+        retire: false,
+    };
+    #[inline(always)]
+    pub fn next_pc(&self) -> u32 {
+        self.pc.wrapping_add(self.len as u32)
     }
 }
 
-/// Bounded per-block IR arena. Sized against `movem_saverestore`, the
-/// largest expansion in this kernel set: 3 * (1 lea + 7-register store +
-/// 7-register load) + subq + bne + rts = 48 micro-ops. 64 leaves headroom
-/// without the block cache (`interp.rs`) costing much static memory.
+/// Ops a block may hold. Decoding stops early enough that a whole
+/// instruction's expansion always fits.
 pub const MAX_OPS: usize = 64;
-
-#[derive(Clone, Copy)]
-pub struct IrBlock {
-    pub instrs: [IrInstr; MAX_OPS],
-    pub count: usize,
-    pub entry_pc: u32,
-}
-
-impl IrBlock {
-    pub const fn empty() -> Self {
-        IrBlock {
-            instrs: [IrInstr::nop_retiring(0, 0); MAX_OPS],
-            count: 0,
-            entry_pc: 0,
-        }
-    }
-
-    /// Push one micro-op. Panics on overflow -- a block bigger than
-    /// `MAX_OPS` is a decoder/kernel-set mismatch, not a runtime
-    /// condition (this PoC's kernel set is fixed and known; a production
-    /// core would cap the block and stop cleanly instead).
-    pub fn push(&mut self, instr: IrInstr) {
-        assert!(
-            self.count < MAX_OPS,
-            "IR block at pc={:#x} exceeded MAX_OPS={MAX_OPS} -- \
-             either a new kernel needs a bigger arena or the decoder \
-             looped without hitting a control transfer",
-            self.entry_pc
-        );
-        self.instrs[self.count] = instr;
-        self.count += 1;
-    }
-}
+/// Longest expansion of one instruction: two address temporaries, a value
+/// temporary and the operation.
+pub const MAX_EXPANSION: usize = 4;

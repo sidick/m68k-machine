@@ -25,7 +25,7 @@ records what was measured, not a re-opened decision.
 
 **Context:** `docs/bus-fast-path-plan.md` (steps 1–4: the host-side
 speed work this ADR changes the target of); ADR 0001 (bare metal versus
-Linux host, still open); `crates/machine-hosted/src/run.rs` (the run
+Linux host); `crates/machine-hosted/src/run.rs` (the run
 loop); `MachineBus::tick` and its lazy next-event deadline.
 
 ---
@@ -59,13 +59,15 @@ to machine. A wall-clock-paced guest cannot give that.
 
 Two modes, selected per run, same machine core:
 
-- **Cycle-budgeted** (`--cpu-speed cycle`, the default). Today's
+- **Cycle-budgeted** (`--cpu-speed cycle`, the default until
+  2026-12-23, when `max` became it; needs the m68k-rs core). Today's
   behaviour, unchanged: the CPU is charged cycles per instruction,
   device time is those cycles, runs are bit-reproducible. *Amended
   2026-09-28:* this mode is still supported and still bit-reproducible
   for m68k-rs, but it is no longer the project's definition of
   "deterministic" — see "The reproducible mode" below. Gates are
-  migrating to `fixed`; the QEMU boards stay here for now.
+  migrating to `fixed`; the QEMU boards run at `fixed`'s rate on `m68k-vp`,
+  and here on m68k-rs.
 - **Wall-clock-paced, fastest possible** (`--cpu-speed max`, hosted
   runner first). Device time advances by real elapsed host time; the
   CPU is not charged cycles against the beam at all.
@@ -176,8 +178,10 @@ exposes that and never advances device time past it in one step:
 
 1. Read the deadline `d` (clocks) and turn it into a real-time target:
    `t_event = t_device + d / 14.19 MHz`.
-2. Run the CPU until the host clock reaches `t_event` (or the CPU stops,
-   or the guest requests a boundary, below).
+2. Run the CPU until the host clock reaches `t_event` (or the CPU stops).
+   A boundary that the guest requests (below) ends the chunk, not this
+   step. *Until 2026-12-23 it ended the step, so a guest that made many
+   requests ran its clock ahead of the host's.*
 3. Advance device time by exactly `d`, sample `pending_irq_level()`,
    set the CPU's IPL, and go round again.
 
@@ -364,7 +368,11 @@ Phase 4 decision. It does not make the decision. The trigger to record
 there is interpreter max-mode MIPS against JIT max-mode MIPS on the
 RK3588, and whether the difference is worth the host OS.
 
-The boards stay in cycle mode until ADR 0001 is decided or a board
+*2026-12-23:* ADR 0001 is decided (option A), and `m68k-vp`'s own template
+JIT, not Cranelift, is the route past an interpreter, so the paragraph
+above no longer bears on it.
+
+The boards stay in cycle mode until a board
 grows the timer and idle support above.
 
 ## Evidence required before max mode is called working

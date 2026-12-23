@@ -3,7 +3,7 @@ name = "m68k-vp"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "PoC decoder + IR + threaded interpreter for docs/cpu-core-proposal.md's proposed m68k-vp core. #![no_std], no allocator, bounded arenas -- prototype for the proposal's C2 decision point, measured head-to-head against m68k-rs by crates/cpu-bench."
+description = "The machine's own 68040-class CPU core: decoder, IR, interpreter and MMU. no_std, no allocator (docs/cpu-core-c2.md)."
 publish = false
 
 [features]

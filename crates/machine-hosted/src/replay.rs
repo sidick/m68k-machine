@@ -137,7 +137,8 @@ const TAG_CHECKPOINT: u8 = 6;
 const TAG_END: u8 = 0xFF;
 
 const MAGIC: &[u8; 8] = b"M68KREPL";
-const VERSION: u32 = 2;
+/// 3: instruction fetches from `Io` pages are no longer logged.
+const VERSION: u32 = 3;
 
 /// The log header: everything a player needs to validate it is replaying
 /// against the same machine shape the recorder used, plus the initial

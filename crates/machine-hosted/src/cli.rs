@@ -66,8 +66,12 @@ pub struct Args {
     /// `--serial-tcp` use case as `--max-frames`'s `0`. Pass both as `0`
     /// for a genuinely unbounded interactive session -- terminate it from
     /// the outside (Ctrl-C, killing the process) instead.
-    #[arg(long, default_value_t = 200_000_000)]
-    pub max_instructions: u64,
+    ///
+    /// The default is 200,000,000, or unlimited with `--cpu-speed max`: the
+    /// CPU can do that many in two seconds there, and `--max-frames` ends
+    /// the run in any case.
+    #[arg(long)]
+    pub max_instructions: Option<u64>,
 
     /// Log every retired instruction: PC, opcode, and a best-effort
     /// disassembly from `m68k::dasm`.
@@ -101,7 +105,9 @@ pub struct Args {
     /// what a cycle-table-free core must provide. `--trace` works under
     /// `fixed` the same way it does under `cycle` (both drive a real
     /// per-instruction hook); only `max` forecloses it.
-    #[arg(long, default_value = "cycle")]
+    ///
+    /// `max` is the default; `cycle` needs the `m68k-rs` core.
+    #[arg(long, default_value = "max")]
     pub cpu_speed: CpuSpeed,
 
     /// `--cpu-speed fixed`'s instructions-per-raster-line count (`N` in
@@ -114,6 +120,21 @@ pub struct Args {
     /// re-baselining.
     #[arg(long, default_value_t = crate::run::DEFAULT_INSTRUCTIONS_PER_LINE)]
     pub instructions_per_line: u32,
+
+    /// Which 68040 executes the guest: `vp`, the project's own core
+    /// (`docs/cpu-core-c2.md`), or `m68k-rs`. The default is `vp`, except
+    /// with `--cpu-speed cycle` or `--cpu-backend batch`, which only
+    /// `m68k-rs` can do. Either replays a log that the other recorded.
+    #[arg(long)]
+    pub cpu_core: Option<CpuCoreKind>,
+
+    /// Leave 68040 address translation out: TC and the root pointers still
+    /// read back as written, but every address is physical and no
+    /// descriptor's U or M bit is set. 68030-form MMU instructions, which
+    /// `m68k-rs` otherwise accepts, trap as Line-F. For measuring what translation
+    /// costs. A log replays only under the setting it was recorded with.
+    #[arg(long)]
+    pub no_mmu: bool,
 
     /// `--cpu-speed max`'s CPU back end (plan step 7.2): `interp` (the
     /// default) runs `m68k::CpuCore::run_for_cycles`, exactly as before
@@ -619,6 +640,38 @@ mod rtgboard_cli_tests {
     use super::*;
 
     #[test]
+    fn the_core_follows_the_mode_unless_named() {
+        use clap::Parser;
+        use CpuCoreKind::{M68kRs, Vp};
+        for (extra, core) in [
+            (&[][..], Vp),
+            (&["--cpu-speed", "fixed"], Vp),
+            (&["--cpu-speed", "cycle"], M68kRs),
+            (&["--cpu-backend", "batch"], M68kRs),
+            (&["--cpu-core", "m68k-rs"], M68kRs),
+            // Refused by `run`, not silently changed.
+            (&["--cpu-speed", "cycle", "--cpu-core", "vp"], Vp),
+        ] {
+            let args = ["machine-hosted", "--rom", "x"].iter().chain(extra);
+            assert_eq!(Args::parse_from(args).core(), core, "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn only_max_speed_has_no_instruction_limit_of_its_own() {
+        use clap::Parser;
+        for (extra, limit) in [
+            (&[][..], 0),
+            (&["--cpu-speed", "fixed"], 200_000_000),
+            (&["--cpu-speed", "cycle"], 200_000_000),
+            (&["--max-instructions", "7"], 7),
+        ] {
+            let args = ["machine-hosted", "--rom", "x"].iter().chain(extra);
+            assert_eq!(Args::parse_from(args).instruction_limit(), limit);
+        }
+    }
+
+    #[test]
     fn parses_a_well_formed_geometry() {
         assert_eq!(parse_rtgboard_geometry("640x480"), Ok((640, 480)));
     }
@@ -665,9 +718,9 @@ impl From<FloppyArg> for machine_core::cia::FloppyPresence {
 /// and `docs/adr-0006-cycle-budgeted-and-wall-clock-paced-timing.md`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum CpuSpeed {
-    /// Cycle-budgeted, deterministic, today's behaviour -- the default.
+    /// Cycle-budgeted, deterministic. Needs the `m68k-rs` core.
     Cycle,
-    /// Wall-clock-paced, unbudgeted CPU, "fastest possible".
+    /// Wall-clock-paced, unbudgeted CPU, "fastest possible" -- the default.
     Max,
     /// Fixed instructions retired per raster line, deterministic without
     /// any per-instruction cycle accounting (`docs/cpu-core-proposal.md`
@@ -685,6 +738,37 @@ pub enum CpuBackend {
     /// `m68k::CpuCore::run_batch`, with a `FastMem` window over fast RAM
     /// when one is available.
     Batch,
+}
+
+impl Args {
+    /// `--max-instructions`, or its default for the mode. 0 is unlimited.
+    pub fn instruction_limit(&self) -> u64 {
+        self.max_instructions
+            .unwrap_or(if self.cpu_speed == CpuSpeed::Max {
+                0
+            } else {
+                200_000_000
+            })
+    }
+
+    /// The core to run: the one asked for, or the one the mode needs.
+    pub fn core(&self) -> CpuCoreKind {
+        self.cpu_core.unwrap_or(
+            if self.cpu_speed == CpuSpeed::Cycle || self.cpu_backend == CpuBackend::Batch {
+                CpuCoreKind::M68kRs
+            } else {
+                CpuCoreKind::Vp
+            },
+        )
+    }
+}
+
+/// `--cpu-core`'s choices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CpuCoreKind {
+    #[value(name = "m68k-rs")]
+    M68kRs,
+    Vp,
 }
 
 /// The CPU models this runner knows how to select. A thin wrapper around

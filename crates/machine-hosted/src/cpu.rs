@@ -174,6 +174,15 @@ pub struct GuestBatchResult {
 // doc comments below explain why each exists anyway.
 #[allow(dead_code)]
 pub trait GuestCpu: HookCpu {
+    /// Whether address translation is modelled at all. Set after
+    /// `set_cpu_model` and before `reset`.
+    fn set_mmu(&mut self, on: bool);
+
+    /// One end-of-run diagnostic line, for a core with something to say.
+    fn report(&self) -> Option<String> {
+        None
+    }
+
     /// The type a cycle-mode hook is called with. Usually not `Self` --
     /// see [`HookCpu`]'s doc comment.
     type Hook: HookCpu;
@@ -312,6 +321,7 @@ pub struct M68kRsCore {
     inner: m68k::CpuCore,
     retired: u64,
     pending_ipl: Option<(u64, u8)>,
+    mmu: bool,
 }
 
 impl HookCpu for M68kRsCore {
@@ -389,7 +399,12 @@ impl GuestCpu for M68kRsCore {
             inner: m68k::CpuCore::new(),
             retired: 0,
             pending_ipl: None,
+            mmu: true,
         }
+    }
+
+    fn set_mmu(&mut self, on: bool) {
+        self.mmu = on;
     }
 
     fn set_cpu_model(&mut self, model: CpuModel) {
@@ -398,6 +413,7 @@ impl GuestCpu for M68kRsCore {
 
     fn reset(&mut self, bus: &mut Bus) {
         self.inner.reset(bus);
+        self.inner.has_pmmu &= self.mmu;
         self.retired = 0;
         self.pending_ipl = None;
     }

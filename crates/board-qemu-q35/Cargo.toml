@@ -34,10 +34,12 @@ uefi = { version = "0.42", features = ["panic_handler", "alloc", "global_allocat
 # uses, so the lock file carries one copy.
 uefi-raw = "0.18"
 
-# The no_std fork (see the root Cargo.toml's [workspace.dependencies] doc
-# comment and docs/phase0-findings.md): this board can now link a real
-# CpuCore, same as board-qemu-virt.
-m68k = { workspace = true }
+# The guest CPU, m68k-vp or m68k-rs.
+board-cpu = { path = "../board-cpu" }
+
+[features]
+# Run the guest on m68k-rs instead of the project's own core (docs/cpu-core-c2.md).
+m68k-rs = ["board-cpu/m68k-rs"]
 
 [lints.clippy]
 all = "warn"

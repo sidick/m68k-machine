@@ -89,10 +89,10 @@ Written once, byte-identical on both platforms:
 Not a phase in the original plan, which put all performance questions at Phase 4. Recorded here because it changed the machine's defaults and answered part of Phase 4's question early.
 
 - Bus fast path, lazy CIA/beam ticking, per-line device batching, fat LTO (`bus-fast-path-plan.md`).
-- **ADR 0006:** three timing modes. Wall-clock-paced `--cpu-speed max` is the one meant for users (hosted runner only so far); `fixed` is the reproducible one, with record/replay (`replay-log.md`) and a wedge detector (`wedge-detection.md`); `cycle` is still the CLI default and what the QEMU boards run. Making `max` the default is intended and not done. In `max`, boot to Workbench is about four seconds and frame-paced, not CPU-bound.
+- **ADR 0006:** three timing modes. Wall-clock-paced `--cpu-speed max` is the one meant for users (hosted runner only so far); `fixed` is the reproducible one, with record/replay (`replay-log.md`) and a wedge detector (`wedge-detection.md`); `cycle` needs m68k-rs. `max` is the CLI default since 2026-12-23; the QEMU boards tick after every instruction, as `fixed` and `cycle` do. In `max`, boot to Workbench is about four seconds and frame-paced, not CPU-bound.
 - Direct guest-memory mapping (`direct-mapping.md`), about +12% busy throughput.
-- **The CPU core is where the remaining time goes** (C0: m68k-rs is 66–81% of CPU-busy host time). A prototype purpose-built core (`m68k-vp`) measured 3–7× the fork's interpreter on clean kernels (`cpu-core-poc-results.md`). The fork's own batch and JIT backends were measured too and are not the route to the 150–200 M instr/s floor the experience goal wants.
-- **Parked 2026-09-30, owner's decision pending:** whether to accept `cpu-core-proposal.md` and start C2 (decoder + IR + interpreter). Not to be started unasked. One measurement is still owed either way: the Linux fault cost for direct mapping (needs a Linux host).
+- **The CPU core is where the remaining time goes** (C0: m68k-rs is 66–81% of CPU-busy host time). The purpose-built core (`m68k-vp`) measures 2.3–7.5× the fork's interpreter on kernels with correct flags (`cpu-core-c2.md`; the prototype's earlier 3–7× was taken with wrong ones). The fork's own batch and JIT backends were measured too and are not the route to the 150–200 M instr/s floor the experience goal wants.
+- **C2 built 2026-12-23** (`cpu-core-c2.md`): `--cpu-core vp` boots Kickstart 3.2 to Workbench in lockstep with m68k-rs, 2.0–2.2× faster for the whole machine at equal work. The default core, hosted and on the boards; AROS and Kickstart also boot on it on the QEMU boards; the 68040 MMU and FPU are included, and it needs nothing from m68k-rs any more. `cpu-core-proposal.md` was accepted the same day; m68k-rs stays selectable as the backup, and may be dropped later. One measurement is still owed either way: the Linux fault cost for direct mapping (needs a Linux host).
 
 ## Phase 4 — Real hardware via KVM + AROS gate (medium) — under way
 
@@ -134,7 +134,7 @@ Not yet done:
 
 ## Phase 5 — Standalone machine (large) — first step largely built early
 
-**Fork in the road, decided at entry — see `adr-0001-bare-metal-vs-linux-host.md`** (still open). The choice is between owning the board's drivers (bare metal) and borrowing them (a minimal Linux as the hardware layer, the Amithlon model). The Phase 4 measurements decide it, alongside the Emu68-variant and CPU-core questions.
+**Decided 2026-12-23: bare metal, no host OS** (`adr-0001-bare-metal-vs-linux-host.md`), as part of accepting the CPU core proposal. A UEFI application using the firmware's drivers counts. Which board is first, and which drivers it needs beyond the firmware's, still waits on the Phase 4 evidence.
 
 What has shifted since this phase was written:
 
@@ -155,7 +155,7 @@ If bare metal, in order of effort and reuse (original list, annotated):
 - ~~Host-fs bridge~~ — **done early** (ADR 0004), hosted runner only; bringing it to the UEFI board is open.
 - Cached backing mode (read cache → bounded write-back) and a RAM drive instance, if wanted, on `hostblk`. ~~MIRAGE management-plane UX~~ — dropped with MIRAGE (2026-12-10); a ZuluSCSI emulation is the fallback if in-guest image management is ever needed.
 - AHI, RTC doorbell cards (AHI low priority — audio is not a personal need).
-- **CPU speed:** the plan said "Cranelift trace JIT". The September work replaced that with a measured question — the fork's JIT backend exists behind `machine-hosted`'s `jit` feature and is not enough; the candidate is the purpose-built core in `cpu-core-proposal.md`. Parked (see "Speed work").
+- **CPU speed:** the plan said "Cranelift trace JIT". The September work replaced that with a measured question — the fork's JIT backend exists behind `machine-hosted`'s `jit` feature and is not enough; the answer is the purpose-built core in `cpu-core-proposal.md`, accepted 2026-12-23; its C3 template JIT replaces this item if the interpreter falls short (see "Speed work").
 - **P96 FakeNativeModes on `rtgboard`**, shrinking the planar renderer to the pre-RTG window; needs the board to grow an 8-bit CLUT format first (`device-ledger.md`, "Capped").
 - PCI GPU stage 2 (m68k modesetting on Radeon/Voodoo), now under the x86sume-shared rule; USB HID via xHCI on ARM bare metal; further boards by demand.
 - Recorded deferrals from Phase 3: a tap/socket `NetBackend` for the hosted runner (without it the hosted runner has no real network), SANA-II multicast.
@@ -176,8 +176,8 @@ In the order that closes the most for the least, with the owner's open decisions
 
 Decisions that are the owner's and are waiting, none of them blocking 1–4:
 
-- CPU core: accept `cpu-core-proposal.md` and start C2, or stay on the fork.
-- ADR 0001: bare metal, Linux host, or the UEFI-application middle that now exists. Wants item 4 and item 6's evidence.
+- Whether to drop m68k-rs, now that `m68k-vp` is the default core (2026-12-23). It is the only core with cycle counts, and the oracle for the other's tests.
+- Which board Phase 5 targets first, and whether it needs drivers beyond the firmware's. ADR 0001 settled bare metal over a Linux host on 2026-12-23; items 4 and 6 are the evidence for the rest.
 - The fate of `board-qemu-virt`.
 
 ## Why this order

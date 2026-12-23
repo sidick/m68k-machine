@@ -144,13 +144,10 @@ monomorphized function call too, not a virtual one. See "Performance"
 below for the measurement confirming this cost is not just theoretically
 zero but actually unchanged.
 
-If C2 or C3 ever need runtime CPU selection (e.g. an `--cpu-core` flag
-choosing between m68k-rs and the new core at process start, rather than a
-build-time choice), that would need `Box<dyn GuestCpu>`-shaped surgery on
-top of this -- likely trimming the hook closure to a non-generic
-`&mut dyn FnMut(...)` and giving `Hook` a concrete, non-generic shape (or
-dropping the `Self::Hook` split by requiring `type Hook = Self`). Nothing
-in this milestone needs that, so it is not built.
+**Runtime selection (2026-12-23).** `--cpu-core` picks m68k-rs or `m68k-vp`
+at process start (`docs/cpu-core-c2.md`), and `GuestCpu::set_mmu` carries `--no-mmu` to
+either. It needed no `dyn`: `run.rs`
+instantiates its run loops once per core and matches on the flag once.
 
 ## How §5.3's replay log maps onto the trait
 
@@ -362,9 +359,6 @@ both cycle mode and max mode's `interp` backend.
   `Bus`-side optimization (how `Bus` resolves an address), not a
   CPU-trait concern.
 - No signal-fault cost measurement.
-- No bare-metal board integration. `board-qemu-virt`/`board-qemu-q35`
-  still drive `m68k::CpuCore` directly through their own bespoke
-  `AddressBus` adapters, untouched by this change. Bringing them onto
-  `GuestCpu` (so a future C2/C3 core could be board-tested too) is future
-  work and was out of scope here -- see "Why `machine-hosted`, not
-  `machine-core`" above for why doing so now would have been premature.
+- No bare-metal board integration. Done differently since (2026-12-23): the
+  boards drive either core through `crates/board-cpu`, a smaller interface
+  chosen at build time, not through `GuestCpu`.

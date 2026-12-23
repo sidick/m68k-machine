@@ -34,6 +34,12 @@ profile="${BUILD_PROFILE:-debug}"
 case "$profile" in debug|release) ;; *) echo "error: BUILD_PROFILE must be debug or release" >&2; exit 1 ;; esac
 profile_flag=()
 [[ "$profile" == "release" ]] && profile_flag=(--release)
+# CPU_CORE=m68k-rs runs the guest on that core instead of the project's own.
+case "${CPU_CORE:-vp}" in
+    vp) ;;
+    m68k-rs) profile_flag+=(--features m68k-rs) ;;
+    *) echo "error: CPU_CORE must be vp or m68k-rs" >&2; exit 1 ;;
+esac
 arch="${ARCH:-x86_64}"
 case "$arch" in
     x86_64) triple=x86_64-unknown-uefi; boot_name=bootx64.efi ;;

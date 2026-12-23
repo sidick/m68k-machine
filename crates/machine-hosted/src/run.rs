@@ -602,6 +602,17 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             ),
         );
     }
+    if args.core() == crate::cli::CpuCoreKind::Vp
+        && (args.cpu_speed == crate::cli::CpuSpeed::Cycle
+            || args.cpu_backend == crate::cli::CpuBackend::Batch)
+    {
+        return setup_error(
+            console,
+            "--cpu-core vp has no cycle model and no batch back end; use --cpu-speed max or \
+             fixed with the default --cpu-backend"
+                .to_string(),
+        );
+    }
     if (record_active || replay_active) && args.cpu_backend == crate::cli::CpuBackend::Batch {
         return setup_error(
             console,
@@ -1342,7 +1353,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     if cpu_speed_max && args.trace {
         return setup_error(
             console,
-            "--trace is incompatible with --cpu-speed max: max mode runs the CPU in hook-free \
+            "--trace is incompatible with --cpu-speed max, the default: use fixed or cycle. Max mode runs the CPU in hook-free \
              batches with no per-instruction point to trace from (see run.rs's module docs and \
              docs/adr-0006-cycle-budgeted-and-wall-clock-paced-timing.md)"
                 .to_string(),
@@ -1408,52 +1419,67 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         None => None,
     };
 
-    let mut cpu = M68kRsCore::new();
-    cpu.set_cpu_model(args.cpu);
-    cpu.reset(&mut bus);
+    // Monomorphized per core, like the run loops themselves: the choice is
+    // made once here, not per instruction.
+    macro_rules! run_on {
+        ($core:ty) => {{
+            let mut cpu = <$core>::new();
+            cpu.set_cpu_model(args.cpu);
+            cpu.set_mmu(!args.no_mmu);
+            cpu.reset(&mut bus);
 
-    console.diag(&format!(
-        "reset vector: SSP={:#010x} PC={:#010x} (overlay {})",
-        cpu.sp(),
-        cpu.pc(),
-        if bus.0.overlay() { "mapped" } else { "clear" }
-    ));
+            console.diag(&format!(
+                "reset vector: SSP={:#010x} PC={:#010x} (overlay {})",
+                cpu.sp(),
+                cpu.pc(),
+                if bus.0.overlay() { "mapped" } else { "clear" }
+            ));
 
-    let report = if replay_active {
-        run_guest_replay(console, &mut cpu, &mut bus)
-    } else if cpu_speed_max {
-        run_guest_max(
-            args,
-            console,
-            &mut cpu,
-            &mut bus,
-            serial_script.as_mut(),
-            input_script.as_mut(),
-            serial_tcp.as_ref(),
-            &guest_frames,
-        )
-    } else if args.cpu_speed == crate::cli::CpuSpeed::Fixed {
-        run_guest_fixed(
-            args,
-            console,
-            &mut cpu,
-            &mut bus,
-            serial_script.as_mut(),
-            input_script.as_mut(),
-            serial_tcp.as_ref(),
-            &guest_frames,
-        )
-    } else {
-        run_guest(
-            args,
-            console,
-            &mut cpu,
-            &mut bus,
-            serial_script.as_mut(),
-            input_script.as_mut(),
-            serial_tcp.as_ref(),
-            &guest_frames,
-        )
+            let report = if replay_active {
+                run_guest_replay(console, &mut cpu, &mut bus)
+            } else if cpu_speed_max {
+                run_guest_max(
+                    args,
+                    console,
+                    &mut cpu,
+                    &mut bus,
+                    serial_script.as_mut(),
+                    input_script.as_mut(),
+                    serial_tcp.as_ref(),
+                    &guest_frames,
+                )
+            } else if args.cpu_speed == crate::cli::CpuSpeed::Fixed {
+                run_guest_fixed(
+                    args,
+                    console,
+                    &mut cpu,
+                    &mut bus,
+                    serial_script.as_mut(),
+                    input_script.as_mut(),
+                    serial_tcp.as_ref(),
+                    &guest_frames,
+                )
+            } else {
+                run_guest(
+                    args,
+                    console,
+                    &mut cpu,
+                    &mut bus,
+                    serial_script.as_mut(),
+                    input_script.as_mut(),
+                    serial_tcp.as_ref(),
+                    &guest_frames,
+                )
+            };
+            if let Some(line) = cpu.report() {
+                console.diag(&line);
+            }
+            report
+        }};
+    }
+    let report = match args.core() {
+        crate::cli::CpuCoreKind::M68kRs => run_on!(M68kRsCore),
+        crate::cli::CpuCoreKind::Vp => run_on!(crate::cpu_vp::VpGuest),
     };
 
     if let Some(script) = &serial_script {
@@ -1563,6 +1589,7 @@ fn run_guest<C: GuestCpu>(
     serial_tcp: Option<&SerialTcpBridge>,
     guest_frames: &std::cell::Cell<u64>,
 ) -> Report {
+    let max_instructions = args.instruction_limit();
     let mut total_instructions: u64 = 0;
     let mut last_progress_frame: u64 = 0;
     let mut overlay_was_cleared = false;
@@ -1740,7 +1767,7 @@ fn run_guest<C: GuestCpu>(
                 }
             }
 
-            if args.max_instructions != 0 && total_instructions >= args.max_instructions {
+            if max_instructions != 0 && total_instructions >= max_instructions {
                 hook_limit = Some("max-instructions");
                 return HookControl::Return;
             }
@@ -2011,6 +2038,7 @@ fn run_guest_max<C: GuestCpu>(
     serial_tcp: Option<&SerialTcpBridge>,
     guest_frames: &std::cell::Cell<u64>,
 ) -> Report {
+    let max_instructions = args.instruction_limit();
     let mut total_instructions: u64 = 0;
     let mut overlay_was_cleared = false;
     let mut overlay_cleared_frame: Option<u64> = None;
@@ -2204,7 +2232,7 @@ fn run_guest_max<C: GuestCpu>(
             );
 
             if hook_wedge.is_none() {
-                if args.max_instructions != 0 && total_instructions >= args.max_instructions {
+                if max_instructions != 0 && total_instructions >= max_instructions {
                     hook_limit = Some("max-instructions");
                 } else if args.max_frames != 0 && frames >= args.max_frames {
                     hook_limit = Some("max-frames");
@@ -2216,12 +2244,15 @@ fn run_guest_max<C: GuestCpu>(
             }
 
             match result.exit {
-                GuestExit::BudgetExhausted => {
+                // A boundary request has been served by now: the IPL is set
+                // and the serial buffer is empty. It is no reason to advance
+                // device time early. That would run the guest's clock ahead
+                // of the host's for as long as the requests keep coming.
+                GuestExit::BudgetExhausted | GuestExit::BoundaryRequested => {
                     if Instant::now() >= t_event {
                         break;
                     }
                 }
-                GuestExit::BoundaryRequested => break,
                 GuestExit::Stopped => {
                     stopped_exit = true;
                     break;
@@ -2525,6 +2556,7 @@ fn run_guest_fixed<C: GuestCpu>(
     let instructions_per_line = args.instructions_per_line.max(1);
     let n64 = instructions_per_line as u64;
 
+    let max_instructions = args.instruction_limit();
     let mut total_instructions: u64 = 0;
     let mut instr_this_line: u32 = 0;
     let mut last_progress_frame: u64 = 0;
@@ -2724,7 +2756,7 @@ fn run_guest_fixed<C: GuestCpu>(
                     }
                 }
 
-                if args.max_instructions != 0 && total_instructions >= args.max_instructions {
+                if max_instructions != 0 && total_instructions >= max_instructions {
                     hook_limit = Some("max-instructions");
                     return HookControl::Return;
                 }

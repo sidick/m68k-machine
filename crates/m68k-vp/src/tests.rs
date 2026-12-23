@@ -12,6 +12,7 @@
 //! uses (same blob, same buffers, same stack, same sentinel) so both
 //! gates exercise the identical instruction stream that crate measures.
 
+use crate::fuzz::Storage;
 use crate::{VpCore, VpExit, VpMemory};
 use m68k::core::memory::{AddressBus, LinearMemoryBus};
 use m68k::{CpuCore, CpuType};
@@ -87,14 +88,16 @@ fn new_vp_mem(buf: &mut [u8]) -> VpMemory<'_> {
 
 fn prepare_vp(core: &mut VpCore, kernel: &KernelMeta, iterations: u32) {
     core.cpu = crate::VpCpu::new();
+    core.cpu.cacr = crate::cpu::CACR_IE;
+    core.cpu.flush_pending = true;
     core.cpu.pc = kernel.entry;
-    core.cpu.d[0] = iterations;
-    core.cpu.a[7] = STACK_TOP;
+    core.cpu.r[0] = iterations;
+    core.cpu.r[15] = STACK_TOP;
     if kernel.buffers >= 1 {
-        core.cpu.a[0] = BUF_A;
+        core.cpu.r[8] = BUF_A;
     }
     if kernel.buffers >= 2 {
-        core.cpu.a[1] = BUF_B;
+        core.cpu.r[9] = BUF_B;
     }
 }
 
@@ -123,7 +126,8 @@ fn every_kernel_calibrates_on_vp() {
     let kernels = parse_kernel_table();
     let mut buf = std::vec![0u8; BUS_SIZE];
     let mut mem = new_vp_mem(&mut buf);
-    let mut core = VpCore::new();
+    let mut store = Storage::new();
+    let mut core = store.core();
 
     for kernel in &kernels {
         prepare_vp(&mut core, kernel, CALIBRATION_ITERS);
@@ -181,7 +185,8 @@ fn every_kernel_matches_m68k_rs() {
         // m68k-vp side.
         let mut vp_buf = std::vec![0u8; BUS_SIZE];
         let mut vp_mem = new_vp_mem(&mut vp_buf);
-        let mut vp_core = VpCore::new();
+        let mut store = Storage::new();
+        let mut vp_core = store.core();
         prepare_vp(&mut vp_core, kernel, CALIBRATION_ITERS);
         vp_mem.write_u32(STACK_TOP, RETURN_SENTINEL);
         let vp_result = vp_core.run(&mut vp_mem, budget, &[RETURN_SENTINEL]);
@@ -201,21 +206,21 @@ fn every_kernel_matches_m68k_rs() {
 
         for d in 0..8u8 {
             assert_eq!(
-                vp_core.cpu.d[d as usize],
+                vp_core.cpu.r[d as usize],
                 m68k_cpu.d(d as usize),
                 "kernel {}: D{d} differs (vp={:#x} m68k-rs={:#x})",
                 kernel.name,
-                vp_core.cpu.d[d as usize],
+                vp_core.cpu.r[d as usize],
                 m68k_cpu.d(d as usize),
             );
         }
         for a in 0..8u8 {
             assert_eq!(
-                vp_core.cpu.a[a as usize],
+                vp_core.cpu.r[8 + a as usize],
                 m68k_cpu.a(a as usize),
                 "kernel {}: A{a} differs (vp={:#x} m68k-rs={:#x})",
                 kernel.name,
-                vp_core.cpu.a[a as usize],
+                vp_core.cpu.r[8 + a as usize],
                 m68k_cpu.a(a as usize),
             );
         }
@@ -230,5 +235,151 @@ fn every_kernel_matches_m68k_rs() {
             "kernel {}: guest RAM differs byte-for-byte",
             kernel.name
         );
+    }
+}
+
+/// STOP whose new mask admits an interrupt that is already pending never
+/// stops: the interrupt is taken and no `Stopped` exit is seen, on both
+/// run paths. (Found by replaying a Kickstart boot.)
+#[test]
+fn stop_with_a_pending_interrupt_does_not_stop() {
+    for hooked in [false, true] {
+        let mut buf = std::vec![0u8; BUS_SIZE];
+        let mut mem = VpMemory::new(&mut buf);
+        mem.write_u32(0x64 + 8, 0x2000); // level 3 autovector
+        mem.load(0x1000, &[0x4E, 0x72, 0x20, 0x00]); // STOP #$2000
+        mem.load(0x2000, &[0x70, 0x07, 0x60, 0xFE]); // MOVEQ #7,D0 ; BRA .
+        let mut store = Storage::new();
+        let mut core = store.core();
+        core.cpu.set_sr(0x2700);
+        core.cpu.pc = 0x1000;
+        core.cpu.r[15] = STACK_TOP;
+        core.cpu.irq_level = 3;
+        let result = if hooked {
+            core.run_hooked(&mut mem, 4, |_, _| true)
+        } else {
+            core.run(&mut mem, 4, &[])
+        };
+        assert_eq!(result.exit, VpExit::BudgetExhausted, "hooked={hooked}");
+        assert_eq!(core.cpu.r[0], 7);
+        assert_eq!(core.cpu.sr() & 0x0700, 0x0300);
+        // Format 0 frame: SR, PC past the STOP, vector offset.
+        assert_eq!(mem.read_u32(STACK_TOP - 8), 0x2000_0000);
+        assert_eq!(mem.read_u32(STACK_TOP - 4), 0x1004_006C);
+    }
+}
+
+/// Only a cache operation that names the instruction cache discards
+/// translated code.
+#[test]
+fn data_cache_push_keeps_translations() {
+    for (op, flushes) in [(0xF478u16, 0), (0xF4B8, 1), (0xF4F8, 1)] {
+        let mut buf = std::vec![0u8; BUS_SIZE];
+        let mut mem = VpMemory::new(&mut buf);
+        let [hi, lo] = op.to_be_bytes();
+        mem.load(0x1000, &[hi, lo, 0x4E, 0x71, 0x60, 0xFE]); // CPUSHA ; NOP ; BRA .
+        let mut store = Storage::new();
+        let mut core = store.core();
+        core.cpu.set_sr(0x2700);
+        core.cpu.pc = 0x1000;
+        core.cpu.cacr = crate::cpu::CACR_IE;
+        core.cpu.flush_pending = true; // of nothing, which is not counted
+        let before = core.cache.flushes;
+        core.run(&mut mem, 4, &[]);
+        assert_eq!(core.cache.flushes - before, flushes, "opcode {op:04x}");
+    }
+}
+
+/// With the instruction cache off, code may be changed and run at once, even
+/// the next instruction. With it on, the old code runs until a flush.
+#[test]
+fn changed_code_runs_at_once_with_the_cache_off() {
+    #[rustfmt::skip]
+    let code: [u16; 9] = [
+        0x4EB8, 0x2000,         // JSR $2000
+        0x31C0, 0x2000,         // MOVE.W D0,$2000
+        0x4EB8, 0x2000,         // JSR $2000
+        0x31C1, 0x1010,         // MOVE.W D1,$1010 (the next instruction)
+        0x4E71,                 // NOP
+    ];
+    for (cacr, d2, d3) in [(0, 2, 5), (0x8000, 1, 0)] {
+        for hooked in [false, true] {
+            let mut buf = std::vec![0u8; BUS_SIZE];
+            let mut mem = VpMemory::new(&mut buf);
+            let bytes: std::vec::Vec<u8> = code.iter().flat_map(|w| w.to_be_bytes()).collect();
+            mem.load(0x1000, &bytes);
+            mem.load(0x2000, &[0x74, 1, 0x4E, 0x75]); // MOVEQ #1,D2 ; RTS
+            let mut store = Storage::new();
+            let mut core = store.core();
+            core.cpu.cacr = cacr;
+            core.cpu.flush_pending = true;
+            core.cpu.pc = 0x1000;
+            core.cpu.r[15] = 0x3000;
+            core.cpu.r[0] = 0x7402; // MOVEQ #2,D2
+            core.cpu.r[1] = 0x7605; // MOVEQ #5,D3
+            if hooked {
+                core.run_hooked(&mut mem, 9, |_, _| true);
+            } else {
+                core.run(&mut mem, 9, &[]);
+            }
+            assert_eq!(
+                (core.cpu.r[2], core.cpu.r[3]),
+                (d2, d3),
+                "{cacr:x} {hooked}"
+            );
+        }
+    }
+}
+
+/// Memory that keeps a list of the writes: address, value, bytes.
+struct Recorded<'a>(VpMemory<'a>, std::vec::Vec<(u32, u32, u32)>);
+
+impl crate::VpBus for Recorded<'_> {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.0.read_u8(addr)
+    }
+    fn read16(&mut self, addr: u32) -> u16 {
+        self.0.read_u16(addr)
+    }
+    fn read32(&mut self, addr: u32) -> u32 {
+        self.0.read_u32(addr)
+    }
+    fn write8(&mut self, addr: u32, v: u8) {
+        self.1.push((addr, v.into(), 1));
+        self.0.write_u8(addr, v);
+    }
+    fn write16(&mut self, addr: u32, v: u16) {
+        self.1.push((addr, v.into(), 2));
+        self.0.write_u16(addr, v);
+    }
+    fn write32(&mut self, addr: u32, v: u32) {
+        self.1.push((addr, v, 4));
+        self.0.write_u32(addr, v);
+    }
+}
+
+/// Memory looks the same without it, a device does not.
+#[test]
+fn a_failed_compare_and_swap_still_writes() {
+    for (code, writes) in [
+        // CAS.W D0,D1,(A0) and CAS2.W D0:D0,D1:D1,(A0):(A1)
+        (&[0x0CD0u16, 0x0040][..], &[(0x100, 0x1234, 2)][..]),
+        (&[0x0CFC, 0x8040, 0x9040], &[(0x100, 0x1234, 2)]),
+    ] {
+        let mut buf = std::vec![0u8; 0x1000];
+        for (i, w) in code.iter().enumerate() {
+            buf[i * 2..][..2].copy_from_slice(&w.to_be_bytes());
+        }
+        buf[0x100..0x104].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        let mut store = Storage::new();
+        let mut core = store.core();
+        core.cpu.r[8] = 0x100;
+        core.cpu.r[9] = 0x102;
+        let mut mem = Recorded(VpMemory::new(&mut buf), std::vec::Vec::new());
+        core.run_hooked(&mut mem, 1, |_, _| true);
+        assert_eq!(mem.1, writes);
+        // The second operand of CAS2 lands on the first in D0.
+        let last = if code.len() == 3 { 0x5678 } else { 0x1234 };
+        assert_eq!(core.cpu.r[0], last);
     }
 }
