@@ -1,8 +1,9 @@
 //! The core's one conduit to guest memory and devices.
 //!
 //! Infallible by design: the machine this core serves has open bus, not
-//! bus errors, at unmapped addresses (docs/cpu-core-proposal.md §4.6), so
-//! there is no fault path to thread through every access.
+//! bus errors, at unmapped addresses (docs/cpu-core-proposal.md §4.6).
+//! The MMU does refuse accesses, but records that on the side (`mmu.rs`)
+//! rather than threading a result through every one of them.
 
 /// Guest address space as the core sees it. All values are big-endian at
 /// the guest level and native in the arguments; addresses may be unaligned.
@@ -33,5 +34,39 @@ pub trait VpBus {
     /// Polled at block boundaries: the host wants control back.
     fn take_boundary_request(&mut self) -> bool {
         false
+    }
+
+    // The rest is between the core and its MMU, which is a `VpBus` in
+    // front of the host's. A host leaves these alone.
+
+    /// Decoding starts at `pc`; false ends the block before it.
+    #[doc(hidden)]
+    fn fetch_begin(&mut self, _pc: u32, _first: bool) -> bool {
+        true
+    }
+    /// Whether every word of the instruction just decoded was available.
+    #[doc(hidden)]
+    fn fetch_ok(&mut self) -> bool {
+        true
+    }
+    #[doc(hidden)]
+    fn set_supervisor(&mut self, _on: bool) {}
+    /// From here a fault is a double fault.
+    #[doc(hidden)]
+    fn begin_exception(&mut self) {}
+    /// The rest of this instruction is a locked read-modify-write.
+    #[doc(hidden)]
+    fn lock(&mut self) {}
+    /// MOVES: use this function code instead of the CPU state's.
+    #[doc(hidden)]
+    fn set_space(&mut self, _fc: Option<u8>) {}
+    /// RTE from an access error whose handler disposed of the write.
+    #[doc(hidden)]
+    fn absorb_write(&mut self, _pc: u32, _addr: u32) {}
+    /// PTEST, as the MMUSR value. Without translation an address is its
+    /// own resident page.
+    #[doc(hidden)]
+    fn ptest(&mut self, addr: u32, _fc: u8, _write: bool) -> u32 {
+        addr & !0xFFF | 1
     }
 }

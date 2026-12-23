@@ -360,3 +360,13 @@ the test HDF (`tools/amibake/m68k-machine.toml`) rather than kept in
 That makes the acceptance run self-contained: boot this machine with
 `--hostblk` attached and run devsoak against the driver in-guest, with
 no host-side orchestration and nothing to fetch at test time.
+
+## Code in DMA buffers
+
+A device write does not discard code the CPU has already translated or
+cached. If a buffer may hold code, whoever makes it executable must flush
+the instruction cache after the transfer and before running it
+(`CacheClearE()`, `CacheClearU()` or `CachePostDMA()`), as on a real 68040.
+The driver does not flush. Today that is left to the loader: dos.library's
+`LoadSeg()` flushes after relocating.
+(`cpu-core-proposal.md` §4.7.)

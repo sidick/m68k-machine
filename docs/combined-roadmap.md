@@ -91,8 +91,8 @@ Not a phase in the original plan, which put all performance questions at Phase 4
 - Bus fast path, lazy CIA/beam ticking, per-line device batching, fat LTO (`bus-fast-path-plan.md`).
 - **ADR 0006:** three timing modes. Wall-clock-paced `--cpu-speed max` is the one meant for users (hosted runner only so far); `fixed` is the reproducible one, with record/replay (`replay-log.md`) and a wedge detector (`wedge-detection.md`); `cycle` is still the CLI default and what the QEMU boards run. Making `max` the default is intended and not done. In `max`, boot to Workbench is about four seconds and frame-paced, not CPU-bound.
 - Direct guest-memory mapping (`direct-mapping.md`), about +12% busy throughput.
-- **The CPU core is where the remaining time goes** (C0: m68k-rs is 66–81% of CPU-busy host time). The purpose-built core (`m68k-vp`) measures 2.2–10× the fork's interpreter on kernels with correct flags (`cpu-core-c2.md`; the prototype's earlier 3–7× was taken with wrong ones). The fork's own batch and JIT backends were measured too and are not the route to the 150–200 M instr/s floor the experience goal wants.
-- **C2 built 2026-12-23** (`cpu-core-c2.md`): `--cpu-core vp` boots Kickstart 3.2 to Workbench in lockstep with m68k-rs, 2.3–2.6× faster for the whole machine at equal work. Opt-in and hosted-only; it still hands FPU instructions to m68k-rs. *Owner's decisions pending:* accepting `cpu-core-proposal.md`, and whether the MMU stays out. One measurement is still owed either way: the Linux fault cost for direct mapping (needs a Linux host).
+- **The CPU core is where the remaining time goes** (C0: m68k-rs is 66–81% of CPU-busy host time). The purpose-built core (`m68k-vp`) measures 2.3–7.5× the fork's interpreter on kernels with correct flags (`cpu-core-c2.md`; the prototype's earlier 3–7× was taken with wrong ones). The fork's own batch and JIT backends were measured too and are not the route to the 150–200 M instr/s floor the experience goal wants.
+- **C2 built 2026-12-23** (`cpu-core-c2.md`): `--cpu-core vp` boots Kickstart 3.2 to Workbench in lockstep with m68k-rs, 2.0–2.2× faster for the whole machine at equal work. Opt-in and hosted-only; it still hands FPU instructions to m68k-rs. The 68040 MMU is included. `cpu-core-proposal.md` was accepted the same day; m68k-rs stays the default and selectable for now, and may be dropped later. Next: the FPU, so the core can run without m68k-rs, then the boards. One measurement is still owed either way: the Linux fault cost for direct mapping (needs a Linux host).
 
 ## Phase 4 — Real hardware via KVM + AROS gate (medium) — under way
 
@@ -134,7 +134,7 @@ Not yet done:
 
 ## Phase 5 — Standalone machine (large) — first step largely built early
 
-**Fork in the road, decided at entry — see `adr-0001-bare-metal-vs-linux-host.md`** (still open). The choice is between owning the board's drivers (bare metal) and borrowing them (a minimal Linux as the hardware layer, the Amithlon model). The Phase 4 measurements decide it, alongside the Emu68-variant and CPU-core questions.
+**Decided 2026-12-23: bare metal, no host OS** (`adr-0001-bare-metal-vs-linux-host.md`), as part of accepting the CPU core proposal. A UEFI application using the firmware's drivers counts. Which board is first, and which drivers it needs beyond the firmware's, still waits on the Phase 4 evidence.
 
 What has shifted since this phase was written:
 
@@ -155,7 +155,7 @@ If bare metal, in order of effort and reuse (original list, annotated):
 - ~~Host-fs bridge~~ — **done early** (ADR 0004), hosted runner only; bringing it to the UEFI board is open.
 - Cached backing mode (read cache → bounded write-back) and a RAM drive instance, if wanted, on `hostblk`. ~~MIRAGE management-plane UX~~ — dropped with MIRAGE (2026-12-10); a ZuluSCSI emulation is the fallback if in-guest image management is ever needed.
 - AHI, RTC doorbell cards (AHI low priority — audio is not a personal need).
-- **CPU speed:** the plan said "Cranelift trace JIT". The September work replaced that with a measured question — the fork's JIT backend exists behind `machine-hosted`'s `jit` feature and is not enough; the candidate is the purpose-built core in `cpu-core-proposal.md`. Parked (see "Speed work").
+- **CPU speed:** the plan said "Cranelift trace JIT". The September work replaced that with a measured question — the fork's JIT backend exists behind `machine-hosted`'s `jit` feature and is not enough; the answer is the purpose-built core in `cpu-core-proposal.md`, accepted 2026-12-23; its C3 template JIT replaces this item if the interpreter falls short (see "Speed work").
 - **P96 FakeNativeModes on `rtgboard`**, shrinking the planar renderer to the pre-RTG window; needs the board to grow an 8-bit CLUT format first (`device-ledger.md`, "Capped").
 - PCI GPU stage 2 (m68k modesetting on Radeon/Voodoo), now under the x86sume-shared rule; USB HID via xHCI on ARM bare metal; further boards by demand.
 - Recorded deferrals from Phase 3: a tap/socket `NetBackend` for the hosted runner (without it the hosted runner has no real network), SANA-II multicast.
@@ -176,8 +176,8 @@ In the order that closes the most for the least, with the owner's open decisions
 
 Decisions that are the owner's and are waiting, none of them blocking 1–4:
 
-- CPU core: accept `cpu-core-proposal.md` now that C2 runs (`cpu-core-c2.md`), or stay on the fork; and whether the MMU is in scope.
-- ADR 0001: bare metal, Linux host, or the UEFI-application middle that now exists. Wants item 4 and item 6's evidence.
+- When to make `m68k-vp` the default core, and whether to drop m68k-rs after that.
+- Which board Phase 5 targets first, and whether it needs drivers beyond the firmware's. ADR 0001 settled bare metal over a Linux host on 2026-12-23; items 4 and 6 are the evidence for the rest.
 - The fate of `board-qemu-virt`.
 
 ## Why this order

@@ -1,11 +1,26 @@
 # ADR 0001 — What the machine runs on at Phase 5
 
-**Status:** open — deliberately deferred to Phase 4/5. Recorded now
-because Phase 0 turned up evidence that changes the option set, and
-updated now that the option A conversion this ADR weighs has actually
-been done (see "Update: the conversion has landed" below). The decision
-itself has **not** been made — that stays deferred, deliberately, to the
-Phase 4 measurements.
+**Status:** accepted 2026-12-23: **option A, bare metal, no host OS.**
+Decided by accepting `cpu-core-proposal.md`, whose §12 makes the
+bare-metal machine a deliverable. The reasons recorded there: the
+project's own CPU core is `no_std` from the start, so option A no longer
+rests on a hand-maintained fork, and the fast path to native code
+(templates, not Cranelift) does not need `std` or a host OS either.
+
+What this does and does not settle:
+
+- A UEFI application that stays in boot services and uses the firmware's
+  drivers counts as option A. It is what the UEFI board already is, and
+  the Rock 5B has firmware that would give it the same surface.
+- It does not commit the project to writing native drivers for any
+  particular board. Which board comes first, and what it needs beyond
+  firmware, is still Phase 5's question and still wants measurements.
+- A Linux-hosted image stays possible as a convenience. It is not the
+  endgame.
+- The boards run m68k-rs until `m68k-vp` can do without it
+  (`cpu-core-c2.md`).
+
+The text below is the reasoning as written while the decision was open.
 
 **Context:** proposal §5, §13, §15; roadmap Phase 5.
 
@@ -279,7 +294,7 @@ So the reframing above stands, with its ARM verdict narrowed further:
 the case for a Linux host on ARM rests on *vendor U-Boot boards*, and
 the Rock 5B need not be one of them.
 
-## Recommendation
+## Recommendation (superseded by the status above)
 
 **Still open — deliberately not decided here.** Option B buys roughly a
 phase of driver work and a much shorter path to a machine that is

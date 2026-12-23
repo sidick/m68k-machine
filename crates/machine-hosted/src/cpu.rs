@@ -174,9 +174,9 @@ pub struct GuestBatchResult {
 // doc comments below explain why each exists anyway.
 #[allow(dead_code)]
 pub trait GuestCpu: HookCpu {
-    /// Whether address translation is modelled at all. Set before `reset`;
-    /// a core with no MMU ignores it.
-    fn set_mmu(&mut self, _on: bool) {}
+    /// Whether address translation is modelled at all. Set after
+    /// `set_cpu_model` and before `reset`.
+    fn set_mmu(&mut self, on: bool);
 
     /// One end-of-run diagnostic line, for a core with something to say.
     fn report(&self) -> Option<String> {

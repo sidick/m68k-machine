@@ -396,3 +396,12 @@ a fix, with the driver's serial narration staying clean throughout
   `hostblk-protocol.md` §13's devsoak run or `input-protocol.md` §12's
   full guest-fixture plan — these are two baseline screenshot-and-serial-log
   tests, not a soak.
+
+## Code in DMA buffers
+
+A device write does not discard code the CPU has already translated or
+cached. If a buffer may hold code, whoever makes it executable must flush
+the instruction cache after the transfer and before running it
+(`CacheClearE()`, `CacheClearU()` or `CachePostDMA()`), as on a real 68040.
+The card driver does not flush: display memory holds pixels, not code.
+(`cpu-core-proposal.md` §4.7.)

@@ -1,5 +1,5 @@
-//! `m68k-vp`: the machine's own 68040-class integer core -- decoder, small
-//! IR, flag-liveness pass and IR interpreter (docs/cpu-core-proposal.md
+//! `m68k-vp`: the machine's own 68040-class core -- decoder, small IR,
+//! flag-liveness pass, IR interpreter and MMU (docs/cpu-core-proposal.md
 //! §4.1-§4.4, milestone C2). Status, coverage and what is still called out
 //! to the host: docs/cpu-core-c2.md.
 //!
@@ -19,10 +19,11 @@ pub mod decoder;
 pub mod interp;
 pub mod ir;
 pub mod mem;
+mod mmu;
 pub mod passes;
 
 pub use bus::VpBus;
-pub use cpu::VpCpu;
+pub use cpu::{CpuState, VpCpu};
 pub use interp::{BlockCache, BlockSlot, VpCore, VpExit, VpRunResult};
 pub use ir::IrInstr;
 pub use mem::VpMemory;

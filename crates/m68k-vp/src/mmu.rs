@@ -1,0 +1,608 @@
+//! The 68040's paged MMU: table search, transparent translation, and a
+//! software TLB in front of the bus.
+//!
+//! [`MmuBus`] is a [`VpBus`] that takes logical addresses and forwards
+//! physical ones, so the op executor is the same code with translation on
+//! or off. It never returns an error. A refused access records a [`Fault`],
+//! and from then on reads give zero and writes are dropped, until the run
+//! loop, which looks after every op, undoes the instruction and takes the
+//! access error.
+//!
+//! The fast path is one tag compare. Everything unusual (a fault already
+//! recorded, a locked cycle, MOVES, an absorbed write) is handled by
+//! setting `mode` to a value no tag can hold, so the fast path misses and
+//! costs nothing for the possibility.
+//!
+//! Semantics are the MC68040 User's Manual's chapter 3; m68k-rs (MIT) is
+//! the differential oracle (`fuzz.rs`).
+
+use crate::bus::VpBus;
+use crate::cpu::CpuState;
+
+/// TLB granularity. An 8 KB guest page simply takes two entries.
+const PAGE: u32 = 0xFFF;
+const DATA_ENTRIES: usize = 256;
+const CODE_ENTRIES: usize = 64;
+
+// Low bits of a tag, below the page address.
+const VALID: u32 = 1;
+const SUPER: u32 = 2;
+/// A `mode` that matches no tag, not even an empty one.
+const NEVER: u32 = 0x800;
+
+// Descriptor bits.
+const W: u32 = 0x004;
+const U: u32 = 0x008;
+const M: u32 = 0x010;
+const S: u32 = 0x080;
+
+const TTR_E: u32 = 0x8000;
+pub(crate) const TC_E: u32 = 0x8000;
+const TC_8K: u32 = 0x4000;
+
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    /// `page | VALID | SUPER?` where the access is allowed without a table
+    /// search, zero where it is not. `write` stays zero until the page
+    /// descriptor's M bit is set.
+    read: u32,
+    write: u32,
+    phys: u32,
+}
+
+const EMPTY: Entry = Entry {
+    read: 0,
+    write: 0,
+    phys: 0,
+};
+
+/// An access the MMU refused, with what the format 7 frame reports.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fault {
+    addr: u32,
+    data: u32,
+    size: u32,
+    write: bool,
+    fc: u8,
+    locked: bool,
+    /// On a later part of an operand that crosses a page.
+    tail: bool,
+    /// Raised by exception entry itself: a double bus fault.
+    pub(crate) fatal: bool,
+}
+
+/// A write whose fault handler cleared WB3S.V: the instruction at `pc` is
+/// restarted, but its write to `addr` is taken as done.
+#[derive(Clone, Copy, Debug)]
+struct Absorbed {
+    pc: u32,
+    addr: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Mmu {
+    /// Translation is on: TC.E, as of the last [`Mmu::sync`].
+    pub(crate) on: bool,
+    tc: u32,
+    urp: u32,
+    srp: u32,
+    ttr: [u32; 4],
+    data: [Entry; DATA_ENTRIES],
+    code: [Entry; CODE_ENTRIES],
+
+    mode: u32,
+    supervisor: bool,
+    /// Function code MOVES imposes on its operand.
+    space: Option<u8>,
+    locked: bool,
+    tail: bool,
+    in_exception: bool,
+    pub(crate) fault: Option<Fault>,
+    absorbed: Option<Absorbed>,
+    /// `absorbed` applies to the instruction now running.
+    absorbing: bool,
+
+    /// While decoding: the page the block started in, whether this is its
+    /// first instruction (the only one allowed to leave that page), where
+    /// it went, and whether a later one was turned away.
+    home: u32,
+    first: bool,
+    second: Option<u32>,
+    cut: bool,
+}
+
+impl Mmu {
+    pub(crate) const fn new() -> Self {
+        Mmu {
+            on: false,
+            tc: 0,
+            urp: 0,
+            srp: 0,
+            ttr: [0; 4],
+            data: [EMPTY; DATA_ENTRIES],
+            code: [EMPTY; CODE_ENTRIES],
+            mode: NEVER,
+            supervisor: true,
+            space: None,
+            locked: false,
+            tail: false,
+            in_exception: false,
+            fault: None,
+            absorbed: None,
+            absorbing: false,
+            home: 0,
+            first: false,
+            second: None,
+            cut: false,
+        }
+    }
+
+    /// Take over the control registers and drop every cached translation.
+    /// Returns whether translation was switched on or off.
+    pub(crate) fn sync(&mut self, cpu: &CpuState) -> bool {
+        let was = self.on;
+        self.on = cpu.mmu_present && cpu.tc & TC_E != 0;
+        (self.tc, self.urp, self.srp, self.ttr) = (cpu.tc, cpu.urp, cpu.srp, cpu.ttr);
+        self.data.fill(EMPTY);
+        self.code.fill(EMPTY);
+        was != self.on
+    }
+
+    fn set_mode(&mut self) {
+        let special = self.fault.is_some() || self.locked || self.space.is_some() || self.absorbing;
+        self.mode = match (special, self.supervisor) {
+            (true, _) => NEVER,
+            (_, true) => VALID | SUPER,
+            _ => VALID,
+        };
+    }
+
+    /// Start an instruction, or anything else that accesses memory.
+    #[inline(always)]
+    pub(crate) fn begin(&mut self, supervisor: bool, pc: u32) {
+        self.supervisor = supervisor;
+        self.in_exception = false;
+        self.mode = if supervisor { VALID | SUPER } else { VALID };
+        if self.locked || self.absorbed.is_some() {
+            self.locked = false;
+            self.absorbing = self.absorbed.is_some_and(|a| a.pc == pc);
+            self.set_mode();
+        }
+    }
+
+    /// The instruction at `pc` finished without a fault.
+    #[inline(always)]
+    pub(crate) fn retired(&mut self) {
+        if self.absorbing {
+            self.absorbing = false;
+            self.absorbed = None;
+        }
+    }
+
+    pub(crate) fn absorb_write(&mut self, pc: u32, addr: u32) {
+        self.absorbed = Some(Absorbed { pc, addr });
+    }
+
+    fn page_mask(&self) -> u32 {
+        if self.tc & TC_8K != 0 {
+            0x1FFF
+        } else {
+            0xFFF
+        }
+    }
+
+    fn transparent(&self, addr: u32, supervisor: bool, code: bool) -> Option<u32> {
+        let pair = if code { &self.ttr[..2] } else { &self.ttr[2..] };
+        pair.iter().copied().find(|&t| {
+            let ignore = t >> 16 & 0xFF;
+            t & TTR_E != 0
+                && ((addr ^ t) >> 24) & !ignore == 0
+                && match t >> 13 & 3 {
+                    0 => !supervisor,
+                    1 => supervisor,
+                    _ => true,
+                }
+        })
+    }
+}
+
+/// Result of a table search that ended on a resident page.
+struct Walk {
+    desc: u32,
+    protected: bool,
+}
+
+/// Three-level table search, setting U and M on the way as the processor
+/// does. `None` when a descriptor is invalid.
+fn walk<B: VpBus>(bus: &mut B, mmu: &Mmu, addr: u32, sup: bool, write: bool) -> Option<Walk> {
+    let mark = |bus: &mut B, at: u32, desc: u32, bits: u32| {
+        if desc & bits != bits {
+            bus.write32(at, desc | bits);
+        }
+        desc | bits
+    };
+    let root = if sup { mmu.srp } else { mmu.urp };
+    let at = (root & !0x1FF) + (addr >> 25) * 4;
+    let a = bus.read32(at);
+    if a & 2 == 0 {
+        return None;
+    }
+    mark(bus, at, a, U);
+    let at = (a & !0x1FF) + (addr >> 18 & 0x7F) * 4;
+    let b = bus.read32(at);
+    if b & 2 == 0 {
+        return None;
+    }
+    mark(bus, at, b, U);
+    let mut at = if mmu.tc & TC_8K != 0 {
+        (b & !0x7F) + (addr >> 13 & 0x1F) * 4
+    } else {
+        (b & !0xFF) + (addr >> 12 & 0x3F) * 4
+    };
+    let mut page = bus.read32(at);
+    if page & 3 == 2 {
+        at = page & !3;
+        page = bus.read32(at);
+        // What an indirect descriptor names must be a page descriptor;
+        // another indirection is taken as one, as m68k-rs does.
+    }
+    if page & 3 == 0 {
+        return None;
+    }
+    let protected = (a | b | page) & W != 0;
+    let modifies = write && !protected && (sup || page & S == 0);
+    let desc = mark(bus, at, page, if modifies { U | M } else { U });
+    Some(Walk { desc, protected })
+}
+
+pub(crate) struct MmuBus<'a, B> {
+    pub(crate) bus: &'a mut B,
+    pub(crate) mmu: &'a mut Mmu,
+}
+
+impl<B: VpBus> MmuBus<'_, B> {
+    /// Physical address for one access that lies within a page.
+    fn translate(&mut self, addr: u32, write: bool, sup: bool, code: bool) -> Option<u32> {
+        let tag = addr & !PAGE | if sup { VALID | SUPER } else { VALID };
+        let i = (addr >> 12) as usize;
+        let slot = if code {
+            &self.mmu.code[i % CODE_ENTRIES]
+        } else {
+            &self.mmu.data[i % DATA_ENTRIES]
+        };
+        if (if write { slot.write } else { slot.read }) == tag {
+            return Some(slot.phys | addr & PAGE);
+        }
+        let entry = if let Some(ttr) = self.mmu.transparent(addr, sup, code) {
+            if write && ttr & W != 0 {
+                return None;
+            }
+            Entry {
+                read: tag,
+                write: if ttr & W == 0 { tag } else { 0 },
+                phys: addr & !PAGE,
+            }
+        } else {
+            let w = walk(self.bus, self.mmu, addr, sup, write)?;
+            if write && w.protected || !sup && w.desc & S != 0 {
+                return None;
+            }
+            let mask = self.mmu.page_mask();
+            Entry {
+                read: tag,
+                write: if w.desc & M != 0 && !w.protected {
+                    tag
+                } else {
+                    0
+                },
+                phys: (w.desc & !mask | addr & mask) & !PAGE,
+            }
+        };
+        if code {
+            self.mmu.code[i % CODE_ENTRIES] = entry;
+        } else {
+            self.mmu.data[i % DATA_ENTRIES] = entry;
+        }
+        Some(entry.phys | addr & PAGE)
+    }
+
+    /// Translate a data access, recording the fault if it is refused.
+    fn operand(&mut self, addr: u32, size: u32, write: bool, data: u32) -> Option<u32> {
+        let fc = self
+            .mmu
+            .space
+            .unwrap_or(if self.mmu.supervisor { 5 } else { 1 });
+        // A locked cycle needs write permission from its first read.
+        let needs_write = write || self.mmu.locked;
+        let phys = self.translate(addr, needs_write, fc & 4 != 0, fc & 3 == 2);
+        if phys.is_none() {
+            self.refuse(addr, size, write, data, fc);
+        }
+        phys
+    }
+
+    fn refuse(&mut self, addr: u32, size: u32, write: bool, data: u32, fc: u8) {
+        self.mmu.fault = Some(Fault {
+            addr,
+            data,
+            size,
+            write,
+            fc,
+            locked: self.mmu.locked,
+            tail: self.mmu.tail,
+            fatal: self.mmu.in_exception,
+        });
+        self.mmu.set_mode();
+    }
+
+    fn crosses(&self, addr: u32, size: u32) -> bool {
+        let mask = self.mmu.page_mask();
+        (addr & mask) + size - 1 > mask
+    }
+
+    /// Run the second half of an operand that crosses a page.
+    fn tail<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = core::mem::replace(&mut self.mmu.tail, true);
+        let v = f(self);
+        self.mmu.tail = outer;
+        v
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slow_read(&mut self, addr: u32, size: u32) -> u32 {
+        if self.mmu.fault.is_some() {
+            return 0;
+        }
+        if size > 1 && self.crosses(addr, size) {
+            let half = size / 2;
+            let hi = self.slow_read(addr, half);
+            let lo = self.tail(|b| b.slow_read(addr.wrapping_add(half), half));
+            return hi << (half * 8) | lo;
+        }
+        match (self.operand(addr, size, false, 0), size) {
+            (None, _) => 0,
+            (Some(p), 1) => self.bus.read8(p) as u32,
+            (Some(p), 2) => self.bus.read16(p) as u32,
+            (Some(p), _) => self.bus.read32(p),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slow_write(&mut self, addr: u32, v: u32, size: u32) {
+        if self.mmu.fault.is_some() {
+            return;
+        }
+        if size > 1 && self.crosses(addr, size) {
+            let half = size / 2;
+            self.slow_write(addr, v >> (half * 8), half);
+            self.tail(|b| b.slow_write(addr.wrapping_add(half), v, half));
+            return;
+        }
+        let v = if size < 4 {
+            v & ((1 << (size * 8)) - 1)
+        } else {
+            v
+        };
+        if self.mmu.absorbing && self.mmu.absorbed.is_some_and(|a| a.addr == addr) {
+            self.mmu.absorbed = None;
+            return;
+        }
+        match (self.operand(addr, size, true, v), size) {
+            (None, _) => {}
+            (Some(p), 1) => self.bus.write8(p, v as u8),
+            (Some(p), 2) => self.bus.write16(p, v as u16),
+            (Some(p), _) => self.bus.write32(p, v),
+        }
+    }
+
+    /// Fast path: both ends of the access are in the page the entry holds.
+    #[inline(always)]
+    fn hit(&self, addr: u32, last: u32, write: bool) -> Option<u32> {
+        let e = &self.mmu.data[(addr >> 12) as usize % DATA_ENTRIES];
+        let tag = if write { e.write } else { e.read };
+        (tag == addr.wrapping_add(last) & !PAGE | self.mmu.mode).then_some(e.phys | addr & PAGE)
+    }
+
+    /// Physical address of an instruction word, or `None` with the fault
+    /// recorded.
+    #[inline(always)]
+    pub(crate) fn code_addr(&mut self, addr: u32) -> Option<u32> {
+        let sup = self.mmu.supervisor;
+        let e = &self.mmu.code[(addr >> 12) as usize % CODE_ENTRIES];
+        if e.read == addr & !PAGE | if sup { VALID | SUPER } else { VALID } {
+            return Some(e.phys | addr & PAGE);
+        }
+        let phys = self.translate(addr, false, sup, true);
+        if phys.is_none() {
+            self.refuse(addr, 2, false, 0, if sup { 6 } else { 2 });
+        }
+        phys
+    }
+
+    /// Where the block just decoded continued on another page, if it did.
+    pub(crate) fn second_page(&self) -> Option<u32> {
+        self.mmu.second
+    }
+}
+
+impl<B: VpBus> VpBus for MmuBus<'_, B> {
+    #[inline(always)]
+    fn read8(&mut self, addr: u32) -> u8 {
+        match self.hit(addr, 0, false) {
+            Some(p) => self.bus.read8(p),
+            None => self.slow_read(addr, 1) as u8,
+        }
+    }
+    #[inline(always)]
+    fn read16(&mut self, addr: u32) -> u16 {
+        match self.hit(addr, 1, false) {
+            Some(p) => self.bus.read16(p),
+            None => self.slow_read(addr, 2) as u16,
+        }
+    }
+    #[inline(always)]
+    fn read32(&mut self, addr: u32) -> u32 {
+        match self.hit(addr, 3, false) {
+            Some(p) => self.bus.read32(p),
+            None => self.slow_read(addr, 4),
+        }
+    }
+    #[inline(always)]
+    fn write8(&mut self, addr: u32, value: u8) {
+        match self.hit(addr, 0, true) {
+            Some(p) => self.bus.write8(p, value),
+            None => self.slow_write(addr, value as u32, 1),
+        }
+    }
+    #[inline(always)]
+    fn write16(&mut self, addr: u32, value: u16) {
+        match self.hit(addr, 1, true) {
+            Some(p) => self.bus.write16(p, value),
+            None => self.slow_write(addr, value as u32, 2),
+        }
+    }
+    #[inline(always)]
+    fn write32(&mut self, addr: u32, value: u32) {
+        match self.hit(addr, 3, true) {
+            Some(p) => self.bus.write32(p, value),
+            None => self.slow_write(addr, value, 4),
+        }
+    }
+
+    fn fetch16(&mut self, addr: u32) -> u16 {
+        if self.mmu.fault.is_some() || self.mmu.cut {
+            return 0;
+        }
+        let away = addr & !PAGE != self.mmu.home;
+        if away && !self.mmu.first {
+            self.mmu.cut = true;
+            return 0;
+        }
+        let Some(p) = self.code_addr(addr) else {
+            return 0;
+        };
+        if away {
+            self.mmu.second = Some(p & !PAGE);
+        }
+        self.bus.fetch16(p)
+    }
+    fn fetch_begin(&mut self, pc: u32, first: bool) -> bool {
+        if first {
+            self.mmu.home = pc & !PAGE;
+            self.mmu.second = None;
+        }
+        self.mmu.first = first;
+        self.mmu.cut = false;
+        first || pc & !PAGE == self.mmu.home
+    }
+    fn fetch_ok(&mut self) -> bool {
+        self.mmu.fault.is_none() && !self.mmu.cut
+    }
+
+    fn interrupt_acknowledge(&mut self, level: u8) -> Option<u8> {
+        self.bus.interrupt_acknowledge(level)
+    }
+    fn reset_devices(&mut self) {
+        self.bus.reset_devices();
+    }
+    fn take_boundary_request(&mut self) -> bool {
+        self.bus.take_boundary_request()
+    }
+
+    fn set_supervisor(&mut self, on: bool) {
+        self.mmu.supervisor = on;
+        self.mmu.set_mode();
+    }
+    fn begin_exception(&mut self) {
+        self.mmu.in_exception = true;
+    }
+    fn lock(&mut self) {
+        self.mmu.locked = true;
+        self.mmu.set_mode();
+    }
+    fn set_space(&mut self, fc: Option<u8>) {
+        self.mmu.space = fc;
+        self.mmu.set_mode();
+    }
+    fn absorb_write(&mut self, pc: u32, addr: u32) {
+        if self.mmu.fault.is_none() {
+            self.mmu.absorb_write(pc, addr);
+        }
+    }
+
+    fn ptest(&mut self, addr: u32, fc: u8, write: bool) -> u32 {
+        const T: u32 = 2;
+        const R: u32 = 1;
+        /// G, U1, U0, S, CM and M come from the page descriptor.
+        const FIELDS: u32 = 0x07F0;
+        let sup = fc & 4 != 0;
+        if self.mmu.transparent(addr, sup, fc & 3 == 2).is_some() {
+            return T | R;
+        }
+        match walk(self.bus, self.mmu, addr, sup, write) {
+            Some(w) => {
+                let protect = if w.protected { W } else { 0 };
+                w.desc & !PAGE | w.desc & FIELDS | protect | R
+            }
+            None => 0,
+        }
+    }
+}
+
+/// Take the access error for the recorded fault. The caller has already
+/// put the registers back as they were before the instruction at
+/// `cpu.ppc`, which is what RTE restarts.
+#[cold]
+#[inline(never)]
+pub(crate) fn access_error<B: VpBus>(cpu: &mut CpuState, t: &mut MmuBus<'_, B>) {
+    let Some(f) = t.mmu.fault.take() else {
+        return;
+    };
+    t.mmu.space = None;
+    t.mmu.locked = false;
+    t.mmu.tail = false;
+    t.mmu.absorbing = false;
+    if f.fatal {
+        cpu.halt();
+        return;
+    }
+    let sr = cpu.sr();
+    cpu.enter_supervisor();
+    t.set_supervisor(true);
+    t.begin_exception();
+
+    let size = match f.size {
+        1 => 0x20,
+        2 => 0x40,
+        _ => 0,
+    };
+    let fc = f.fc as u16 & 7;
+    let status = (f.tail as u16) << 11
+        | 0x0400 // the MMU, not the bus, refused it
+        | (f.locked as u16) << 9
+        | ((!f.write) as u16) << 8
+        | size
+        | fc;
+    // A refused write is pending in write-back slot 3.
+    let (wb3s, wb3a, wb3d) = if f.write {
+        (0x80 | size | fc, f.addr, f.data)
+    } else {
+        (0, 0, 0)
+    };
+    for v in [0, 0, 0, 0, 0, 0, 0, wb3d, wb3a, f.addr] {
+        cpu.push32(t, v);
+    }
+    for v in [0, 0, wb3s, status] {
+        cpu.push16(t, v);
+    }
+    cpu.push32(t, f.addr);
+    cpu.push16(t, 0x7000 | 2 << 2);
+    cpu.push32(t, cpu.ppc);
+    cpu.push16(t, sr);
+    cpu.pc = t.read32(cpu.vbr.wrapping_add(2 << 2));
+    if t.mmu.fault.take().is_some() {
+        cpu.halt();
+    }
+}

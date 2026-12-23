@@ -437,3 +437,12 @@ of complaint.
   `kickstart_3_2_2_a1200_pciprobe_proves_the_prometheus_library_api`
   alongside this new test confirms no interference between the three
   fixtures.
+
+## Code in DMA buffers
+
+A device write does not discard code the CPU has already translated or
+cached. If a buffer may hold code, whoever makes it executable must flush
+the instruction cache after the transfer and before running it
+(`CacheClearE()`, `CacheClearU()` or `CachePostDMA()`), as on a real 68040.
+The driver does not flush: received frames are data.
+(`cpu-core-proposal.md` §4.7.)

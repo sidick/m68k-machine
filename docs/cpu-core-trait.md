@@ -145,7 +145,8 @@ below for the measurement confirming this cost is not just theoretically
 zero but actually unchanged.
 
 **Runtime selection (2026-12-23).** `--cpu-core` picks m68k-rs or `m68k-vp`
-at process start (`docs/cpu-core-c2.md`). It needed no `dyn`: `run.rs`
+at process start (`docs/cpu-core-c2.md`), and `GuestCpu::set_mmu` carries `--no-mmu` to
+either. It needed no `dyn`: `run.rs`
 instantiates its run loops once per core and matches on the flag once.
 
 ## How §5.3's replay log maps onto the trait

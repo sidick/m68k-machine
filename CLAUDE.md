@@ -65,6 +65,10 @@ cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
   4-byte-aligned slot, u32s as four big-endian byte lanes; checked
   arithmetic on every guest-controlled value; hostile input fails
   closed, never panics.
+- `crates/m68k-vp` — `#![no_std]`: the project's own 68040 core (decoder,
+  IR, interpreter, MMU), meant to replace m68k-rs. Opt-in with
+  `--cpu-core vp`; FPU instructions still run on m68k-rs
+  (`docs/cpu-core-c2.md`). `fuzz.rs` checks it against m68k-rs.
 - `crates/machine-hosted` — std runner: boots real ROMs, hosts the
   filesystem service (`pktvol.rs`, over the published `amiga-rdb`/
   `amiga-ffs` crates), net/serial/input backends, `--screenshot`/

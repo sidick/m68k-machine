@@ -80,6 +80,16 @@ impl<B: VpBus> Dec<'_, B> {
         self.ops[self.n] = op;
         self.n += 1;
     }
+    /// Emit a privileged op. If forming its operand's address reads memory,
+    /// the privilege check has to come before that.
+    fn emit_privileged(&mut self, op: Op) {
+        if self.n > 0 {
+            self.ops.copy_within(0..self.n, 1);
+            self.ops[0] = Op::Privileged;
+            self.n += 1;
+        }
+        self.emit(op);
+    }
 
     /// Decode an effective address, consuming its extension words. Memory
     /// indirection emits an [`Op::EaMem`] into temporary `tmp`.
@@ -285,12 +295,15 @@ impl<B: VpBus> Dec<'_, B> {
             return self.line0_misc(op);
         }
         if reg == 7 {
-            // MOVES: function-code spaces are not modelled here.
-            size2(op)?;
-            self.w();
-            self.ea(op, Size::L, class::MEM_ALT)?;
-            self.n = 0;
-            self.emit(Op::Callout);
+            let size = size2(op)?;
+            let ext = self.w();
+            let ea = self.ea(op, size, class::MEM_ALT)?;
+            self.emit_privileged(Op::Moves {
+                size,
+                ea,
+                reg: (ext >> 12) as u8,
+                store: ext & 0x0800 != 0,
+            });
             return Ok(());
         }
         let alu = match reg {
@@ -434,7 +447,7 @@ impl<B: VpBus> Dec<'_, B> {
         match op >> 6 & 0x3F {
             0x03 => {
                 let dst = self.ea(op, Size::W, class::DATA_ALT)?;
-                self.emit(Op::MoveFromSr { dst });
+                self.emit_privileged(Op::MoveFromSr { dst });
             }
             0x0B => {
                 let dst = self.ea(op, Size::W, class::DATA_ALT)?;
@@ -446,7 +459,7 @@ impl<B: VpBus> Dec<'_, B> {
             }
             0x1B => {
                 let src = self.ea(op, Size::W, class::DATA)?;
-                self.emit(Op::MoveToSr { src });
+                self.emit_privileged(Op::MoveToSr { src });
             }
             s @ (0x00..=0x02 | 0x08..=0x0A | 0x10..=0x12 | 0x18..=0x1A) => {
                 let size = size2(op)?;
@@ -911,7 +924,10 @@ impl<B: VpBus> Dec<'_, B> {
                 code: op & 0x80 != 0,
             },
             0xF500..=0xF51F => Op::Pflush,
-            0xF548..=0xF54F | 0xF568..=0xF56F => Op::Callout, // PTEST
+            0xF548..=0xF54F | 0xF568..=0xF56F => Op::Ptest {
+                an,
+                write: op & 0x20 == 0,
+            },
             0xF600..=0xF607 => Op::Move16 {
                 src: Ea::Post(an, 16),
                 dst: Ea::Abs(self.l()),
@@ -1008,12 +1024,20 @@ fn decode_one<B: VpBus>(bus: &mut B, pc: u32, out: &mut [IrInstr]) -> usize {
 /// Decode the block at `pc` into `out` and return its op count. Stops at a
 /// control transfer or when another instruction might not fit. With
 /// `liveness` off every op computes all its flags, which is what a caller
-/// observing the CCR between instructions needs.
+/// observing the CCR between instructions needs. Zero ops means the first
+/// instruction could not be fetched, which only happens behind an MMU.
 pub fn decode_block<B: VpBus>(bus: &mut B, pc: u32, out: &mut [IrInstr], liveness: bool) -> usize {
     let mut n = 0;
     let mut pc = pc;
     while n + MAX_EXPANSION <= out.len() {
-        n += decode_one(bus, pc, &mut out[n..]);
+        if !bus.fetch_begin(pc, n == 0) {
+            break;
+        }
+        let ops = decode_one(bus, pc, &mut out[n..]);
+        if !bus.fetch_ok() {
+            break;
+        }
+        n += ops;
         let last = &out[n - 1];
         if last.op.ends_block() {
             break;

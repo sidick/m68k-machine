@@ -456,6 +456,9 @@ pub enum Op {
     Illegal,
     Aline,
     Fline,
+    /// Privilege violation unless in supervisor state, ahead of the rest of
+    /// a privileged instruction.
+    Privileged,
     MoveFromSr {
         dst: Ea,
     },
@@ -484,8 +487,20 @@ pub enum Op {
     CacheOp {
         code: bool,
     },
-    /// PFLUSH: privileged, and nothing to flush without an MMU.
+    /// PFLUSH: privileged. Every form empties the whole translation cache.
     Pflush,
+    /// Search the tables for `an` in DFC's space; the result goes to MMUSR.
+    Ptest {
+        an: Reg,
+        write: bool,
+    },
+    /// Move to DFC's space or from SFC's. `reg` counts A0-A7 as 8-15.
+    Moves {
+        size: Size,
+        ea: Ea,
+        reg: Reg,
+        store: bool,
+    },
     /// Implemented by the 68040 but not by this core yet.
     Callout,
 }
@@ -520,6 +535,8 @@ impl Op {
                 | Stop { .. }
                 | CacheOp { .. }
                 | Pflush
+                | Ptest { .. }
+                | Moves { .. }
                 | Callout
         )
     }

@@ -1,8 +1,8 @@
 //! `m68k-vp` behind the [`GuestCpu`] seam (`--cpu-core vp`,
 //! `docs/cpu-core-c2.md`).
 //!
-//! The core surfaces an instruction it does not implement (FPU, PTEST,
-//! CAS2, MOVES, 030-form PMMU probes) with its state untouched. This
+//! The core surfaces an instruction it does not implement (FPU, CAS2,
+//! 030-form PMMU probes) with its state untouched. This
 //! adapter runs that one instruction on an m68k-rs core that otherwise
 //! sits idle and holds the FPU registers, and counts it by opcode family,
 //! so what is still missing is measured rather than guessed.
@@ -82,7 +82,7 @@ impl HookCpu for VpCpu {
         self.irq_level = level & 7;
     }
     fn sr(&self) -> u16 {
-        VpCpu::sr(self)
+        self.state().sr()
     }
     fn take_aline_exception(&mut self, bus: &mut Bus) -> i32 {
         self.exception(bus, VEC_ALINE, self.ppc, None);
@@ -132,6 +132,13 @@ impl VpGuest {
         aux.dfc = cpu.dfc;
         aux.cacr = cpu.cacr;
         aux.mmu_sr = cpu.mmusr;
+        // It translates for itself, from the same registers and tables.
+        aux.mmu_tc = cpu.tc;
+        aux.pmmu_enabled = cpu.tc & 0x8000 != 0;
+        [aux.itt0, aux.itt1, aux.dtt0, aux.dtt1] = cpu.ttr;
+        aux.mmu_srp_aptr = cpu.srp;
+        aux.mmu_crp_aptr = cpu.urp;
+        aux.atc.flush_all();
         aux.int_level = 0;
 
         let result = aux.step(bus);
@@ -145,6 +152,14 @@ impl VpGuest {
         cpu.isp = aux.sp[4];
         cpu.msp = aux.sp[6];
         cpu.mmusr = aux.mmu_sr;
+        if aux.mmu_tc != cpu.tc {
+            // A 68030's PMOVE to TC, which m68k-rs accepts.
+            cpu.tc = aux.mmu_tc;
+            cpu.mmu_changed();
+        }
+        if aux.is_halted() {
+            (cpu.halted, cpu.stopped) = (true, true);
+        }
         cpu.ppc = aux.ppc;
         cpu.pc = aux.pc;
         match result {
@@ -162,8 +177,8 @@ impl VpGuest {
         }
     }
 
-    fn map_exit(&self, exit: VpExit, bus: &mut Bus) -> GuestExit {
-        let mut opcode = || bus.read_immediate_word(self.core.cpu.ppc);
+    fn map_exit(&mut self, exit: VpExit, bus: &mut Bus) -> GuestExit {
+        let mut opcode = || self.core.cpu.last_opcode(bus);
         match exit {
             VpExit::BudgetExhausted => GuestExit::BudgetExhausted,
             VpExit::BoundaryRequested => GuestExit::BoundaryRequested,
@@ -237,8 +252,11 @@ impl GuestCpu for VpGuest {
 
     fn set_cpu_model(&mut self, model: CpuModel) {
         self.aux.set_cpu_type(model.into());
-        // No translation on either side: see `--no-mmu`.
-        self.aux.has_pmmu = false;
+    }
+
+    fn set_mmu(&mut self, on: bool) {
+        self.core.cpu.set_mmu_present(on);
+        self.aux.has_pmmu &= on;
     }
 
     fn reset(&mut self, bus: &mut Bus) {

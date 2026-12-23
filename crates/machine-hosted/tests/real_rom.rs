@@ -5104,8 +5104,7 @@ fn vp_core_replays_an_m68k_rs_boot() {
     if !have_fixtures(&[&rom, &hd]) {
         return;
     }
-    let (log_path, _) =
-        replay_gate::record_with(&rom, &hd, 500, "vp-lockstep", Some(10_000), &["--no-mmu"]);
+    let (log_path, _) = replay_gate::record_with(&rom, &hd, 500, "vp-lockstep", Some(10_000), &[]);
     let (ok, out) = replay_gate::replay_with(&rom, &hd, &log_path, &["--cpu-core", "vp"]);
     let _ = std::fs::remove_file(&log_path);
     eprintln!("{out}");
@@ -5116,6 +5115,8 @@ fn vp_core_replays_an_m68k_rs_boot() {
     );
     // Proof that it was `vp` that ran.
     assert!(out.contains("cpu-core vp:"), "{out}");
+    // Proof that the image's 68040.library had turned translation on.
+    assert!(out.contains("TC=0x8000"), "{out}");
 }
 
 /// Seeded divergence (a): perturbing one logged `IoRead` value. Detection

@@ -25,7 +25,7 @@ records what was measured, not a re-opened decision.
 
 **Context:** `docs/bus-fast-path-plan.md` (steps 1–4: the host-side
 speed work this ADR changes the target of); ADR 0001 (bare metal versus
-Linux host, still open); `crates/machine-hosted/src/run.rs` (the run
+Linux host); `crates/machine-hosted/src/run.rs` (the run
 loop); `MachineBus::tick` and its lazy next-event deadline.
 
 ---
@@ -364,7 +364,11 @@ Phase 4 decision. It does not make the decision. The trigger to record
 there is interpreter max-mode MIPS against JIT max-mode MIPS on the
 RK3588, and whether the difference is worth the host OS.
 
-The boards stay in cycle mode until ADR 0001 is decided or a board
+*2026-12-23:* ADR 0001 is decided (option A), and `m68k-vp`'s own template
+JIT, not Cranelift, is the route past an interpreter, so the paragraph
+above no longer bears on it.
+
+The boards stay in cycle mode until a board
 grows the timer and idle support above.
 
 ## Evidence required before max mode is called working

@@ -332,3 +332,13 @@ to the same ROM (a real `ConfigDev` argument to `AddBootNode`, boot
 priority, and everything RDB-partitioned boot devices like `hostblk`
 already do) — nothing in this increment's wire protocol or register map
 needs to change to add it.
+
+## Code in DMA buffers
+
+A device write does not discard code the CPU has already translated or
+cached. If a buffer may hold code, whoever makes it executable must flush
+the instruction cache after the transfer and before running it
+(`CacheClearE()`, `CacheClearU()` or `CachePostDMA()`), as on a real 68040.
+The handler does not flush. Today that is left to the loader: dos.library's
+`LoadSeg()` flushes after relocating.
+(`cpu-core-proposal.md` §4.7.)

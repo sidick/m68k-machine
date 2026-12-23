@@ -2,6 +2,7 @@
 
 use crate::bus::VpBus;
 use crate::ir::REGS;
+use crate::mmu::{Mmu, MmuBus};
 
 pub const VEC_ILLEGAL: u8 = 4;
 pub const VEC_ZERO_DIVIDE: u8 = 5;
@@ -22,8 +23,10 @@ pub const SR_M: u16 = 0x1000;
 /// Bits the 68040 implements.
 pub const SR_MASK: u16 = 0xF71F;
 
+/// Everything architectural but the MMU's cached translations, split off
+/// so that the executor can hold this and an [`MmuBus`] at once.
 #[derive(Clone, Debug)]
-pub struct VpCpu {
+pub struct CpuState {
     /// Register slots as `ir.rs` numbers them. A7 is the active stack
     /// pointer; the inactive ones are banked below.
     pub r: [u32; REGS],
@@ -52,9 +55,38 @@ pub struct VpCpu {
     /// Set by cache-control instructions; the run loop drops every
     /// translated block and clears it.
     pub flush_pending: bool,
+    /// Set by anything that changes translation, including PFLUSH; the run
+    /// loop reloads the MMU and clears it.
+    pub(crate) mmu_pending: bool,
+    /// Whether TC.E does anything. Kept across reset.
+    pub(crate) mmu_present: bool,
+    /// Double bus fault: dead until reset.
+    pub halted: bool,
     /// An exception was taken by the current instruction, which cancels
     /// its trace on the 68040.
     pub(crate) took_exception: bool,
+}
+
+/// The CPU as a host sees it: [`CpuState`], by deref, and its MMU.
+#[derive(Clone, Debug)]
+pub struct VpCpu {
+    pub(crate) state: CpuState,
+    pub(crate) mmu: Mmu,
+}
+
+impl core::ops::Deref for VpCpu {
+    type Target = CpuState;
+    #[inline(always)]
+    fn deref(&self) -> &CpuState {
+        &self.state
+    }
+}
+
+impl core::ops::DerefMut for VpCpu {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut CpuState {
+        &mut self.state
+    }
 }
 
 impl Default for VpCpu {
@@ -66,6 +98,113 @@ impl Default for VpCpu {
 impl VpCpu {
     pub const fn new() -> Self {
         VpCpu {
+            state: CpuState::new(),
+            mmu: Mmu::new(),
+        }
+    }
+
+    /// Model the MMU or leave it out. Without it TC and the root pointers
+    /// still read back as written, but every address is physical.
+    pub fn set_mmu_present(&mut self, on: bool) {
+        self.state.mmu_present = on;
+        self.state.mmu_pending = true;
+    }
+
+    /// The architectural state, spelled out for callers whose own trait
+    /// methods would shadow it through the deref.
+    pub fn state(&self) -> &CpuState {
+        &self.state
+    }
+
+    /// For a host that changed TC, a root pointer, a transparent
+    /// translation register or a page table itself.
+    pub fn mmu_changed(&mut self) {
+        self.state.mmu_pending = true;
+    }
+
+    /// The instruction word at `ppc`, for a host asking what it is that
+    /// just exited. Zero if the page has gone since.
+    pub fn last_opcode<B: VpBus>(&mut self, bus: &mut B) -> u16 {
+        self.sync_mmu();
+        let addr = self.state.ppc;
+        if !self.mmu.on {
+            return bus.fetch16(addr);
+        }
+        self.mmu.begin(self.state.supervisor(), addr);
+        let mut t = MmuBus {
+            bus,
+            mmu: &mut self.mmu,
+        };
+        let phys = t.code_addr(addr);
+        self.mmu.fault = None;
+        phys.map_or(0, |p| bus.fetch16(p))
+    }
+
+    /// Reload the MMU if anything about translation changed.
+    #[inline(always)]
+    pub(crate) fn sync_mmu(&mut self) {
+        if self.state.mmu_pending {
+            self.state.mmu_pending = false;
+            // Blocks decoded without translation were never checked
+            // against page boundaries, and the reverse are needlessly cut.
+            self.state.flush_pending |= self.mmu.sync(&self.state);
+        }
+    }
+
+    /// Exception entry, as [`CpuState::exception`], through the MMU.
+    pub fn exception<B: VpBus>(
+        &mut self,
+        bus: &mut B,
+        vector: u8,
+        stacked_pc: u32,
+        instr: Option<u32>,
+    ) {
+        self.sync_mmu();
+        self.with_bus(
+            bus,
+            |cpu, bus| cpu.exception(bus, vector, stacked_pc, instr),
+            |cpu, bus| cpu.exception(bus, vector, stacked_pc, instr),
+        );
+    }
+
+    /// Take the presented interrupt, as [`CpuState::service_irq`].
+    pub fn service_irq<B: VpBus>(&mut self, bus: &mut B) {
+        self.sync_mmu();
+        self.with_bus(
+            bus,
+            |cpu, bus| cpu.service_irq(bus),
+            |cpu, bus| cpu.service_irq(bus),
+        );
+    }
+
+    /// Run exception entry on whichever bus applies. A fault inside it is
+    /// a double bus fault.
+    #[inline(always)]
+    fn with_bus<B: VpBus>(
+        &mut self,
+        bus: &mut B,
+        plain: impl FnOnce(&mut CpuState, &mut B),
+        mapped: impl FnOnce(&mut CpuState, &mut MmuBus<'_, B>),
+    ) {
+        let cpu = &mut self.state;
+        if !self.mmu.on {
+            return plain(cpu, bus);
+        }
+        self.mmu.begin(cpu.supervisor(), cpu.pc);
+        let mut t = MmuBus {
+            bus,
+            mmu: &mut self.mmu,
+        };
+        mapped(cpu, &mut t);
+        if self.mmu.fault.take().is_some() {
+            cpu.halt();
+        }
+    }
+}
+
+impl CpuState {
+    pub(crate) const fn new() -> Self {
+        CpuState {
             r: [0; REGS],
             pc: 0,
             ppc: 0,
@@ -86,6 +225,9 @@ impl VpCpu {
             irq_level: 0,
             stopped: false,
             flush_pending: false,
+            mmu_pending: true,
+            mmu_present: true,
+            halted: false,
             took_exception: false,
         }
     }
@@ -100,6 +242,8 @@ impl VpCpu {
         self.stopped = false;
         self.irq_level = 0;
         self.flush_pending = true;
+        self.mmu_pending = true;
+        self.halted = false;
         self.ccr = crate::ir::F_Z;
         self.bank_out();
         self.sys = SR_S | 0x0700;
@@ -183,6 +327,18 @@ impl VpCpu {
         v
     }
 
+    /// Double bus fault. Only reset ends it.
+    pub(crate) fn halt(&mut self) {
+        self.halted = true;
+        self.stopped = true;
+    }
+
+    /// The state change every exception starts with.
+    pub(crate) fn enter_supervisor(&mut self) {
+        self.took_exception = true;
+        self.set_sys((self.sys | SR_S) & !(SR_T1 | SR_T0));
+    }
+
     /// Exception entry. `stacked_pc` is what the frame returns to;
     /// `instr` present selects the six-word format $2 frame carrying the
     /// address of the instruction that trapped.
@@ -194,8 +350,9 @@ impl VpCpu {
         instr: Option<u32>,
     ) {
         let old_sr = self.sr();
-        self.took_exception = true;
-        self.set_sys((self.sys | SR_S) & !(SR_T1 | SR_T0));
+        self.enter_supervisor();
+        bus.begin_exception();
+        bus.set_supervisor(true);
         let offset = (vector as u16) << 2;
         if let Some(addr) = instr {
             self.push32(bus, addr);
@@ -221,6 +378,8 @@ impl VpCpu {
         let old_sr = self.sr();
         let pc = self.pc;
         self.set_sys((self.sys | SR_S) & !(SR_T1 | SR_T0 | 0x0700) | (level as u16) << 8);
+        bus.begin_exception();
+        bus.set_supervisor(true);
         let vector = bus
             .interrupt_acknowledge(level)
             .unwrap_or(VEC_AUTOVECTOR + level);
@@ -263,6 +422,7 @@ impl VpCpu {
     }
 
     pub(crate) fn write_control(&mut self, reg: u16, v: u32) {
+        self.mmu_pending |= matches!(reg, 0x003..=0x007 | 0x806 | 0x807);
         let active = self.sys & (SR_S | SR_M);
         match reg {
             0x000 => self.sfc = v & 7,

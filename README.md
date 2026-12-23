@@ -81,13 +81,11 @@ instruction under QEMU on `aarch64-unknown-none`, no host OS involved.
 The fork is pinned by `rev` and is not upstreamed, which is a real
 maintenance consideration recorded in that document.
 
-One open architectural question came out of Phase 0 and is recorded in
-`docs/adr-0001-bare-metal-vs-linux-host.md`: whether the Phase 5 endgame
-is bare metal (owning each board's drivers) or a minimal Linux as the
-hardware layer (borrowing them, the Amithlon model). The `no_std`
-conversion that ADR was waiting on has landed, which strengthens the
-bare-metal option, but the decision itself stays deferred to the Phase 4
-measurements as planned. Rock 5B hardware pre-checks are tracked in
+Phase 0 also raised whether the Phase 5 endgame is bare metal or a minimal
+Linux as the hardware layer. It is bare metal
+(`docs/adr-0001-bare-metal-vs-linux-host.md`). The project's own CPU core,
+`crates/m68k-vp`, is meant to replace the fork; it is selectable today with
+`--cpu-core vp` (`docs/cpu-core-c2.md`). Rock 5B hardware pre-checks are tracked in
 `docs/rock5b-week-one.md`.
 
 ## Workspace layout

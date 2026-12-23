@@ -1,10 +1,10 @@
 # `m68k-vp` as a working core: C2 status
 
-**Status:** Decoder, IR, interpreter and hosted integration built, 2026-12-23.
-Boots Kickstart 3.2 to Workbench in lockstep with m68k-rs. Opt-in with
-`--cpu-core vp`; m68k-rs is still the default everywhere, and the board
-crates do not use this core. `docs/cpu-core-proposal.md` is still a draft:
-this work does not accept it, and none of its §12 ADR changes is made.
+**Status:** Decoder, IR, interpreter, MMU and hosted integration built,
+2026-12-23. Boots Kickstart 3.2 to Workbench in lockstep with m68k-rs, with
+address translation on. Opt-in with `--cpu-core vp`; m68k-rs is still the
+default everywhere, and the board crates do not use this core.
+`docs/cpu-core-proposal.md` is accepted. m68k-rs stays selectable for now.
 
 ## What exists
 
@@ -21,54 +21,78 @@ this work does not accept it, and none of its §12 ADR changes is made.
 
 | Missing | What happens instead |
 |---|---|
-| FPU, 030-form PMMU probes, PTEST, MOVES, CAS2 | the adapter runs that one instruction on an m68k-rs core and counts it by opcode family (end-of-run `cpu-core vp:` line) |
-| Address translation | every address is physical; see below |
+| FPU, 030-form PMMU probes, CAS2 | the adapter runs that one instruction on an m68k-rs core and counts it by opcode family (end-of-run `cpu-core vp:` line) |
 | Code changed without a cache flush | the old translation keeps running. Only CINV/CPUSH naming the instruction cache, or MOVEC to CACR, discards code. The proposal's §4.7 source check is not built |
-| Bus errors | none are raised; absent memory is open bus |
+| Bus errors | only the MMU raises them; absent memory is open bus |
 
 The callout means the core cannot yet run without m68k-rs, so it cannot
-yet replace the fork on bare metal. A 4,400-frame boot makes 9,857
-callouts in 41.9 million instructions, nearly all `$F300`/`$F340`
-(FSAVE/FRESTORE).
+yet replace the fork on bare metal. A 4,400-frame boot makes 9,813
+callouts in 41.9 million instructions, all of them FPU, nearly all
+`$F300`/`$F340` (FSAVE/FRESTORE).
 
-## The MMU is in use
+## The MMU
 
-The proposal's §3 says "MMU. Neither OS needs it". That is not true of our
-own reference image. Its `mmulibs` 68040.library builds page tables and
-sets TC to `$8000`. At frame 4400 under m68k-rs:
+The proposal's draft left it out because "neither OS needs it". That is not
+true of our own reference image: its `mmulibs` 68040.library builds page
+tables and sets TC to `$8000`. At frame 4400:
 
 - everything that exists maps to itself: chip RAM, CIAs and custom chips,
   the board windows at `$40000000`, fast RAM at `$50000000`;
 - the ROM (`$F80000`) also maps to itself, write-protected;
 - all other space maps to one dummy page (`$50070000`).
 
-So a core with no MMU runs the same code at the same addresses, and
-differs in three visible ways: U and M bits are never set in the
-descriptors (the guest reads them; this is where lockstep first
-diverged), a write to ROM is ignored rather than faulting, and absent
-memory reads as open bus rather than as the dummy page. Enforcer-style
-tools would not work.
+What is built (`crates/m68k-vp/src/mmu.rs`): three-level table search with
+4 KB and 8 KB pages, indirect descriptors, U and M history bits,
+supervisor-only and write-protected pages, separate user and supervisor
+roots, transparent translation, PTEST, PFLUSH, MOVES through SFC/DFC, locked
+cycles, operands and instructions that cross pages, and the access error
+with its format 7 frame.
 
-`--no-mmu` turns translation off in m68k-rs too, and lockstep recordings
-use it. With it the final TC is 0. **Open decision:** leave the MMU out
-and correct the proposal's reason, or put it in scope.
+How it works:
+
+- `MmuBus` wraps the machine's bus and takes logical addresses, so the same
+  instruction code runs with translation on or off. A software TLB makes the
+  usual access one compare.
+- A refused access is noted and the rest of the instruction does nothing.
+  Then its registers are put back and the access error is taken, so the
+  guest's handler can fix the page and RTE restarts the instruction.
+- A block of code never crosses a page, unless it is one instruction that
+  does. Its physical address is checked each time it is entered.
+- A fault while entering an exception is a double bus fault, and halts the
+  CPU until reset.
+
+Limits:
+
+- Every PFLUSH form flushes everything, as in m68k-rs. Allowed by the
+  architecture; only slower.
+- In max mode, the CCR in an access error's frame can hold old values for
+  flags that no later instruction in the block reads. A handler that
+  restarts the instruction cannot tell. One that skips it could.
+- A handler may clear WB3S.V to say it has done the refused write itself.
+  That is honoured, except for an FPU store, which m68k-rs runs: that one
+  would fault again.
+
+`--no-mmu` turns translation off in either core. A log replays only under
+the setting it was recorded with.
 
 ## Evidence
 
 All on 2026-12-23, Apple M3 Pro, release builds, Kickstart 47.115.
 
-**Lockstep** (`docs/replay-log.md`): m68k-rs records in fixed mode with
-`--no-mmu`, `vp` replays. Every device access must match in order, address,
-width and value; registers and SR are compared at checkpoints; RAM digests
-at the end.
+**Lockstep** (`docs/replay-log.md`): m68k-rs records in fixed mode, `vp`
+replays, both with the MMU on (final TC `$8000`). Every device access must
+match in order, address, width and value; registers and SR are compared at
+checkpoints; RAM digests, page tables included, at the end.
 
 | Image | Frames | Instructions | Checkpoints | Divergences |
 |---|---|---|---|---|
-| m68k-machine | 500 | 38,208,761 | 382,741 (every 100) | 0 |
-| m68k-machine | 4400 | 41,900,784 | 43 | 0 |
-| cpubench | 3000 | 195,924,436 | 196 | 0 |
-| devtest | 3000 | 38,726,917 | 39 | 0 |
-| soak | 3000 | 42,866,882 | 43 | 0 |
+| m68k-machine | 500 | 38,178,510 | 382,439 (every 100) | 0 |
+| m68k-machine | 4400 | 41,871,237 | 43 | 0 |
+| cpubench | 3000 | 195,908,507 | 196 | 0 |
+| devtest | 3000 | 37,954,496 | 38 | 0 |
+| soak | 3000 | 42,859,568 | 43 | 0 |
+
+The same five were clean with `--no-mmu` before the MMU was added.
 
 No masking of undefined flags was needed. Permanent test:
 `vp_core_replays_an_m68k_rs_boot` in `tests/real_rom.rs`.
@@ -78,11 +102,30 @@ m68k-rs's in fixed mode and in max mode.
 
 **Fuzzing** (`crates/m68k-vp/src/fuzz.rs`), against m68k-rs: every opcode
 with random operands, and random straight-line blocks with flag liveness
-on. No published 68020+ single-step suite was found, so this stands in
-for the proposal's §5.1 layer 1. Seeds 77-80 together: 5.1 million
-instructions and 7.6 million blocks, no failures. Three bugs seeded on
-purpose were each caught. `VP_FUZZ_ROUNDS`, `VP_FUZZ_BLOCKS` and
-`VP_FUZZ_SEED` set the size and seed.
+on. Both run without translation and again under random page tables, which
+contain invalid, protected, supervisor-only and indirect entries. No
+published 68020+ single-step suite was found, so this stands in for the
+proposal's §5.1 layer 1. Seeds 101-103 together, no failures:
+
+| | Instructions | Blocks | Blocks ending in the same fault |
+|---|---|---|---|
+| MMU off | 3.8 million | 5.7 million | - |
+| MMU on | 3.7 million | 2.1 million | 3.7 million |
+
+Ten bugs seeded on purpose, seven of them in the MMU, were each caught.
+Directed tests cover what random cases do not reach: a handler that
+supplies the page and restarts, one that takes over the write, and a page
+of data and code remapped with only a PFLUSHA.
+`VP_FUZZ_ROUNDS`, `VP_FUZZ_BLOCKS` and `VP_FUZZ_SEED` set the size and seed.
+
+Under translation these differences from m68k-rs are allowed, not matched:
+
+- the size field for a refused instruction fetch, and for a refused bit
+  field access, whose half and data fields are not compared either;
+- which fault wins when an instruction near a page end has more than one,
+  and how much of an illegal or privileged one is fetched there;
+- LINK.L after a refused push: m68k-rs goes on fetching;
+- blocks that end in a fault: registers and PC are compared, not the frame.
 
 m68k-rs is the only oracle here. A mistake both cores share is invisible.
 
@@ -90,33 +133,38 @@ m68k-rs is the only oracle here. A mistake both cores share is invisible.
 
 **Whole machine**, fixed mode, 3000 frames, user time, three runs each:
 
-| Image | m68k-rs | m68k-rs `--no-mmu` | vp | vp vs `--no-mmu` |
-|---|---|---|---|---|
-| m68k-machine | 1.57-1.59 s | 1.45-1.52 s | 0.63-0.65 s | 2.3x |
-| cpubench | 6.70-6.91 s | 6.59-6.74 s | 2.51-2.55 s | 2.6x |
+| Image | m68k-rs | m68k-rs `--no-mmu` | vp | vp `--no-mmu` | vp speedup |
+|---|---|---|---|---|---|
+| m68k-machine | 1.47-1.48 s | 1.37-1.39 s | 0.73-0.75 s | 0.72-0.73 s | 2.0x |
+| cpubench | 6.21-6.49 s | 6.18-6.28 s | 2.80-2.88 s | 2.79-2.89 s | 2.2x |
 
-The `--no-mmu` column retires exactly the same instructions as `vp`.
-Do not use max mode's `busy_mips` (176 against 34) as a speedup: both
-cores were busy for about 3 s, and `vp` spent it on five times as many
-instructions, so the two figures are not for the same work.
+With the same MMU setting both cores retire exactly the same instructions.
+Turning translation on costs `vp` 2% or less. Having it in the
+code made fixed mode 10-15% slower than the build before it, translation on
+or off (2.46-2.50 s for cpubench, measured the same day).
 
-**Kernels** (`cargo run --release -p cpu-bench`), M instructions/s:
+Do not use max mode's `busy_mips` (113 against 25) as a speedup: `vp` ran
+three times as many instructions in that time, so the two figures are not
+for the same work.
+
+**Kernels** (`cargo run --release -p cpu-bench`), M instructions/s, median
+of three runs, no translation:
 
 | Kernel | m68k-rs interp | m68k-rs batch | vp | vp cold | vp / interp |
 |---|---|---|---|---|---|
-| reg_addq_bra | 97.4 | 177.7 | 458.9 | 148.0 | 4.7x |
-| reg_tst_bne | 59.8 | 196.9 | 606.5 | 178.3 | 10.1x |
-| reg_mix | 84.7 | 194.5 | 446.9 | 147.0 | 5.3x |
-| mem_copy | 46.9 | 96.5 | 259.7 | 109.3 | 5.5x |
-| mem_fill | 43.9 | 129.1 | 388.4 | 115.4 | 8.8x |
-| struct_walk | 44.3 | 107.2 | 345.1 | 123.8 | 7.8x |
-| movem_saverestore | 35.7 | 87.8 | 143.9 | 84.6 | 4.0x |
-| jsr_rts_chain | 84.3 | 141.1 | 182.1 | 117.8 | 2.2x |
-| muldiv_mix | 83.4 | 116.6 | 474.2 | 161.6 | 5.7x |
-| bitfield_ops | 64.9 | 64.6 | 241.3 | 107.2 | 3.7x |
-| cmp_branchy | 73.9 | 191.3 | 408.7 | 156.2 | 5.5x |
+| reg_addq_bra | 104.1 | 176.4 | 447.3 | 143.6 | 4.3x |
+| reg_tst_bne | 63.4 | 203.2 | 408.4 | 151.8 | 6.4x |
+| reg_mix | 83.4 | 191.2 | 368.2 | 153.2 | 4.4x |
+| mem_copy | 48.9 | 97.3 | 253.7 | 113.0 | 5.2x |
+| mem_fill | 46.2 | 127.9 | 345.0 | 110.9 | 7.5x |
+| struct_walk | 44.9 | 103.1 | 287.4 | 115.2 | 6.4x |
+| movem_saverestore | 36.6 | 87.3 | 126.7 | 75.8 | 3.5x |
+| jsr_rts_chain | 85.7 | 145.3 | 193.9 | 127.8 | 2.3x |
+| muldiv_mix | 87.3 | 117.2 | 391.0 | 147.9 | 4.5x |
+| bitfield_ops | 67.3 | 64.2 | 214.3 | 100.2 | 3.2x |
+| cmp_branchy | 74.8 | 189.5 | 329.1 | 143.1 | 4.4x |
 
-One run. The kernels use flat memory, not the machine's bus.
+The kernels use flat memory, not the machine's bus.
 
 ## Found on the way
 

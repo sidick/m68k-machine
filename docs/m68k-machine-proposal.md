@@ -76,9 +76,16 @@ This proposal is the Amithlon machine model, built on the PiStorm driver model, 
 └───────────────────────────────────────────────────────────────────┘
 ```
 
-The machine core implements m68k-rs's `AddressBus` trait; that trait boundary is where the entire machine description lives. Board layers provide RAM, console, timers, interrupt delivery, display surface and device backends behind narrow traits. One core owns the CPU loop; spare cores host the renderer, MIRAGE backend and writeback threads.
+The machine core implements m68k-rs's `AddressBus` trait; that trait boundary is where the entire machine description lives. Board layers provide RAM, console, timers, interrupt delivery, display surface and device backends behind narrow traits. *Added 2026-12-23 with `cpu-core-proposal.md`:* a board layer that hosts `m68k-vp` also builds the direct memory map and page-type table from the AUTOCONFIG placements, at configuration time and on every placement change, with open-bus pages for what is absent; and, if the JIT is built, does I-cache maintenance after emission and dispatches and patches faulting I/O sites. One core owns the CPU loop; spare cores host the renderer, MIRAGE backend and writeback threads.
 
 ## 5. CPU strategy
+
+> **Superseded in part, 2026-12-23.** `cpu-core-proposal.md` is accepted:
+> the project's own core, `m68k-vp`, is to be the mainline CPU, with its own
+> template JIT if one is needed. m68k-rs is still the default and stays
+> selectable for now. Cranelift is no longer the upgrade path; it is an
+> optional experiment on hosted builds. This applies wherever this document
+> says otherwise (§1, §4, §5.1-5.3, the risks).
 
 ### 5.1 Mainline: m68k-rs interpreter
 

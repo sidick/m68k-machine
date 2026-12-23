@@ -123,11 +123,10 @@ pub struct Args {
     #[arg(long, default_value = "m68k-rs")]
     pub cpu_core: CpuCoreKind,
 
-    /// Leave 68040 address translation out of the `m68k-rs` core: TC and
-    /// the root pointers still read back as written, but every address is
-    /// physical and no descriptor's U or M bit is set. `--cpu-core vp`
-    /// always behaves this way, so a log meant for it to replay must be
-    /// recorded with this flag (`docs/cpu-core-c2.md`).
+    /// Leave 68040 address translation out: TC and the root pointers still
+    /// read back as written, but every address is physical and no
+    /// descriptor's U or M bit is set. For measuring what translation
+    /// costs. A log replays only under the setting it was recorded with.
     #[arg(long)]
     pub no_mmu: bool,
 

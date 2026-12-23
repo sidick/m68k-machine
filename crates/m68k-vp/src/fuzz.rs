@@ -13,16 +13,22 @@ use std::string::String;
 use std::vec::Vec;
 use std::{format, vec};
 
+use crate::bus::VpBus;
 use crate::cpu::*;
 use crate::decoder::decode_block;
-use crate::ir::{IrInstr, F_C, F_N, F_V, F_Z, MAX_EXPANSION};
+use crate::ir::{IrInstr, F_ALL, F_C, F_N, F_V, F_Z, MAX_EXPANSION};
+use crate::mmu::{Mmu, MmuBus};
 use crate::{BlockCache, BlockSlot, VpCore, VpExit, VpMemory};
-use m68k::core::memory::{AddressBus, LinearMemoryBus};
+use m68k::core::memory::LinearMemoryBus;
 use m68k::core::types::StepResult;
 use m68k::{CpuCore, CpuType};
 
 const MEM: usize = 0x2000;
 const CODE: u32 = 0x800;
+
+/// With translation: eight pages of data, then the tables.
+const MAPPED_MEM: usize = 0x10000;
+const TABLES: u32 = 0x8000;
 
 struct Rng(u64);
 impl Rng {
@@ -64,6 +70,132 @@ struct Case {
     sr: u16,
     code: Vec<u16>,
     mem_seed: u64,
+    pc: u32,
+    mmu: Option<Mapping>,
+}
+
+/// A random but mostly usable address space.
+#[derive(Clone)]
+struct Mapping {
+    tc: u32,
+    ttr: [u32; 4],
+    /// (address, descriptor)
+    tables: Vec<(u32, u32)>,
+    srp: u32,
+    urp: u32,
+    sfc: u32,
+    dfc: u32,
+}
+
+impl Mapping {
+    /// `keep` is the logical page that must stay mostly usable, so that
+    /// most cases get as far as running their instruction.
+    fn random(rng: &mut Rng) -> Mapping {
+        let tc = 0x8000
+            | if rng.next().is_multiple_of(4) {
+                0x4000
+            } else {
+                0
+            };
+        let mut tables = Vec::new();
+        // Two trees: root, pointer and page table each.
+        for tree in 0..2u32 {
+            let base = TABLES + tree * 0x1000;
+            let table = |rng: &mut Rng, next: u32| {
+                let w = if rng.next().is_multiple_of(40) { 4 } else { 0 };
+                let kind = if rng.next().is_multiple_of(40) {
+                    rng.next() & 1
+                } else {
+                    2 | rng.next() & 1
+                };
+                next | w | kind | rng.next() & 8
+            };
+            for i in 0..128 {
+                let d = table(rng, base + 0x200);
+                tables.push((base + i * 4, d));
+                let d = table(rng, base + 0x400);
+                tables.push((base + 0x200 + i * 4, d));
+            }
+            for i in 0..64 {
+                let page = |rng: &mut Rng| {
+                    let odds = |rng: &mut Rng, n: u32, bits: u32| {
+                        if rng.next().is_multiple_of(n) {
+                            bits
+                        } else {
+                            0
+                        }
+                    };
+                    (rng.next() & 7) << 12
+                        | rng.next() & 0x0778
+                        | odds(rng, 10, 4)
+                        | odds(rng, 10, 0x80)
+                        | if rng.next().is_multiple_of(12) {
+                            0
+                        } else {
+                            1 + (rng.next() & 1) * 2
+                        }
+                };
+                let at = base + 0x400 + i * 4;
+                if rng.next().is_multiple_of(8) {
+                    tables.push((at, (base + 0x600 + i * 4) | 2));
+                    let d = page(rng);
+                    tables.push((base + 0x600 + i * 4, d));
+                } else {
+                    let d = page(rng);
+                    tables.push((at, d));
+                }
+            }
+        }
+        let mut ttr = [0; 4];
+        for t in &mut ttr {
+            if rng.next().is_multiple_of(6) {
+                // A random high byte, so usually only part of the space.
+                *t = (rng.next() & 0xFFFF_6364) | 0x8000;
+            }
+        }
+        Mapping {
+            tc,
+            ttr,
+            tables,
+            srp: TABLES,
+            urp: if rng.next().is_multiple_of(2) {
+                TABLES
+            } else {
+                TABLES + 0x1000
+            },
+            sfc: rng.next() & 7,
+            dfc: rng.next() & 7,
+        }
+    }
+
+    /// Where a program running in `sup` state finds each of `words`
+    /// instruction words from `pc`, if anywhere. `mem` holds the tables; it
+    /// is left as it was.
+    fn code_addrs(&self, mem: &mut [u8], pc: u32, words: u32, sup: bool) -> Vec<Option<u32>> {
+        let mut cpu = CpuState::new();
+        (cpu.tc, cpu.ttr, cpu.srp, cpu.urp) = (self.tc, self.ttr, self.srp, self.urp);
+        let mut mmu = Mmu::new();
+        mmu.sync(&cpu);
+        let found = (0..words)
+            .map(|i| {
+                mmu.fault = None;
+                mmu.begin(sup, 0);
+                MmuBus {
+                    bus: &mut VpMemory::new(mem),
+                    mmu: &mut mmu,
+                }
+                .code_addr(pc + i * 2)
+            })
+            .collect();
+        self.put_tables(mem);
+        found
+    }
+
+    fn put_tables(&self, mem: &mut [u8]) {
+        for (at, d) in &self.tables {
+            mem[*at as usize..][..4].copy_from_slice(&d.to_be_bytes());
+        }
+    }
 }
 
 struct Oracle {
@@ -88,14 +220,29 @@ impl Storage {
     }
 }
 
+/// Physical address of each instruction word. The tables must be in `mem`.
+fn code_places(case: &Case, mem: &mut [u8]) -> Vec<Option<u32>> {
+    let words = case.code.len() as u32;
+    match &case.mmu {
+        None => (0..words).map(|i| Some(case.pc + i * 2)).collect(),
+        Some(m) => m.code_addrs(mem, case.pc, words, case.sr & SR_S != 0),
+    }
+}
+
 fn fill(mem: &mut [u8], case: &Case) {
     let mut rng = Rng(case.mem_seed);
     for w in mem.as_chunks_mut::<4>().0 {
         w.copy_from_slice(&rng.next().to_be_bytes());
     }
-    for (i, w) in case.code.iter().enumerate() {
-        let at = CODE as usize + i * 2;
-        mem[at..at + 2].copy_from_slice(&w.to_be_bytes());
+    if let Some(m) = &case.mmu {
+        m.put_tables(mem);
+    }
+    let at = code_places(case, mem);
+    for (w, at) in case.code.iter().zip(at) {
+        if let Some(at) = at {
+            let at = at as usize % mem.len();
+            mem[at..at + 2].copy_from_slice(&w.to_be_bytes());
+        }
     }
 }
 
@@ -118,11 +265,40 @@ impl Case {
                 },
             code,
             mem_seed: rng.next() as u64,
+            pc: CODE,
+            mmu: None,
+        }
+    }
+
+    /// The same with translation on, sometimes running across a page end.
+    fn random_mapped(rng: &mut Rng, code: Vec<u16>) -> Case {
+        let mut case = Case::random(rng, code);
+        case.mmu = Some(Mapping::random(rng));
+        case.pc = match rng.next() % 4 {
+            0 => 0x3FF0 + (rng.next() & 0xE),
+            _ => (rng.next() & 0x3F_F000) | 0x800,
+        };
+        case.regs[15] += rng.next() & 0x3_F000;
+        case.other_sp += rng.next() & 0x3_F000;
+        // Pointers near a page end, now and then.
+        for r in &mut case.regs[8..15] {
+            if rng.next().is_multiple_of(4) {
+                *r = *r & !0xFFF | 0xFFC | *r & 3;
+            }
+        }
+        case
+    }
+
+    fn mem_size(&self) -> usize {
+        if self.mmu.is_some() {
+            MAPPED_MEM
+        } else {
+            MEM
         }
     }
 
     fn oracle(&self) -> Oracle {
-        let mut mem = vec![0u8; MEM];
+        let mut mem = vec![0u8; self.mem_size()];
         fill(&mut mem, self);
         let mut cpu = CpuCore::new();
         cpu.set_cpu_type(CpuType::M68040);
@@ -134,7 +310,14 @@ impl Case {
             cpu.sp[4] = self.other_sp;
         }
         cpu.sp[6] = 0x1E00;
-        cpu.pc = CODE;
+        cpu.pc = self.pc;
+        if let Some(m) = &self.mmu {
+            cpu.mmu_tc = m.tc;
+            [cpu.itt0, cpu.itt1, cpu.dtt0, cpu.dtt1] = m.ttr;
+            (cpu.mmu_srp_aptr, cpu.mmu_crp_aptr) = (m.srp, m.urp);
+            (cpu.sfc, cpu.dfc) = (m.sfc, m.dfc);
+            cpu.pmmu_enabled = true;
+        }
         Oracle {
             cpu,
             bus: LinearMemoryBus::from_vec(mem),
@@ -153,7 +336,12 @@ impl Case {
             core.cpu.isp = self.other_sp;
         }
         core.cpu.msp = 0x1E00;
-        core.cpu.pc = CODE;
+        core.cpu.pc = self.pc;
+        if let Some(m) = &self.mmu {
+            let cpu = &mut core.cpu;
+            (cpu.tc, cpu.ttr, cpu.srp, cpu.urp) = (m.tc, m.ttr, m.srp, m.urp);
+            (cpu.sfc, cpu.dfc) = (m.sfc, m.dfc);
+        }
     }
 }
 
@@ -174,6 +362,15 @@ fn undefined_flags(op: u16, ovf: bool) -> u8 {
 /// Compare the two cores after a run; `mask` hides undefined CCR bits.
 fn diff(o: &Oracle, core: &VpCore, mem: &[u8], mask: u8, frame: Option<u32>) -> Option<String> {
     let c = &core.cpu;
+    if c.halted != o.cpu.is_halted() {
+        return Some(format!("halted vp={} rs={}", c.halted, o.cpu.is_halted()));
+    }
+    if c.halted {
+        return None; // how far a double fault got is nobody's contract
+    }
+    if c.mmusr != o.cpu.mmu_sr {
+        return Some(format!("MMUSR vp={:#x} rs={:#x}", c.mmusr, o.cpu.mmu_sr));
+    }
     for i in 0..16 {
         if c.r[i] != o.cpu.dar[i] {
             let n = if i < 8 { 'D' } else { 'A' };
@@ -224,13 +421,68 @@ fn same_exit(vp: VpExit, rs: StepResult) -> bool {
 
 /// Run one instruction on both cores. `Ok(true)` when this core executed
 /// it, `Ok(false)` when it called out.
+/// A privileged instruction with extension words, in user state: m68k-rs
+/// checks privilege before fetching them.
+fn early_privilege(case: &Case) -> bool {
+    let op = case.code[0];
+    case.sr & SR_S == 0 && (op & 0xFF00 == 0x0E00 || op & 0xFFC0 == 0x40C0 || op & 0xFFC0 == 0x46C0)
+}
+
+fn at_page_end(case: &Case) -> bool {
+    case.mmu.is_some() && case.pc & 0xFFF > 0xFE8
+}
+
+/// Whether `mem` holds a fresh access error frame at `sp`.
+fn access_error_at(core: &mut VpCore, mem: &[u8], sp: u32) -> bool {
+    let byte = |core: &mut VpCore, n| mem[stacked(core, mem, sp.wrapping_add(n)) as usize];
+    core.cpu.mmu.on && byte(core, 6) == 0x70 && byte(core, 7) == 8
+}
+
+/// Whether both cores have just taken an access error on an instruction
+/// fetch.
+fn fetch_fault(core: &mut VpCore, o: &Oracle) -> bool {
+    let (mem, sp) = (o.bus.as_slice(), o.cpu.dar[15]);
+    core.cpu.r[15] == sp
+        && access_error_at(core, mem, sp)
+        && mem[stacked(core, mem, sp.wrapping_add(0x0D)) as usize] & 3 == 2
+}
+
+/// Physical address of the CCR byte in the frame at A7.
+fn stacked_ccr(core: &mut VpCore, buf: &[u8]) -> u32 {
+    stacked(core, buf, core.cpu.r[15].wrapping_add(1))
+}
+
+/// Physical address of the supervisor stack byte at `at`.
+fn stacked(core: &mut VpCore, buf: &[u8], at: u32) -> u32 {
+    let size = buf.len() as u32;
+    let mut copy = buf.to_vec();
+    let cpu = &mut core.cpu;
+    let at = if cpu.mmu.on {
+        cpu.mmu.begin(cpu.state.supervisor(), 0);
+        let found = MmuBus {
+            bus: &mut VpMemory::new(&mut copy),
+            mmu: &mut cpu.mmu,
+        }
+        .ptest(at, 5, false);
+        if found & 2 != 0 {
+            at // transparent
+        } else {
+            let page = if cpu.tc & 0x4000 != 0 { 0x1FFF } else { 0xFFF };
+            found & !page | at & page
+        }
+    } else {
+        at
+    };
+    at & (size - 1)
+}
+
 fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String> {
     let mut o = case.oracle();
     case.load(core, buf);
     let mut mem = VpMemory::new(buf);
     let r = core.run_hooked(&mut mem, 1, |_, _| true);
     if r.exit == VpExit::Unimplemented {
-        return if core.cpu.pc == CODE && core.cpu.r[..16] == case.regs {
+        return if core.cpu.pc == case.pc && core.cpu.r[..16] == case.regs {
             Ok(false)
         } else {
             Err("callout disturbed state".into())
@@ -246,10 +498,17 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
         // before noticing they are not instructions.
         return Ok(false);
     }
+    let illegal = r.exit == VpExit::Illegal || matches!(rs, StepResult::IllegalInstruction { .. });
+    if illegal && at_page_end(case) {
+        // How many extension words an illegal instruction fetches before
+        // it is recognized decides whether the next page is touched, and
+        // is not architectural.
+        return Ok(false);
+    }
     if r.exit == VpExit::Illegal && matches!(rs, StepResult::Ok { .. }) {
         // m68k-rs takes some malformed encodings' exception internally
         // rather than surfacing it; the architectural result must agree.
-        core.cpu.exception(&mut mem, VEC_ILLEGAL, CODE, None);
+        core.cpu.exception(&mut mem, VEC_ILLEGAL, case.pc, None);
     } else if !same_exit(r.exit, rs) {
         return Err(format!("exit vp={:?} rs={rs:?}", r.exit));
     } else {
@@ -263,7 +522,7 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
             _ => 0,
         };
         if vec != 0 {
-            core.cpu.exception(&mut mem, vec, CODE, None);
+            core.cpu.exception(&mut mem, vec, case.pc, None);
             match r.exit {
                 VpExit::Illegal => o.cpu.take_illegal_exception(&mut o.bus),
                 VpExit::Aline => o.cpu.take_aline_exception(&mut o.bus),
@@ -271,10 +530,41 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
             };
         }
     }
+    let bitfield = case.code[0] & 0xF8C0 == 0xE8C0;
+    if fetch_fault(core, &o) || bitfield && access_error_at(core, buf, core.cpu.r[15]) {
+        // The size of a refused instruction fetch: m68k-rs reports how its
+        // decoder asked, a 68040 always fetches longs. And of a bit field
+        // three bytes wide: m68k-rs says long, this core makes it a word
+        // and a byte.
+        for mem in [&mut *buf, o.bus.as_mut_slice()] {
+            let sp = core.cpu.r[15];
+            for status in [0x0D, 0x0F] {
+                let at = stacked(core, mem, sp.wrapping_add(status)) as usize;
+                mem[at] &= !0x60;
+            }
+            let at = stacked(core, mem, sp.wrapping_add(0x0C)) as usize;
+            mem[at] &= !0x08;
+            for data in 0x1C..0x20 {
+                let at = stacked(core, mem, sp.wrapping_add(data)) as usize;
+                mem[at] = 0;
+            }
+        }
+    }
+    let faulted = core.cpu.halted
+        || early_privilege(case)
+        || o.cpu.is_halted()
+        || access_error_at(core, buf, core.cpu.r[15])
+        || access_error_at(core, o.bus.as_slice(), o.cpu.dar[15]);
     let ovf = core.cpu.ccr & F_V != 0 && o.cpu.get_sr() & F_V as u16 != 0;
     let mask = undefined_flags(case.code[0], ovf);
-    let frame = (core.cpu.pc != CODE).then(|| core.cpu.r[15].wrapping_add(1) & (MEM as u32 - 1));
+    let frame = (core.cpu.pc != case.pc).then(|| stacked_ccr(core, buf));
     match diff(&o, core, buf, mask, frame) {
+        // At a page end m68k-rs reads operands before the last extension
+        // words, this core after, so a different fault can win.
+        Some(_) if at_page_end(case) && faulted => Ok(false),
+        // m68k-rs's LINK.L fetches its displacement even after the push was
+        // refused, from the handler it is about to enter.
+        Some(_) if case.code[0] & 0xFFF8 == 0x4808 && faulted => Ok(false),
         Some(d) => Err(d),
         None => Ok(true),
     }
@@ -287,25 +577,47 @@ fn family(op: u16) -> u16 {
 
 #[test]
 fn every_opcode_matches_m68k_rs() {
+    opcodes(false);
+}
+
+/// The same under random page tables: translation, faults and their
+/// frames, restart state, and the tables' own U and M bits.
+#[test]
+fn every_opcode_matches_m68k_rs_through_the_mmu() {
+    opcodes(true);
+}
+
+fn opcodes(mapped: bool) {
     let (rounds, seed) = (env("VP_FUZZ_ROUNDS", 4), env("VP_FUZZ_SEED", 1));
     let mut store = Storage::new();
     let mut core = store.core();
-    let mut buf = vec![0u8; MEM];
+    let mut buf = vec![0u8; if mapped { MAPPED_MEM } else { MEM }];
     let mut bad: BTreeMap<u16, (u32, String)> = BTreeMap::new();
     let (mut ran, mut called_out, mut failures) = (0u64, 0u64, 0u64);
-    for op in 0..=0xFFFFu16 {
+    // An unoptimized build takes every seventh opcode, which still reaches
+    // every family and register.
+    let step = if cfg!(debug_assertions) { 7 } else { 1 };
+    for op in (0..=0xFFFFu16).step_by(step) {
         let mut rng = Rng(seed << 32 | op as u64);
         for _ in 0..rounds {
             let mut code = vec![op];
             code.extend((0..11).map(|_| rng.operand() as u16));
-            let case = Case::random(&mut rng, code);
+            let case = if mapped {
+                Case::random_mapped(&mut rng, code)
+            } else {
+                Case::random(&mut rng, code)
+            };
             match single(&case, &mut core, &mut buf) {
                 Ok(true) => ran += 1,
                 Ok(false) => called_out += 1,
                 Err(e) => {
                     failures += 1;
-                    let what =
-                        format!("{op:04x} {:04x?} sr={:04x}: {e}", &case.code[1..5], case.sr);
+                    let what = format!(
+                        "{op:04x} {:04x?} sr={:04x} pc={:x}: {e}",
+                        &case.code[1..5],
+                        case.sr,
+                        case.pc
+                    );
                     bad.entry(family(op)).or_insert((0, what)).0 += 1;
                 }
             }
@@ -352,27 +664,64 @@ fn random_block(rng: &mut Rng) -> Vec<u16> {
 /// Whole blocks with the liveness pass on, compared at the block's end.
 #[test]
 fn random_blocks_match_m68k_rs() {
-    let rounds = env("VP_FUZZ_BLOCKS", 60_000);
+    blocks(false);
+}
+
+#[test]
+fn random_blocks_match_m68k_rs_through_the_mmu() {
+    blocks(true);
+}
+
+fn blocks(mapped: bool) {
+    let rounds = env(
+        "VP_FUZZ_BLOCKS",
+        if cfg!(debug_assertions) {
+            10_000
+        } else {
+            60_000
+        },
+    );
     let mut rng = Rng(env("VP_FUZZ_SEED", 1) << 32 | 0xB10C);
     let mut store = Storage::new();
     let mut core = store.core();
-    let mut buf = vec![0u8; MEM];
-    let (mut ran, mut skipped, mut failures) = (0u32, 0u32, Vec::new());
+    let mut buf = vec![0u8; if mapped { MAPPED_MEM } else { MEM }];
+    let (mut ran, mut skipped, mut faults, mut failures) = (0u32, 0u32, 0u32, Vec::new());
     'case: for _ in 0..rounds {
         let code = random_block(&mut rng);
-        let case = Case::random(&mut rng, code);
-        let code_bytes: Vec<u8> = case.code.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let case = if mapped {
+            Case::random_mapped(&mut rng, code)
+        } else {
+            Case::random(&mut rng, code)
+        };
         let mut o = case.oracle();
+        let before = o.bus.as_slice().to_vec();
+        // What must not change under a running block: its code, and what
+        // the tables say apart from the history bits.
+        let mut fixed: Vec<(usize, u8)> = Vec::new();
+        for at in code_places(&case, &mut before.clone())
+            .into_iter()
+            .flatten()
+        {
+            let at = at as usize % before.len();
+            fixed.extend([(at, 0xFF), (at + 1, 0xFF)]);
+        }
+        if let Some(m) = &case.mmu {
+            for (at, _) in &m.tables {
+                let at = *at as usize;
+                fixed.extend([(at, 0xFF), (at + 1, 0xFF), (at + 2, 0xFF), (at + 3, 0xE7)]);
+            }
+        }
         case.load(&mut core, &mut buf);
         let mut mem = VpMemory::new(&mut buf);
         let r = core.run(&mut mem, 1, &[]);
-        if r.exit != VpExit::BudgetExhausted {
+        if r.exit != VpExit::BudgetExhausted && !core.cpu.halted {
             failures.push(format!("{:04x?}: exit {:?}", case.code, r.exit));
             continue;
         }
         for _ in 0..r.instructions {
             let divide = {
-                let op = o.bus.read_word(o.cpu.pc);
+                let i = o.cpu.pc.wrapping_sub(case.pc) as usize / 2;
+                let op = case.code.get(i).copied().unwrap_or(0);
                 op & 0xF0C0 == 0x80C0 || op & 0xFFC0 == 0x4C40
             };
             o.cpu.step(&mut o.bus);
@@ -382,25 +731,199 @@ fn random_blocks_match_m68k_rs() {
             }
             // Wrote on itself without a cache flush. Checked after every
             // step: a patched instruction can put the original bytes back.
-            if o.bus.as_slice()[CODE as usize..][..code_bytes.len()] != code_bytes[..] {
+            let now = o.bus.as_slice();
+            if fixed.iter().any(|&(at, m)| (now[at] ^ before[at]) & m != 0) {
                 skipped += 1;
                 continue 'case;
             }
         }
-        match diff(&o, &core, &buf, 0, None) {
+        let sp = core.cpu.r[15];
+        let mut frame = None;
+        if mapped && access_error_at(&mut core, &buf, sp) {
+            // Flags that were dead at the refused instruction are not kept
+            // up to date, so neither is the stacked CCR (docs/cpu-core-c2.md).
+            core.cpu.ccr = o.cpu.get_sr() as u8;
+            frame = Some(stacked_ccr(&mut core, &buf));
+        }
+        if mapped && (core.cpu.halted || frame.is_some()) {
+            // Compared in detail one instruction at a time, above.
+            let same = core.cpu.halted == o.cpu.is_halted()
+                && (core.cpu.halted
+                    || core.cpu.r[..16] == o.cpu.dar && {
+                        // The vector may be mapped onto the stacked SR.
+                        let d = core.cpu.pc ^ o.cpu.pc;
+                        (0..4).any(|byte| d & !(0x1F << (byte * 8)) == 0)
+                    });
+            if same {
+                faults += 1;
+                continue;
+            }
+        }
+        if at_page_end(&case) && early_privilege(&case) {
+            skipped += 1;
+            continue;
+        }
+        match diff(
+            &o,
+            &core,
+            &buf,
+            if frame.is_some() { F_ALL } else { 0 },
+            frame,
+        ) {
             None => ran += 1,
-            Some(d) => failures.push(format!("{:04x?} sr={:04x}: {d}", case.code, case.sr)),
+            Some(d) => failures.push(format!(
+                "{:04x?} sr={:04x} pc={:x}: {d}",
+                case.code, case.sr, case.pc
+            )),
         }
     }
     std::println!(
-        "blocks: {ran} matched, {skipped} skipped, {} failed",
+        "blocks: {ran} matched, {faults} ended in the same fault, {skipped} skipped, {} failed",
         failures.len()
     );
     for f in failures.iter().take(20) {
         std::println!("  {f}");
     }
     assert!(failures.is_empty());
-    assert!(ran as u64 > rounds / 2, "most cases were skipped");
+    assert!(
+        (ran + faults) as u64 > rounds / 2,
+        "most cases were skipped"
+    );
+}
+
+/// Run a program whose pages map to themselves, except that logical page 5
+/// is invalid, on both cores, `vp` both one instruction and one block at a
+/// time. The access error handler is `handler`. D7 counts how often it ran.
+fn program(code: &[u16], handler: &[u16], steps: u32) -> VpCpu {
+    const ROOT: u32 = TABLES;
+    let mut tables = vec![(ROOT, 0x8202), (ROOT + 0x200, 0x8402)];
+    for page in 0..16 {
+        let valid = (page != 5) as u32;
+        tables.push((ROOT + 0x400 + page * 4, page << 12 | valid));
+    }
+    let mut regs = [0; 16];
+    regs[8] = 0x5000; // A0: the invalid page
+    regs[9] = ROOT + 0x400; // A1: the page descriptors
+    regs[10] = 0x6000; // A2, A3: two ordinary pages
+    regs[11] = 0x7000;
+    regs[15] = 0x4000;
+    let case = Case {
+        regs,
+        other_sp: 0x3F00,
+        sr: 0x2000,
+        code: code.to_vec(),
+        mem_seed: 1,
+        pc: 0x1000,
+        mmu: Some(Mapping {
+            tc: 0x8000,
+            ttr: [0; 4],
+            tables,
+            srp: ROOT,
+            urp: ROOT,
+            sfc: 0,
+            dfc: 0,
+        }),
+    };
+    let patch = |mem: &mut [u8]| {
+        mem[8..12].copy_from_slice(&0x2000u32.to_be_bytes());
+        for (at, words) in [
+            (0x2000, handler),
+            // Two versions of a subroutine: MOVEQ #1/#2,D1; RTS.
+            (0x6100, &[0x7201, 0x4E75][..]),
+            (0x7100, &[0x7202, 0x4E75][..]),
+        ] {
+            for (i, w) in words.iter().enumerate() {
+                mem[at + i * 2..][..2].copy_from_slice(&w.to_be_bytes());
+            }
+        }
+    };
+    let mut end = None;
+    for hooked in [true, false] {
+        let mut o = case.oracle();
+        patch(o.bus.as_mut_slice());
+        let mut store = Storage::new();
+        let mut core = store.core();
+        let mut buf = vec![0; MAPPED_MEM];
+        case.load(&mut core, &mut buf);
+        patch(&mut buf);
+        let mut mem = VpMemory::new(&mut buf);
+        let r = if hooked {
+            core.run_hooked(&mut mem, steps, |_, _| true)
+        } else {
+            core.run(&mut mem, steps, &[])
+        };
+        assert_eq!(r.exit, VpExit::BudgetExhausted);
+        for _ in 0..r.instructions {
+            o.cpu.step(&mut o.bus);
+        }
+        assert_eq!(diff(&o, &core, &buf, 0, None), None, "hooked: {hooked}");
+        end = Some(core.cpu.clone());
+    }
+    end.unwrap()
+}
+
+/// The handler makes the page valid and RTE restarts the instruction.
+#[test]
+fn a_handler_can_supply_the_page() {
+    let cpu = program(
+        &[
+            0x20FC, 0x1234, 0x5678, // MOVE.L #$12345678,(A0)+
+            0x2020, // MOVE.L -(A0),D0
+            0x60FE, // BRA.S *
+        ],
+        &[
+            0x5287, // ADDQ.L #1,D7
+            0x00A9, 0x0000, 0x0001, 0x0014, // ORI.L #1,(5*4,A1)
+            0xF518, // PFLUSHA
+            0x4E73, // RTE
+        ],
+        20,
+    );
+    assert_eq!((cpu.r[0], cpu.r[7], cpu.r[8]), (0x1234_5678, 1, 0x5000));
+}
+
+/// The handler clears WB3S.V: the write counts as done, the rest of the
+/// instruction still happens, and the next write faults afresh.
+#[test]
+fn a_handler_can_take_over_the_write() {
+    let cpu = program(
+        &[
+            0x20FC, 0x1234, 0x5678, // MOVE.L #$12345678,(A0)+
+            0x30FC, 0x0001, // MOVE.W #1,(A0)+
+            0x60FE, // BRA.S *
+        ],
+        &[
+            0x5287, // ADDQ.L #1,D7
+            0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
+            0x4E73, // RTE
+        ],
+        20,
+    );
+    assert_eq!((cpu.r[7], cpu.r[8]), (2, 0x5006));
+}
+
+/// After a remap and PFLUSHA, data and code both come from the new page,
+/// with no instruction cache flush: a 68040's caches are physical.
+#[test]
+fn a_remapped_page_takes_effect() {
+    let cpu = program(
+        &[
+            0x246A, 0x0100, // MOVEA.L ($100,A2),A2
+            0x4EB8, 0x6100, // JSR $6100.W
+            0x2401, // MOVE.L D1,D2
+            0x237C, 0x0000, 0x7001, 0x0018, // MOVE.L #$7001,(6*4,A1)
+            0xF518, // PFLUSHA
+            0x4EB8, 0x6100, // JSR $6100.W
+            0x2638, 0x6100, // MOVE.L $6100.W,D3
+            0x60FE, // BRA.S *
+        ],
+        &[0x4E73],
+        20,
+    );
+    assert_eq!(
+        (cpu.r[2], cpu.r[1], cpu.r[3], cpu.r[10]),
+        (1, 2, 0x7202_4E75, 0x7201_4E75)
+    );
 }
 
 fn env(name: &str, default: u64) -> u64 {

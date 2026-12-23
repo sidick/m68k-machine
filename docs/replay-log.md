@@ -436,8 +436,8 @@ device concern removed:
 
 ### How a second-core player would differ
 
-*Built 2026-12-23:* `--cpu-core vp` replays m68k-rs logs recorded with
-`--no-mmu`, and needed no undefined-flag masking (`docs/cpu-core-c2.md`).
+*Built 2026-12-23:* `--cpu-core vp` replays m68k-rs logs, MMU
+included, and needed no undefined-flag masking (`docs/cpu-core-c2.md`).
 The text below is the plan as written beforehand.
 
 Nothing in `Player`'s own design assumes the replaying core is

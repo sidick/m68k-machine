@@ -10,6 +10,7 @@
 use crate::bus::VpBus;
 use crate::cpu::*;
 use crate::ir::*;
+use crate::mmu::{access_error, MmuBus};
 
 /// Where a decoded block lives in the op arena.
 #[derive(Clone, Copy, Debug)]
@@ -18,6 +19,10 @@ pub struct BlockSlot {
     start: u32,
     /// Zero marks an empty slot; a decoded block has at least one op.
     len: u32,
+    /// Physical address of `pc`, and of the second page if the block's one
+    /// instruction runs onto it. Only used with translation on.
+    phys: u32,
+    second: Option<u32>,
 }
 
 impl BlockSlot {
@@ -25,6 +30,8 @@ impl BlockSlot {
         pc: 0,
         start: 0,
         len: 0,
+        phys: 0,
+        second: None,
     };
 }
 
@@ -83,6 +90,32 @@ impl<'a> BlockCache<'a> {
         &self.ops[s.start as usize..(s.start + s.len) as usize]
     }
 
+    /// [`Self::get`] with translation on: the block must also still be
+    /// where it was in physical memory. `None` means the first instruction
+    /// cannot be fetched, with the fault recorded.
+    #[inline(always)]
+    fn get_mapped<B: VpBus>(&mut self, t: &mut MmuBus<'_, B>, pc: u32) -> Option<&[IrInstr]> {
+        let phys = t.code_addr(pc)?;
+        let i = (pc >> 1) as usize & (self.slots.len() - 1);
+        let mut s = self.slots[i];
+        let mut found = s.pc == pc && s.len != 0 && s.phys == phys;
+        if found {
+            if let Some(second) = s.second {
+                found = t.code_addr((pc | 0xFFF).wrapping_add(1))? == second;
+            }
+        }
+        if !found {
+            s = self.decode(t, pc, i);
+            if s.len == 0 {
+                return None;
+            }
+            s.phys = phys;
+            s.second = t.second_page();
+            self.slots[i] = s;
+        }
+        Some(&self.ops[s.start as usize..(s.start + s.len) as usize])
+    }
+
     #[cold]
     #[inline(never)]
     fn decode<B: VpBus>(&mut self, bus: &mut B, pc: u32, i: usize) -> BlockSlot {
@@ -95,6 +128,8 @@ impl<'a> BlockCache<'a> {
             pc,
             start: self.used as u32,
             len: len as u32,
+            phys: 0,
+            second: None,
         };
         self.used += len;
         self.slots[i] = slot;
@@ -195,8 +230,27 @@ impl<'a> VpCore<'a> {
                     exit: VpExit::BudgetExhausted,
                 };
             }
+            if self.cpu.mmu.on {
+                let exit = self.run_mapped_block(bus, &mut n);
+                if exit == Some(VpExit::Stopped) && self.cpu.irq_serviceable() {
+                    continue; // never really stopped
+                }
+                if let Some(exit) = exit {
+                    return VpRunResult {
+                        instructions: n,
+                        exit,
+                    };
+                }
+                if bus.take_boundary_request() {
+                    return VpRunResult {
+                        instructions: n,
+                        exit: VpExit::BoundaryRequested,
+                    };
+                }
+                continue;
+            }
             let block = self.cache.get(bus, pc);
-            let cpu = &mut self.cpu;
+            let cpu = &mut self.cpu.state;
             let mut exit = None;
             let mut last = &block[0];
             let mut next = None;
@@ -238,6 +292,61 @@ impl<'a> VpCore<'a> {
         }
     }
 
+    /// One block with translation on. A refused access undoes its
+    /// instruction and enters the access error handler, which counts as
+    /// one instruction, as every other exception does.
+    fn run_mapped_block<B: VpBus>(&mut self, bus: &mut B, n: &mut u32) -> Option<VpExit> {
+        let VpCpu { state: cpu, mmu } = &mut self.cpu;
+        let sup = cpu.supervisor();
+        mmu.begin(sup, cpu.pc);
+        let mut t = MmuBus { bus, mmu };
+        let mut undo = Undo::new(cpu);
+        let Some(block) = self.cache.get_mapped(&mut t, cpu.pc) else {
+            cpu.ppc = cpu.pc;
+            access_error(cpu, &mut t);
+            *n += 1;
+            return None;
+        };
+        let mut last = &block[0];
+        for instr in block {
+            last = instr;
+            let flow = exec(cpu, &mut t, instr);
+            if t.mmu.fault.is_some() {
+                undo.restore(cpu);
+                cpu.ppc = instr.pc;
+                access_error(cpu, &mut t);
+                *n += 1;
+                return None;
+            }
+            match flow {
+                Flow::Next => {
+                    if instr.retire {
+                        *n += 1;
+                        t.mmu.retired();
+                        undo = Undo::new(cpu);
+                        // Only an instruction that ends the block changes S.
+                        t.mmu.begin(sup, instr.next_pc());
+                    }
+                }
+                Flow::Jump(pc) => {
+                    *n += 1;
+                    t.mmu.retired();
+                    cpu.ppc = instr.pc;
+                    cpu.pc = pc;
+                    return None;
+                }
+                Flow::Exit(e) => {
+                    cpu.ppc = instr.pc;
+                    *n += settle_exit(cpu, instr, e);
+                    return Some(e);
+                }
+            }
+        }
+        cpu.ppc = last.pc;
+        cpu.pc = last.next_pc();
+        None
+    }
+
     /// Run up to `budget` instructions, calling `hook` after each one with
     /// PC, `ppc` and the SR exact. The hook returns false to stop. It is
     /// not called for STOP, for surfaced traps or for interrupt entry. A
@@ -262,12 +371,57 @@ impl<'a> VpCore<'a> {
                     exit: VpExit::BudgetExhausted,
                 };
             }
-            let block = self.cache.get(bus, self.cpu.pc);
             let cpu = &mut self.cpu;
+            let on = cpu.mmu.on;
+            let mut undo = if on { Undo::new(cpu) } else { Undo::NONE };
+            let block = if on {
+                cpu.mmu.begin(cpu.state.supervisor(), cpu.state.pc);
+                let mut t = MmuBus {
+                    bus,
+                    mmu: &mut cpu.mmu,
+                };
+                match self.cache.get_mapped(&mut t, cpu.state.pc) {
+                    Some(block) => block,
+                    None => {
+                        cpu.state.ppc = cpu.state.pc;
+                        access_error(&mut cpu.state, &mut t);
+                        n += 1;
+                        if !hook(cpu, bus) || bus.take_boundary_request() {
+                            return VpRunResult {
+                                instructions: n,
+                                exit: VpExit::BoundaryRequested,
+                            };
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                self.cache.get(bus, cpu.pc)
+            };
             for instr in block {
                 let trace = cpu.sys & (SR_T1 | SR_T0);
                 cpu.took_exception = false;
-                let (next, jumped) = match exec(cpu, bus, instr) {
+                let flow = if on {
+                    let mut t = MmuBus {
+                        bus,
+                        mmu: &mut cpu.mmu,
+                    };
+                    let flow = exec(&mut cpu.state, &mut t, instr);
+                    if t.mmu.fault.is_some() {
+                        undo.restore(&mut cpu.state);
+                        cpu.state.ppc = instr.pc;
+                        access_error(&mut cpu.state, &mut t);
+                        Flow::Jump(cpu.state.pc)
+                    } else {
+                        if instr.retire {
+                            t.mmu.retired();
+                        }
+                        flow
+                    }
+                } else {
+                    exec(&mut cpu.state, bus, instr)
+                };
+                let (next, jumped) = match flow {
                     Flow::Next if !instr.retire => continue,
                     Flow::Next => (instr.next_pc(), false),
                     Flow::Jump(pc) => (pc, true),
@@ -299,8 +453,16 @@ impl<'a> VpCore<'a> {
                         exit: VpExit::BoundaryRequested,
                     };
                 }
-                if cpu.pc != instr.next_pc() || cpu.irq_serviceable() || cpu.flush_pending {
+                if cpu.pc != instr.next_pc()
+                    || cpu.irq_serviceable()
+                    || cpu.flush_pending
+                    || cpu.mmu_pending
+                {
                     break;
+                }
+                if on {
+                    undo = Undo::new(cpu);
+                    cpu.mmu.begin(cpu.state.supervisor(), cpu.state.pc);
                 }
                 if n >= budget {
                     return VpRunResult {
@@ -315,12 +477,19 @@ impl<'a> VpCore<'a> {
     /// Work due between blocks: a pending code flush, then interrupts.
     #[inline(always)]
     fn boundary<B: VpBus>(&mut self, bus: &mut B) -> Option<VpExit> {
+        if self.cpu.halted {
+            return Some(VpExit::Stopped);
+        }
+        self.cpu.sync_mmu();
         if self.cpu.flush_pending {
             self.cpu.flush_pending = false;
             self.cache.flush();
         }
         if self.cpu.irq_level != 0 && self.cpu.irq_serviceable() {
             self.cpu.service_irq(bus);
+            if self.cpu.halted {
+                return Some(VpExit::Stopped);
+            }
         }
         if self.cpu.stopped {
             if self.cpu.supervisor() {
@@ -335,9 +504,44 @@ impl<'a> VpCore<'a> {
     }
 }
 
+/// What a refused access puts back: everything an instruction can change
+/// before its last memory access.
+struct Undo {
+    r: [u32; 16],
+    ccr: u8,
+    sys: u16,
+}
+
+impl Undo {
+    const NONE: Undo = Undo {
+        r: [0; 16],
+        ccr: 0,
+        sys: 0,
+    };
+
+    #[inline(always)]
+    fn new(cpu: &CpuState) -> Self {
+        let mut r = [0; 16];
+        r.copy_from_slice(&cpu.r[..16]);
+        Undo {
+            r,
+            ccr: cpu.ccr,
+            sys: cpu.sys,
+        }
+    }
+
+    #[cold]
+    fn restore(&self, cpu: &mut CpuState) {
+        // The active stack pointer lives in `r`, so its bank needs nothing.
+        cpu.r[..16].copy_from_slice(&self.r);
+        cpu.ccr = self.ccr;
+        cpu.sys = self.sys;
+    }
+}
+
 /// Put PC where each exit's contract says. Returns how many instructions
 /// the exit itself retired: STOP completes, surfaced traps do not.
-fn settle_exit(cpu: &mut VpCpu, instr: &IrInstr, exit: VpExit) -> u32 {
+fn settle_exit(cpu: &mut CpuState, instr: &IrInstr, exit: VpExit) -> u32 {
     match exit {
         VpExit::Stopped => {
             cpu.pc = instr.next_pc();
@@ -368,6 +572,8 @@ fn syncs(op: &Op, jumped: bool) -> bool {
                 | Op::Cas { .. }
                 | Op::Un { op: UnOp::Tas, .. }
                 | Op::Pflush
+                | Op::Ptest { .. }
+                | Op::Moves { .. }
         )
 }
 
@@ -405,7 +611,7 @@ fn sext(v: u32, size: Size) -> u32 {
 }
 
 #[inline(always)]
-fn index(cpu: &VpCpu, idx: Reg, sc: u8) -> u32 {
+fn index(cpu: &CpuState, idx: Reg, sc: u8) -> u32 {
     let v = r!(cpu, idx);
     let v = if sc & 4 != 0 { v } else { v as i16 as u32 };
     v << (sc & 3)
@@ -413,7 +619,7 @@ fn index(cpu: &VpCpu, idx: Reg, sc: u8) -> u32 {
 
 /// Address of a memory operand, applying `(An)+` / `-(An)`.
 #[inline(always)]
-fn addr(cpu: &mut VpCpu, ea: Ea) -> u32 {
+fn addr(cpu: &mut CpuState, ea: Ea) -> u32 {
     match ea {
         Ea::Ind(n) => r!(cpu, n),
         Ea::Post(n, step) => {
@@ -447,7 +653,7 @@ fn addr(cpu: &mut VpCpu, ea: Ea) -> u32 {
 /// Operand value, in the low bits; bits above `size` are unspecified for
 /// registers.
 #[inline(always)]
-fn value<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, ea: Ea, size: Size) -> u32 {
+fn value<B: VpBus>(cpu: &mut CpuState, bus: &mut B, ea: Ea, size: Size) -> u32 {
     match ea {
         Ea::Reg(n) => r!(cpu, n),
         Ea::Imm(v) => v,
@@ -459,7 +665,7 @@ fn value<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, ea: Ea, size: Size) -> u32 {
 }
 
 #[inline(always)]
-fn set_reg(cpu: &mut VpCpu, n: Reg, v: u32, size: Size) {
+fn set_reg(cpu: &mut CpuState, n: Reg, v: u32, size: Size) {
     let m = size.mask();
     let slot = &mut r!(cpu, n);
     *slot = *slot & !m | v & m;
@@ -467,7 +673,7 @@ fn set_reg(cpu: &mut VpCpu, n: Reg, v: u32, size: Size) {
 
 /// Write a result to a register or memory operand not read beforehand.
 #[inline(always)]
-fn store<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, ea: Ea, v: u32, size: Size) {
+fn store<B: VpBus>(cpu: &mut CpuState, bus: &mut B, ea: Ea, v: u32, size: Size) {
     if let Ea::Reg(n) = ea {
         set_reg(cpu, n, v, size);
     } else {
@@ -479,11 +685,11 @@ fn store<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, ea: Ea, v: u32, size: Size) {
 /// Read-modify-write of an operand whose address is formed once.
 #[inline(always)]
 fn modify<B: VpBus>(
-    cpu: &mut VpCpu,
+    cpu: &mut CpuState,
     bus: &mut B,
     ea: Ea,
     size: Size,
-    f: impl FnOnce(&mut VpCpu, u32) -> u32,
+    f: impl FnOnce(&mut CpuState, u32) -> u32,
 ) {
     if let Ea::Reg(n) = ea {
         let v = f(cpu, r!(cpu, n));
@@ -497,7 +703,7 @@ fn modify<B: VpBus>(
 }
 
 #[inline(always)]
-fn put_flags(cpu: &mut VpCpu, f: u8, wanted: u8) {
+fn put_flags(cpu: &mut CpuState, f: u8, wanted: u8) {
     cpu.ccr = cpu.ccr & !wanted | f & wanted;
 }
 
@@ -515,7 +721,7 @@ fn flags(n: bool, z: bool, v: bool, c: bool) -> u8 {
 
 /// `b op a` in 68k operand order: `a` is the destination.
 #[inline(always)]
-fn alu(cpu: &mut VpCpu, op: AluOp, a: u32, b: u32, size: Size, fl: u8) -> u32 {
+fn alu(cpu: &mut CpuState, op: AluOp, a: u32, b: u32, size: Size, fl: u8) -> u32 {
     let logic = match op {
         AluOp::Add | AluOp::Sub | AluOp::Cmp => {
             if fl == 0 {
@@ -550,7 +756,7 @@ fn alu(cpu: &mut VpCpu, op: AluOp, a: u32, b: u32, size: Size, fl: u8) -> u32 {
 }
 
 /// ADDX/SUBX/NEGX: X takes part, and Z is only ever cleared.
-fn addx(cpu: &mut VpCpu, sub: bool, a: u32, b: u32, size: Size, fl: u8) -> u32 {
+fn addx(cpu: &mut CpuState, sub: bool, a: u32, b: u32, size: Size, fl: u8) -> u32 {
     let m = size.mask() as u64;
     let x = (cpu.ccr >> 4 & 1) as u64;
     let (a, b) = (a as u64 & m, b as u64 & m);
@@ -576,7 +782,7 @@ fn addx(cpu: &mut VpCpu, sub: bool, a: u32, b: u32, size: Size, fl: u8) -> u32 {
 
 /// ABCD/SBCD/NBCD. N and V are undefined; N follows the result and V is
 /// left clear.
-fn bcd(cpu: &mut VpCpu, sub: bool, a: u32, b: u32, fl: u8) -> u32 {
+fn bcd(cpu: &mut CpuState, sub: bool, a: u32, b: u32, fl: u8) -> u32 {
     let x = (cpu.ccr >> 4 & 1) as i32;
     let (a, b) = (a as i32 & 0xFF, b as i32 & 0xFF);
     let (r, c) = if sub {
@@ -607,7 +813,7 @@ fn bcd(cpu: &mut VpCpu, sub: bool, a: u32, b: u32, fl: u8) -> u32 {
     r
 }
 
-fn shift(cpu: &mut VpCpu, kind: ShKind, left: bool, v: u32, n: u32, size: Size, fl: u8) -> u32 {
+fn shift(cpu: &mut CpuState, kind: ShKind, left: bool, v: u32, n: u32, size: Size, fl: u8) -> u32 {
     let bits = size.bits();
     let v = v & size.mask();
     let old_x = cpu.ccr & F_X;
@@ -710,7 +916,7 @@ fn cond(ccr: u8, cc: u8) -> bool {
     TABLES[cc as usize & 15] >> (ccr & 31) & 1 != 0
 }
 
-fn div_w(cpu: &mut VpCpu, signed: bool, dst: Reg, d: u32, fl: u8) -> bool {
+fn div_w(cpu: &mut CpuState, signed: bool, dst: Reg, d: u32, fl: u8) -> bool {
     let n = r!(cpu, dst);
     if d as u16 == 0 {
         cpu.ccr &= !F_C; // the one flag a zero divide defines
@@ -733,7 +939,7 @@ fn div_w(cpu: &mut VpCpu, signed: bool, dst: Reg, d: u32, fl: u8) -> bool {
 
 /// Quotient flags. On overflow only V (set) and C (clear) are defined and
 /// the destination keeps its value.
-fn finish_div(cpu: &mut VpCpu, q: u32, fits: bool, size: Size, fl: u8) {
+fn finish_div(cpu: &mut CpuState, q: u32, fits: bool, size: Size, fl: u8) {
     if fits {
         put_flags(cpu, nz(q, size), fl);
     } else {
@@ -741,7 +947,7 @@ fn finish_div(cpu: &mut VpCpu, q: u32, fits: bool, size: Size, fl: u8) {
     }
 }
 
-fn div_l(cpu: &mut VpCpu, d: u32, ext: u16, fl: u8) -> bool {
+fn div_l(cpu: &mut CpuState, d: u32, ext: u16, fl: u8) -> bool {
     if d == 0 {
         cpu.ccr &= !F_C;
         return false;
@@ -777,7 +983,7 @@ fn div_l(cpu: &mut VpCpu, d: u32, ext: u16, fl: u8) -> bool {
     true
 }
 
-fn mul_l(cpu: &mut VpCpu, s: u32, ext: u16, fl: u8) {
+fn mul_l(cpu: &mut CpuState, s: u32, ext: u16, fl: u8) {
     let (dl, dh) = ((ext >> 12 & 7) as u8, (ext & 7) as u8);
     let d = r!(cpu, dl);
     let signed = ext & 0x800 != 0;
@@ -801,7 +1007,7 @@ fn mul_l(cpu: &mut VpCpu, s: u32, ext: u16, fl: u8) {
     put_flags(cpu, f, fl);
 }
 
-fn bitfield<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, op: BfOp, ea: Ea, ext: u16, fl: u8) {
+fn bitfield<B: VpBus>(cpu: &mut CpuState, bus: &mut B, op: BfOp, ea: Ea, ext: u16, fl: u8) {
     let reg = (ext >> 12 & 7) as u8;
     let offset = if ext & 0x800 != 0 {
         r!(cpu, ext >> 6 & 7)
@@ -876,7 +1082,7 @@ fn bitfield<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, op: BfOp, ea: Ea, ext: u16, 
     }
 }
 
-fn movem_store<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, mask: u16, size: Size, ea: Ea) {
+fn movem_store<B: VpBus>(cpu: &mut CpuState, bus: &mut B, mask: u16, size: Size, ea: Ea) {
     let step = size.bytes();
     let mut m = mask;
     if let Ea::Pre(an, _) = ea {
@@ -903,7 +1109,7 @@ fn movem_store<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, mask: u16, size: Size, ea
     }
 }
 
-fn movem_load<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, mask: u16, size: Size, ea: Ea) {
+fn movem_load<B: VpBus>(cpu: &mut CpuState, bus: &mut B, mask: u16, size: Size, ea: Ea) {
     let step = size.bytes();
     let (post, mut a) = match ea {
         Ea::Post(an, _) => (Some(an), r!(cpu, an)),
@@ -921,7 +1127,7 @@ fn movem_load<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, mask: u16, size: Size, ea:
     }
 }
 
-fn rte<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, instr: &IrInstr) -> Flow {
+fn rte<B: VpBus>(cpu: &mut CpuState, bus: &mut B, instr: &IrInstr) -> Flow {
     loop {
         let sp = cpu.r[15];
         let sr = bus.read16(sp);
@@ -930,7 +1136,17 @@ fn rte<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, instr: &IrInstr) -> Flow {
         let size = match format {
             0 | 1 => 8,
             2 | 3 => 12,
-            7 => 60,
+            7 => {
+                // An access error. The instruction was undone when it was
+                // taken, so returning restarts it, but a refused write
+                // whose WB3S.V the handler cleared must not happen again.
+                let status = bus.read16(sp.wrapping_add(0x0C));
+                if status & 0x0500 == 0x0400 && bus.read16(sp.wrapping_add(0x0E)) & 0x80 == 0 {
+                    let at = bus.read32(sp.wrapping_add(0x18));
+                    bus.absorb_write(pc, at);
+                }
+                60
+            }
             _ => return raise(cpu, bus, VEC_FORMAT, instr.pc, None),
         };
         cpu.r[15] = sp.wrapping_add(size);
@@ -938,12 +1154,13 @@ fn rte<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, instr: &IrInstr) -> Flow {
         if format != 1 {
             return Flow::Jump(pc);
         }
+        bus.set_supervisor(cpu.supervisor());
         // A throwaway frame: carry on with the one on the stack it named.
     }
 }
 
 #[cold]
-fn raise<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, vec: u8, pc: u32, instr: Option<u32>) -> Flow {
+fn raise<B: VpBus>(cpu: &mut CpuState, bus: &mut B, vec: u8, pc: u32, instr: Option<u32>) -> Flow {
     cpu.exception(bus, vec, pc, instr);
     Flow::Jump(cpu.pc)
 }
@@ -958,7 +1175,7 @@ macro_rules! privileged {
 }
 
 #[inline(always)]
-fn exec<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, i: &IrInstr) -> Flow {
+fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Flow {
     match i.op {
         Op::Nop => {}
         Op::EaMem {
@@ -1114,19 +1331,24 @@ fn exec<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, i: &IrInstr) -> Flow {
             store(cpu, bus, dst, 0, size);
             put_flags(cpu, F_Z, fl);
         }
-        Op::Un { op, dst, size, fl } => modify(cpu, bus, dst, size, |cpu, a| match op {
-            UnOp::Neg => alu(cpu, AluOp::Sub, 0, a, size, fl),
-            UnOp::NegX => addx(cpu, true, 0, a, size, fl),
-            UnOp::Nbcd => bcd(cpu, true, 0, a, fl),
-            UnOp::Tas => {
-                put_flags(cpu, nz(a, Size::B), fl);
-                a | 0x80
+        Op::Un { op, dst, size, fl } => {
+            if op == UnOp::Tas && !matches!(dst, Ea::Reg(_)) {
+                bus.lock();
             }
-            _ => {
-                put_flags(cpu, nz(!a, size), fl);
-                !a
-            }
-        }),
+            modify(cpu, bus, dst, size, |cpu, a| match op {
+                UnOp::Neg => alu(cpu, AluOp::Sub, 0, a, size, fl),
+                UnOp::NegX => addx(cpu, true, 0, a, size, fl),
+                UnOp::Nbcd => bcd(cpu, true, 0, a, fl),
+                UnOp::Tas => {
+                    put_flags(cpu, nz(a, Size::B), fl);
+                    a | 0x80
+                }
+                _ => {
+                    put_flags(cpu, nz(!a, size), fl);
+                    !a
+                }
+            })
+        }
         Op::Ext { dst, from, to, fl } => {
             let v = sext(r!(cpu, dst), from);
             set_reg(cpu, dst, v, to);
@@ -1217,7 +1439,7 @@ fn exec<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, i: &IrInstr) -> Flow {
             } else {
                 (n & 7, Size::B)
             };
-            let test = |cpu: &mut VpCpu, a: u32| put_flags(cpu, ((!a >> n & 1) as u8) << 2, fl);
+            let test = |cpu: &mut CpuState, a: u32| put_flags(cpu, ((!a >> n & 1) as u8) << 2, fl);
             if op == BitOp::Tst {
                 let a = value(cpu, bus, dst, size);
                 test(cpu, a);
@@ -1286,6 +1508,7 @@ fn exec<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, i: &IrInstr) -> Flow {
             fl,
         } => {
             let a = addr(cpu, ea);
+            bus.lock();
             let old = read(bus, a, size);
             alu(cpu, AluOp::Cmp, old, r!(cpu, dc), size, fl);
             if (old ^ r!(cpu, dc)) & size.mask() == 0 {
@@ -1424,6 +1647,7 @@ fn exec<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, i: &IrInstr) -> Flow {
         Op::Aline => return Flow::Exit(VpExit::Aline),
         Op::Fline => return Flow::Exit(VpExit::Fline),
         Op::Callout => return Flow::Exit(VpExit::Unimplemented),
+        Op::Privileged => privileged!(cpu, bus, i),
         Op::MoveFromSr { dst } => {
             privileged!(cpu, bus, i);
             let v = cpu.sr() as u32;
@@ -1480,7 +1704,36 @@ fn exec<B: VpBus>(cpu: &mut VpCpu, bus: &mut B, i: &IrInstr) -> Flow {
             privileged!(cpu, bus, i);
             cpu.flush_pending |= code;
         }
-        Op::Pflush => privileged!(cpu, bus, i),
+        Op::Pflush => {
+            // Every form drops everything, which is always allowed.
+            privileged!(cpu, bus, i);
+            cpu.mmu_pending = true;
+        }
+        Op::Ptest { an, write } => {
+            privileged!(cpu, bus, i);
+            cpu.mmusr = bus.ptest(r!(cpu, an), cpu.dfc as u8, write);
+        }
+        Op::Moves {
+            size,
+            ea,
+            reg,
+            store,
+        } => {
+            privileged!(cpu, bus, i);
+            let a = addr(cpu, ea);
+            bus.set_space(Some(if store { cpu.dfc } else { cpu.sfc } as u8));
+            if store {
+                write(bus, a, r!(cpu, reg), size);
+            } else {
+                let v = read(bus, a, size);
+                if reg >= 8 {
+                    r!(cpu, reg) = sext(v, size);
+                } else {
+                    set_reg(cpu, reg, v, size);
+                }
+            }
+            bus.set_space(None);
+        }
     }
     Flow::Next
 }
