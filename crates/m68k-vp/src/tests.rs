@@ -286,3 +286,56 @@ fn data_cache_push_keeps_translations() {
         assert_eq!(core.cache.flushes - before, flushes, "opcode {op:04x}");
     }
 }
+
+/// Memory that keeps a list of the writes: address, value, bytes.
+struct Recorded<'a>(VpMemory<'a>, std::vec::Vec<(u32, u32, u32)>);
+
+impl crate::VpBus for Recorded<'_> {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.0.read_u8(addr)
+    }
+    fn read16(&mut self, addr: u32) -> u16 {
+        self.0.read_u16(addr)
+    }
+    fn read32(&mut self, addr: u32) -> u32 {
+        self.0.read_u32(addr)
+    }
+    fn write8(&mut self, addr: u32, v: u8) {
+        self.1.push((addr, v.into(), 1));
+        self.0.write_u8(addr, v);
+    }
+    fn write16(&mut self, addr: u32, v: u16) {
+        self.1.push((addr, v.into(), 2));
+        self.0.write_u16(addr, v);
+    }
+    fn write32(&mut self, addr: u32, v: u32) {
+        self.1.push((addr, v, 4));
+        self.0.write_u32(addr, v);
+    }
+}
+
+/// Memory looks the same without it, a device does not.
+#[test]
+fn a_failed_compare_and_swap_still_writes() {
+    for (code, writes) in [
+        // CAS.W D0,D1,(A0) and CAS2.W D0:D0,D1:D1,(A0):(A1)
+        (&[0x0CD0u16, 0x0040][..], &[(0x100, 0x1234, 2)][..]),
+        (&[0x0CFC, 0x8040, 0x9040], &[(0x100, 0x1234, 2)]),
+    ] {
+        let mut buf = std::vec![0u8; 0x1000];
+        for (i, w) in code.iter().enumerate() {
+            buf[i * 2..][..2].copy_from_slice(&w.to_be_bytes());
+        }
+        buf[0x100..0x104].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        let mut store = Storage::new();
+        let mut core = store.core();
+        core.cpu.r[8] = 0x100;
+        core.cpu.r[9] = 0x102;
+        let mut mem = Recorded(VpMemory::new(&mut buf), std::vec::Vec::new());
+        core.run_hooked(&mut mem, 1, |_, _| true);
+        assert_eq!(mem.1, writes);
+        // The second operand of CAS2 lands on the first in D0.
+        let last = if code.len() == 3 { 0x5678 } else { 0x1234 };
+        assert_eq!(core.cpu.r[0], last);
+    }
+}

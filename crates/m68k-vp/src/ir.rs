@@ -374,6 +374,15 @@ pub enum Op {
         du: Reg,
         fl: u8,
     },
+    /// Two of them at once, or neither: address, compare and update register
+    /// of each.
+    Cas2 {
+        size: Size,
+        an: [Reg; 2],
+        dc: [Reg; 2],
+        du: [Reg; 2],
+        fl: u8,
+    },
     /// CMP2/CHK2. Only Z and C are architecturally defined.
     Cmp2 {
         size: Size,

@@ -21,7 +21,7 @@ default everywhere, and the board crates do not use this core.
 
 | Missing | What happens instead |
 |---|---|
-| Floating point a 68040 leaves to software (transcendentals, FMOVECR, FINT, FINTRZ, FMOD, FREM, FSCALE, packed decimal), 030-form PMMU probes, CAS2 | the adapter runs that one instruction on an m68k-rs core and counts it by opcode family (end-of-run `cpu-core vp:` line) |
+| Floating point a 68040 leaves to software (transcendentals, FMOVECR, FINT, FINTRZ, FMOD, FREM, FSCALE, packed decimal), 030-form PMMU probes | the adapter runs that one instruction on an m68k-rs core and counts it by opcode family (end-of-run `cpu-core vp:` line) |
 | Code changed without a cache flush | the old translation keeps running. Only CINV/CPUSH naming the instruction cache, or MOVEC to CACR, discards code. The proposal's §4.7 source check is not built |
 | Bus errors | only the MMU raises them; absent memory is open bus |
 
@@ -190,6 +190,9 @@ write too short for a busy FSAVE.
 Directed tests cover what random cases do not reach: a handler that
 supplies the page and restarts, one that takes over the write, and a page
 of data and code remapped with only a PFLUSHA.
+CAS and CAS2 have a test of their own, as random compare registers never match
+(20,000 cases, 8,000 swaps, five seeded bugs caught). That a failed compare
+still writes the old value back is checked on a bus that records writes.
 `VP_FUZZ_ROUNDS`, `VP_FUZZ_BLOCKS` and `VP_FUZZ_SEED` set the size and seed.
 
 Under translation these differences from m68k-rs are allowed, not matched:

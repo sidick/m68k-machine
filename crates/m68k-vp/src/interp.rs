@@ -609,6 +609,7 @@ fn syncs(op: &Op, jumped: bool) -> bool {
                 | Op::Movec { .. }
                 | Op::MoveUsp { to_usp: true, .. }
                 | Op::Cas { .. }
+                | Op::Cas2 { .. }
                 | Op::Un { op: UnOp::Tas, .. }
                 | Op::Pflush
                 | Op::Ptest { .. }
@@ -1575,7 +1576,34 @@ fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Flow {
             if (old ^ r!(cpu, dc)) & size.mask() == 0 {
                 write(bus, a, r!(cpu, du), size);
             } else {
+                // A locked cycle ends with a write even so (M68000PRM, CAS).
+                write(bus, a, old, size);
                 set_reg(cpu, dc, old, size);
+            }
+        }
+        Op::Cas2 {
+            size,
+            an,
+            dc,
+            du,
+            fl,
+        } => {
+            let at = an.map(|n| r!(cpu, n));
+            let want = dc.map(|n| r!(cpu, n));
+            bus.lock();
+            let old = at.map(|a| read(bus, a, size));
+            let differs = |n: usize| (old[n] ^ want[n]) & size.mask() != 0;
+            // The flags come from the first pair that differs.
+            let n = !differs(0) as usize;
+            alu(cpu, AluOp::Cmp, old[n], want[n], size, fl);
+            if differs(n) {
+                write(bus, at[0], old[0], size);
+                // In this order, which shows if they are the same register.
+                set_reg(cpu, dc[0], old[0], size);
+                set_reg(cpu, dc[1], old[1], size);
+            } else {
+                write(bus, at[0], r!(cpu, du[0]), size);
+                write(bus, at[1], r!(cpu, du[1]), size);
             }
         }
         Op::Cmp2 {

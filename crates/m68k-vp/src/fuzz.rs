@@ -726,6 +726,62 @@ fn opcodes(mapped: bool) {
     assert_eq!(failures, 0, "{} opcode families differ", bad.len());
 }
 
+/// CAS and CAS2 with compare registers that mostly match, which random ones
+/// never do.
+#[test]
+fn compare_and_swap_matches_m68k_rs() {
+    let rounds = env("VP_FUZZ_ROUNDS", 4) as u32 * 5000;
+    let mut rng = Rng(env("VP_FUZZ_SEED", 1) << 32 | 0xCA5);
+    let mut store = Storage::new();
+    let mut core = store.core();
+    let mut swapped = 0;
+    for n in 0..rounds {
+        let mapped = n % 2 != 0;
+        let mut buf = vec![0u8; if mapped { MAPPED_MEM } else { MEM }];
+        let ext = [rng.next() as u16, rng.next() as u16];
+        let long = rng.next() & 1 != 0;
+        let two = rng.next() & 1 != 0;
+        let mut code = match (two, long) {
+            (true, false) => vec![0x0CFC, ext[0], ext[1]],
+            (true, true) => vec![0x0EFC, ext[0], ext[1]],
+            // CAS Dc,Du,(An)
+            (false, false) => vec![0x0CD0 | ext[0] >> 12 & 7, ext[0]],
+            (false, true) => vec![0x0ED0 | ext[0] >> 12 & 7, ext[0]],
+        };
+        code.extend([0x4E71; 9]);
+        let mut case = if mapped {
+            Case::random_mapped(&mut rng, code)
+        } else {
+            Case::random(&mut rng, code)
+        };
+        case.load(&mut core, &mut buf);
+        let pairs = if two { 2 } else { 1 };
+        for w in &ext[..pairs] {
+            let rn = w >> 12 | if two { 0 } else { 8 };
+            let dc = (w & 7) as usize;
+            if rng.next().is_multiple_of(5) || rn as usize == dc {
+                continue;
+            }
+            // Where a mapped address leads is not worth finding out: only
+            // those mapped to themselves, or not mapped, get a match.
+            let at = case.regs[rn as usize] as usize;
+            let byte = |k: usize| buf[(at + k) % buf.len()];
+            let v = u32::from_be_bytes([0, 1, 2, 3].map(byte));
+            case.regs[dc] = if long {
+                v
+            } else {
+                case.regs[dc] & 0xFFFF_0000 | v >> 16
+            };
+        }
+        match single(&case, &mut core, &mut buf) {
+            Ok(_) => swapped += (core.cpu.ccr & F_Z != 0 && core.cpu.pc != 0) as u32,
+            Err(e) => panic!("{:04x?} sr={:04x}: {e}", &case.code[..3], case.sr),
+        }
+    }
+    std::println!("swaps: {swapped} of {rounds}");
+    assert!(swapped > rounds / 8, "{swapped}");
+}
+
 /// Assemble a straight-line run of random instructions ending in a random
 /// conditional branch. Instructions with undefined flags are left out:
 /// their garbage would be read by the ones after them.

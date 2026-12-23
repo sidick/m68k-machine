@@ -2,8 +2,7 @@
 //! `docs/cpu-core-c2.md`).
 //!
 //! The core surfaces an instruction it does not implement (what a 68040
-//! leaves to its floating-point software package, CAS2, 030-form PMMU
-//! probes) with its state untouched. This adapter lends that state to an
+//! leaves to its floating-point software package, 030-form PMMU probes) with its state untouched. This adapter lends that state to an
 //! m68k-rs core that otherwise sits idle, runs the one instruction there, and
 //! counts it by opcode family, so what is still missing is measured rather
 //! than guessed.

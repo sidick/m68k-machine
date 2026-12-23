@@ -46,7 +46,8 @@ fn flags_of(op: &mut Op) -> (u8, Option<&mut u8>, u8) {
         | Op::MulL { fl, .. }
         | Op::Bf { fl, .. }
         | Op::Bit { fl, .. }
-        | Op::Cas { fl, .. } => {
+        | Op::Cas { fl, .. }
+        | Op::Cas2 { fl, .. } => {
             let k = *fl;
             (0, Some(fl), k)
         }

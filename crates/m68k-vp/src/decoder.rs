@@ -376,9 +376,14 @@ impl<B: VpBus> Dec<'_, B> {
             _ => return Err(Bad),
         };
         if op & 0x3F == 0x3C && size != Size::B {
-            self.w();
-            self.w();
-            self.emit(Op::Callout); // CAS2
+            let ext = [self.w(), self.w()];
+            self.emit(Op::Cas2 {
+                size,
+                an: ext.map(|w| (w >> 12) as u8),
+                dc: ext.map(|w| (w & 7) as u8),
+                du: ext.map(|w| (w >> 6 & 7) as u8),
+                fl: F_NZVC,
+            });
             return Ok(());
         }
         if mode_bit(op >> 3 & 7, op & 7) & class::MEM_ALT == 0 {
