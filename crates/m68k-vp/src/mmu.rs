@@ -111,6 +111,9 @@ struct Context {
 #[derive(Clone, Copy, Debug)]
 struct Restart {
     context: Option<Context>,
+    /// An RTE went back to it, but an exception came first. So the return
+    /// from that one continues it, whatever its frame.
+    displaced: bool,
     refused: Option<Absorbed>,
     writes: [Absorbed; MAX_ABSORBED],
     n: usize,
@@ -120,6 +123,7 @@ struct Restart {
 
 const NO_RESTART: Restart = Restart {
     context: None,
+    displaced: false,
     refused: None,
     writes: [NO_WRITE; MAX_ABSORBED],
     n: 0,
@@ -251,7 +255,9 @@ impl Mmu {
     #[inline(never)]
     fn resume(&mut self, supervisor: bool, pc: u32, sp: u32) {
         if !self.armed_for(supervisor, pc, sp) {
-            self.armed = None;
+            if let Some(i) = self.armed.take() {
+                self.restarts[i].displaced = true;
+            }
         }
         self.live = self.armed;
         self.set_mode();
@@ -277,7 +283,8 @@ impl Mmu {
     #[inline(always)]
     pub(crate) fn retired(&mut self) {
         if let Some(i) = self.live.take() {
-            self.armed = None;
+            // An RTE that was itself restarted has just armed another.
+            self.armed = self.armed.filter(|&armed| armed != i);
             self.restarts[i].context = None;
         }
     }
@@ -311,11 +318,12 @@ impl Mmu {
         let r = &mut self.restarts[i];
         r.context = Some(context);
         r.refused = write;
+        r.displaced = false;
     }
 
-    /// RTE to `context`. `absorbed` is the address of a write that an access
-    /// error handler disposed of.
-    fn restart(&mut self, context: Context, absorbed: Option<u32>) {
+    /// RTE to `context`, from an access error if `fault`. `absorbed` is the
+    /// address of a write that its handler disposed of.
+    fn restart(&mut self, context: Context, fault: bool, absorbed: Option<u32>) {
         let known = |r: &Restart| r.context == Some(context);
         let i = match (self.restarts.iter().position(known), absorbed) {
             (Some(i), _) => i,
@@ -331,6 +339,10 @@ impl Mmu {
             }
         };
         let r = &mut self.restarts[i];
+        if !fault && !r.displaced {
+            return; // Given up on: only the place is the same.
+        }
+        r.displaced = false;
         if let Some(addr) = absorbed {
             let write = r.refused.filter(|w| w.addr == addr);
             if r.n < MAX_ABSORBED {
@@ -792,9 +804,9 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     fn faulted(&self) -> bool {
         self.mmu.fault.is_some()
     }
-    fn restart(&mut self, supervisor: bool, pc: u32, sp: u32, absorbed: Option<u32>) {
-        let context = self.mmu.context(supervisor, pc, sp);
-        self.mmu.restart(context, absorbed);
+    fn restart(&mut self, sup: bool, pc: u32, sp: u32, fault: bool, absorbed: Option<u32>) {
+        let context = self.mmu.context(sup, pc, sp);
+        self.mmu.restart(context, fault, absorbed);
     }
 
     fn ptest(&mut self, addr: u32, fc: u8, write: bool) -> u32 {
@@ -911,7 +923,7 @@ mod tests {
             mmu.suspend(at(pc), Some(WRITE));
         }
         // The first completes, and its slot goes to a newer one.
-        mmu.restart(at(0), Some(WRITE.addr));
+        mmu.restart(at(0), true, Some(WRITE.addr));
         assert!(skips(&mut mmu, 0));
         mmu.retired();
         mmu.suspend(at(100), Some(WRITE));
@@ -925,19 +937,44 @@ mod tests {
     fn only_the_next_instruction_continues_a_restart() {
         let mut mmu = Mmu::new();
         mmu.suspend(at(8), Some(WRITE));
-        mmu.restart(at(8), Some(WRITE.addr));
+        mmu.restart(at(8), true, Some(WRITE.addr));
         // An exception comes first, and its handler returns.
         assert!(!skips(&mut mmu, 2));
-        mmu.restart(at(8), None);
+        mmu.restart(at(8), false, None);
         assert!(skips(&mut mmu, 8));
-        // Being refused again, with a later RTE, keeps it.
+        // Refused again: a page the handler supplies keeps what was done.
         mmu.suspend(at(8), Some(WRITE));
         assert!(!skips(&mut mmu, 8));
-        mmu.restart(at(8), None);
-        // Something else runs first: whoever comes to 8 now is not it.
+        mmu.restart(at(8), true, None);
+        assert!(skips(&mut mmu, 8));
+    }
+
+    #[test]
+    fn an_interrupt_does_not_revive_an_abandoned_restart() {
+        let mut mmu = Mmu::new();
+        mmu.suspend(at(8), Some(WRITE));
+        mmu.restart(at(8), true, Some(WRITE.addr));
+        assert!(skips(&mut mmu, 8));
+        // Refused again, and its handler never comes back. Another run of
+        // the same code is interrupted just there.
+        mmu.suspend(at(8), Some(WRITE));
         assert!(!skips(&mut mmu, 2));
+        mmu.restart(at(8), false, None);
         assert!(!skips(&mut mmu, 8));
-        assert_eq!(mmu.armed, None);
+    }
+
+    #[test]
+    fn a_restarted_rte_arms_the_outer_restart() {
+        let mut mmu = Mmu::new();
+        mmu.suspend(at(8), Some(WRITE));
+        mmu.suspend(at(100), Some(WRITE));
+        mmu.restart(at(100), true, Some(WRITE.addr));
+        assert!(skips(&mut mmu, 100));
+        mmu.restart(at(8), true, Some(WRITE.addr));
+        mmu.retired();
+        assert!(skips(&mut mmu, 8));
+        mmu.retired();
+        assert!(!skips(&mut mmu, 8));
     }
 
     #[test]
@@ -945,7 +982,7 @@ mod tests {
         let mut cpu = crate::cpu::VpCpu::new();
         cpu.sync_mmu();
         cpu.mmu.suspend(at(8), Some(WRITE));
-        cpu.mmu.restart(at(8), Some(WRITE.addr));
+        cpu.mmu.restart(at(8), true, Some(WRITE.addr));
         cpu.reset(&mut crate::VpMemory::new(&mut [0; 16]));
         cpu.sync_mmu();
         assert!(!skips(&mut cpu.mmu, 8));

@@ -81,10 +81,10 @@ pub trait VpBus {
     fn faulted(&self) -> bool {
         false
     }
-    /// RTE to `pc` with the stack at `sp`. `absorbed` is the address of a
-    /// write that an access error handler disposed of.
+    /// RTE to `pc` with the stack at `sp`, from an access error if `fault`.
+    /// `absorbed` is the address of a write that its handler disposed of.
     #[doc(hidden)]
-    fn restart(&mut self, _supervisor: bool, _pc: u32, _sp: u32, _absorbed: Option<u32>) {}
+    fn restart(&mut self, _sup: bool, _pc: u32, _sp: u32, _fault: bool, _absorbed: Option<u32>) {}
     /// PTEST, as the MMUSR value. Without translation an address is its
     /// own resident page.
     #[doc(hidden)]
