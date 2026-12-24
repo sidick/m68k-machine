@@ -17,9 +17,9 @@ issue here was found.
 | 6 | #331 | fixed |
 | 8, 9, 10, 11, 13, 14 | #344-#348, #350 | fixed |
 | 12 | #348 | fixed, but for stores to PC-relative addresses |
-| 15, and FATAN and FSINH of 16 | #358 open | wrong |
-| 16, FLOG2 and FLOG10 | #359 open | wrong |
-| 17 | not filed | wrong |
+| 15, and FATAN and FSINH of 16 | #358, fixed after our pin | wrong |
+| 16, FLOG2 and FLOG10 | #359, fixed after our pin | wrong |
+| 17 | #364, #365 open | wrong |
 
 The reproductions of what is still wrong are the tests in
 `mod known_bugs`, `crates/m68k-vp/src/fuzz.rs`:
@@ -201,16 +201,23 @@ Three more in `transcendental.rs`, found by review of our copy:
 - FLOG10 of a power of ten likewise, as the m68k-rs session found:
   `log10_of_a_thousand_is_not_three`. `m68k-vp` had this too.
 
-**17. Left over from the fixes for 12 and 14.** Found with the new pin, not
-filed.
+**17. Left over from the fixes for 12 and 14.** Found with the new pin. The
+m68k-rs session reproduced both on upstream master (`581092e`) and filed them
+on 2026-12-24, as
+[#364](https://github.com/benletchford/m68k-rs/issues/364) and
+[#365](https://github.com/benletchford/m68k-rs/issues/365).
 
 - `a_tiny_operand_loses_its_underflow`. `tiny_operand` in `transcendental.rs`
   clears UNFL unless the operand is denormalized. Since issue 14 was fixed the
   result can be below single or double range, which is an underflow: FTAN of
-  2^-140 in single precision sets INEX2 only. The value is right.
-- `a_store_takes_a_pc_relative_address`. FMOVE.P and FMOVE.L of a control
-  register to `(d16,PC)` or `(d8,PC,Xn)` still run instead of taking Line-F.
-  The new check of addressing modes covers FMOVEM.X only.
+  2^-140 in single precision sets INEX2 only. The value is right. The m68k-rs
+  session found the same in FSIN, FATAN, FASIN, FSINH, FTANH, FATANH, FETOXM1
+  and FLOGNP1, and in double precision.
+- `a_store_takes_a_pc_relative_address`. FMOVE of a data register, in
+  any format, and stores of the control registers to `(d16,PC)` or
+  `(d8,PC,Xn)` still run instead of taking Line-F. The new check of addressing
+  modes covers FMOVEM.X only, and on the 68030 and 68060 not even that, as the
+  m68k-rs session found. `m68k-vp` takes Line-F for all of them.
 
 ## Not certain, or minor
 
