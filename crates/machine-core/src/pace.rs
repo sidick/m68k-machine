@@ -52,6 +52,10 @@ pub struct Pace {
     left_over: u64,
     /// Guest clocks that have gone by and that the devices have yet to see.
     owed: u64,
+    /// The part of `owed` that has gone by since the devices last moved.
+    recent: u64,
+    /// The guest has not looked since the last event.
+    unseen: bool,
     /// The guest has brought the next event forward.
     sooner: bool,
     /// When the CPU was let go, and for how much.
@@ -76,6 +80,8 @@ impl Pace {
             seen,
             left_over: 0,
             owed: 0,
+            recent: 0,
+            unseen: false,
             sooner: false,
             started: seen,
             budget: 0,
@@ -101,11 +107,13 @@ impl Pace {
         self.seen = now;
         self.left_over = exact % self.hz;
         self.owed = (self.owed + exact / self.hz).min(LARGEST_BACKLOG);
+        self.recent = (self.recent + exact / self.hz).min(LARGEST_BACKLOG);
         now
     }
 
     fn pay(&mut self, bus: &mut MachineBus, clocks: u64) {
         self.owed -= clocks;
+        self.recent = 0;
         // Never more than the distance to the next event, which is a u32.
         bus.tick(clocks as u32);
     }
@@ -113,6 +121,12 @@ impl Pace {
     /// Before the guest reads where [`tells_time`]: take the devices to the
     /// present, but not to their next event. That is for the run loop to let
     /// happen, between instructions.
+    ///
+    /// If that event is overdue, the present is out of reach. Going as near to it as
+    /// possible would show the guest the last clock before the event every time,
+    /// and a wait for any other part of a raster line would never end. So the
+    /// guest first sees the moment of the last event, and from there time goes by as
+    /// it does for the host. [`Self::event`] catches up.
     // Out of line: nearly every access is to memory, and pays for what is
     // inlined around it.
     #[cold]
@@ -120,7 +134,15 @@ impl Pace {
     pub fn read(&mut self, bus: &mut MachineBus) {
         self.look();
         let short_of_event = u64::from(bus.next_event_deadline_clocks()) - 1;
-        self.pay(bus, self.owed.min(short_of_event));
+        let clocks = if self.owed <= short_of_event {
+            self.owed
+        } else if self.unseen {
+            0
+        } else {
+            self.recent.min(short_of_event)
+        };
+        self.unseen = false;
+        self.pay(bus, clocks);
     }
 
     /// Do the guest's write where [`tells_time`].
@@ -196,6 +218,7 @@ impl Pace {
             return false;
         }
         self.pay(bus, clocks);
+        self.unseen = true;
         self.share = if bus.pending_irq_level() != 0 {
             INTERRUPTED_SHARE
         } else {

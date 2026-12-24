@@ -297,6 +297,34 @@ fn the_beam_moves_between_events() {
     assert!(NOW.get() < MS, "{} us", NOW.get() / US);
 }
 
+/// A host that cannot keep up, or one that has just been away, shows the guest every
+/// part of the line as well. Kickstart waits for the start of one with
+/// interrupts off, and never got past it.
+#[test]
+fn the_beam_is_everywhere_on_a_slow_host() {
+    const BCS: u16 = 0x65F4; // until the beam is at or beyond the position
+    const BCC: u16 = 0x64F4; // until it is before it
+    for cost in [1, 10, 30, 100] {
+        for (branch, position) in [(BCC, 0x30), (BCC, 0x08), (BCS, 0x60), (BCS, 0xC0)] {
+            #[rustfmt::skip]
+            let code = [
+                0x343C, 0x00FF,             // MOVE.W #255,D2
+                0x1039, 0x00DF, 0xF007,     // MOVE.B VHPOSR+1,D0
+                0x0C00, position,           // CMPI.B #position,D0
+                branch,                     // Bcc.S *-10
+                0x51CA, 0xFFF2,             // DBF D2,*-12
+                0x4E72, 0x2700,             // STOP #$2700
+            ];
+            paced(&code, Simulated::default(), cost * US, 2000, 5);
+            let took = NOW.get() / MS;
+            assert!(
+                took < 1900,
+                "{cost} us, {branch:#x} {position:#x}: {took} ms"
+            );
+        }
+    }
+}
+
 /// Time CIA-A one-shots of 35 and 5 E-clocks, 49 and 7 µs, from every part of a
 /// line.
 #[test]

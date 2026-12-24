@@ -195,6 +195,14 @@ the next event forward also ends the chunk. The model is in
 hosted runner this costs nothing measurable, since the direct map serves RAM and
 ROM without asking; on the boards it costs about 5% of CoreMark.
 
+*Amended again 2026-12-24:* on a host that is behind, the next event is overdue, so
+"as near as possible" was always the last clock of the line, and the opposite wait,
+for the start of one, hung. Kickstart does that with interrupts off
+(`$F90D1E` in 47.115), and the UEFI board with m68k-rs under emulation never got
+past it. While an event is overdue, the guest's first look now finds the moment
+of the event before, and time goes by from there as it does for the host. The
+backlog is worked off at the events, as before.
+
 Advancing one event at a time is not optional. The STOP path in
 `run.rs` already learned this the hard way: ticking in large gulps
 collapsed distinct CIA underflows into one ICR event, let a freshly
