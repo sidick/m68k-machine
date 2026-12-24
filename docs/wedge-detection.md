@@ -458,9 +458,9 @@ other's.
   obviously profile-invariant in the same way, since it is a real-time
   threshold and debug vs. release genuinely execute at different
   speeds. Reasoned robustness: `run_guest_max`'s chunk size is already
-  adaptive to real time (`MAX_MODE_CHUNK_TARGET_US`, ~50us/chunk,
+  adaptive to real time (`machine_core::pace`, at most ~50us/chunk,
   corrected every iteration from the previous chunk's measured rate --
-  see `chunk_cycles`/`chunk_instrs`'s own doc comments), so the *rate*
+  see `Pace::budget`), so the *rate*
   at which `LoopWindow` samples the PC and checks the wall-clock timer
   stays roughly constant in real time regardless of host speed; only
   how much guest work happens between samples changes. Empirical check:

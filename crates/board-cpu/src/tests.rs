@@ -5,7 +5,7 @@ use std::{boxed::Box, cell::Cell, vec, vec::Vec};
 
 use machine_core::{MachineBus, CHIP_RAM_SIZE, ROM_BASE, ROM_WINDOW_SIZE};
 
-use crate::paced::{Host, Pace};
+use crate::paced::{self, Host};
 use crate::{Bus, Cpu, Exit, Storage, Trap};
 
 /// Every exception goes to an RTE. The code meets each kind of trap, then stops.
@@ -145,7 +145,7 @@ struct Simulated {
     /// Waits end this early.
     early: u64,
     /// Largest chunk, if not 64.
-    chunk: Option<u64>,
+    chunk: Option<u32>,
 }
 
 impl Host for Simulated {
@@ -185,19 +185,22 @@ fn paced(code: &[u16], mut host: Simulated, cost: u64, ms: u64, hiccup: u64) -> 
     // SAFETY: `Storage` is made of `MaybeUninit`, or empty.
     let mut cpu = Cpu::new(unsafe { storage.assume_init_mut() });
     cpu.reset(&mut bus);
-    let mut pace = Pace::new(&host, &mut bus);
-    pace.largest_budget = host.chunk.unwrap_or(64);
+    paced::start(&mut bus, &host);
+    bus.1
+        .as_mut()
+        .unwrap()
+        .limit_budget(host.chunk.unwrap_or(64));
     let mut hiccup = Some(hiccup);
     while NOW.get() < ms * MS {
         if NOW.get() > ms * MS / 2 {
             NOW.set(NOW.get() + hiccup.take().unwrap_or(0) * MS);
         }
-        match pace.step(&mut cpu, &mut bus).exit {
+        match paced::step(&mut cpu, &mut bus).exit {
             Exit::Continue => {}
             Exit::Stopped if cpu.all_masked() => break,
             Exit::Stopped => {
                 assert_eq!(bus.0.pending_irq_level(), 0, "slept on an interrupt");
-                pace.wait(&mut bus, &mut host);
+                paced::wait(&mut bus, &mut host);
             }
             Exit::Trap(trap) => panic!("{trap:?}"),
         }
@@ -355,7 +358,7 @@ fn a_sooner_event_ends_the_chunk() {
     // SAFETY: as in `paced`.
     let mut cpu = Cpu::new(unsafe { storage.assume_init_mut() });
     cpu.reset(&mut bus);
-    Pace::new(&Simulated::default(), &mut bus);
+    paced::start(&mut bus, &Simulated::default());
     let ran = cpu.run_free(&mut bus, 10_000);
     assert!(ran.instructions < 100, "{}", ran.instructions);
 }

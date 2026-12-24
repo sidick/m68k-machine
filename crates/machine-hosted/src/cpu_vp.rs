@@ -285,7 +285,7 @@ mod tests {
             .expect("the size matches");
         chip[0x11_0000..0x11_0008].copy_from_slice(&0x7FFF_0002_0012_0000u64.to_be_bytes());
         let machine = MachineBus::new(&mut chip, &rom);
-        let mut bus = Bus(machine, None, false, false, None, None, None, None);
+        let mut bus = Bus(machine, None, false, None, None, None, None, None);
         let mut guest = VpGuest::new();
         guest.set_cpu_model(CpuModel::M68040);
         guest.set_mmu(true);

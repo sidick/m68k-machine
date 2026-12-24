@@ -534,7 +534,7 @@ mod tests {
                 MachineBus::new(&mut self.chip_ram, &self.rom),
                 None,
                 false,
-                false,
+                None,
                 None,
                 None,
                 None,

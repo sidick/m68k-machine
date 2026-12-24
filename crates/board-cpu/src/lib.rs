@@ -6,7 +6,8 @@
 //! larger seam, chosen at run time: `docs/cpu-core-trait.md`.)
 #![no_std]
 
-use machine_core::{MachineBus, CIA_BASE, CUSTOM_END};
+use machine_core::pace::{tells_time, Pace};
+use machine_core::MachineBus;
 
 pub mod m68k_rs;
 pub mod paced;
@@ -19,68 +20,40 @@ pub use vp::{Cpu, Storage};
 
 /// [`MachineBus`] with each core's bus trait on it.
 ///
-/// The boards' counted loops tick it themselves. [`paced::Pace`] gives it a
+/// The boards' counted loops tick it themselves. [`paced::start`] gives it a
 /// clock instead.
-pub struct Bus<'a>(pub MachineBus<'a>, Option<paced::Time>);
+pub struct Bus<'a>(pub MachineBus<'a>, Option<Pace>);
 
 impl<'a> Bus<'a> {
     pub fn new(machine: MachineBus<'a>) -> Self {
         Bus(machine, None)
     }
 
-    /// The CIAs and the custom chips, whose places the Amiga fixes, and what is
-    /// between them. All that tells the time is there.
-    #[inline(always)]
-    fn tells_time(address: u32) -> bool {
-        (CIA_BASE..CUSTOM_END).contains(&address)
-    }
-
     #[inline(always)]
     fn read<T>(&mut self, address: u32, read: impl FnOnce(&mut MachineBus<'a>) -> T) -> T {
-        if Self::tells_time(address) {
-            self.catch_up();
+        if tells_time(address) {
+            if let Some(pace) = &mut self.1 {
+                pace.read(&mut self.0);
+            }
         }
         read(&mut self.0)
     }
 
     #[inline(always)]
     fn write(&mut self, address: u32, write: impl FnOnce(&mut MachineBus<'a>)) {
-        if Self::tells_time(address) {
-            self.write_timed(write);
-        } else {
-            write(&mut self.0);
+        if tells_time(address) {
+            if let Some(pace) = &mut self.1 {
+                return pace.write(&mut self.0, write);
+            }
         }
-    }
-
-    // Out of line: nearly every access is to memory, and pays for what is
-    // inlined around it.
-    #[cold]
-    #[inline(never)]
-    fn write_timed(&mut self, write: impl FnOnce(&mut MachineBus<'a>)) {
-        self.catch_up();
-        let before = self.0.next_event_deadline_clocks();
         write(&mut self.0);
-        if let Some(time) = &mut self.1 {
-            time.sooner |= self.0.next_event_deadline_clocks() < before;
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn catch_up(&mut self) {
-        if let Some(time) = &mut self.1 {
-            time.catch_up(&mut self.0);
-        }
     }
 
     /// The CPU is to stop for a moment: the interrupt level has changed, or the
     /// next event is sooner than it was.
     #[inline(always)]
     fn boundary_request(&mut self) -> bool {
-        let sooner = match &mut self.1 {
-            Some(time) => core::mem::take(&mut time.sooner),
-            None => false,
-        };
+        let sooner = self.1.as_mut().is_some_and(Pace::take_boundary_request);
         self.0.take_boundary_request() | sooner
     }
 }

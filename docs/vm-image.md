@@ -35,7 +35,7 @@ The board finds partition 2 by its `RDSK` signature, not its GPT type.
 
 `crates/board-qemu-q35/src/interactive.rs` (module docs have the detail):
 unbounded run; device time follows the real clock while the CPU runs as fast as
-the host can (`board-cpu`'s `paced.rs`, ADR 0006); the chipset display rendered
+the host can (`machine_core::pace`, ADR 0006); the chipset display rendered
 to GOP every frame; input from **virtio-input** (`virtio_input.rs`), because
 QEMU's EDK2 builds publish no USB pointer (only the console splitter's empty
 aggregate, even after connecting every controller -- verified on OVMF and
