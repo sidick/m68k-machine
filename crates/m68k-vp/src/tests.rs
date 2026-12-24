@@ -331,6 +331,138 @@ fn changed_code_runs_at_once_with_the_cache_off() {
     }
 }
 
+/// Code changed without a flush runs in the next epoch at the latest, with
+/// translation off and on, wherever the change and the page ends are. With
+/// the check off it never does.
+#[test]
+fn changed_code_is_noticed_in_the_next_epoch() {
+    // Where the block is, its words, and the word that changes to what.
+    let blocks: [(u32, &[u16], usize, u16); 5] = [
+        (0x2000, &[0x7401, 0x4E75], 0, 0x7402), // MOVEQ #1,D2 ; RTS
+        // MOVE.L #1,D2 ; RTS, whole, and with the constant on the next page.
+        (0x2000, &[0x243C, 0, 1, 0x4E75], 2, 2),
+        (0x2FFE, &[0x243C, 0, 1, 0x4E75], 2, 2),
+        // MOVEQ #1,D2 ; MOVE.W #0,D3 across the page end ; RTS
+        (0x2FFC, &[0x7401, 0x363C, 0, 0x4E75], 0, 0x7402),
+        // Line-F for its second word, until that makes it FMOVE.L FPIAR,D2.
+        (0x2000, &[0xF202, 0x0017, 0x4E75], 1, 0xA400),
+    ];
+    for (i, &(at, words, change, to)) in blocks.iter().enumerate() {
+        for mapped in [false, true] {
+            for (check_every, hooked) in [(1, false), (1, true), (0, false), (0, true)] {
+                let mut buf = std::vec![0u8; BUS_SIZE];
+                let mut mem = VpMemory::new(&mut buf);
+                let bytes: std::vec::Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+                mem.load(at, &bytes);
+                mem.load(0x5100, &[0x4E, 0x71, 0x4A, 0xFC]); // NOP ; ILLEGAL
+                let mut store = Storage::new();
+                let mut core = store.core();
+                core.cache.check_every = check_every;
+                core.cpu.set_sr(0x2700);
+                core.cpu.cacr = crate::cpu::CACR_IE;
+                core.cpu.flush_pending = true;
+                if mapped {
+                    // Everything transparent, so no tables are needed.
+                    core.cpu.ttr = [0x00FF_C000, 0, 0x00FF_C000, 0];
+                    core.cpu.tc = 0x8000;
+                    core.cpu.mmu_pending = true;
+                }
+                let step = |core: &mut VpCore, mem: &mut VpMemory| {
+                    if hooked {
+                        core.run_hooked(mem, 1, |_, _| true).exit
+                    } else {
+                        core.run(mem, 1, &[]).exit
+                    }
+                };
+                let mut call = |mem: &mut VpMemory| {
+                    core.cpu.pc = at;
+                    core.cpu.r[2] = 0;
+                    core.cpu.fpu.fpiar = 2;
+                    core.cpu.r[15] = 0x4000; // returns to 0
+                    for _ in 0..4 {
+                        if core.cpu.pc == 0 {
+                            break;
+                        }
+                        let exit = step(&mut core, mem);
+                        if exit == VpExit::Fline {
+                            break;
+                        }
+                    }
+                    assert_eq!(core.cpu.mmu.on, mapped);
+                    let end = (core.cpu.r[2], core.cache.stale, core.cache.decodes);
+                    // A trap is not counted; the handler after it would be.
+                    core.cpu.pc = 0x5100;
+                    step(&mut core, mem);
+                    end
+                };
+                let old = if i == 4 { 0 } else { 1 };
+                let what = std::format!("block {i} {mapped} {check_every} {hooked}");
+                assert_eq!(call(&mut mem).0, old, "{what}");
+                let before = call(&mut mem);
+                let again = call(&mut mem);
+                assert_eq!((again.0, again.1), (old, 0), "{what}");
+                // Only blocks that end in a trap, as the one at $5100 does.
+                let traps = if i == 4 { 2 } else { 1 };
+                let decodes = if check_every == 0 { 0 } else { traps };
+                assert_eq!(again.2 - before.2, decodes, "{what}: decoded again");
+                mem.load(at + 2 * change as u32, &to.to_be_bytes());
+                let (d2, stale, _) = call(&mut mem);
+                assert_eq!(d2, if check_every == 0 { old } else { 2 }, "{what}");
+                assert_eq!(stale != 0, check_every != 0 && i != 4, "{what}");
+            }
+        }
+    }
+}
+
+/// When changed code is noticed does not depend on how the instructions are
+/// split into runs, which differs between a recording and its replay, as
+/// long as the change is at the start of a block.
+#[test]
+fn changed_code_is_noticed_at_the_same_instruction() {
+    #[rustfmt::skip]
+    let code: [u16; 16] = [
+        0x4EB8, 0x2000,         // JSR $2000
+        0xD682,                 // ADD.L D2,D3
+        0x5380,                 // SUBQ.L #1,D0
+        0x66F6,                 // BNE.S to the JSR
+        0x31C1, 0x2000,         // MOVE.W D1,$2000
+        0x203C, 0, 1000,        // MOVE.L #1000,D0
+        0x4EB8, 0x2000,         // the same loop again
+        0xD682, 0x5380, 0x66F6,
+        0x60FE,                 // BRA.S *
+    ];
+    let sum = |chunk: u32| {
+        let mut buf = std::vec![0u8; BUS_SIZE];
+        let mut mem = VpMemory::new(&mut buf);
+        let bytes: std::vec::Vec<u8> = code.iter().flat_map(|w| w.to_be_bytes()).collect();
+        mem.load(0x1000, &bytes);
+        mem.load(0x2000, &[0x74, 1, 0x4E, 0x75]); // MOVEQ #1,D2 ; RTS
+        let mut store = Storage::new();
+        let mut core = store.core();
+        core.cache.check_every = 1024;
+        core.cpu.cacr = crate::cpu::CACR_IE;
+        core.cpu.flush_pending = true;
+        core.cpu.pc = 0x1000;
+        core.cpu.r[0] = 100;
+        core.cpu.r[1] = 0x7402; // MOVEQ #2,D2
+        core.cpu.r[15] = 0x4000;
+        let mut left = 7000;
+        while left != 0 {
+            left -= core
+                .run_hooked(&mut mem, chunk.min(left), |_, _| true)
+                .instructions;
+        }
+        assert_eq!(core.cache.stale, 1);
+        core.cpu.r[3]
+    };
+    let whole = sum(7000);
+    // Some of the 1000 calls ran the old code, and most the new.
+    assert!((1600..2100).contains(&whole), "{whole}");
+    for chunk in [1, 7, 424, 1023, 1025] {
+        assert_eq!(sum(chunk), whole, "runs of {chunk}");
+    }
+}
+
 /// Memory that keeps a list of the writes: address, value, bytes.
 struct Recorded<'a>(VpMemory<'a>, std::vec::Vec<(u32, u32, u32)>);
 

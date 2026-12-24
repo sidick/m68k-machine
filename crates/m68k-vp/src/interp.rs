@@ -13,31 +13,61 @@ use crate::fpu;
 use crate::ir::*;
 use crate::mmu::{access_error, MmuBus};
 
-/// Where a decoded block lives in the op arena.
+/// Where a decoded block lives in the op arena. Every block run loads one of
+/// these, so its size shows in the speed.
 #[derive(Clone, Copy, Debug)]
 pub struct BlockSlot {
-    pc: u32,
+    /// The block's PC, and above it the epoch in which its source was last
+    /// known to be unchanged. No epoch is 0, which marks an empty slot.
+    key: u64,
     start: u32,
-    /// Zero marks an empty slot; a decoded block has at least one op.
-    len: u32,
+    len: u16,
+    /// Length in bytes and hash of what the block was decoded from. No bytes
+    /// means that is not known, and the block is not to outlive its epoch.
+    bytes: u16,
+    hash: u32,
     /// Physical address of `pc`, and of the second page if the block's one
     /// instruction runs onto it. Only used with translation on.
     phys: u32,
-    second: Option<u32>,
+    second: u32,
 }
+
+/// No second page: not a page's address.
+const NO_PAGE: u32 = 1;
 
 impl BlockSlot {
     pub const EMPTY: BlockSlot = BlockSlot {
-        pc: 0,
+        key: 0,
         start: 0,
         len: 0,
+        bytes: 0,
+        hash: 0,
         phys: 0,
-        second: None,
+        second: NO_PAGE,
     };
+}
+
+/// Instructions in an epoch.
+pub const EPOCH: u32 = 1 << 14;
+
+/// Hash of `bytes` of code at `pc`. Each step is a bijection of the hash so
+/// far, so a change to a single word always shows.
+fn source_hash<B: VpBus>(bus: &mut B, pc: u32, bytes: u16) -> u32 {
+    let mut h = 0u32;
+    for at in (0..u32::from(bytes)).step_by(2) {
+        h = (h ^ bus.fetch16(pc.wrapping_add(at)) as u32).wrapping_mul(0x9E37_79B1);
+        h ^= h >> 15;
+    }
+    h
 }
 
 /// Direct-mapped lookup over a bump-allocated op arena, both borrowed from
 /// the caller. Exhausting the arena drops everything (§4.7).
+///
+/// A guest that changes code must say so (CINV, CPUSH), but one that does not
+/// often gets away with it on a real 68040, whose 4 KB of cache soon forget
+/// the old code. So a block's source is compared the first time it is used in
+/// each epoch.
 pub struct BlockCache<'a> {
     slots: &'a mut [BlockSlot],
     ops: &'a mut [IrInstr],
@@ -46,8 +76,16 @@ pub struct BlockCache<'a> {
     /// The guest's instruction cache is on. While it is off nothing decoded
     /// is kept: code may change without a flush, and be run at once.
     keep: bool,
+    /// Counts from 1, in the upper half: a slot's key less its PC.
+    epoch: u64,
+    /// Instructions run in this epoch.
+    age: u32,
+    /// Instructions in an epoch, or 0 never to look for changed code.
+    pub check_every: u32,
     pub decodes: u64,
     pub flushes: u64,
+    /// Blocks found changed without a flush.
+    pub stale: u64,
 }
 
 impl<'a> BlockCache<'a> {
@@ -65,9 +103,39 @@ impl<'a> BlockCache<'a> {
             used: 0,
             liveness: true,
             keep: false,
+            epoch: 1 << 32,
+            age: 0,
+            check_every: EPOCH,
             decodes: 0,
             flushes: 0,
+            stale: 0,
         }
+    }
+
+    /// `n` instructions have run. Which epoch it is depends only on how many
+    /// have in all, not on how they were split into runs: a recording and its
+    /// replay split them differently. (What is cached still does: a run that
+    /// stops inside a block has the next one decode the rest of it again.)
+    #[inline(always)]
+    fn ran(&mut self, n: u32) {
+        self.age = self.age.saturating_add(n);
+        if self.age >= self.check_every && self.check_every != 0 {
+            self.next_epoch();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn next_epoch(&mut self) {
+        let passed = u64::from(self.age / self.check_every);
+        self.age %= self.check_every;
+        self.epoch = match self.epoch.checked_add(passed << 32) {
+            Some(epoch) => epoch,
+            None => {
+                self.flush(); // or slots would seem to be from this epoch
+                1 << 32
+            }
+        };
     }
 
     pub fn flush(&mut self) {
@@ -85,14 +153,50 @@ impl<'a> BlockCache<'a> {
         }
     }
 
+    /// Whether slot `i` holds the block at `pc`, from whatever epoch, and it
+    /// is still what memory holds. If so it is good for this epoch.
+    fn unchanged<B: VpBus>(&mut self, bus: &mut B, pc: u32, i: usize) -> bool {
+        let s = self.slots[i];
+        if s.key as u32 != pc || s.key >> 32 == 0 {
+            return false;
+        }
+        if s.key >> 32 != self.epoch >> 32 {
+            if s.bytes == 0 {
+                return false;
+            }
+            bus.fetch_begin(pc, true);
+            if source_hash(bus, pc, s.bytes) != s.hash {
+                self.stale += 1;
+                return false;
+            }
+            self.slots[i].key = self.epoch | u64::from(pc);
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn ops(&self, s: BlockSlot) -> &[IrInstr] {
+        &self.ops[s.start as usize..s.start as usize + s.len as usize]
+    }
+
     #[inline(always)]
     fn get<B: VpBus>(&mut self, bus: &mut B, pc: u32) -> &[IrInstr] {
         let i = (pc >> 1) as usize & (self.slots.len() - 1);
         let mut s = self.slots[i];
-        if s.pc != pc || s.len == 0 {
-            s = self.decode(bus, pc, i);
+        if s.key != self.epoch | u64::from(pc) {
+            s = self.find(bus, pc, i);
         }
-        &self.ops[s.start as usize..(s.start + s.len) as usize]
+        self.ops(s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find<B: VpBus>(&mut self, bus: &mut B, pc: u32, i: usize) -> BlockSlot {
+        if self.unchanged(bus, pc, i) {
+            self.slots[i]
+        } else {
+            self.decode(bus, pc, i)
+        }
     }
 
     /// [`Self::get`] with translation on: the block must also still be
@@ -103,28 +207,41 @@ impl<'a> BlockCache<'a> {
         let phys = t.code_addr(pc)?;
         let i = (pc >> 1) as usize & (self.slots.len() - 1);
         let mut s = self.slots[i];
-        let mut found = s.pc == pc && s.len != 0 && s.phys == phys;
-        if found {
-            if let Some(second) = s.second {
-                found = t.code_addr((pc | 0xFFF).wrapping_add(1))? == second;
-            }
+        if s.key != self.epoch | u64::from(pc) || s.phys != phys || s.second != NO_PAGE {
+            s = self.find_mapped(t, pc, phys, i)?;
         }
-        if !found {
-            s = self.decode(t, pc, i);
-            if s.len == 0 {
-                return None;
-            }
-            s.phys = phys;
-            s.second = t.second_page();
-            if self.keep {
-                self.slots[i] = s;
-            }
-        }
-        Some(&self.ops[s.start as usize..(s.start + s.len) as usize])
+        Some(self.ops(s))
     }
 
     #[cold]
     #[inline(never)]
+    fn find_mapped<B: VpBus>(
+        &mut self,
+        t: &mut MmuBus<'_, B>,
+        pc: u32,
+        phys: u32,
+        i: usize,
+    ) -> Option<BlockSlot> {
+        let s = self.slots[i];
+        let mut found = s.key as u32 == pc && s.key >> 32 != 0 && s.phys == phys;
+        if found && s.second != NO_PAGE {
+            found = t.code_addr((pc | 0xFFF).wrapping_add(1))? == s.second;
+        }
+        if found && self.unchanged(t, pc, i) {
+            return Some(self.slots[i]);
+        }
+        let mut s = self.decode(t, pc, i);
+        if s.len == 0 {
+            return None;
+        }
+        s.phys = phys;
+        s.second = t.second_page().unwrap_or(NO_PAGE);
+        if self.keep {
+            self.slots[i] = s;
+        }
+        Some(s)
+    }
+
     fn decode<B: VpBus>(&mut self, bus: &mut B, pc: u32, i: usize) -> BlockSlot {
         if self.used + MAX_OPS > self.ops.len() {
             self.flush();
@@ -133,12 +250,32 @@ impl<'a> BlockCache<'a> {
         let room = if self.keep { MAX_OPS } else { MAX_EXPANSION };
         let out = &mut self.ops[self.used..self.used + room];
         let len = crate::decoder::decode_block(bus, pc, out, self.liveness);
+        // An instruction found illegal by a later word has only its first in
+        // its length.
+        let bytes = match self.ops[self.used..self.used + len].last() {
+            Some(last) if self.keep && !matches!(last.op, Op::Illegal | Op::Fline) => {
+                last.next_pc().wrapping_sub(pc) as u16
+            }
+            _ => 0,
+        };
+        let mut hash = 0;
+        if bytes != 0 {
+            // A block that stopped at a page end left the MMU refusing more.
+            bus.fetch_begin(pc, true);
+            hash = source_hash(bus, pc, bytes);
+        }
         let slot = BlockSlot {
-            pc,
+            key: if len != 0 {
+                self.epoch | u64::from(pc)
+            } else {
+                0
+            },
             start: self.used as u32,
-            len: len as u32,
+            len: len as u16,
+            bytes,
+            hash,
             phys: 0,
-            second: None,
+            second: NO_PAGE,
         };
         if self.keep {
             self.used += len;
@@ -201,12 +338,27 @@ impl<'a> VpCore<'a> {
     /// Run whole blocks until at least `budget` instructions have retired.
     /// `watch` addresses are checked before the block starting there runs.
     pub fn run<B: VpBus>(&mut self, bus: &mut B, budget: u32, watch: &[u32]) -> VpRunResult {
+        let mut counted = 0;
+        let r = self.run_blocks(bus, budget, watch, &mut counted);
+        self.cache.ran(r.instructions - counted);
+        r
+    }
+
+    #[inline(always)]
+    fn run_blocks<B: VpBus>(
+        &mut self,
+        bus: &mut B,
+        budget: u32,
+        watch: &[u32],
+        counted: &mut u32,
+    ) -> VpRunResult {
         self.cache.set_liveness(true);
         let mut n = 0u32;
         loop {
             // Tracing needs instruction boundaries.
             if self.cpu.sys & (SR_T1 | SR_T0) != 0 && n < budget {
                 let r = self.run_hooked(bus, 1, |_, _| true);
+                *counted += r.instructions;
                 self.cache.set_liveness(true);
                 n += r.instructions;
                 match r.exit {
@@ -366,13 +518,32 @@ impl<'a> VpCore<'a> {
     /// not called for STOP, for surfaced traps or for interrupt entry. A
     /// STOP whose new mask admits an interrupt already presented takes it
     /// and carries on rather than returning.
-    pub fn run_hooked<B: VpBus, F>(&mut self, bus: &mut B, budget: u32, mut hook: F) -> VpRunResult
+    pub fn run_hooked<B: VpBus, F>(&mut self, bus: &mut B, budget: u32, hook: F) -> VpRunResult
+    where
+        F: FnMut(&mut VpCpu, &mut B) -> bool,
+    {
+        let mut counted = 0;
+        let r = self.run_instructions(bus, budget, hook, &mut counted);
+        self.cache.ran(r.instructions - counted);
+        r
+    }
+
+    #[inline(always)]
+    fn run_instructions<B: VpBus, F>(
+        &mut self,
+        bus: &mut B,
+        budget: u32,
+        mut hook: F,
+        counted: &mut u32,
+    ) -> VpRunResult
     where
         F: FnMut(&mut VpCpu, &mut B) -> bool,
     {
         self.cache.set_liveness(false);
         let mut n = 0u32;
         loop {
+            self.cache.ran(n - *counted);
+            *counted = n;
             if let Some(exit) = self.boundary(bus) {
                 return VpRunResult {
                     instructions: n,

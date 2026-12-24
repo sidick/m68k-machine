@@ -237,8 +237,11 @@ impl GuestCpu for VpGuest {
 
     fn report(&self) -> Option<String> {
         Some(format!(
-            "cpu-core vp: {} blocks decoded, {} cache flushes, TC={:#06x}",
-            self.core.cache.decodes, self.core.cache.flushes, self.core.cpu.tc,
+            "cpu-core vp: {} blocks decoded, {} cache flushes, {} changed without one, TC={:#06x}",
+            self.core.cache.decodes,
+            self.core.cache.flushes,
+            self.core.cache.stale,
+            self.core.cpu.tc,
         ))
     }
 }
