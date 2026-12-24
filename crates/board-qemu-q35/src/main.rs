@@ -39,6 +39,7 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::fmt::Write;
 
+use board_cpu::paced::Pace;
 use board_cpu::{Bus, Cpu, Exit, Storage};
 use core::ptr::addr_of_mut;
 use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
@@ -831,6 +832,67 @@ fn boot_guest(
 
     let mut guest_line = GuestLine::new();
     let mut total_instructions: u64 = 0;
+    let outcome = if cfg.interactive {
+        run_interactive(&mut cpu, &mut bus, &mut guest_line, &mut total_instructions)
+    } else {
+        run_bounded(
+            &mut cpu,
+            &mut bus,
+            &limits,
+            &mut guest_line,
+            &mut total_instructions,
+        )
+    };
+
+    guest_line.flush();
+
+    let frames = bus.0.frames();
+    let overlay_cleared = !bus.0.overlay();
+    let final_pc = cpu.pc();
+    let overlay_word = if overlay_cleared {
+        "cleared"
+    } else {
+        "still mapped"
+    };
+
+    // A Kickstart run ends with its own marker name, so a grep for the
+    // AROS markers CI asserts can never be satisfied by a Kickstart run
+    // (or the reverse).
+    let marker = if kickstart.is_some() {
+        "PHASE1 BOARD-QEMU-Q35-KICKSTART"
+    } else {
+        "PHASE1 BOARD-QEMU-Q35"
+    };
+    print_line("");
+    match outcome {
+        BootOutcome::CleanHalt => print_line(&format!(
+            "{marker}: CPU HALTED CLEANLY -- {total_instructions} instructions, {frames} frames, overlay {overlay_word}, final PC {final_pc:#010x}"
+        )),
+        BootOutcome::LimitReached(which) => print_line(&format!(
+            "{marker}: LIMIT REACHED ({which}) -- {total_instructions} instructions, {frames} frames, overlay {overlay_word}, final PC {final_pc:#010x}"
+        )),
+        BootOutcome::Wedged => print_line(&format!(
+            "{marker}: WEDGED -- {total_instructions} instructions, {frames} frames, overlay {overlay_word}, final PC {final_pc:#010x}"
+        )),
+    }
+
+    // After -- never before -- the marker line above: CI polls for and
+    // then kills QEMU on an earlier line (`ci-grep-serial.sh`'s doc
+    // comment / `.github/workflows/ci.yml`), so any new narration has to
+    // land after everything CI already asserts (this project's own past
+    // CI race, referenced in the task brief this was written against).
+    present_to_gop(&mut bus);
+}
+
+/// The CI boot: a fixed number of instructions per raster line, as fast as
+/// the host can, until something ends it. The same run every time.
+fn run_bounded(
+    cpu: &mut Cpu,
+    bus: &mut Bus,
+    limits: &RunLimits,
+    guest_line: &mut GuestLine,
+    total_instructions: &mut u64,
+) -> BootOutcome {
     let mut last_progress_frame: u64 = 0;
     let mut overlay_was_cleared = false;
     let mut last_pc: u32 = cpu.pc();
@@ -838,46 +900,16 @@ fn boot_guest(
     let mut last_exception: Option<(&'static str, u32)> = None;
     let mut exception_streak: u64 = 0;
 
-    let mut live = if cfg.interactive {
-        Some((
-            interactive::Display::open(),
-            interactive::Input::open(),
-            interactive::Pacer::new(bus.0.frames()),
-        ))
-    } else {
-        None
-    };
-    let mut shown_frame = bus.0.frames();
-    // Interactive: the guest is someone's desktop, so no watchdog of ours
-    // ends it -- not the limits, and not the exception-storm detector (a
-    // program may legitimately take the same trap in a loop, e.g. F-line
-    // emulation). A clean halt still ends it.
-    let interactive_mode = cfg.interactive;
-
-    let outcome = 'outer: loop {
-        // Interactive: one display update, input poll and pacing step per
-        // emulated frame (the hook below returns at every frame boundary).
-        if let Some((display, input, pacer)) = live.as_mut() {
-            let frame = bus.0.frames();
-            if frame != shown_frame {
-                shown_frame = frame;
-                if let Some(d) = display.as_mut() {
-                    d.present(&bus.0);
-                }
-                input.poll(&mut bus.0, display.as_ref());
-                pacer.frame(frame);
-            }
-        }
-
+    'outer: loop {
         let mut hook_wedge = false;
         let mut hook_limit: Option<&'static str> = None;
 
         let exit =
-            cpu.run(&mut bus, BOOT_RUN_BATCH_CLOCKS, |bus, retired| {
+            cpu.run(bus, BOOT_RUN_BATCH_CLOCKS, |bus, retired| {
                 bus.0.tick(retired.clocks);
-                drain_serial(bus, &mut guest_line);
+                drain_serial(bus, guest_line);
 
-                total_instructions += 1;
+                *total_instructions += 1;
                 let pc = retired.ppc;
 
                 if pc == last_pc {
@@ -895,9 +927,6 @@ fn boot_guest(
                 }
 
                 let frames = bus.0.frames();
-                if interactive_mode && frames != shown_frame {
-                    return false;
-                }
                 if !overlay_was_cleared && !bus.0.overlay() {
                     overlay_was_cleared = true;
                     print_line(&format!(
@@ -916,7 +945,7 @@ fn boot_guest(
                     ));
                 }
 
-                if total_instructions >= limits.max_instructions {
+                if *total_instructions >= limits.max_instructions {
                     hook_limit = Some("max-instructions");
                     return false;
                 }
@@ -964,7 +993,7 @@ fn boot_guest(
                     }
                 }
                 cpu.set_irq(bus.0.pending_irq_level());
-                drain_serial(&mut bus, &mut guest_line);
+                drain_serial(bus, guest_line);
 
                 let frames = bus.0.frames();
                 if frames >= last_progress_frame + BOOT_PROGRESS_EVERY_FRAMES {
@@ -980,59 +1009,77 @@ fn boot_guest(
                 continue 'outer;
             }
             Exit::Trap(trap) => {
-                if !interactive_mode
-                    && track_exception(
-                        trap.name(),
-                        cpu.ppc(),
-                        &mut last_exception,
-                        &mut exception_streak,
-                    )
-                {
+                if track_exception(
+                    trap.name(),
+                    cpu.ppc(),
+                    &mut last_exception,
+                    &mut exception_streak,
+                ) {
                     break 'outer BootOutcome::Wedged;
                 }
-                cpu.take(&mut bus, trap);
+                cpu.take(bus, trap);
             }
         }
-    };
-
-    guest_line.flush();
-
-    let frames = bus.0.frames();
-    let overlay_cleared = !bus.0.overlay();
-    let final_pc = cpu.pc();
-    let overlay_word = if overlay_cleared {
-        "cleared"
-    } else {
-        "still mapped"
-    };
-
-    // A Kickstart run ends with its own marker name, so a grep for the
-    // AROS markers CI asserts can never be satisfied by a Kickstart run
-    // (or the reverse).
-    let marker = if kickstart.is_some() {
-        "PHASE1 BOARD-QEMU-Q35-KICKSTART"
-    } else {
-        "PHASE1 BOARD-QEMU-Q35"
-    };
-    print_line("");
-    match outcome {
-        BootOutcome::CleanHalt => print_line(&format!(
-            "{marker}: CPU HALTED CLEANLY -- {total_instructions} instructions, {frames} frames, overlay {overlay_word}, final PC {final_pc:#010x}"
-        )),
-        BootOutcome::LimitReached(which) => print_line(&format!(
-            "{marker}: LIMIT REACHED ({which}) -- {total_instructions} instructions, {frames} frames, overlay {overlay_word}, final PC {final_pc:#010x}"
-        )),
-        BootOutcome::Wedged => print_line(&format!(
-            "{marker}: WEDGED -- {total_instructions} instructions, {frames} frames, overlay {overlay_word}, final PC {final_pc:#010x}"
-        )),
     }
+}
 
-    // After -- never before -- the marker line above: CI polls for and
-    // then kills QEMU on an earlier line (`ci-grep-serial.sh`'s doc
-    // comment / `.github/workflows/ci.yml`), so any new narration has to
-    // land after everything CI already asserts (this project's own past
-    // CI race, referenced in the task brief this was written against).
-    present_to_gop(&mut bus);
+/// The machine someone sits in front of: real time, with a display update and an
+/// input poll per emulated frame. It is their desktop, so no watchdog of
+/// ours ends it: not the limits, and not the exception-storm detector (a
+/// program may legitimately take the same trap in a loop, e.g. F-line
+/// emulation). Only a clean halt does.
+fn run_interactive(
+    cpu: &mut Cpu,
+    bus: &mut Bus,
+    guest_line: &mut GuestLine,
+    total_instructions: &mut u64,
+) -> BootOutcome {
+    let mut display = interactive::Display::open();
+    let mut input = interactive::Input::open();
+    let mut clock = interactive::Clock::new();
+    let mut pace = Pace::new(&mut clock);
+    let mut shown_frame = bus.0.frames();
+    let mut last_progress_frame: u64 = 0;
+    let mut overlay_was_cleared = false;
+
+    loop {
+        let step = pace.step(cpu, bus, &mut clock);
+        *total_instructions += u64::from(step.instructions);
+        drain_serial(bus, guest_line);
+        match step.exit {
+            Exit::Continue => {}
+            Exit::Stopped if cpu.all_masked() => return BootOutcome::CleanHalt,
+            Exit::Stopped => pace.wait(bus, &mut clock),
+            Exit::Trap(trap) => cpu.take(bus, trap),
+        }
+
+        if !overlay_was_cleared && !bus.0.overlay() {
+            overlay_was_cleared = true;
+            print_line(&format!(
+                "PHASE1 BOARD-QEMU-Q35: overlay cleared (frame {}, instr {total_instructions}, PC {:#010x})",
+                bus.0.frames(),
+                cpu.pc()
+            ));
+        }
+        let frame = bus.0.frames();
+        if frame == shown_frame {
+            continue;
+        }
+        shown_frame = frame;
+        if let Some(d) = display.as_mut() {
+            d.present(&bus.0);
+        }
+        input.poll(&mut bus.0, display.as_ref());
+        if frame >= last_progress_frame + BOOT_PROGRESS_EVERY_FRAMES {
+            last_progress_frame = frame;
+            print_line(&format!(
+                "progress: frame {frame}, PC {:#010x}, instr {total_instructions}, INTENA {:#06x}, INTREQ {:#06x}",
+                cpu.pc(),
+                bus.0.chipset.intena,
+                bus.0.chipset.intreq,
+            ));
+        }
+    }
 }
 
 /// Render the boot run's final picture and present it through the UEFI

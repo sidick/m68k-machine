@@ -34,8 +34,9 @@ The board finds partition 2 by its `RDSK` signature, not its GPT type.
 ## What the board does differently in interactive mode
 
 `crates/board-qemu-q35/src/interactive.rs` (module docs have the detail):
-unbounded run; the chipset display rendered to GOP every frame; frames paced
-to 50 Hz wall-clock; input from **virtio-input** (`virtio_input.rs`), because
+unbounded run; device time follows the real clock while the CPU runs as fast as
+the host can (`board-cpu`'s `paced.rs`, ADR 0006); the chipset display rendered
+to GOP every frame; input from **virtio-input** (`virtio_input.rs`), because
 QEMU's EDK2 builds publish no USB pointer (only the console splitter's empty
 aggregate, even after connecting every controller -- verified on OVMF and
 ArmVirtQemu); UEFI console keys as a fallback. The PCI self-check is skipped
@@ -68,6 +69,21 @@ disk when it holds one.
 * x86-64 (`run-x86_64.sh`, TCG on an ARM Mac, so ~12 frames/s): the same
   partition and virtio devices found, boots to Wanderer.
 * The default CI boot (no `M68K.CFG`) is unchanged: every asserted marker.
+
+## Speed (2026-12-24)
+
+Until this date the CPU ran a frame's worth of instructions, 424 per raster
+line, and then waited for the frame to end: at most 6.6 million instructions a
+second on any host. Under HVF on an Apple M3 Pro, `m68k-vp`, the guest
+benchmark image:
+
+| | before | after |
+|---|---|---|
+| CoreMark (iterations/s) | 21.7 | 806 |
+| Simple loops (million instructions/s) | 6.6 | 99 to 389 |
+
+The board takes no interrupts yet, so it waits by spinning: an idle guest uses
+one host core in full, as before.
 
 ## Watching and driving it over VNC
 

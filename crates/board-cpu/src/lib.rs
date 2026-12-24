@@ -9,6 +9,7 @@
 use machine_core::MachineBus;
 
 pub mod m68k_rs;
+pub mod paced;
 pub mod vp;
 
 #[cfg(feature = "m68k-rs")]
@@ -30,7 +31,16 @@ pub struct Retired {
     pub clocks: u32,
 }
 
-/// Why `Cpu::run` returned.
+/// What `Cpu::run_free` did.
+#[derive(Clone, Copy, Debug)]
+pub struct Ran {
+    pub instructions: u32,
+    /// How much of the budget it used.
+    pub units: u32,
+    pub exit: Exit,
+}
+
+/// Why `Cpu::run` or `Cpu::run_free` returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
     /// The budget is used up, or the hook asked for control.
