@@ -519,6 +519,13 @@ pub struct Args {
     )]
     pub pcibridge_layout: PcibridgeLayoutArg,
 
+    /// Give the virtual network card MSI-X, and a host that takes message
+    /// interrupts. Without it the card interrupts by INTx, as every existing
+    /// image expects. Only for the pcie personalities: `prometheus.library`
+    /// knows no message interrupts.
+    #[arg(long, requires = "pcibridge")]
+    pub pcibridge_msix: bool,
+
     /// Record a `docs/cpu-core-proposal.md` §5.3 replay log of this run to
     /// `PATH` (`docs/replay-log.md`). Requires `--cpu-speed fixed` (the
     /// only mode fixed enough to apply a logged IPL/classification event

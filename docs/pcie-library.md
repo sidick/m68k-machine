@@ -529,20 +529,21 @@ Older drivers call `pci_add_intserver`/`pci_rem_intserver` instead.
 
 ### 8.2 `AllocIntVectors(dev, min, max, flags)`
 
-*This machine supports exactly one INTx vector per function.* The
+*A function has one INTx vector, or several MSI or MSI-X ones where the
+host takes messages (§8.5).* The
 count return, `BUSY` on a second allocation and the idempotent
 re-add below are ABI behaviour clients can observe; the other error
 mappings are this project's choice (*Design*).
 
-- `dev` unknown, `min == 0`, `min > max`, or `flags & ~PCI_IRQ_ALL_TYPES`
-  → `PCIE_ERR_INVAL`.
+- `dev` unknown, `min > max`, or `flags & ~PCI_IRQ_ALL_TYPES`
+  → `PCIE_ERR_INVAL`. `min == 0` means 1, as on x86sume.
 - A function that already holds an allocation → `PCIE_ERR_BUSY`.
-- `flags` without `PCI_IRQ_INTX` (MSI/MSI-X only) → `PCIE_ERR_NOTSUPP`
-  (until real MSI arrives with the Phase 4 VFIO step, §8.5).
-- `min > 1` → `PCIE_ERR_NOTSUPP`; function with INTERRUPT_PIN = 0 →
-  `PCIE_ERR_NODEV`.
-- Success: allocate one vector, mask the function's `INTx` line at the
-  card (`INTX_ENABLE` bit), type `PCI_IRQ_INTX`, **return 1**.
+- MSI-X, then MSI, if `flags`, the function and the host allow: §8.5.1.
+  Neither possible and no `PCI_IRQ_INTX` → `PCIE_ERR_NOTSUPP`.
+- INTx last: `min > 1` → the error of the step before, or
+  `PCIE_ERR_NOTSUPP`; function with INTERRUPT_PIN = 0 → `PCIE_ERR_NODEV`.
+- Success with INTx: allocate one vector, mask the function's `INTx` line
+  at the card (`INTX_ENABLE` bit), type `PCI_IRQ_INTX`, **return 1**.
 - `AddIntVectorServer(dev, 0, intr)`: `intr->is_Code` must be non-NULL;
   vector out of range / no allocation → `PCIE_ERR_INVAL`; a second
   server for the same vector → `PCIE_ERR_BUSY`, **except** that the
@@ -555,23 +556,25 @@ mappings are this project's choice (*Design*).
 - `MaskIntVector`/`UnmaskIntVector(dev, 0)`: `TRUE` on success, `FALSE`
   if no server is registered. **Callable from interrupt context** — no
   semaphores, no `Wait`.
-- `GetIntVectorType`: `PCI_IRQ_INTX` once a vector is allocated and
-  ready; else 0.
+- `GetIntVectorType`: `PCI_IRQ_INTX`, `PCI_IRQ_MSI` or `PCI_IRQ_MSIX` once
+  vectors are allocated and ready; else 0.
 - `CheckSetINTxMask(dev, mask)`: sets or clears the function's INTx
   mask; returns `TRUE` iff an INTx source is currently asserted for the
   function (the PCI 2.3 `INTx Disable` pattern for shared lines).
+  `FALSE`, and nothing changes, for a function that holds MSI or MSI-X.
   Interrupt-callable.
 
 Calling convention of the *client's* handler: exec's server convention —
 `A0 = $DFF000, A1 = is_Data, A5 = is_Code, A6 = SysBase, D1 = INTF_PORTS,
-D0 = 0` (the vector index). The client's **D0 return value** says
+D0` = the vector index (0 for INTx). The client's **D0 return value** says
 whether it claimed the interrupt: nonzero = handled, 0 = not mine, keep
 walking. (Not the Z flag: real clients are C functions
 `ULONG isr(D0 irq, A1 data, A6 SysBase)` that leave the flags arbitrary —
 found by running Emu68's `virtionet.device`, step 6 — and an assembly
 server ending `moveq #1,d0`/`moveq #0,d0` agrees with D0 too.) The library calls each
 registered, unmasked client whose line is asserted, in device order, and
-stops at the first that claims it. Its own `INTB_PORTS` server always
+stops at the first that claims it. (A message has one server, so what that
+one returns changes nothing.) Its own `INTB_PORTS` server always
 returns `Z` set (the shared-chain rule: it can never know it is alone).
 
 ### 8.3 Hardware routing (*Design*)
@@ -608,15 +611,42 @@ the allocation is undone on failure); requires `dev->irq != 0`.
 
 ### 8.5 MSI / MSI-X
 
-`EnableMSI` returns `PCIE_ERR_NOTSUPP` (no device on this machine
-needs it; drivers fall back to `PCI_IRQ_INTX`). `DisableMSI`,
-`MaskMSI`, `UnmaskMSI` are no-ops. If `FindCapability(dev, 5)` is
-asked it still answers truthfully for functions that have one — the
-device may *offer* MSI; the library just can't deliver it. Real MSI/MSI-X
-is planned with the VFIO step, as real interrupts on the x86 UEFI board
-(`combined-roadmap.md`, Phase 4).
+Built 2026-12-24 (library 3.1) for hosts whose bridge offers `MESSAGES`
+(`docs/pcibridge-protocol.md` §8a). The host programs the function; the
+library asks, keeps the servers and dispatches. Today that host is the hosted
+runner with `--pcibridge-msix`. The UEFI board is next, and until then a
+driver there gets INTx or `PCIE_ERR_NOTSUPP`, as before.
 
-#### 8.5.1 The behaviour to match when MSI is built
+- **Adding a server** opens its vector at the function, then enables it at the
+  bridge. Removing one disables it at the bridge first.
+- **`MaskIntVector`/`UnmaskIntVector`** work at the bridge only, so they are
+  quick, interrupt-callable, and the same for functions that cannot mask. A
+  message that comes meanwhile waits, and is served after the unmask.
+- **The dispatcher** clears a message's pending bit before it calls the server,
+  so one that comes while the server runs is served too.
+- **32 vectors for the whole machine.** A driver that asks for up to 32 can get
+  them all; the next one then falls back to MSI, INTx or `PCIE_ERR_NOMEM`.
+- **After `PCIE_ERR_IO`** from an allocation, or a release the function did not
+  obey, the function stays allocated (`PCIE_ERR_BUSY`); `FreeIntVectors` tries
+  again to turn it off.
+- **Expunging the library** releases every vector a driver forgot.
+- **`EnableMSI`** still returns `PCIE_ERR_NOTSUPP`, and `DisableMSI`,
+  `MaskMSI`, `UnmaskMSI` do nothing. No driver we know uses them, and we have
+  nothing to compare their behaviour with. `pci_add_intserver` is INTx only.
+- A driver cannot write a message capability itself: the bridge drops it.
+
+Proven on real Kickstart 3.2.2: `PCIEProbe` checks allocation, several vectors,
+masking, a message during its own server, and release, from disk
+(`kickstart_3_2_2_a1200_pcieprobe_proves_msix`) and from the board ROM on a host
+that placed the BARs
+(`kickstart_3_2_2_a1200_pcie_board_rom_proves_msix_on_a_host_layout`). Emu68's
+unmodified `virtionet.device` then gets MSI-X by itself, with its full round
+trip on two messages
+(`kickstart_3_2_2_a1200_emu68_virtionet_device_uses_msix`); without the option
+the same binary uses INTx. MSI proper has only unit tests: no virtual card has
+it.
+
+#### 8.5.1 The behaviour this matches
 
 Observed in x86sume's `pcie.library` and `interrupt.library` (revisions
 pinned in §1), read under §1's rule 2: these are facts a driver can
@@ -645,13 +675,10 @@ falls through to MSI and may be granted 4 there. MSI-X is also skipped
 mapped yet, since its table lives in one.
 
 So a driver passing `MSIX | INTX` gets MSI-X wherever it can be
-delivered, and INTx elsewhere — which is what our INTx-only library
-already gives it. Whichever type is granted, `GetIntVectorType`
+delivered, and INTx elsewhere. Whichever type is granted, `GetIntVectorType`
 reports it.
 
-One small divergence to resolve when this is built: there, `min == 0`
-is treated as 1; our §8.2 makes it `PCIE_ERR_INVAL`. Matching
-x86sume is the better choice for portability.
+`min == 0` is treated as 1.
 
 **Counts.**
 
@@ -730,8 +757,7 @@ request, takes the interrupt, writes the end-of-interrupt — and the
 bridge carries per-vector pending bits to the guest's INT2 server.
 The library's visible behaviour above stays the same either way.
 
-That split puts three requirements on the bridge protocol, recorded now
-so they are designed in rather than discovered:
+That split put three requirements on the bridge protocol, met by its §8a:
 
 - **Status back to the library.** The host does the writes and the
   read-backs, so the protocol needs a per-request result the library
@@ -941,7 +967,7 @@ What the real binary exercises that our probe did not, and what it taught:
   driver demands the block be *bus-contiguous* (translates both ends) —
   satisfied by identity translation of RAM.
 - **Vectors:** `AllocIntVectors(1,1,MSIX|INTX)` returns 1,
-  `GetIntVectorType` is `INTX`, `AddIntVectorServer(…, 0, …)`.
+  `GetIntVectorType` is `INTX` (`MSIX` where the host takes messages, §8.5), `AddIntVectorServer(…, 0, …)`.
 - The failure that first looked like a library problem was **our test
   tool**: `VNetTest` posted its `CMD_READ` with packet type `0`, a
   wildcard that exists only in our own driver. SANA-II has none, and

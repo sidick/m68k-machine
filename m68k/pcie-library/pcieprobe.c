@@ -97,6 +97,29 @@ void pcieprobe_intx_handler(struct IntxState *state)
     }
 }
 
+/* A message server, as a C driver writes one: D0 = the vector. */
+struct MsgState {
+    volatile ULONG *test;   /* PCIB_MSG_TEST */
+    volatile ULONG count;
+    volatile ULONG vector;  /* the last one served */
+    volatile ULONG again;   /* slot to fire once more from inside */
+};
+static struct MsgState g_msg;
+static struct Interrupt g_msg_intr, g_msg_intr2;
+
+static ULONG msg_server(ULONG vector __asm("d0"),
+                        struct MsgState *st __asm("a1"))
+{
+    ULONG again = st->again;
+
+    st->count++;
+    st->vector = vector;
+    st->again = 0;
+    if (again)
+        *st->test = again;
+    return 1;
+}
+
 static void check(CONST_STRPTR name, ULONG expected, ULONG got)
 {
     BOOL pass = (expected == got);
@@ -134,6 +157,167 @@ static void pump_ints(void)
         __asm volatile("" ::: "memory");
 }
 
+static ULONG wait_messages(ULONG want)
+{
+    ULONG i;
+
+    for (i = 0; i < INTX_POLL_LIMIT && g_msg.count < want; i++)
+        ;
+    return g_msg.count;
+}
+
+/* MSI-X on the network card (docs/pcie-library.md section 8.5), when the host
+ * takes messages. PCIB_MSG_TEST stands in for the card, whose own messages
+ * need a driver (the virtionet.device test has them). */
+static void probe_messages(struct pci_dev *net)
+{
+    volatile ULONG *enable = (volatile ULONG *)(g_regs + PCIB_MSG_ENABLE);
+    ULONG cap = FindCapability(net, 0x11), slot0, slot2, bar1 = 0;
+    struct TagItem a[] = { { PRM_MemoryAddr1, (ULONG)&bar1 }, { TAG_DONE, 0 } };
+
+    if (!(g_features & PCIB_FEAT_MESSAGES)) {
+        KPrintF((CONST_STRPTR)"PCIEPROBE messages: this host takes none\n");
+        check((CONST_STRPTR)"AllocIntVectors MSI-X only",
+              (ULONG)PCIE_ERR_NOTSUPP,
+              (ULONG)AllocIntVectors(net, 1, 1, PCI_IRQ_MSIX));
+        return;
+    }
+    KPrintF((CONST_STRPTR)"PCIEPROBE messages: MSI-X capability at $%02lx\n",
+            cap);
+    GetBoardAttrsA(net, a);
+
+    check((CONST_STRPTR)"MSI-X min 4 of 3", (ULONG)PCIE_ERR_NOMEM,
+          (ULONG)AllocIntVectors(net, 4, 8, PCI_IRQ_MSIX | PCI_IRQ_MSI));
+    check((CONST_STRPTR)"MSI-X preferred to INTx", 1,
+          (ULONG)AllocIntVectors(net, 1, 1, PCI_IRQ_MSIX | PCI_IRQ_INTX));
+    check((CONST_STRPTR)"vector type MSI-X", PCI_IRQ_MSIX,
+          GetIntVectorType(net));
+    FreeIntVectors(net);
+    check((CONST_STRPTR)"MSI-X 2 to 8 gives 3", 3,
+          (ULONG)AllocIntVectors(net, 2, 8, PCI_IRQ_ALL_TYPES));
+    check((CONST_STRPTR)"allocated is busy", (ULONG)PCIE_ERR_BUSY,
+          (ULONG)AllocIntVectors(net, 1, 1, PCI_IRQ_INTX));
+    check((CONST_STRPTR)"MSI-X still off", 0,
+          (ULONG)pci_read_config_word(cap + 2, net) & 0x8000UL);
+    pci_write_config_word(cap + 2, 0x8000, net);
+    check((CONST_STRPTR)"a driver cannot turn it on itself", 0,
+          (ULONG)pci_read_config_word(cap + 2, net) & 0x8000UL);
+
+    g_msg.test = (volatile ULONG *)(g_regs + PCIB_MSG_TEST);
+    g_msg_intr.is_Node.ln_Type = NT_INTERRUPT;
+    g_msg_intr.is_Node.ln_Name = (char *)"PCIEProbe message";
+    g_msg_intr.is_Data = (APTR)&g_msg;
+    g_msg_intr.is_Code = (VOID (*)())(APTR)msg_server;
+    g_msg_intr2 = g_msg_intr;
+
+    check((CONST_STRPTR)"message server on vector 3", (ULONG)PCIE_ERR_INVAL,
+          (ULONG)AddIntVectorServer(net, 3, &g_msg_intr));
+    check((CONST_STRPTR)"message server on vector 0", (ULONG)PCIE_OK,
+          (ULONG)AddIntVectorServer(net, 0, &g_msg_intr));
+    slot0 = *enable;
+    check((CONST_STRPTR)"a second server on vector 0", (ULONG)PCIE_ERR_BUSY,
+          (ULONG)AddIntVectorServer(net, 0, &g_msg_intr2));
+    check((CONST_STRPTR)"message server on vector 2", (ULONG)PCIE_OK,
+          (ULONG)AddIntVectorServer(net, 2, &g_msg_intr2));
+    slot2 = *enable & ~slot0;
+    check((CONST_STRPTR)"MSI-X on", 0x8000UL,
+          (ULONG)pci_read_config_word(cap + 2, net) & 0xC000UL);
+    check((CONST_STRPTR)"table: 0 open, 1 masked, 2 open", 0x010UL,
+          (pci_inl((APTR)(bar1 + 0x0C)) & 1) << 8 |
+          (pci_inl((APTR)(bar1 + 0x1C)) & 1) << 4 |
+          (pci_inl((APTR)(bar1 + 0x2C)) & 1));
+
+    *g_msg.test = slot2;
+    check((CONST_STRPTR)"message served (count)", 1, wait_messages(1));
+    check((CONST_STRPTR)"message served (vector)", 2, g_msg.vector);
+    *g_msg.test = slot0;
+    check((CONST_STRPTR)"the other vector (count)", 2, wait_messages(2));
+    check((CONST_STRPTR)"the other vector (vector)", 0, g_msg.vector);
+
+    /* One that comes while its server runs is a new one. */
+    g_msg.again = slot2;
+    *g_msg.test = slot2;
+    check((CONST_STRPTR)"a message during its server is not lost", 4,
+          wait_messages(4));
+
+    check((CONST_STRPTR)"mask vector 2", 1, (ULONG)MaskIntVector(net, 2));
+    check((CONST_STRPTR)"mask vector 1 (no server)", 0,
+          (ULONG)MaskIntVector(net, 1));
+    *g_msg.test = slot2;
+    pump_ints();
+    check((CONST_STRPTR)"a masked message waits", 4, g_msg.count);
+    check((CONST_STRPTR)"unmask vector 2", 1, (ULONG)UnmaskIntVector(net, 2));
+    check((CONST_STRPTR)"and comes after unmask", 5, wait_messages(5));
+
+    RemIntVectorServer(net, 2, &g_msg_intr); /* not the one on it */
+    check((CONST_STRPTR)"only its own server is removed", slot0 | slot2,
+          *enable);
+    RemIntVectorServer(net, 2, &g_msg_intr2);
+    check((CONST_STRPTR)"vector 2 removed", slot0, *enable);
+    FreeIntVectors(net); /* with vector 0's server still there */
+    check((CONST_STRPTR)"freed: nothing enabled", 0, *enable);
+    check((CONST_STRPTR)"freed: MSI-X off", 0,
+          (ULONG)pci_read_config_word(cap + 2, net) & 0x8000UL);
+    check((CONST_STRPTR)"freed: no type", 0, GetIntVectorType(net));
+    *g_msg.test = slot0 | slot2;
+    pump_ints();
+    check((CONST_STRPTR)"freed: no message", 5, g_msg.count);
+}
+
+/* A driver that closes the library and forgets its message vector: once the
+ * library has gone nobody could serve a message, so none may assert INT2. */
+static BOOL forget_vector(struct pci_dev *net)
+{
+    LONG got;
+
+    if (!(g_features & PCIB_FEAT_MESSAGES))
+        return FALSE;
+    got = AllocIntVectors(net, 1, 1, PCI_IRQ_MSIX);
+    check((CONST_STRPTR)"forgotten vector: allocated", 1, (ULONG)got);
+    if (got != 1)
+        return got == PCIE_ERR_IO; /* the one error that may leave the card
+                                    * held for us */
+    check((CONST_STRPTR)"forgotten vector: server", (ULONG)PCIE_OK,
+          (ULONG)AddIntVectorServer(net, 0, &g_msg_intr));
+    return TRUE;
+}
+
+/* `ours`: what the card holds, if anything, is forget_vector()'s. */
+static void probe_expunge(struct pci_dev *net, BOOL ours)
+{
+    struct Library *lib;
+    ULONG count = g_msg.count;
+
+    if (!(g_features & PCIB_FEAT_MESSAGES))
+        return;
+    Forbid();
+    lib = (struct Library *)FindName(&SysBase->LibList,
+                                     (CONST_STRPTR)"pcie.library");
+    if (lib)
+        RemLibrary(lib);
+    lib = (struct Library *)FindName(&SysBase->LibList,
+                                     (CONST_STRPTR)"pcie.library");
+    Permit();
+    check((CONST_STRPTR)"expunged", 0, (ULONG)lib);
+    if (lib) {
+        /* Someone else has it open. Leave no server in our memory, and their
+         * slots alone. */
+        if (ours &&
+            (PCIEBase = OpenLibrary((CONST_STRPTR)"pcie.library", 0))) {
+            FreeIntVectors(net);
+            CloseLibrary(PCIEBase);
+            PCIEBase = NULL;
+        }
+        return;
+    }
+    check((CONST_STRPTR)"expunged: no message enabled", 0,
+          *(volatile ULONG *)(g_regs + PCIB_MSG_ENABLE));
+    *(volatile ULONG *)(g_regs + PCIB_MSG_TEST) = 0xFFFFFFFFUL;
+    check((CONST_STRPTR)"expunged: no slot held", 0,
+          *(volatile ULONG *)(g_regs + PCIB_MSG_PENDING));
+    check((CONST_STRPTR)"expunged: server not called", count, g_msg.count);
+}
+
 static ULONG wait_count(ULONG want)
 {
     ULONG i;
@@ -146,6 +330,7 @@ static ULONG wait_count(ULONG want)
 
 int main(void)
 {
+    BOOL forgot;
     struct pci_dev *board, *net;
     struct Library *bcm;
     LONG count = 0;
@@ -382,7 +567,8 @@ int main(void)
 
     /* ---- 6: aperture accesses through the LE-correct port I/O. ---------- */
     {
-        volatile UBYTE *unclaimed = (volatile UBYTE *)(memaddr0 + memsize0);
+        /* Past every BAR of the bus, in the same aperture slice. */
+        volatile UBYTE *unclaimed = (volatile UBYTE *)(memaddr0 + 0x40000UL);
         volatile UBYTE *devcfg = (volatile UBYTE *)(memaddr0 + 0x3000UL);
         static const UBYTE mac[6] = { 0x02, 0x6D, 0x36, 0x4B, 0x00, 0x01 };
         UBYTE got[6];
@@ -532,8 +718,9 @@ int main(void)
 
         check((CONST_STRPTR)"intx type before alloc", 0,
               GetIntVectorType(net));
-        check((CONST_STRPTR)"AllocIntVectors min 0", (ULONG)PCIE_ERR_INVAL,
+        check((CONST_STRPTR)"AllocIntVectors min 0 is 1", 1,
               (ULONG)AllocIntVectors(net, 0, 1, PCI_IRQ_INTX));
+        FreeIntVectors(net);
         check((CONST_STRPTR)"AllocIntVectors min>max", (ULONG)PCIE_ERR_INVAL,
               (ULONG)AllocIntVectors(net, 2, 1, PCI_IRQ_INTX));
         check((CONST_STRPTR)"AllocIntVectors junk flags",
@@ -620,6 +807,8 @@ int main(void)
         KPrintF((CONST_STRPTR)"PCIEPROBE intx: observed INTA via INT2 "
                 "through both interfaces\n");
     }
+    probe_messages(net);
+    forgot = forget_vector(net);
     if (ExpansionBase) {
         CloseLibrary((struct Library *)ExpansionBase);
         ExpansionBase = NULL;
@@ -630,6 +819,7 @@ int main(void)
         CloseLibrary(bcm);
     CloseLibrary(PCIEBase);
     PCIEBase = NULL;
+    probe_expunge(net, forgot);
 
     if (g_all_pass) {
         KPrintF((CONST_STRPTR)"PCIEPROBE result: ALL PASS\n");

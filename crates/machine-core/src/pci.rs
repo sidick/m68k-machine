@@ -253,6 +253,18 @@ pub trait PciBackend {
         let _ = (guest_base, len, host_addr);
         None
     }
+
+    /// Where a function must write to raise a message interrupt (MSI, MSI-X),
+    /// or `None` (the default) if this host takes none ([`crate::msi`]).
+    fn message_target(&self) -> Option<crate::msi::MessageTarget> {
+        None
+    }
+
+    /// The slots whose messages have come since the last call, one bit each.
+    /// Each message is reported once.
+    fn take_messages(&mut self) -> u32 {
+        0
+    }
 }
 
 /// A host's PCI memory-space layout, as [`PciBackend::host_layout`] reports
@@ -324,6 +336,12 @@ pub trait PciDevice {
         false
     }
 
+    /// The next message this device has sent (MSI, MSI-X): the address it
+    /// wrote to, and the value. Default: none.
+    fn take_message(&mut self) -> Option<(u64, u32)> {
+        None
+    }
+
     /// Advance this device's own engine by one step against `mem`, if it
     /// has one -- see [`PciBackend::tick`]'s doc comment. Defaulted to a
     /// no-op; every device in this file with no ring to walk
@@ -353,6 +371,7 @@ pub struct VirtualPciBus<'a> {
     devices: &'a mut [VirtualSlot<'a>],
     layout: Option<HostLayout>,
     dma_offset: Option<u32>,
+    messages: bool,
 }
 
 /// Bus-address view of guest RAM for a [`VirtualPciBus`] with a DMA offset:
@@ -384,7 +403,22 @@ impl<'a> VirtualPciBus<'a> {
             devices,
             layout: None,
             dma_offset: None,
+            messages: false,
         }
+    }
+
+    /// Where this bus takes message interrupts, once it does.
+    pub const MESSAGE_TARGET: crate::msi::MessageTarget = crate::msi::MessageTarget {
+        address: 0xFEE0_0000,
+        data: 0x40,
+        count: 32,
+    };
+
+    /// Take message interrupts (MSI, MSI-X), as a host with an interrupt
+    /// controller does.
+    pub fn with_messages(mut self) -> Self {
+        self.messages = true;
+        self
     }
 
     /// Make devices see guest RAM at `guest address + offset` instead of at
@@ -578,6 +612,26 @@ impl PciBackend for VirtualPciBus<'_> {
         let _ = (len, host_addr);
         self.dma_offset
             .map(|offset| guest_base as u64 + offset as u64)
+    }
+
+    fn message_target(&self) -> Option<crate::msi::MessageTarget> {
+        self.messages.then_some(Self::MESSAGE_TARGET)
+    }
+
+    /// A message that names no slot is lost, like any write that nothing
+    /// claims.
+    fn take_messages(&mut self) -> u32 {
+        let target = Self::MESSAGE_TARGET;
+        let mut slots = 0;
+        for slot in self.devices.iter_mut() {
+            while let Some((address, data)) = slot.device.take_message() {
+                let n = data.wrapping_sub(target.data);
+                if self.messages && address == target.address && n < target.count {
+                    slots |= 1 << n;
+                }
+            }
+        }
+        slots
     }
 }
 
@@ -1238,6 +1292,100 @@ fn merge_u64(value: u64, lane: u32, byte: u8) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+/// The MSI-X half of a function: its control bits, a table of vectors, and
+/// what it has sent.
+struct Msix {
+    enabled: bool,
+    mask_all: bool,
+    /// Address low and high, data, and control (bit 0 masks the vector).
+    table: [[u32; 4]; VNET_VECTORS],
+    /// Vectors that came up while masked: the pending bit array.
+    pending: u32,
+    /// Vectors whose message is on its way.
+    sent: u32,
+}
+
+impl Msix {
+    /// Where the pending bits are in the BAR that has the table at 0.
+    const PBA: u32 = 0x800;
+
+    fn new() -> Self {
+        Self {
+            enabled: false,
+            mask_all: false,
+            table: [[0, 0, 0, 1]; VNET_VECTORS],
+            pending: 0,
+            sent: 0,
+        }
+    }
+
+    /// The capability, last in its chain, for a table in BAR `bar`.
+    fn capability(bar: u8) -> [u8; VNET_MSIX_CAP_LEN] {
+        let mut cap = [0; VNET_MSIX_CAP_LEN];
+        cap[0] = 0x11;
+        cap[2] = VNET_VECTORS as u8 - 1;
+        cap[4] = bar;
+        cap[8..12].copy_from_slice(&(Self::PBA | bar as u32).to_le_bytes());
+        cap
+    }
+
+    /// The control word's high byte.
+    fn control(&self) -> u8 {
+        (self.enabled as u8) << 7 | (self.mask_all as u8) << 6
+    }
+
+    fn set_control(&mut self, byte: u8) {
+        self.enabled = byte & 0x80 != 0;
+        self.mask_all = byte & 0x40 != 0;
+        self.send_pending();
+    }
+
+    fn raise(&mut self, vector: u16) {
+        if (vector as usize) < VNET_VECTORS {
+            self.pending |= 1 << vector;
+            self.send_pending();
+        }
+    }
+
+    fn send_pending(&mut self) {
+        if !self.enabled || self.mask_all {
+            return;
+        }
+        for (n, entry) in self.table.iter().enumerate() {
+            if entry[3] & 1 == 0 {
+                self.sent |= self.pending & 1 << n;
+                self.pending &= !(1 << n);
+            }
+        }
+    }
+
+    fn take(&mut self) -> Option<(u64, u32)> {
+        let n = self.sent.trailing_zeros() as usize;
+        let entry = self.table.get(n)?;
+        self.sent &= !(1 << n);
+        Some(((entry[1] as u64) << 32 | entry[0] as u64, entry[2]))
+    }
+
+    /// The long at `offset` of the BAR. Like most hardware it only takes whole
+    /// longs.
+    fn read(&self, offset: u64) -> u32 {
+        let entry = self.table.get(offset as usize / 16);
+        match entry {
+            Some(entry) => entry[offset as usize % 16 / 4],
+            None if offset == Self::PBA as u64 => self.pending,
+            None => 0,
+        }
+    }
+
+    fn write(&mut self, offset: u64, value: u32) {
+        if let Some(entry) = self.table.get_mut(offset as usize / 16) {
+            let field = offset as usize % 16 / 4;
+            entry[field] = if field == 3 { value & 1 } else { value };
+            self.send_pending();
+        }
+    }
+}
+
 /// Free-standing (not associated) copies of the handful of
 /// [`VirtioNetStub`] constants used to size a fixed-length array, either
 /// as a struct field type or an array-repeat expression inside
@@ -1250,6 +1398,8 @@ fn merge_u64(value: u64, lane: u32, byte: u8) -> u64 {
 /// documented API and are asserted equal to these in this module's own
 /// tests.
 const VNET_NUM_QUEUES: usize = 2;
+const VNET_VECTORS: usize = VNET_NUM_QUEUES + 1;
+const VNET_MSIX_CAP_LEN: usize = 12;
 const VNET_HDR_LEN: usize = 12;
 const VNET_MAX_ETH_PAYLOAD: usize = 1514;
 const VNET_MAX_FRAME_TOTAL: usize = VNET_HDR_LEN + VNET_MAX_ETH_PAYLOAD;
@@ -1347,6 +1497,13 @@ pub struct VirtioNetStub<'a> {
     tx_dropped: u32,
     rx_frames: u32,
     rx_dropped: u32,
+
+    /// Only with [`Self::with_msix`].
+    msix: Option<Msix>,
+    /// The vectors the driver chose for a change of configuration, and for
+    /// each queue.
+    config_vector: u16,
+    queue_vectors: [u16; VNET_NUM_QUEUES],
 }
 
 impl<'a> VirtioNetStub<'a> {
@@ -1361,10 +1518,8 @@ impl<'a> VirtioNetStub<'a> {
     const PROG_IF: u8 = 0x00;
     const SUBSYSTEM_VENDOR: u16 = 0x1AF4;
     const SUBSYSTEM_ID: u16 = 0x0001;
-    /// `INTA` — modern virtio permits MSI-X, but ADR 0005 defers it in
-    /// favour of INTx-style routing for the driver's first increment
-    /// (module docs' `PciBackend` reasoning doesn't apply here; this is
-    /// the ADR's own driver-discipline choice, §10.1).
+    /// `INTA`, for drivers that do not use MSI-X and for the device without
+    /// it ([`Self::with_msix`]).
     const INTERRUPT_PIN: u8 = 1;
 
     /// BAR0: 16 KiB, enough to hold all four capability windows below with
@@ -1405,12 +1560,13 @@ impl<'a> VirtioNetStub<'a> {
     /// working set, and small enough that this device's descriptor-chain
     /// loop bound ([`Self::read_desc`]) stays cheap.
     pub const QUEUE_SIZE_MAX: u16 = 256;
-    /// A "no vector" MSI-X value -- this device has no MSI-X capability
-    /// at all (module docs, `INTERRUPT_PIN`), so [`common_off::MSIX_CONFIG`]/
-    /// [`common_off::QUEUE_MSIX_VECTOR`] always read this and ignore
-    /// writes; a spec-compliant driver never touches them for a device
-    /// with no MSI-X capability to begin with.
+    /// "No vector": what [`common_off::MSIX_CONFIG`] and
+    /// [`common_off::QUEUE_MSIX_VECTOR`] read before the driver chose one, after
+    /// it chose one that does not exist, and always without MSI-X.
     const NO_VECTOR: u16 = 0xFFFF;
+    /// The MSI-X table and pending bits.
+    const MSIX_BAR: usize = 1;
+    const CAP_MSIX_OFFSET: u16 = Self::CAP_DEVICE_OFFSET + virtio_cap::BASIC_LEN as u16;
 
     /// `VIRTIO_F_VERSION_1`, bit 32 of the 64-bit feature space (virtio
     /// 1.x §6): required of every non-transitional device, and the one
@@ -1509,6 +1665,34 @@ impl<'a> VirtioNetStub<'a> {
             tx_dropped: 0,
             rx_frames: 0,
             rx_dropped: 0,
+            msix: None,
+            config_vector: Self::NO_VECTOR,
+            queue_vectors: [Self::NO_VECTOR; VNET_NUM_QUEUES],
+        }
+    }
+
+    /// The same device with MSI-X: a capability after the others, and its table
+    /// in BAR1. One vector for each queue and one for configuration changes.
+    pub fn with_msix(mut self) -> Self {
+        let mut caps = [0; VNET_CAPS_LEN + VNET_MSIX_CAP_LEN];
+        caps[..VNET_CAPS_LEN].copy_from_slice(&Self::build_capability_chain());
+        let last = (Self::CAP_DEVICE_OFFSET - Self::CAP_COMMON_OFFSET) as usize;
+        caps[last + virtio_cap::F_CAP_NEXT] = Self::CAP_MSIX_OFFSET as u8;
+        let cap = Msix::capability(Self::MSIX_BAR as u8);
+        caps[VNET_CAPS_LEN..].copy_from_slice(&cap);
+        self.config
+            .install_capabilities(Self::CAP_COMMON_OFFSET, &caps);
+        self.config.bar_kinds[Self::MSIX_BAR] = BarKind::Mem32 { size: 4096 };
+        self.msix = Some(Msix::new());
+        self
+    }
+
+    /// `vector` as the driver reads it back.
+    fn effective_vector(&self, vector: u16) -> u16 {
+        if self.msix.is_some() && (vector as usize) < VNET_VECTORS {
+            vector
+        } else {
+            Self::NO_VECTOR
         }
     }
 
@@ -1625,6 +1809,8 @@ impl<'a> VirtioNetStub<'a> {
             VirtQueueState::reset(Self::QUEUE_SIZE_MAX),
         ];
         self.isr_status = 0;
+        self.config_vector = Self::NO_VECTOR;
+        self.queue_vectors = [Self::NO_VECTOR; VNET_NUM_QUEUES];
         // Frame counters are host-side introspection, not guest-visible
         // state -- deliberately not reset, the same
         // `pktport::Pktport::doorbell_overflow` posture.
@@ -1749,7 +1935,8 @@ impl<'a> VirtioNetStub<'a> {
                 rel - common_off::DRIVER_FEATURE,
             ),
             common_off::MSIX_CONFIG..=17 => {
-                lane_u16(Self::NO_VECTOR, rel - common_off::MSIX_CONFIG)
+                let vector = self.effective_vector(self.config_vector);
+                lane_u16(vector, rel - common_off::MSIX_CONFIG)
             }
             common_off::NUM_QUEUES..=19 => lane_u16(Self::NUM_QUEUES, rel - common_off::NUM_QUEUES),
             common_off::DEVICE_STATUS => self.device_status,
@@ -1764,7 +1951,10 @@ impl<'a> VirtioNetStub<'a> {
                 lane_u16(size, rel - common_off::QUEUE_SIZE)
             }
             common_off::QUEUE_MSIX_VECTOR..=27 => {
-                lane_u16(Self::NO_VECTOR, rel - common_off::QUEUE_MSIX_VECTOR)
+                let vector = self.selected_queue().map_or(Self::NO_VECTOR, |i| {
+                    self.effective_vector(self.queue_vectors[i])
+                });
+                lane_u16(vector, rel - common_off::QUEUE_MSIX_VECTOR)
             }
             common_off::QUEUE_ENABLE..=29 => {
                 let enable = self
@@ -1823,7 +2013,10 @@ impl<'a> VirtioNetStub<'a> {
             common_off::DRIVER_FEATURE..=15 => {
                 self.merge_driver_feature_byte(rel - common_off::DRIVER_FEATURE, byte);
             }
-            common_off::MSIX_CONFIG..=17 => {} // no MSI-X capability; ignored
+            common_off::MSIX_CONFIG..=17 => {
+                self.config_vector =
+                    merge_u16(self.config_vector, rel - common_off::MSIX_CONFIG, byte);
+            }
             common_off::DEVICE_STATUS => self.write_device_status(byte),
             common_off::QUEUE_SELECT..=23 => {
                 self.queue_select =
@@ -1846,7 +2039,12 @@ impl<'a> VirtioNetStub<'a> {
                     }
                 }
             }
-            common_off::QUEUE_MSIX_VECTOR..=27 => {} // no MSI-X capability; ignored
+            common_off::QUEUE_MSIX_VECTOR..=27 => {
+                if let Some(i) = self.selected_queue() {
+                    let lane = rel - common_off::QUEUE_MSIX_VECTOR;
+                    self.queue_vectors[i] = merge_u16(self.queue_vectors[i], lane, byte);
+                }
+            }
             common_off::QUEUE_ENABLE..=29 => {
                 // Only the low byte (bit 0) is defined; only 0 -> 1 is a
                 // legal transition (virtio 1.x §4.1.4.3.2: a driver must
@@ -1914,11 +2112,15 @@ impl<'a> VirtioNetStub<'a> {
         }
     }
 
-    /// Mark a used buffer added: ISR bit 0 set, which is also exactly
+    /// Mark a used buffer added to queue `qidx`: the message the driver chose
+    /// for it with MSI-X on, else ISR bit 0, which is also exactly
     /// [`PciDevice::intx_level`]'s condition -- see this device's doc
     /// comment on `INTx`.
-    fn raise_used_irq(&mut self) {
-        self.isr_status |= 0x1;
+    fn raise_used_irq(&mut self, qidx: usize) {
+        match &mut self.msix {
+            Some(msix) if msix.enabled => msix.raise(self.queue_vectors[qidx]),
+            _ => self.isr_status |= 0x1,
+        }
     }
 
     /// Read one descriptor-table entry (virtio 1.x §2.7.5, 16 bytes:
@@ -1997,7 +2199,7 @@ impl<'a> VirtioNetStub<'a> {
             return false;
         }
         self.queues[qidx].used_idx = new_used_idx;
-        self.raise_used_irq();
+        self.raise_used_irq(qidx);
         true
     }
 
@@ -2274,6 +2476,14 @@ impl<'a> PciDevice for VirtioNetStub<'a> {
 
     fn config_write(&mut self, offset: u16, width: AccessWidth, value: u32) {
         self.config.write(offset, width, value);
+        // The one writable byte of the MSI-X capability.
+        let at = Self::CAP_MSIX_OFFSET + 3;
+        if let (Some(msix), Some(lane)) = (&mut self.msix, at.checked_sub(offset)) {
+            if (lane as u32) < width.bytes() {
+                msix.set_control((value >> (8 * lane)) as u8);
+                self.config.image[at as usize] = msix.control();
+            }
+        }
     }
 
     fn bar_window(&self, bar: usize) -> Option<(u64, u64)> {
@@ -2281,21 +2491,27 @@ impl<'a> PciDevice for VirtioNetStub<'a> {
     }
 
     fn bar_read(&mut self, bar: usize, offset: u64, width: AccessWidth) -> u32 {
-        if bar == 0 {
-            self.bar0_read(offset, width)
-        } else {
-            u32::MAX
+        match (bar, &self.msix) {
+            (0, _) => self.bar0_read(offset, width),
+            (Self::MSIX_BAR, Some(msix)) if width == AccessWidth::W32 => msix.read(offset),
+            _ => all_ones(width),
         }
     }
 
     fn bar_write(&mut self, bar: usize, offset: u64, width: AccessWidth, value: u32) {
-        if bar == 0 {
-            self.bar0_write(offset, width, value);
+        match (bar, &mut self.msix) {
+            (0, _) => self.bar0_write(offset, width, value),
+            (Self::MSIX_BAR, Some(msix)) if width == AccessWidth::W32 => msix.write(offset, value),
+            _ => {}
         }
     }
 
     fn intx_level(&self) -> bool {
-        self.isr_status & 0x1 != 0
+        self.isr_status & 0x1 != 0 && !self.msix.as_ref().is_some_and(|m| m.enabled)
+    }
+
+    fn take_message(&mut self) -> Option<(u64, u32)> {
+        self.msix.as_mut()?.take()
     }
 
     fn tick(&mut self, mem: &mut dyn crate::GuestMemory) {
@@ -3909,5 +4125,65 @@ mod tests {
         );
         shifted.ram_slice_mut(0x1000_0020, 1).unwrap()[0] = 0xCD;
         assert_eq!(ram.0[0x20], 0xCD);
+    }
+
+    // ---- MSI-X ---------------------------------------------------------------
+
+    #[test]
+    fn a_used_buffer_sends_its_queues_message_once_unmasked() {
+        let mut backend = NullNetBackend;
+        let mut net = VirtioNetStub::new(&mut backend).with_msix();
+        let (w16, w32) = (AccessWidth::W16, AccessWidth::W32);
+        let control = VirtioNetStub::CAP_MSIX_OFFSET + 2;
+        let vector = common_off::QUEUE_MSIX_VECTOR as u64;
+        assert_eq!(net.config_read(control, w16), 2, "three vectors, off");
+
+        net.bar_write(0, common_off::QUEUE_SELECT as u64, w16, 1);
+        net.bar_write(0, vector, w16, 3);
+        assert_eq!(net.bar_read(0, vector, w16), 0xFFFF, "there is no such one");
+        net.bar_write(0, vector, w16, 2);
+        assert_eq!(net.bar_read(0, vector, w16), 2);
+
+        // Off: INTx as before.
+        net.raise_used_irq(1);
+        assert!(net.intx_level());
+        assert_eq!(net.take_message(), None);
+
+        for (at, value) in [(32, 0x1000), (36, 0x2), (40, 0x55)] {
+            net.bar_write(1, at, w32, value);
+        }
+        net.config_write(control, w16, 0x8000);
+        assert!(!net.intx_level(), "never both");
+        net.raise_used_irq(1);
+        assert_eq!(net.take_message(), None);
+        assert_eq!(
+            net.bar_read(1, Msix::PBA as u64, w32),
+            1 << 2,
+            "masked: waits"
+        );
+        net.bar_write(1, 44, w32, 0);
+        assert_eq!(net.take_message(), Some((0x2_0000_1000, 0x55)));
+        assert_eq!(net.take_message(), None);
+        assert_eq!(net.bar_read(1, Msix::PBA as u64, w32), 0);
+
+        // A queue without a vector says nothing, and a reset takes them away.
+        net.raise_used_irq(0);
+        assert_eq!(net.take_message(), None);
+        net.bar_write(0, common_off::DEVICE_STATUS as u64, AccessWidth::W8, 0);
+        net.bar_write(0, common_off::QUEUE_SELECT as u64, w16, 1);
+        assert_eq!(net.bar_read(0, vector, w16), 0xFFFF);
+    }
+
+    #[test]
+    fn the_msix_capability_ends_the_chain_and_only_with_msix() {
+        let mut backend = NullNetBackend;
+        let mut net = VirtioNetStub::new(&mut backend);
+        let last = VirtioNetStub::CAP_DEVICE_OFFSET + 1;
+        assert_eq!(net.config_read(last, AccessWidth::W8), 0);
+        let mut net = net.with_msix();
+        let at = net.config_read(last, AccessWidth::W8) as u16;
+        assert_eq!(net.config_read(at, AccessWidth::W16), 0x0011);
+        assert_eq!(net.config_read(at + 4, AccessWidth::W32), 1);
+        assert_eq!(net.config_read(at + 8, AccessWidth::W32), 0x801);
     }
 }

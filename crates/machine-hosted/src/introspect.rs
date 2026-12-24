@@ -1323,6 +1323,11 @@ pub fn format_pcibridge_state(bus: &mut MachineBus) -> String {
             "  virtio-net stub (00:01.0) BAR0 raw {bar0_raw:#010x}  \
              PCI address {bar0_addr:#010x}  COMMAND {command:#06x}\n"
         ));
+        out.push_str(&format!(
+            "  pcibridge messages: {} received, {} guest write(s) refused\n",
+            bridge.messages_seen(),
+            bridge.refused_message_writes()
+        ));
     }
 
     out

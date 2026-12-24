@@ -58,6 +58,7 @@
 #define PCIB_FEAT_BARS_PREASSIGNED 0x02UL /* keep the BARs firmware placed */
 #define PCIB_FEAT_DMA_MAP          0x04UL /* bus address != guest address */
 #define PCIB_FEAT_SLICES           0x08UL /* the aperture can be sliced */
+#define PCIB_FEAT_MESSAGES         0x10UL /* the PCIB_MSG_* registers work */
 
 #define PCIB_DMA_REGIONS_MAX 4
 #define PCIB_DMA_ENTRY_BYTES 16
@@ -70,6 +71,33 @@
 #define PCIB_SLICE_TABLE   0x100 /* RW: SLICE_COUNT x 8 bytes: base_hi, base_lo */
 #define PCIB_SLICE_ENTRY_BYTES 8
 #define PCIB_SLICES_MAX    16    /* the most this library will use */
+
+/* Message interrupts, MSI and MSI-X (docs/pcibridge-protocol.md section 8a).
+ * A slot is one bit; a function's vector n is the n-th lowest slot it holds. */
+#define PCIB_MSG_FUNCTION  0x90  /* RW: bus<<20 | dev<<15 | fn<<12 */
+#define PCIB_MSG_COUNT     0x94  /* RW: least<<16 | most vectors to allocate */
+#define PCIB_MSG_SLOTS     0x98  /* RW: slots allocated / to open or close */
+#define PCIB_MSG_OP        0x9C  /* W  byte (+3): PCIB_MSG_OP_* */
+#define PCIB_MSG_STATUS    0xA0  /* R  byte (+3): PCIB_MSG_ST_* */
+#define PCIB_MSG_PENDING   0xA4  /* RW: slots whose message came; W1C */
+#define PCIB_MSG_ENABLE    0xA8  /* RW: which of them assert INT2 */
+#define PCIB_MSG_TEST      0xAC  /* W:  diagnostic: act as if a message came */
+#define PCIB_MSG_SLOTS_MAX 32
+
+#define PCIB_MSG_OP_ALLOC_MSIX  1
+#define PCIB_MSG_OP_ALLOC_MSI   2
+#define PCIB_MSG_OP_OPEN        3
+#define PCIB_MSG_OP_CLOSE       4
+#define PCIB_MSG_OP_RELEASE     5
+#define PCIB_MSG_OP_RELEASE_ALL 6
+
+#define PCIB_MSG_ST_OK      1
+#define PCIB_MSG_ST_INVAL   2
+#define PCIB_MSG_ST_NOTSUPP 3
+#define PCIB_MSG_ST_NODEV   4
+#define PCIB_MSG_ST_NOMEM   5
+#define PCIB_MSG_ST_BUSY    6
+#define PCIB_MSG_ST_IO      7
 
 /* CFG_OP values. */
 #define PCIB_OP_READ  0
