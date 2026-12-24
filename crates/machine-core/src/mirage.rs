@@ -364,6 +364,15 @@ pub struct Mirage<'a> {
 }
 
 impl<'a> Mirage<'a> {
+    /// The reset line. The units stay.
+    pub fn reset(&mut self) {
+        *self = Self {
+            units: core::mem::take(&mut self.units),
+            change_count: self.change_count,
+            ..Self::new()
+        };
+    }
+
     pub fn new() -> Self {
         Self {
             units: [None, None, None, None, None, None, None, None],

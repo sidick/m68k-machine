@@ -2,6 +2,8 @@
 
 use m68k::{AddressBus, CpuCore, CpuType, CycleBatchControl, CycleBatchExit};
 
+use machine_core::MachineBus;
+
 use crate::{Bus, Exit, Ran, Retired, Trap};
 
 impl AddressBus for Bus<'_> {
@@ -22,6 +24,15 @@ impl AddressBus for Bus<'_> {
     }
     fn write_long(&mut self, address: u32, value: u32) {
         self.write(address, |bus| bus.write_long(address, value));
+    }
+    fn reset_devices(&mut self) {
+        self.reset(MachineBus::reset_devices_after_prefetch);
+    }
+    fn read_immediate_word(&mut self, address: u32) -> u16 {
+        match self.0.prefetched_word(address) {
+            Some(word) => word,
+            None => self.read_word(address),
+        }
     }
     fn take_boundary_request(&mut self) -> bool {
         self.boundary_request()

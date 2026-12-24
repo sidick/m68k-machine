@@ -102,6 +102,7 @@ Built (all 2026-12-09/10, all under QEMU):
 - **The UEFI board has devices and an interactive mode:** `hostblk` over UEFI Block I/O, the `input` card fed from virtio-input or firmware protocols, live display, `\M68K.CFG` on the ESP.
 - **The try-it VM image** (`scripts/build-vm-image.sh`, `vm-image.md`): one qcow2, UEFI-first, booting on x86-64 or ARM64 QEMU straight into AROS's Wanderer, with a drop-in for the user's own Kickstart ROM and AmigaOS disk. Kickstart 3.2.2 + AmigaOS 3.2.2 boots to Workbench through it. Display and input also over QEMU's VNC server, with `tools/rfb_client.py` to drive it from scripts.
 - **AROS boots to a desktop** from its own userland, on both architectures. The AROS ROM pair has been a CI gate since Phase 1.
+- **A warm reboot works** (2026-12-24, `warm-reset.md`): `RESET` reaches every device, hosted and on the boards. Until then `C:Reboot` came back without fast RAM or a disk.
 
 Not yet done:
 

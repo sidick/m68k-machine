@@ -1,0 +1,78 @@
+# Warm reset
+
+**Status:** built 2026-12-24. The 68k's `RESET` instruction puts every device of the machine
+back to its state after power-on, as the reset line of a real Amiga does. Before that it
+reached nothing: after `C:Reboot` the AUTOCONFIG boards still counted as configured, so
+Kickstart started again with 2 MB of chip RAM and no disk.
+
+`MachineBus::reset_devices` does it. Both CPU cores call it, in the hosted runner and on the
+boards. Only the devices are reset. The CPU goes on, and it is the guest's own reboot code
+that then jumps to the ROM.
+
+## What goes and what stays
+
+| | After `RESET` |
+|---|---|
+| AUTOCONFIG | every board unconfigured, and offered again from the first |
+| Fast RAM | contents kept, but it has no address until it is configured again |
+| Chip RAM | contents kept; the ROM overlay is mapped over reads of low memory |
+| Custom chips, CIAs, blitter, floppy | registers as after power-on. The beam, the frame count, serial text on its way, and the mouse's counters go on |
+| `hostblk`, MIRAGE | requests not yet carried out are dropped; the disks stay attached |
+| `pktport` | the waiting request is dropped. The host closes every lock and file the guest had, and mounts again a volume that was inhibited |
+| `input` | waiting events are dropped |
+| `rtgboard`, Cirrus/Graffity | no mode set, so the chipset's picture is shown; VRAM kept |
+| `dtboard` | no tree until one is asked for |
+| `pcibridge` | registers cleared, every message interrupt released, then the PCI bus is reset (below) |
+
+The frame count stays because the host's run loops wait for frames by number. RAM stays
+because exec looks for what survived (`ColdCapture`, resident tags, `RAD:`).
+
+A device added to `MachineBus` has to be added to `reset_devices` too. The PCI and
+`pktport` traits have a `reset` without a default, so a backend cannot forget it.
+
+## PCI
+
+On the virtual bus each function goes back to its state after power-on. With a host layout
+(`pcie-library.md` §14) the BARs return to where the "firmware" had put them.
+
+On real ECAM, bus mastering is taken from every function the guest was given. From then on
+none of them writes to memory or sends a message. Without that, a network card would go
+on writing received frames to RAM that the next boot has given to something else. Bridges and the
+functions the host keeps for itself are not touched, nor is anything before
+`confine_guest_to_bus` has run.
+
+The functions themselves are not reset. A function-level reset loses the BARs firmware
+assigned, and not every function has one. So a driver finds its device as the last boot left
+it, apart from bus mastering, and has to reset it itself, as drivers do. It also has to
+turn bus mastering on.
+
+## The instruction after `RESET`
+
+The usual way to reboot is `RESET` and `JMP (A0)` in one longword. The 68k has fetched the
+`JMP` before `RESET` runs, and it has to have: the code may be in memory that is gone afterwards.
+Kickstart 3.2's own `ColdReboot` is in ROM, but SetPatch replaces it with one in fast RAM.
+
+- **`m68k-vp`** decodes the instruction after `RESET` together with it, also with the
+  instruction cache off, and does not end a run between the two. `RESET` starts a block of
+  its own, so there is always room for both.
+- **m68k-rs** fetches each instruction when it runs it. `reset_devices_after_prefetch`
+  remembers where memory was, and `prefetched_word` serves one instruction word from there.
+  That is enough for `JMP (A0)`, but not for an instruction with extension words.
+
+## Recording and replay
+
+A recording has the new memory map from the instruction after `RESET` on
+(`Recorder::transition_after_reset`). A write that changes the map is in the log
+itself and holds the player back until it has run; `RESET` is not. In a replay
+`RESET` also resets the player's own bus, or fast RAM would not go where the log puts it.
+
+## Tests
+
+- `machine-core`: every board is offered again and RAM keeps its contents; the ECAM bus stops
+  the guest's functions and no others; the virtual bus keeps firmware's BARs; messages are released.
+- `m68k-vp`: `the_instruction_after_reset_is_fetched_before_it`.
+- `real_rom.rs`, `a_warm_reboot_*`: Kickstart 3.2 boots to Workbench, runs `C:Reboot`, and
+  the second boot writes a file to the disk. At `fixed` and `max` speed, on m68k-rs, and
+  recorded and replayed on both cores.
+- By hand on the UEFI board under QEMU, x86 and ARM: a reboot in the middle of a download with PrismNet,
+  after which the network starts again and the same download arrives whole.

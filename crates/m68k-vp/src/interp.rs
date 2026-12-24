@@ -249,7 +249,17 @@ impl<'a> BlockCache<'a> {
         // Not kept means one instruction at a time: it may change the next.
         let room = if self.keep { MAX_OPS } else { MAX_EXPANSION };
         let out = &mut self.ops[self.used..self.used + room];
-        let len = crate::decoder::decode_block(bus, pc, out, self.liveness);
+        let mut len = crate::decoder::decode_block(bus, pc, out, self.liveness);
+        // What follows RESET has to be fetched before it runs, as a real CPU's prefetch
+        // does: the memory the code is in can be gone after it.
+        if len != 0 && matches!(self.ops[self.used + len - 1].op, Op::Reset) {
+            if len == 1 {
+                let out = &mut self.ops[self.used..self.used + 1 + MAX_EXPANSION];
+                len = crate::decoder::decode_block(bus, pc, out, self.liveness);
+            } else {
+                len -= 1; // it starts the next block
+            }
+        }
         // An instruction found illegal by a later word has only its first in
         // its length.
         let bytes = match self.ops[self.used..self.used + len].last() {
@@ -667,7 +677,8 @@ impl<'a> VpCore<'a> {
                     let (sup, pc, sp) = (cpu.supervisor(), cpu.pc, cpu.r[15]);
                     cpu.mmu.begin_instruction(sup, pc, sp);
                 }
-                if n >= budget {
+                // After RESET the CPU has the next instruction already, and memory may not.
+                if n >= budget && !matches!(instr.op, Op::Reset) {
                     return VpRunResult {
                         instructions: n,
                         exit: VpExit::BudgetExhausted,

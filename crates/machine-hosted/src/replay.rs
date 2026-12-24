@@ -590,6 +590,17 @@ impl Recorder {
     /// discipline as `DirectMap::sync`) and, on change, rebuilds the
     /// table and logs a `ClassificationTransition` carrying the new one.
     pub fn maybe_transition(&mut self, bus: &MachineBus) -> io::Result<()> {
+        self.transition_at(bus, self.ordinal)
+    }
+
+    /// [`Self::maybe_transition`] for the RESET instruction. A write that changes the map
+    /// is in the log itself, and keeps the player from going on to the transition before
+    /// it has run. RESET is not, so the player must not see this until the next one.
+    pub fn transition_after_reset(&mut self, bus: &MachineBus) -> io::Result<()> {
+        self.transition_at(bus, self.ordinal + 1)
+    }
+
+    fn transition_at(&mut self, bus: &MachineBus, ordinal: u64) -> io::Result<()> {
         let fp = Fingerprint::of(bus);
         if fp == self.fingerprint {
             return Ok(());
@@ -600,7 +611,7 @@ impl Recorder {
         write_event(
             &mut self.writer,
             &Event::ClassificationTransition {
-                ordinal: self.ordinal,
+                ordinal,
                 table: self.table.clone(),
             },
         )

@@ -183,6 +183,12 @@ dyn GuestMemory` view of `self` while `self.hostblk` itself is also
 borrowed — two disjoint borrows of `self`'s fields, not a conflict, but
 only once `hostblk` no longer occupies one of them for the duration.
 
+## Reset
+
+The 68k's `RESET` instruction puts every device below back to its state after
+power-on (`warm-reset.md`, 2026-12-24). A new device needs its own `reset`, called
+from `MachineBus::reset_devices`.
+
 ## The ledger
 
 | Device | Status | Successor | Retires when |

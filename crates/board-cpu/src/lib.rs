@@ -49,6 +49,14 @@ impl<'a> Bus<'a> {
         write(&mut self.0);
     }
 
+    /// The RESET instruction, as either method of [`MachineBus`] does it.
+    fn reset(&mut self, reset: impl FnOnce(&mut MachineBus<'a>)) {
+        match &mut self.1 {
+            Some(pace) => pace.write(&mut self.0, reset),
+            None => reset(&mut self.0),
+        }
+    }
+
     /// The CPU is to stop for a moment: the interrupt level has changed, or the
     /// next event is sooner than it was.
     #[inline(always)]

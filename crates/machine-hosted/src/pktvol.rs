@@ -945,6 +945,13 @@ impl PacketBackend for PktVolume {
     fn execute(&mut self, action: u32, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
         self.execute_inner(action, args, mem)
     }
+
+    fn reset(&mut self) {
+        let _ = self.flush();
+        self.handles.clear();
+        // Mount it again if it was taken off for a format that never finished.
+        self.inhibit_action([DOSFALSE; 7]);
+    }
 }
 
 impl PktVolume {
@@ -2399,6 +2406,28 @@ mod tests {
         let fib_bptr = 0x2000 / 4;
         let (r1, r2) = vol.execute(action::EXAMINE_OBJECT, args2(lock, fib_bptr), &mut mem);
         assert_eq!((r1, r2), (DOSFALSE, err::OBJECT_NOT_FOUND));
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_reset_guest_holds_no_locks_and_finds_the_volume_mounted() {
+        let (mut vol, path) = open_rw();
+        let mut mem = ram();
+        let name_bptr = put_bstr(&mut mem, 0x1000, b"readme.txt");
+        let locate = args3(0, name_bptr, 0);
+        let (lock, _) = vol.execute(action::LOCATE_OBJECT, locate, &mut mem);
+        assert_ne!(lock, 0);
+        vol.reset();
+        let (r1, r2) = vol.execute(action::EXAMINE_OBJECT, args2(lock, 0x2000 / 4), &mut mem);
+        assert_eq!((r1, r2), (DOSFALSE, err::OBJECT_NOT_FOUND));
+
+        // Reset in the middle of a format.
+        let (r1, _) = vol.execute(action::INHIBIT, args1(1), &mut mem);
+        assert_eq!(r1, DOSTRUE);
+        assert_eq!(vol.execute(action::LOCATE_OBJECT, locate, &mut mem).0, 0);
+        vol.reset();
+        assert_ne!(vol.execute(action::LOCATE_OBJECT, locate, &mut mem).0, 0);
 
         std::fs::remove_file(&path).ok();
     }

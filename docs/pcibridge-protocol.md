@@ -284,8 +284,8 @@ slices of `SLICE_BYTES = 0x80000` (512 KB) instead of one bank: aperture
 offset `k` reaches PCI address `SLICE_TABLE[k / SLICE_BYTES] + k %
 SLICE_BYTES`, where the table entry is the full 64-bit `base_hi:base_lo`.
 `APERTURE_BASE` is ignored while slicing is on, and keeps its value for
-when it goes off. Like every register here, `SLICE_CONTROL` and the table
-survive a warm reboot (the card has no reset of its own), so a library that
+when it goes off. The guest's `RESET` clears both, like every register here
+(`warm-reset.md`), but a library can also be started twice without one, so one that
 uses the bank on a card with `SLICES` writes `SLICE_CONTROL = 0` first, as
 `pcie.library` does. The sum is checked: an access whose address would pass
 `2^64 - 1` reaches nothing — reads return all-ones at the access width,
@@ -461,10 +461,9 @@ Several messages for a slot that is already pending are one. As with INTx, the
 chipset's `PORTS` request stays set until the guest clears `INTREQ`; if a
 message still waits then, it is set again at once.
 
-**A warm reboot** changes nothing here, as with `INTX_ENABLE`: the guest's
-`RESET` instruction reaches no device of this machine yet. Until a library
-starts again and asks `RELEASE_ALL`, an enabled message still asserts `INT2`,
-which nobody serves.
+**A warm reboot** releases every function and clears these registers, as it does
+`INTX_ENABLE` (`warm-reset.md`). A library that starts still asks `RELEASE_ALL`: the
+one before it may have gone without a `RESET`.
 
 **What the guest may not write.** While `MESSAGES` is set, config writes to any
 function's MSI or MSI-X capability are dropped. While a function holds MSI-X

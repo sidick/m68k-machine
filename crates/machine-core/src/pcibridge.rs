@@ -626,6 +626,31 @@ impl<'a> PciBridge<'a> {
         }
     }
 
+    /// The reset line, which goes on to the PCI bus.
+    pub fn reset(&mut self) {
+        // While the functions still answer. One that refuses is silenced by the bus.
+        let _ = self.messages.release_all(self.backend);
+        self.backend.reset();
+        // A message that was on its way is nobody's now.
+        self.backend.take_messages();
+        self.cfg_addr = 0;
+        self.cfg_width = 0;
+        self.cfg_data = 0;
+        self.cfg_status = 0;
+        self.aperture_base = 0;
+        self.intx_enable = 0;
+        self.intx_test = 0;
+        self.slices_on = false;
+        self.slice_base = [0; SLICE_COUNT];
+        self.messages = Messages::default();
+        self.msg_function = 0;
+        self.msg_count = 0;
+        self.msg_slots = 0;
+        self.msg_status = 0;
+        self.msg_pending = 0;
+        self.msg_enable = 0;
+    }
+
     /// The `BoardSpec` this card registers on the AUTOCONFIG chain: one
     /// Zorro III board, no `DiagArea` (`ERTF_DIAGVALID` unset) — this
     /// increment carries no boot ROM and no driver (module docs, "No
@@ -2210,6 +2235,7 @@ mod tests {
             u32::MAX
         }
         fn config_write(&mut self, _: Bdf, _: u16, _: AccessWidth, _: u32) {}
+        fn reset(&mut self) {}
         fn mem_read(&mut self, _: u64, _: AccessWidth) -> u32 {
             u32::MAX
         }
@@ -2240,6 +2266,7 @@ mod tests {
             u32::MAX
         }
         fn config_write(&mut self, _: Bdf, _: u16, _: AccessWidth, _: u32) {}
+        fn reset(&mut self) {}
         fn mem_read(&mut self, addr: u64, width: AccessWidth) -> u32 {
             self.reads.push((addr, width));
             addr as u32
@@ -2489,6 +2516,34 @@ mod tests {
             assert_eq!(read_u32(dev, reg::MSG_PENDING), 0);
             assert_eq!(read_u32(dev, reg::MSG_ENABLE), 0);
             assert!(!dev.irq_pending());
+        });
+    }
+
+    #[test]
+    fn reset_takes_the_messages_from_their_functions() {
+        with_msix_net(true, |dev| {
+            assert_eq!(
+                msg(dev, msg_op::ALLOCATE_MSIX, 1 << 16 | 2, 0),
+                msg_status::OK
+            );
+            assert_eq!(msg(dev, msg_op::OPEN, 0, 0b11), msg_status::OK);
+            write_u32(dev, reg::MSG_ENABLE, 0b11);
+            write_u32(dev, reg::MSG_TEST, 0b11);
+            assert!(dev.irq_pending());
+
+            dev.reset();
+            assert!(!dev.irq_pending());
+            for at in [reg::MSG_PENDING, reg::MSG_ENABLE, reg::MSG_SLOTS] {
+                assert_eq!(read_u32(dev, at), 0);
+            }
+            write_u32(dev, reg::MSG_TEST, 0b11);
+            assert_eq!(read_u32(dev, reg::MSG_PENDING), 0, "nobody holds them");
+            // And they are there for the guest that starts next.
+            assert_eq!(
+                msg(dev, msg_op::ALLOCATE_MSIX, 1 << 16 | 2, 0),
+                msg_status::OK
+            );
+            assert_eq!(read_u32(dev, reg::MSG_SLOTS), 0b11);
         });
     }
 

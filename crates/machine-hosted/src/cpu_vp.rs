@@ -48,7 +48,7 @@ impl VpBus for Bus<'_> {
         }
     }
     fn reset_devices(&mut self) {
-        AddressBus::reset_devices(self);
+        self.reset(machine_core::MachineBus::reset_devices);
     }
     #[inline]
     fn take_boundary_request(&mut self) -> bool {

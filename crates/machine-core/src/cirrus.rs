@@ -444,6 +444,12 @@ impl<'a> Cirrus542x<'a> {
         }
     }
 
+    /// The reset line. VRAM keeps what it has.
+    pub fn reset(&mut self) {
+        let vram = core::mem::take(&mut self.vram);
+        *self = Self::new(self.revision, vram);
+    }
+
     pub fn vram_len(&self) -> usize {
         self.vram.len()
     }

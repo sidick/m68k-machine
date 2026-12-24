@@ -13,6 +13,7 @@
 //! gates exercise the identical instruction stream that crate measures.
 
 use crate::fuzz::Storage;
+use crate::ir::MAX_OPS;
 use crate::{VpCore, VpExit, VpMemory};
 use m68k::core::memory::{AddressBus, LinearMemoryBus};
 use m68k::{CpuCore, CpuType};
@@ -514,4 +515,93 @@ fn a_failed_compare_and_swap_still_writes() {
         let last = if code.len() == 3 { 0x5678 } else { 0x1234 };
         assert_eq!(core.cpu.r[0], last);
     }
+}
+
+/// Memory whose low part goes away with RESET, as fast RAM does.
+struct Vanishing<'a>(VpMemory<'a>, bool);
+
+impl crate::VpBus for Vanishing<'_> {
+    fn read8(&mut self, addr: u32) -> u8 {
+        if self.1 && addr < 0x800 {
+            return 0xFF;
+        }
+        self.0.read_u8(addr)
+    }
+    fn read16(&mut self, addr: u32) -> u16 {
+        u16::from_be_bytes([self.read8(addr), self.read8(addr + 1)])
+    }
+    fn read32(&mut self, addr: u32) -> u32 {
+        u32::from(self.read16(addr)) << 16 | u32::from(self.read16(addr + 2))
+    }
+    fn write8(&mut self, addr: u32, v: u8) {
+        self.0.write_u8(addr, v);
+    }
+    fn write16(&mut self, addr: u32, v: u16) {
+        self.0.write_u16(addr, v);
+    }
+    fn write32(&mut self, addr: u32, v: u32) {
+        self.0.write_u32(addr, v);
+    }
+    fn reset_devices(&mut self) {
+        self.1 = true;
+    }
+}
+
+/// How every Amiga reboots: RESET and JMP (A0) side by side, in memory that may be gone
+/// in between. With the instruction cache on or off, and wherever a block or a run ends.
+#[test]
+fn the_instruction_after_reset_is_fetched_before_it() {
+    for cache_on in [false, true] {
+        for nops in (0..8).chain(MAX_OPS - 8..MAX_OPS + 8) {
+            for hooked in [false, true] {
+                let mut buf = std::vec![0u8; 0x1000];
+                let mut code = std::vec![0x4E71u16; nops];
+                code.extend([0x4E70, 0x4ED0]);
+                for (i, w) in code.iter().enumerate() {
+                    buf[i * 2..][..2].copy_from_slice(&w.to_be_bytes());
+                }
+                // MOVEQ #42,D0; STOP #$2700
+                buf[0x900..0x906].copy_from_slice(&[0x70, 42, 0x4E, 0x72, 0x27, 0]);
+                let mut store = Storage::new();
+                let mut core = store.core();
+                core.cpu.cacr = if cache_on { 0x8000 } else { 0 };
+                core.cpu.flush_pending = true;
+                core.cpu.r[8] = 0x900;
+                let mut mem = Vanishing(VpMemory::new(&mut buf), false);
+                for _ in 0..nops + 8 {
+                    let exit = if hooked {
+                        core.run_hooked(&mut mem, 1, |_, _| true).exit
+                    } else {
+                        core.run(&mut mem, 1, &[]).exit
+                    };
+                    if exit == VpExit::Stopped {
+                        break;
+                    }
+                    assert_eq!(exit, VpExit::BudgetExhausted, "{cache_on} {nops} {hooked}");
+                }
+                assert_eq!(core.cpu.r[0], 42, "{cache_on} {nops} {hooked}");
+                assert!(mem.1);
+            }
+        }
+    }
+}
+
+/// The trace exception comes between RESET and what follows it.
+#[test]
+fn a_traced_reset_is_traced_before_the_next_instruction() {
+    let mut buf = std::vec![0u8; 0x1000];
+    buf[..4].copy_from_slice(&[0x4E, 0x70, 0x70, 42]); // RESET; MOVEQ #42,D0
+    buf[0x924..0x928].copy_from_slice(&0xA00u32.to_be_bytes());
+    buf[0xA00..0xA04].copy_from_slice(&[0x4E, 0x72, 0x27, 0]); // STOP #$2700
+    let mut store = Storage::new();
+    let mut core = store.core();
+    core.cpu.vbr = 0x900;
+    core.cpu.set_sr(0xA700);
+    core.cpu.r[15] = 0xF00;
+    let mut mem = Vanishing(VpMemory::new(&mut buf), false);
+    let r = core.run(&mut mem, 100, &[]);
+    assert_eq!(r.exit, VpExit::Stopped);
+    assert!(mem.1);
+    assert_eq!(core.cpu.r[0], 0, "MOVEQ has not run");
+    assert_eq!(core.cpu.pc, 0xA04);
 }

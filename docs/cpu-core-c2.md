@@ -64,6 +64,10 @@ Nothing is handed to m68k-rs any more, and the adapter no longer contains one.
 (Before the FPU was built a boot handed over 9,813 instructions, nearly all FSAVE and
 FRESTORE.)
 
+`RESET` is decoded together with the instruction after it, whether the cache is on or
+off, and a run does not end between them: the code may be in memory that `RESET`
+takes away (`warm-reset.md`).
+
 ## The FPU
 
 `crates/m68k-vp/src/fpu/`. Everything the 68040 has in hardware and everything

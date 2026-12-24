@@ -224,6 +224,10 @@ table" costs at most a few hundred KB total per boot, nowhere near
 dominating the log (see "Full-boot recording" below for the actual size
 breakdown).
 
+The `RESET` instruction changes the map without a write. Its transition carries the
+ordinal of the next instruction, and the player resets its own `MachineBus` as well
+(`warm-reset.md`).
+
 ### Administrative writes: the one place the player *does* still write to its own `MachineBus`
 
 An `Io`-classified write is, by design, compared against the log and then

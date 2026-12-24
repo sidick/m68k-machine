@@ -173,6 +173,9 @@ pub trait PacketBackend {
         args: [u32; 7],
         mem: &mut dyn crate::GuestMemory,
     ) -> (u32, u32);
+
+    /// The guest was reset, and has forgotten every lock and file it held.
+    fn reset(&mut self);
 }
 
 /// Reuses `hostblk`'s reserved "hacker" manufacturer ID (NDK 3.2
@@ -328,6 +331,17 @@ impl<'a> Pktport<'a> {
             int_status: 0,
             int_enable: 0,
         }
+    }
+
+    /// The reset line: a request that waits is dropped.
+    pub fn reset(&mut self) {
+        self.req_ptr = 0;
+        self.pending = None;
+        self.doorbell_overflow = 0;
+        self.dropped_descriptors = 0;
+        self.int_status = 0;
+        self.int_enable = 0;
+        self.backend.reset();
     }
 
     /// The `BoardSpec` this card registers on the AUTOCONFIG chain: one
@@ -612,6 +626,8 @@ mod tests {
             self.last_args = args;
             self.answer.unwrap_or((0x1111_2222, 0x3333_4444))
         }
+
+        fn reset(&mut self) {}
     }
 
     /// Write a descriptor's `ACTION`/`ARG1..ARG7` (the first 32 bytes) at

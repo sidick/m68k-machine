@@ -5,6 +5,8 @@ use core::mem::MaybeUninit;
 use m68k_vp::cpu::{VEC_ALINE, VEC_FLINE, VEC_ILLEGAL, VEC_TRAP};
 use m68k_vp::{BlockCache, BlockSlot, IrInstr, VpBus, VpCore, VpExit};
 
+use machine_core::MachineBus;
+
 use crate::{Bus, Exit, Ran, Retired, Trap};
 
 impl VpBus for Bus<'_> {
@@ -31,6 +33,9 @@ impl VpBus for Bus<'_> {
     #[inline]
     fn write32(&mut self, addr: u32, value: u32) {
         self.write(addr, |bus| bus.write_long(addr, value));
+    }
+    fn reset_devices(&mut self) {
+        self.reset(MachineBus::reset_devices);
     }
     #[inline]
     fn take_boundary_request(&mut self) -> bool {

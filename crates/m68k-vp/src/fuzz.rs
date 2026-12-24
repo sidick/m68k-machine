@@ -520,7 +520,10 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
             Err("Line-F disturbed state".into())
         };
     }
-    let rs = o.cpu.step(&mut o.bus);
+    let mut rs = o.cpu.step(&mut o.bus);
+    if r.instructions == 2 {
+        rs = o.cpu.step(&mut o.bus); // RESET, and what follows it
+    }
     if r.exit == VpExit::Fline
         && case.sr & SR_S == 0
         && case.code[0] >= 0xF500
@@ -674,6 +677,9 @@ fn opcodes(mapped: bool) {
         for _ in 0..rounds {
             let mut code = vec![op];
             code.extend((0..11).map(|_| rng.operand() as u16));
+            if op == 0x4E70 {
+                code[1] = 0x4E71; // RESET runs with the next instruction
+            }
             let case = if mapped {
                 Case::random_mapped(&mut rng, code)
             } else {

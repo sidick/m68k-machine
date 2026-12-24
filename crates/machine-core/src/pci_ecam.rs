@@ -160,6 +160,7 @@ const OFF_HEADER_TYPE: u16 = 0x0E;
 const OFF_INT_PIN: u16 = 0x3D;
 const STATUS_INTX: u32 = 1 << 3;
 const COMMAND_INTX_DISABLE: u32 = 1 << 10;
+const COMMAND_BUS_MASTER: u32 = 1 << 2;
 
 #[derive(Clone, Copy)]
 struct IntxFunction {
@@ -432,6 +433,12 @@ impl<M: Mmio> EcamBackend<M> {
         }
     }
 
+    fn is_bridge(&mut self, bdf: Bdf) -> bool {
+        let class = self.cfg_read(bdf, OFF_BASE_CLASS, AccessWidth::W8);
+        let layout = self.cfg_read(bdf, OFF_HEADER_TYPE, AccessWidth::W8) & 0x7F;
+        class == 0x06 || layout == 1 || layout == 2
+    }
+
     /// Whether a config *write* to `bdf` must be refused.
     ///
     /// Refused: a function that does not answer (vendor `0xFFFF`: absent,
@@ -458,9 +465,7 @@ impl<M: Mmio> EcamBackend<M> {
             self.refused_absent_writes = self.refused_absent_writes.saturating_add(1);
             return true;
         }
-        let class = self.cfg_read(bdf, OFF_BASE_CLASS, AccessWidth::W8);
-        let layout = self.cfg_read(bdf, OFF_HEADER_TYPE, AccessWidth::W8) & 0x7F;
-        if class == 0x06 || layout == 1 || layout == 2 {
+        if self.is_bridge(bdf) {
             self.refused_bridge_writes = self.refused_bridge_writes.saturating_add(1);
             return true;
         }
@@ -582,6 +587,39 @@ impl<M: Mmio> EcamBackend<M> {
 }
 
 impl<M: Mmio> PciBackend for EcamBackend<M> {
+    /// Takes bus mastering from every function the guest was given, so that none writes
+    /// to memory or sends a message until its driver starts it again. The rest is left
+    /// to that driver: a function's own reset would lose the BARs firmware assigned.
+    /// Does nothing before [`Self::confine_guest_to_bus`], as firmware's drivers may
+    /// still have the functions.
+    fn reset(&mut self) {
+        let Some(bus) = self.guest_bus else {
+            return;
+        };
+        for n in 0..=u8::MAX {
+            let bdf = Bdf {
+                bus,
+                device: n >> 3,
+                function: n & 7,
+            };
+            if self.is_hidden(bdf)
+                || self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16) == 0xFFFF
+                || self.is_bridge(bdf)
+            {
+                continue;
+            }
+            let command = self.cfg_read(bdf, OFF_COMMAND, AccessWidth::W16);
+            if command & COMMAND_BUS_MASTER != 0 {
+                self.cfg_write(
+                    bdf,
+                    OFF_COMMAND,
+                    AccessWidth::W16,
+                    command & !COMMAND_BUS_MASTER,
+                );
+            }
+        }
+    }
+
     fn config_read(&mut self, bdf: Bdf, offset: u16, width: AccessWidth) -> u32 {
         if self.is_hidden(bdf) {
             return all_ones(width);
@@ -941,6 +979,35 @@ mod tests {
         assert_eq!(b.intx_levels(), 0, "its INTx is the host's");
         // The hide list is untouched and still usable.
         assert!(b.hide(bdf(0, 1, 0)));
+    }
+
+    #[test]
+    fn reset_stops_the_guests_functions_and_no_others() {
+        let mut host = Host::default();
+        host.function(0, 1, 0, 0x1AF4, 1, false); // the guest's
+        host.function(0, 2, 0, 0x1AF4, 1, false); // hidden: the host uses it
+        host.function(0, 3, 0, 0x8086, 0, false); // a bridge
+        host.function(1, 0, 0, 0x1AF4, 2, false); // behind a root port
+        host.config.get_mut(&(0, 3, 0)).unwrap()[0x0B] = 0x06;
+        for c in host.config.values_mut() {
+            c[0x04] = 0x06;
+            c[0x10..0x14].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        }
+        let (mut b, h) = backend(host);
+        let commands = |h: &std::cell::RefCell<Host>| {
+            h.borrow()
+                .config
+                .values()
+                .map(|c| c[0x04])
+                .collect::<Vec<_>>()
+        };
+        b.reset();
+        assert_eq!(commands(&h), [6, 6, 6, 6], "firmware may still have them");
+        b.confine_guest_to_bus(0);
+        assert!(b.hide(bdf(0, 2, 0)));
+        b.reset();
+        assert_eq!(commands(&h), [2, 6, 6, 6]);
+        assert_eq!(h.borrow().config[&(0, 1, 0)][0x13], 0x80, "the BAR stays");
     }
 
     #[test]

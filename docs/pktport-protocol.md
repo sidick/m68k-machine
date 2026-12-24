@@ -153,7 +153,8 @@ out of the host's lock table entirely — the host validates a handle by
 lookup in its own table, not by trusting a guest address.
 
 Handles are per-machine-instance, never reused within a run, and all
-invalidated at reset.
+invalidated at reset, the guest's `RESET` instruction included
+(`warm-reset.md`).
 
 ## 5. Supported actions, version 1
 
