@@ -2090,6 +2090,7 @@ fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layout: &s
             "PCIEPROBE a masked message waits: expected $00000004 got $00000004 PASS",
             "PCIEPROBE and comes after unmask: expected $00000005 got $00000005 PASS",
             "PCIEPROBE freed: no message: expected $00000005 got $00000005 PASS",
+            "PCIEPROBE expunged: no message enabled: expected $00000000 got $00000000 PASS",
         ]
     } else {
         &["PCIEPROBE messages: this host takes none"]

@@ -264,6 +264,42 @@ static void probe_messages(struct pci_dev *net)
     check((CONST_STRPTR)"freed: no message", 5, g_msg.count);
 }
 
+/* A driver that closes the library and forgets its message vector: once the
+ * library has gone nobody could serve a message, so none may assert INT2. */
+static void forget_vector(struct pci_dev *net)
+{
+    if (!(g_features & PCIB_FEAT_MESSAGES))
+        return;
+    check((CONST_STRPTR)"forgotten vector: allocated", 1,
+          (ULONG)AllocIntVectors(net, 1, 1, PCI_IRQ_MSIX));
+    check((CONST_STRPTR)"forgotten vector: server", (ULONG)PCIE_OK,
+          (ULONG)AddIntVectorServer(net, 0, &g_msg_intr));
+}
+
+static void probe_expunge(void)
+{
+    struct Library *lib;
+    ULONG count = g_msg.count;
+
+    if (!(g_features & PCIB_FEAT_MESSAGES))
+        return;
+    Forbid();
+    lib = (struct Library *)FindName(&SysBase->LibList,
+                                     (CONST_STRPTR)"pcie.library");
+    if (lib)
+        RemLibrary(lib);
+    lib = (struct Library *)FindName(&SysBase->LibList,
+                                     (CONST_STRPTR)"pcie.library");
+    Permit();
+    check((CONST_STRPTR)"expunged", 0, (ULONG)lib);
+    check((CONST_STRPTR)"expunged: no message enabled", 0,
+          *(volatile ULONG *)(g_regs + PCIB_MSG_ENABLE));
+    *(volatile ULONG *)(g_regs + PCIB_MSG_TEST) = 0xFFFFFFFFUL;
+    check((CONST_STRPTR)"expunged: no slot held", 0,
+          *(volatile ULONG *)(g_regs + PCIB_MSG_PENDING));
+    check((CONST_STRPTR)"expunged: server not called", count, g_msg.count);
+}
+
 static ULONG wait_count(ULONG want)
 {
     ULONG i;
@@ -753,6 +789,7 @@ int main(void)
                 "through both interfaces\n");
     }
     probe_messages(net);
+    forget_vector(net);
     if (ExpansionBase) {
         CloseLibrary((struct Library *)ExpansionBase);
         ExpansionBase = NULL;
@@ -763,6 +800,7 @@ int main(void)
         CloseLibrary(bcm);
     CloseLibrary(PCIEBase);
     PCIEBase = NULL;
+    probe_expunge();
 
     if (g_all_pass) {
         KPrintF((CONST_STRPTR)"PCIEPROBE result: ALL PASS\n");

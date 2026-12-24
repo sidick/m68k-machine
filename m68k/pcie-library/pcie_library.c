@@ -2095,6 +2095,13 @@ static APTR LExpunge(struct PcieBase *b __asm("a6"))
         if (sh->server_clients)
             RemIntServer(INTB_PORTS, &sh->ports_server);
         *(volatile ULONG *)(sh->regs + PCIB_INTX_ENABLE) = 0;
+        if (sh->messages) {
+            /* Nobody is left to clear a message, so INT2 would never end.
+             * A function that does not obey keeps its slots, disabled; the
+             * next start of this library tries again. */
+            enable_slots(sh, 0xFFFFFFFFUL, FALSE);
+            msg_request(sh, NULL, PCIB_MSG_OP_RELEASE_ALL, 0, NULL);
+        }
         while ((n = (struct DmaNode *)RemHead((struct List *)&sh->dma)) != NULL) {
             FreeMem(n->mem, n->size);
             FreeMem(n, sizeof(*n));

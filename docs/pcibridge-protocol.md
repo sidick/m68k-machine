@@ -460,6 +460,11 @@ Several messages for a slot that is already pending are one. As with INTx, the
 chipset's `PORTS` request stays set until the guest clears `INTREQ`; if a
 message still waits then, it is set again at once.
 
+**A warm reboot** changes nothing here, as with `INTX_ENABLE`: the guest's
+`RESET` instruction reaches no device of this machine yet. Until a library
+starts again and asks `RELEASE_ALL`, an enabled message still asserts `INT2`,
+which nobody serves.
+
 **What the guest may not write.** While `MESSAGES` is set, config writes to any
 function's MSI or MSI-X capability are dropped. While a function holds MSI-X
 slots, so are writes to its BARs and, through the aperture, to its vector table

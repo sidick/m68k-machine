@@ -629,6 +629,7 @@ driver there gets INTx or `PCIE_ERR_NOTSUPP`, as before.
 - **After `PCIE_ERR_IO`** from an allocation, or a release the function did not
   obey, the function stays allocated (`PCIE_ERR_BUSY`); `FreeIntVectors` tries
   again to turn it off.
+- **Expunging the library** releases every vector a driver forgot.
 - **`EnableMSI`** still returns `PCIE_ERR_NOTSUPP`, and `DisableMSI`,
   `MaskMSI`, `UnmaskMSI` do nothing. No driver we know uses them, and we have
   nothing to compare their behaviour with. `pci_add_intserver` is INTx only.
