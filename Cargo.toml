@@ -41,15 +41,16 @@ license = "MIT OR Apache-2.0"
 # for the same reason -- an unplanned change in CPU semantics landing under
 # the test suite (or, now, under bare-metal execution) must be a deliberate,
 # reviewed step, not something that happens because someone else pushed to
-# `feat/no-std`. Defined once here so every consumer (machine-core's
-# hosted-only dev-dependency, machine-hosted's runtime dependency, and
+# the fork. The revision is the head of its `feat/no-std-2de671b`: upstream
+# `2de671b` plus the `no_std` commit. Defined once here so every consumer
+# (machine-core's hosted-only dev-dependency, machine-hosted's runtime dependency, and
 # board-qemu-virt's new runtime dependency) shares one pin instead of three
 # copies that could drift.
 #
 # `default-features = false`: the fork's default features pull in std-only
 # pieces (see the fork's Cargo.toml); this project only wants the core
 # interpreter, which works no_std + libm.
-m68k = { git = "https://github.com/sidick/m68k-rs", rev = "db9cde9136bd46722173507e944345547bcfaaf5", default-features = false }
+m68k = { git = "https://github.com/sidick/m68k-rs", rev = "d8a7e1c83c41516722235e9683060a7019f9dccf", default-features = false }
 
 # The project owner's own crate. Was pinned by `rev` (like `m68k` above,
 # same author, same posture, different cause: there no release exists at

@@ -129,8 +129,7 @@ Limits:
   bus fault. m68k-rs goes on stacking frames.
 - For an access split by a page end, the frame gives the address and size of
   the refused part, as in m68k-rs. The manual says those of the whole
-  operand, and m68k-rs is about to (its PR #343). T0 does not trace CINV, CPUSH or STOP,
-  which the manual says it should.
+  operand, and m68k-rs is about to (its PR #343).
 - The 68030's MMU instructions (`$F0xx`: PMOVE, and its PFLUSH and PTEST) take
   Line-F, as on a real 68040; Emu68 does the same. The owner's decision,
   2026-12-23. m68k-rs accepts them in supervisor state, so a guest that uses
@@ -156,7 +155,7 @@ checkpoints; RAM digests, page tables included, at the end.
 |---|---|---|---|---|
 | m68k-machine | 500 | 38,178,510 | 382,439 (every 100) | 0 |
 | m68k-machine | 4400 | 41,871,237 | 43 | 0 |
-| cpubench | 3000 | 195,908,507 | 196 | 0 (see below) |
+| cpubench | 3000 | 195,908,507 | 196 | 0 |
 | devtest | 3000 | 37,954,496 | 38 | 0 |
 | soak | 3000 | 42,859,568 | 43 | 0 |
 | AROS, no disk | 200 | 9,809,014 | 9 | 0 |
@@ -174,12 +173,9 @@ corrected here. Review found three more that no comparison could show (issue 16)
 underflow this core lost for single and double results. Tests now also run
 the functions over every extended exponent, which the host's doubles do not reach. Seven bugs seeded in the surrounding code were each caught.
 
-cpubench now stops at instruction 159,348,861, where m68k-rs is wrong. Its C
-library's software division gives a NaN (`bus-fast-path-plan.md`, section 8), converts
-that to an integer and prints digits from it; m68k-rs stores the wrong integer
-(issue 13 in `m68k-rs-issues.md`). With that one conversion made as
-m68k-rs does, the whole replay is clean. It needs recording again when our pin has
-the fix.
+cpubench used to stop at instruction 159,348,861, where m68k-rs stored a NaN as
+the wrong integer (issue 13 in `m68k-rs-issues.md`). Recorded again with the new
+pin it is clean to the end. All of the above were, with recordings from that pin.
 
 The same five were clean with `--no-mmu` before the MMU was added.
 
@@ -245,15 +241,14 @@ Under translation these differences from m68k-rs are allowed, not matched:
 - which fault wins when an instruction near a page end has more than one,
   and how much of an illegal or privileged one is fetched there;
 - LINK.L after a refused push: m68k-rs goes on fetching;
-- three trace cases, split writes and odd fault vectors, where m68k-rs is wrong;
+- split writes, where m68k-rs is wrong;
 - the FPU issues in `docs/m68k-rs-issues.md`, and how far an undefined FPU
   encoding gets before it is recognized;
 - blocks that end in a fault: registers and PC are compared, not the frame.
 
 m68k-rs is the only oracle here. A mistake both cores share is invisible
 to it. Review found several of those; `docs/m68k-rs-issues.md` lists the
-ones to take upstream, with reproductions. The fuzz also passes against
-upstream's published 0.19.0.
+ones to take upstream, with reproductions.
 
 ## Speed
 
@@ -332,3 +327,13 @@ build of CoreMark: about 7 times. Either way it is past the floor of twice a
 - The replay log recorded instruction fetches from boards' boot ROMs as
   device reads, which only a core with m68k-rs's exact fetch pattern could
   replay. Log version 3 leaves fetches out.
+- An oracle that improves finds more. The m68k-rs pin of 2026-12-23 (`2de671b`)
+  had fixed what we reported, and showed four mistakes here, two of them once
+  shared by both cores: T0 did not trace CINV, CPUSH, STOP or moves of the FPU
+  control registers (M68040UM 8.2.6); a signaling NaN stored as an integer
+  raised OPERR, not SNAN (table 9-11); the undefined FPU opmode `$17` ran as
+  FMOVECR; and a busy frame saved for an overflow lacked the bit in NMCEXC that
+  frames from a real A4000 have (m68k-rs PR #328).
+- The ROMWack break-in tests passed by luck of timing. They failed with the new
+  pin's instruction timings, and with some numbers of DELs on either core
+  (`docs/serial-debugging.md`).

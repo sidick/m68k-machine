@@ -336,7 +336,24 @@ fn log10(x: X80, ctx: RoundCtx, f: &mut ExcFlags) -> X80 {
     if let Some(r) = log_special(x, f) {
         return r;
     }
+    // Not in m68k-rs: nor has a power of ten, up to the last that an extended
+    // number holds exactly.
+    if let Some(k) = power_of_ten(x) {
+        return X80::from_i32(k);
+    }
     dd::mul(ln_dd(x), dd::consts().log10e).to_x80(ctx, f)
+}
+
+/// k, if `x` is exactly 10^k, for k from 1 to 27.
+fn power_of_ten(x: X80) -> Option<i32> {
+    // 5^27 is the largest power of five in 64 bits.
+    let odd = x.mant >> x.mant.trailing_zeros().min(63);
+    let mut five = 1u64;
+    (1..=27).find(|&k| {
+        five *= 5;
+        // 10^k is 5^k shifted by k.
+        odd == five && unbiased_exp(x) == k + 63 - five.leading_zeros() as i32
+    })
 }
 
 /// ln(1+x), accurate near 0.
@@ -1240,6 +1257,29 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn log10_of_a_power_of_ten_is_exact() {
+        for k in 1..=27 {
+            let ten = 10u128.pow(k);
+            let up = ten.leading_zeros();
+            let x = X80 {
+                se: (0x3FFF + 127 - up) as u16,
+                mant: ((ten << up) >> 64) as u64,
+            };
+            assert_eq!((ten << up) as u64, 0, "10^{k} does not fit");
+            for mode in MODES {
+                let v = X80::from_i32(k as i32);
+                assert_eq!(run(0x15, x, mode, 64), (v.se, v.mant, 0), "{k} {mode:?}");
+                // Its neighbour's is not.
+                let next = X80 {
+                    mant: x.mant + 1,
+                    ..x
+                };
+                assert_ne!(run(0x15, next, mode, 64).2, 0, "{k} {mode:?}");
             }
         }
     }

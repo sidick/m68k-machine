@@ -1,4 +1,4 @@
-# ROMWack break-in: flood DEL (0x7F) across the ROM's break-in poll.
+# ROMWack break-in: DELs (0x7F) waiting for the ROM's break-in poll.
 #
 # Kickstart 47.115's alert/LED-blink loop (`docs/serial-debugging.md`
 # has the full disassembly, at $F83F9C-$F83FD8) polls SERDATR for a DEL
@@ -6,12 +6,16 @@
 # roughly one poll per LED blink half-cycle -- before it gives up and
 # falls through to the normal alert display. A single, precisely-timed
 # DEL can hit that window, but this crate has no way to line a `SEND` up
-# with the guest's blink-loop timing in advance, so instead this floods
-# DEL for the REPEAT count below: cheap (the chipset only accepts one
-# byte per frame when the receive queue has room, so 400 sends still
-# costs at most 400 frames -- about 2s of real wall-clock time at this
-# ROM's normal decode speed) and it reliably lands at least one DEL
-# inside every six-poll window from wherever the flood starts.
+# with the guest's blink-loop timing in advance, so instead this sends
+# eight, which wait in the receive queue for the poll. One or two were not
+# enough when tried; why was not looked into.
+#
+# Nor should it be many. The debugger looks for DEL while it prints as
+# well, and starts again when it gets one. This was `REPEAT 400` until
+# 2026-12-23, and worked by luck of timing: with other instruction timings
+# every character met the next DEL, the debugger entered itself 87 times, and
+# then the CPU was running rubbish. Of the counts tried, 4 to 16 always
+# worked, and 24 never.
 #
 # Usage (see `docs/serial-debugging.md` for the full writeup):
 #
@@ -26,4 +30,4 @@
 # reaches this poll loop by way of a genuine alert, and there is no
 # other route into it. Without a forced fault, this ROM stays healthy
 # and never touches SERDAT at all (see the doc's Phase 1 gate section).
-REPEAT 400 SEND \x7f
+REPEAT 8 SEND \x7f

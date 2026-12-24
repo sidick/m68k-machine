@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::fpu::{Fpu, X80};
-use crate::ir::{FMT_B, FMT_L, FMT_W};
 
 /// A register file for both cores.
 #[derive(Clone)]
@@ -149,7 +148,7 @@ fn soft_instruction(pick: &mut impl FnMut(u32) -> u16, ea: u16) -> (u16, u16) {
                 0x4C00 | to | op[pick(op.len() as u32) as usize],
             )
         }
-        // FMOVECR in both its forms.
+        // An opmode that means nothing, and FMOVECR.
         5 if pick(4) == 0 => (0xF200, pick(8) << 10 | to | 0x17),
         5 => (0xF200, 0x5C00 | to | pick(128)),
         // Static and dynamic k-factors.
@@ -349,85 +348,6 @@ pub(super) fn disturbed(before: &FpRegs, vp: &Fpu) -> bool {
     (vp.fp, vp.fpcr, vp.fpsr, vp.fpiar) != (was.fp, was.fpcr, was.fpsr, was.fpiar)
 }
 
-/// FDBcc, FSAVE, FRESTORE and FMOVEM.
-pub(super) fn synchronizes(words: &[u16]) -> bool {
-    match words[0] & 0xFFC0 {
-        0xF240 => words[0] & 0x38 == 8,
-        0xF300 | 0xF340 => true,
-        0xF200 => words[1] >= 0xC000,
-        _ => false,
-    }
-}
-
-/// Addressing modes no 68040 instruction has but m68k-rs accepts: FMOVEM in the
-/// wrong direction for its increment, and PC-relative destinations.
-pub(super) fn not_an_ea(words: &[u16]) -> bool {
-    let (op, cmd) = (words[0], words[1]);
-    let (mode, pc_relative) = (op >> 3 & 7, op & 0x3E == 0x3A);
-    match op & 0xFFC0 {
-        0xF200 => match cmd >> 13 {
-            6 => mode == 4,
-            7 => mode == 3 || pc_relative,
-            3 | 5 => pc_relative,
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-/// FCMP of two infinities whose integer bits differ. The bit means nothing,
-/// but m68k-rs compares it (`known_bugs`).
-fn infinities_differ(words: &[u16], rs: &CpuCore, vp: &Fpu) -> bool {
-    const Z: u32 = 1 << 26;
-    const N: u32 = 1 << 27;
-    let (op, cmd) = (words[0], words[1]);
-    let fcmp = op & 0xFFC0 == 0xF200
-        && matches!(cmd & 0xE07F, 0x0038 | 0x4038)
-        && rs.fpr[(cmd >> 7 & 7) as usize].is_inf();
-    // FRESTORE can restart an FCMP with both operands in the frame.
-    let restarted = op & 0xFFC0 == 0xF340 && (vp.fpsr ^ rs.fpsr) & !(N | Z) == 0;
-    (fcmp || restarted) && vp.fpsr & Z != 0 && rs.fpsr & Z == 0
-}
-
-/// FMOVE of a NaN to an integer, where m68k-rs stores the wrong value
-/// (`known_bugs`). The register is the same before and after.
-pub(super) fn nan_to_integer(words: &[u16], rs: &CpuCore) -> bool {
-    let (op, cmd) = (words[0], words.get(1).copied().unwrap_or(0));
-    op & 0xFFC0 == 0xF200
-        && cmd >> 13 == 3
-        && [FMT_L, FMT_W, FMT_B].contains(&(cmd >> 10 & 7))
-        && rs.fpr[(cmd >> 7 & 7) as usize].is_nan()
-}
-
-/// A result beyond the range of the single or double precision it was
-/// rounded to. m68k-rs keeps the extended range there (`known_bugs`), and
-/// for most of these has the wrong value too. Looks at m68k-rs's result.
-pub(super) fn out_of_range(words: &[u16], rs: &CpuCore) -> bool {
-    let (op, cmd) = (words[0], words.get(1).copied().unwrap_or(0));
-    let opmode = match cmd {
-        // FMOVECR, whose offset is no opmode.
-        0x5C00..=0x5FFF => 0x17,
-        _ => cmd & 0x7F,
-    };
-    let (lowest, highest) = match (opmode & 0x44, rs.fpcr >> 6 & 3) {
-        (0x40, _) => (0x3F81, 0x407E),
-        (0x44, _) => (0x3C01, 0x43FE),
-        (_, 1) => (0x3F81, 0x407E),
-        (_, 2) => (0x3C01, 0x43FE),
-        _ => return false,
-    };
-    // Rounding can lift a result onto the lowest exponent.
-    let v = rs.fpr[(cmd >> 7 & 7) as usize];
-    op & 0xFFC0 == 0xF200
-        && cmd & 0xA000 == 0
-        // The rest are not rounded to that precision.
-        && !matches!(opmode, 0x24 | 0x27 | 0x38 | 0x3A)
-        && !matches!(opmode, 0x01 | 0x03 | 0x1E | 0x1F | 0x21 | 0x25)
-        && !v.is_zero()
-        && !(lowest + 1..=highest).contains(&(v.sign_exp & 0x7FFF))
-        && v.sign_exp & 0x7FFF != 0x7FFF
-}
-
 /// FETOXM1 of a number so large that m68k-rs gets a NaN, or below zero
 /// exactly -1 (`known_bugs`). Looks at m68k-rs's result.
 pub(super) fn huge_etoxm1(words: &[u16], rs: &CpuCore) -> bool {
@@ -440,10 +360,18 @@ pub(super) fn huge_etoxm1(words: &[u16], rs: &CpuCore) -> bool {
             || (v.sign_exp, v.mantissa) == (0xBFFF, 1 << 63))
 }
 
-/// Three more of the kernels' mistakes that this core's copy does not have
+/// A packed store, or one of the control registers, to a PC-relative address,
+/// which m68k-rs runs (`known_bugs`).
+pub(super) fn not_an_ea(words: &[u16]) -> bool {
+    words[0] & 0xFFFE == 0xF23A && matches!(words[1] >> 13, 3 | 5)
+}
+
+/// More of the kernels' mistakes that this core's copy does not have
 /// (`known_bugs`): FATAN of a number so large that it gives a NaN, FSINH of a
-/// large negative one rounded down or up, and FLOG2 of a power of two, which
-/// comes out beside the integer or as an inexact one. Looks at m68k-rs's result.
+/// large negative one rounded down or up, FLOG2 of a power of two and FLOG10
+/// of a power of ten, which come out beside the integer or as an inexact one,
+/// and a tiny result below single or double range without its UNFL. Looks at
+/// m68k-rs's result.
 pub(super) fn inexact_kernel(words: &[u16], rs: &CpuCore) -> bool {
     let (op, cmd) = (words[0], words.get(1).copied().unwrap_or(0));
     if op & 0xFFC0 != 0xF200 || cmd & 0xA000 != 0 || (0x5C00..0x6000).contains(&cmd) {
@@ -451,13 +379,25 @@ pub(super) fn inexact_kernel(words: &[u16], rs: &CpuCore) -> bool {
     }
     let v = rs.fpr[(cmd >> 7 & 7) as usize];
     let exp = v.sign_exp & 0x7FFF;
+    let precision = (rs.fpcr >> 6 & 3) as usize;
+    let lowest = [0, 0x3F81, 0x3C01, 0][precision];
+    // Rounding can lift it onto the lowest exponent.
+    if exp <= lowest && lowest != 0 && rs.fpsr & 0x0800 == 0 {
+        return matches!(
+            cmd & 0x7F,
+            0x02 | 0x06 | 0x08..=0x0A | 0x0C..=0x0F | 0x30..=0x37
+        );
+    }
     match cmd & 0x7F {
         0x0A => (exp, v.mantissa) == (0x7FFF, u64::MAX),
-        0x02 => rs.fpcr & 0x20 != 0 && v.sign_exp >> 15 != 0 && exp > 0x7D00,
+        0x02 => {
+            let large = [0x7D00, 0x407E, 0x43FE, 0x7D00][precision];
+            rs.fpcr & 0x20 != 0 && v.sign_exp >> 15 != 0 && exp >= large
+        }
         // Its fraction is within a few units, of the precision, of nothing.
-        0x16 if (0x3FFE..0x400E).contains(&exp) => {
+        0x15 | 0x16 if (0x3FFE..0x400E).contains(&exp) => {
             let shift = exp - 0x3FFE;
-            let near = [4u64, 4 << 40, 4 << 11, 4][(rs.fpcr >> 6 & 3) as usize] << shift;
+            let near = [4u64, 4 << 40, 4 << 11, 4][precision] << shift;
             (v.mantissa << shift).wrapping_add(near) <= 2 * near
         }
         _ => false,
@@ -534,12 +474,7 @@ fn float_sequences_match_m68k_rs() {
                     break;
                 }
             }
-            if infinities_differ(&words, &o.cpu, &core.cpu.fpu)
-                || nan_to_integer(&words, &o.cpu)
-                || out_of_range(&words, &o.cpu)
-                || huge_etoxm1(&words, &o.cpu)
-                || inexact_kernel(&words, &o.cpu)
-            {
+            if huge_etoxm1(&words, &o.cpu) || inexact_kernel(&words, &o.cpu) {
                 break;
             }
             let d = if !same_exit(r.exit, rs) {
@@ -553,11 +488,6 @@ fn float_sequences_match_m68k_rs() {
                 }
                 diff(&o, &core, &buf, 0, None).or_else(|| diff_fpu(&o.cpu, &core.cpu.fpu))
             };
-            // The same as `out_of_range`, for an instruction FRESTORE restarted.
-            let restarted = words[0] & 0xFFC0 == 0xF340;
-            if d.is_some() && restarted && core.cpu.fpu.fpsr & 0x1800 != 0 {
-                break;
-            }
             if let Some(d) = d {
                 failures += 1;
                 let key = format!(
@@ -576,7 +506,7 @@ fn float_sequences_match_m68k_rs() {
             ran += 1;
             if words[0] & 0xFFC0 == 0xF200 && r.exit != VpExit::Fline {
                 match (words[1] >> 13, words[1] >> 10 & 7, words[1] & 0x7F) {
-                    (0, _, 0x17) | (2, 7, _) => soft[0x40] += 1,
+                    (2, 7, _) => soft[0x40] += 1,
                     (0 | 2, _, op) if crate::fpu::software(op) => soft[op as usize] += 1,
                     (3, 3 | 7, _) => soft[0x41] += 1,
                     _ => {}

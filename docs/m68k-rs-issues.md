@@ -5,27 +5,37 @@ session working on m68k-rs reproduced 1-6 on upstream master (`c5f6709`),
 checked them against the manual, and filed them the same day with the user's
 approval at <https://github.com/benletchford/m68k-rs>. Links are below.
 
-Issues 1-7 were each reproduced on our pin (`db9cde9`, 0.18.4 plus `no_std`)
-and on the published 0.19.0. Issues 8-16 came later the same day.
+Our pin since then is upstream `2de671b` (0.19.0 and 16 commits) plus `no_std`,
+revision `d8a7e1c` of the fork. It was `db9cde9` (0.18.4), on which every
+issue here was found.
 
-Upstream at the end of 2026-12-23 (`2de671b`), as the m68k-rs session reports
-it: #330, #331, #332, #334 and #344-#350 are closed with fixes merged
-(#351-#357), and PR #342 (PMOVE) is merged. PR #343 (for #329) is still open.
-#358 (FETOXM1, issue 15; FATAN and FSINH, issue 16) and #359 (FLOG2, issue
-16; the session found the same in FLOG10) are filed. Our pin has none of this
-yet, so the tests below still hold.
+| Issue | Upstream | On our pin |
+|---|---|---|
+| 1, 2, 3 | #329, PR #343 open | wrong |
+| 4 | #330 | fixed |
+| 5, 7 | PR #333 | fixed |
+| 6 | #331 | fixed |
+| 8, 9, 10, 11, 13, 14 | #344-#348, #350 | fixed |
+| 12 | #348 | fixed, but for stores to PC-relative addresses |
+| 15, and FATAN and FSINH of 16 | #358 open | wrong |
+| 16, FLOG2 and FLOG10 | #359 open | wrong |
+| 17 | not filed | wrong |
 
-The reproductions are the tests in
+The reproductions of what is still wrong are the tests in
 `mod known_bugs`, `crates/m68k-vp/src/fuzz.rs`:
 
 ```sh
 cargo test --release -p m68k-vp known_bugs
 ```
 
-Each test pins what m68k-rs does today, so it fails when a new pin fixes
-the bug. Then update this file. All are for the 68040; none has been seen to
+Each pins what m68k-rs does today, so it fails when a new pin fixes the bug.
+Then move it out of that module and have it use `agreed()`, as the fixed ones
+do now, and update this file. All are for the 68040; none has been seen to
 affect a Kickstart boot. "Correct" is our reading of the MC68040 User's
 Manual, not a measurement on hardware.
+
+Comparing in the other direction, the new pin showed four things that
+`m68k-vp` had wrong (`docs/cpu-core-c2.md`, "Found on the way").
 
 ## 1. One instruction with several absorbed writes never finishes
 
@@ -92,7 +102,7 @@ Suggested fix: `push_32` and `push_16`, as the other exceptions use.
 
 Fixed by [PR #333](https://github.com/benletchford/m68k-rs/pull/333), which was open on 2026-12-23.
 
-`a_taken_dbcc_is_a_change_of_flow`
+`t0_traces_a_taken_dbcc`
 
 The DBcc arm in `decode.rs` never sets `change_of_flow`, though Bcc, JMP and
 the rest do. The manual's table (8.2.6) lists "DBcc (Taken)".
@@ -101,7 +111,7 @@ the rest do. The manual's table (8.2.6) lists "DBcc (Taken)".
 
 Filed as [#331](https://github.com/benletchford/m68k-rs/issues/331).
 
-`a_refused_trace_frame_undoes_a_finished_instruction`
+`a_refused_trace_frame_is_a_double_fault`
 
 `LEA $5800.W,A7` under T1, with that page invalid. Stacking the trace frame
 faults, and the fault rolls the registers back to before the LEA, although it
@@ -110,33 +120,33 @@ would find no stack for either frame: a double bus fault.
 
 ## 7. T0 does not trace RTE
 
-`rte_is_a_change_of_flow`
+`t0_traces_rte`
 
 The RTE arm never sets `change_of_flow` either, though RTE is in the
 manual's table (8.2.6). The m68k-rs session reproduced it on `c5f6709` for the
 68020, 68030 and 68040. The fix is going into
 [PR #333](https://github.com/benletchford/m68k-rs/pull/333).
 
-## Floating point (8-16)
+## Floating point (8-17)
 
 Found while building the native FPU, on our pin (`db9cde9`). The m68k-rs session
-reproduced them on upstream master (`5f4899d`) the same day. Not filed. All with the default
+reproduced them on upstream master (`5f4899d`) the same day. All with the default
 `emulate_unimplemented_040`.
 
 **8. The command word is read as data.**
-`a_float_command_word_is_read_as_data`. The second word of an FPU instruction
+`a_float_command_word_is_an_instruction_fetch`. The second word of an FPU instruction
 goes through the data side of the MMU (DTT registers), not the
 instruction side. Where the two map a page differently, another instruction
 runs.
 
 **9. A refused access leaves FPU state changed.**
-`a_refused_float_access_changes_registers`. `FMUL.L (A0),FP0` from an invalid
+`a_refused_float_access_changes_nothing`. `FMUL.L (A0),FP0` from an invalid
 page multiplies FP0 by the zero the refused read returned. The integer
 registers are put back, FP0 is not, so the restart after the handler's RTE
 gives 0. FRESTORE takes a refused read of the frame header as a null frame and
 resets the FPU.
 
-**10. Equal infinities compare unequal.** `equal_infinities_compare_different`.
+**10. Equal infinities compare unequal.** `equal_infinities_compare_equal`.
 FCMP looks at the integer bit of an extended infinity, which means nothing
 there.
 
@@ -144,7 +154,7 @@ there.
 `FMOVE.L An,FPIAR` and `FMOVE.L FPIAR,An` are valid (M68000PRM
 1992, page 5-81), but taken as Line-F.
 
-**12. FMOVEM modes that do not exist.** `fmovem_takes_modes_it_does_not_have`.
+**12. FMOVEM modes that do not exist.** `fmovem_refuses_modes_it_does_not_have`.
 Loads from -(An), stores to (An)+ and stores to PC-relative
 addresses run instead of taking Line-F (M68000PRM page 5-87; FMOVEM.L of the
 control registers does have the first two, pages 5-92 and 5-93). Undefined opmodes also change An or
@@ -157,7 +167,7 @@ set (M68040UM 9.7.2.2, 9.7.3.2). m68k-rs stores the most negative integer.
 `m68k-vp` did the same, so the fuzz could not see it.
 
 **14. Single and double results have no range of their own.**
-`a_single_result_goes_beyond_single_range`. With single or double rounding, from
+`a_single_result_has_single_range`. With single or double rounding, from
 FPCR or as in FSMUL and FDADD, an overflow or underflow should be judged by that
 precision's largest and smallest exponent (FSGLMUL and FSGLDIV excepted).
 m68k-rs rounds the significand and keeps the extended range:
@@ -188,6 +198,19 @@ Three more in `transcendental.rs`, found by review of our copy:
 - FLOG2 of a power of two is not exact: it often sets INEX2, and rounding
   down or to zero can give the number just below. log2(8) rounds to 2.99..., and an FINTRZ
   after it gives 2.
+- FLOG10 of a power of ten likewise, as the m68k-rs session found:
+  `log10_of_a_thousand_is_not_three`. `m68k-vp` had this too.
+
+**17. Left over from the fixes for 12 and 14.** Found with the new pin, not
+filed.
+
+- `a_tiny_operand_loses_its_underflow`. `tiny_operand` in `transcendental.rs`
+  clears UNFL unless the operand is denormalized. Since issue 14 was fixed the
+  result can be below single or double range, which is an underflow: FTAN of
+  2^-140 in single precision sets INEX2 only. The value is right.
+- `a_store_takes_a_pc_relative_address`. FMOVE.P and FMOVE.L of a control
+  register to `(d16,PC)` or `(d8,PC,Xn)` still run instead of taking Line-F.
+  The new check of addressing modes covers FMOVEM.X only.
 
 ## Not certain, or minor
 
@@ -197,17 +220,17 @@ Three more in `transcendental.rs`, found by review of our copy:
   the comment is probably the wrong part. An extended or register operand
   stays signaling, which that text may not want. Needs hardware.
 - **Reset does not touch the FPU registers**
-  (`reset_leaves_the_float_registers`). The manual has reset load FP0-FP7 with
-  NaNs (9.2.1) and clear FPCR (9.2.2); `CpuCore::reset` does neither.
-  Confirmed on `5f4899d`.
+  (`reset_makes_the_float_registers_nans`). The manual has reset load FP0-FP7 with
+  NaNs (9.2.1) and clear FPCR (9.2.2); `CpuCore::reset` did neither. Filed as
+  #349, fixed.
 
 - **Frame for a split access** (part of #329). The manual (8.4.6.4) wants the address and
   size of the whole operand. m68k-rs reports the refused part: `$6000`, word,
   for a long at `$5FFE`. `m68k-vp` does the same as m68k-rs.
 - **T0 and CINV, CPUSH, STOP, FSAVE, FRESTORE, FMOVEM, and an FDBcc that does
   not branch.** The same table lists them as traced. m68k-rs traces none of
-  them (the m68k-rs session ran one form of each). `m68k-vp` traces all but the
-  first three. The comment on m68k-rs's list
+  them (the m68k-rs session ran one form of each). `m68k-vp` traced all but the
+  first three until 2026-12-23. The comment on m68k-rs's list
   says it follows WinUAE. Filed as
   [#334](https://github.com/benletchford/m68k-rs/issues/334), fixed in
   `103439d`.
@@ -220,7 +243,7 @@ Three more in `transcendental.rs`, found by review of our copy:
   `c5f6709` and filed it as #339, fixed in `5b9d1f0`.
 - **PMOVE with a refused operand** (68030 form) stores zero in the register
   and does not restore it. The m68k-rs session reproduced it on `c5f6709` for
-  TC, SRP, CRP, TT0, TT1 and MMUSR. The fix is in PR #342.
+  TC, SRP, CRP, TT0, TT1 and MMUSR. Fixed by PR #342.
 - **M in user state.** `set_sr` clears M whenever S is clear. We believe a
   68040 keeps it and uses the master stack for the next exception. `m68k-vp`
   does the same as m68k-rs. Check on hardware before reporting.

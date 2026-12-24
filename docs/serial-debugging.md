@@ -59,9 +59,12 @@ break-in failed, and that any script driving it has to account for:
    once per LED half-cycle — before giving up and falling through to
    the normal alert display. A single well-timed DEL byte can hit this,
    but nothing in this crate can line a `SEND` up with the guest's
-   blink-loop timing in advance. Flooding DEL across the whole window
-   (`REPEAT 400 SEND \x7f` — see below) is what makes the break-in
-   reliable instead of a matter of luck.
+   blink-loop timing in advance. Having a few DELs wait in the receive
+   queue (`REPEAT 8 SEND \x7f` — see below) is what makes the break-in
+   reliable. Too many do harm: the debugger also looks for DEL while it
+   prints, and starts again when it gets one. The script sent 400 until
+   2026-12-23, when a change in m68k-rs's instruction timings made the
+   debugger enter itself again and again until it crashed.
 2. **The ROM never checks RBF (receive-buffer-full).** It reads
    `SERDATR` unconditionally and masks with `AND.B #$7F`. The receive
    path only has to put a byte in the low 7 bits for the poll to see it
@@ -90,7 +93,7 @@ clears, by calling `CpuCore::take_illegal_exception` directly from the
 host (`crates/machine-hosted/src/cli.rs`). This is what opens the
 alert/LED-blink loop in the first place; without it, this ROM never
 reaches the break-in poll at all. `examples/serial-scripts/romwack-break-in.txt`
-is `REPEAT 400 SEND \x7f` — see `crates/machine-hosted/src/serial_script.rs`'s
+is `REPEAT 8 SEND \x7f` — see `crates/machine-hosted/src/serial_script.rs`'s
 `REPEAT` directive (added for this script; see "The `REPEAT` directive"
 below).
 
@@ -113,10 +116,8 @@ fault is injected.
 
 `serial_script`'s language (`crates/machine-hosted/src/serial_script.rs`)
 gained `REPEAT <n> <directive>` for this script: it expands at parse
-time to `n` copies of the inner directive. The alternative — a script
-file of 400 near-identical `SEND \x7f` lines — was rejected as a real
-maintenance hazard, not just an aesthetic one: a stray edit to one of
-400 duplicate lines is invisible in a diff review. `REPEAT` is
+time to `n` copies of the inner directive, instead of a script file of
+near-identical `SEND \x7f` lines. `REPEAT` is
 restricted to a single, non-nested inner directive (nesting is a parse
 error) because nothing here needs more than that, and it is simpler to
 reject speculative generality than to define its semantics ahead of a
@@ -297,7 +298,7 @@ short version:
 `crates/machine-hosted/tests/real_rom.rs`'s
 `kickstart_3_2_2_a1200_romwack_break_in_reaches_the_debugger_over_tcp`
 reproduces the break-in above end to end over a real socket (a test
-client connects, floods DEL, and watches for the `rom-wack` banner in
+client connects, sends eight DELs, and watches for the `rom-wack` banner in
 the child process's own stdout) -- the sharpest available proof that
 this bridge's host->guest direction genuinely crosses a real socket
 rather than only its own loopback unit tests

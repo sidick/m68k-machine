@@ -525,12 +525,13 @@ impl Env {
     }
 
     /// The nearest `size`-bit signed integer, saturating. A NaN gives the top
-    /// bits of its significand (M68040UM 9.7.2.2, 9.7.3.2).
+    /// bits of its significand, and SNAN if it is signaling, OPERR if not
+    /// (M68040UM 9.7.2.2, 9.7.3.2 and table 9-11).
     pub fn int(&mut self, v: X80, size: u32) -> i32 {
         let max = (1i64 << (size - 1)) - 1;
         let min = -max - 1;
         if v.is_nan() {
-            self.exc |= OPERR;
+            self.exc |= if v.is_signaling() { SNAN } else { OPERR };
             return (v.quiet().mant >> (64 - size)) as i32;
         }
         if v.is_inf() {
