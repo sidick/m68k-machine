@@ -185,6 +185,16 @@ exposes that and never advances device time past it in one step:
 3. Advance device time by exactly `d`, sample `pending_irq_level()`,
    set the CPU's IPL, and go round again.
 
+*Amended 2026-12-24:* device time no longer stands still in between. When the
+guest touches a CIA or a custom chip, the devices first catch up with the host's
+clock, short of the next event. Without that, a wait on the beam's horizontal
+position could hang, because the beam was at the start of a line whenever the
+guest looked, and a timer started between events ended early. A write that brings
+the next event forward also ends the chunk. The model is in
+`machine_core::pace`, which `machine-hosted` and `board-cpu` both use. In the
+hosted runner this costs nothing measurable, since the direct map serves RAM and
+ROM without asking; on the boards it costs about 5% of CoreMark.
+
 Advancing one event at a time is not optional. The STOP path in
 `run.rs` already learned this the hard way: ticking in large gulps
 collapsed distinct CIA underflows into one ICR event, let a freshly
@@ -248,6 +258,11 @@ events** and lets guest time **slip** rather than catch up:
   the cap, the excess is discarded: device time jumps forward to
   wall clock minus the cap, rather than being replayed as a burst of
   back-to-back interrupts.
+
+*Amended 2026-12-24:* the minimum share is counted in instructions, not in
+chunks, since a chunk may end early: 1000 after an event that leaves an interrupt
+pending, 100 after any other. It was a chunk of up to 50 µs, so events closer
+together than that slowed the guest's clock on any host.
 
 The result is WinUAE's honest failure mode. On a host that can't keep
 up, the guest runs slow and its clock falls behind, but it never livelocks
@@ -379,16 +394,6 @@ without a change to the loop, on x86-64 or aarch64. There is no interrupt yet:
 the wait spins, and an idle guest still keeps one host core busy. The boards'
 CI boots stay counted in instructions, so that they repeat exactly.
 `board-qemu-virt` has no interactive mode.
-
-It differs from the hosted loop above in two ways. The devices catch up with
-the host's clock whenever the guest touches a CIA or a custom chip, and not only
-at events, so that the beam moves along the line and a timer runs from when it
-was started; this costs about 5% of CoreMark. The CPU's minimum share between
-events is counted in instructions, and not a chunk, since a chunk may end early:
-1000 after an event that leaves an interrupt pending. After any other it is 100,
-little enough for a fast host to keep up with timers of a few microseconds. The hosted loop still ticks whole events and has the faults these mend:
-a wait on the beam's horizontal position can hang, a timer started between
-events ends early, and events closer together than a chunk slow the clock.
 
 ## Evidence required before max mode is called working
 

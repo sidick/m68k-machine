@@ -17,7 +17,7 @@ backup: `--cpu-core m68k-rs`, or the boards' `m68k-rs` feature.
   `scripts/run-qemu-q35.sh`). The boards' CI boots tick devices after every
   instruction; under this core at a fixed 424 instructions a raster line, as
   in hosted fixed mode. The UEFI board's interactive mode keeps real time and
-  runs whole blocks, as in hosted max mode (`paced.rs`).
+  runs whole blocks, as in hosted max mode (`machine_core::pace`).
 - Two run paths. `run` retires whole blocks and checks interrupts between
   them (max mode). `run_hooked` stops after every instruction with exact
   flags (fixed mode, replay).

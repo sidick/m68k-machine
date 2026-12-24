@@ -39,8 +39,7 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::fmt::Write;
 
-use board_cpu::paced::Pace;
-use board_cpu::{Bus, Cpu, Exit, Storage};
+use board_cpu::{paced, Bus, Cpu, Exit, Storage};
 use core::ptr::addr_of_mut;
 use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::render::Renderer;
@@ -1037,19 +1036,19 @@ fn run_interactive(
     let mut display = interactive::Display::open();
     let mut input = interactive::Input::open();
     let mut clock = interactive::Clock::new();
-    let mut pace = Pace::new(&clock, bus);
+    paced::start(bus, &clock);
     let mut shown_frame = bus.0.frames();
     let mut last_progress_frame: u64 = 0;
     let mut overlay_was_cleared = false;
 
     loop {
-        let step = pace.step(cpu, bus);
+        let step = paced::step(cpu, bus);
         *total_instructions += u64::from(step.instructions);
         drain_serial(bus, guest_line);
         match step.exit {
             Exit::Continue => {}
             Exit::Stopped if cpu.all_masked() => return BootOutcome::CleanHalt,
-            Exit::Stopped => pace.wait(bus, &mut clock),
+            Exit::Stopped => paced::wait(bus, &mut clock),
             Exit::Trap(trap) => cpu.take(bus, trap),
         }
 

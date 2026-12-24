@@ -61,7 +61,8 @@ cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
   transport to host filesystems), `rtgboard` (RTG display), `input`,
   `dtboard` + `fdt.rs` (the machine's own device tree, generated from the
   live map: `docs/devicetree-resource.md`), `pcibridge` + `pci.rs` (`PciBackend` seam; `VirtioNetStub` is a real
-  virtio-net device model). Register-file idiom: one hot byte per
+  virtio-net device model). `pace.rs` keeps device time on the host's clock,
+  for the hosted `max` mode and the UEFI board alike. Register-file idiom: one hot byte per
   4-byte-aligned slot, u32s as four big-endian byte lanes; checked
   arithmetic on every guest-controlled value; hostile input fails
   closed, never panics.

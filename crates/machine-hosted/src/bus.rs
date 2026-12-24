@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use m68k::{AddressBus, FastMem};
+use machine_core::pace::{tells_time, Pace};
 use machine_core::MachineBus;
 
 use crate::blitter_trace::BlitterTrace;
@@ -130,17 +131,11 @@ fn trace_serial(enabled: bool, kind: &str, address: u32, value: u16) {
 /// comment on gating). `.2` is whether `SERIAL_REG_TRACE` was set at
 /// construction time (`docs/bus-fast-path-plan.md` §3.5) -- `trace_serial`
 /// takes it as its first, cheapest-to-check argument rather than looking
-/// it up itself. `.3` is whether `--cpu-speed max` is active
-/// (`docs/adr-0006-cycle-budgeted-and-wall-clock-paced-timing.md`) --
-/// [`AddressBus::take_boundary_request`] only ever delegates to
-/// [`MachineBus::take_boundary_request`] when this is set, so cycle mode
-/// (the default, `.3 == false`) is byte-for-byte unaffected by
-/// `machine-core` now tracking that flag at all: `run_for_cycles_with_hook`
-/// never calls `take_boundary_request` on cycle mode's own run loop
-/// (`run_guest`'s hook drives everything explicitly instead), but a
-/// future caller of the plain hook-free `run_for_cycles` on this same
-/// `Bus` in cycle mode must still see `false` unconditionally, exactly
-/// today's behaviour.
+/// it up itself. `.3` is `--cpu-speed max`'s clock
+/// (`machine_core::pace`, ADR 0006), `None` in the other modes: device time
+/// is then what the run loop ticks, and [`AddressBus::take_boundary_request`] is
+/// always `false`. It sees only what falls through the direct map, which is all
+/// that can tell the time.
 /// `.5` is the direct address-space mapping (`docs/cpu-core-proposal.md`
 /// §4.6, `crate::directmap`), `None` when it is disabled -- either by
 /// `--no-direct-map`, by construction failure (`run.rs` falls back with
@@ -168,14 +163,32 @@ pub struct Bus<'a>(
     pub MachineBus<'a>,
     pub Option<BlitterTrace>,
     pub bool,
-    pub bool,
+    pub Option<Pace>,
     pub Option<Coverage>,
     pub Option<DirectMap>,
     pub Option<Recorder>,
     pub Option<Player>,
 );
 
-impl Bus<'_> {
+impl<'a> Bus<'a> {
+    /// Before a read: in max mode the devices show the time it is.
+    #[inline]
+    fn look_at_clock(&mut self, address: u32) {
+        if let Some(pace) = &mut self.3 {
+            if tells_time(address) {
+                pace.read(&mut self.0);
+            }
+        }
+    }
+
+    #[inline]
+    fn write_through(&mut self, address: u32, write: impl FnOnce(&mut MachineBus<'a>)) {
+        match &mut self.3 {
+            Some(pace) if tells_time(address) => pace.write(&mut self.0, write),
+            _ => write(&mut self.0),
+        }
+    }
+
     /// Whether `SERIAL_REG_TRACE` was set at construction (`.2`, read
     /// once in `run.rs` rather than on every call) -- exposed as a
     /// method so `run_guest`'s hook can skip storing
@@ -366,14 +379,10 @@ fn replay_write(player: &mut Player, bus: &mut MachineBus, address: u32, width: 
 
 impl AddressBus for Bus<'_> {
     fn take_boundary_request(&mut self) -> bool {
-        // `.3`'s own doc comment: only max mode ever asks `MachineBus`,
-        // so cycle mode gets the trait default (`false`) unconditionally
-        // regardless of whether a device write set the flag underneath.
-        if self.3 {
-            self.0.take_boundary_request()
-        } else {
-            false
-        }
+        let Some(pace) = &mut self.3 else {
+            return false;
+        };
+        self.0.take_boundary_request() | pace.take_boundary_request()
     }
 
     fn read_byte(&mut self, address: u32) -> u8 {
@@ -387,6 +396,7 @@ impl AddressBus for Bus<'_> {
             }
         }
         self.record(address, false);
+        self.look_at_clock(address);
         let value = self.0.read_byte(address);
         trace_serial(self.2, "Rb", address, value as u16);
         if let Some(rec) = &mut self.6 {
@@ -408,6 +418,7 @@ impl AddressBus for Bus<'_> {
             }
         }
         self.record(address, false);
+        self.look_at_clock(address);
         let value = self.0.read_word(address);
         trace_serial(self.2, "R", address, value);
         if let Some(rec) = &mut self.6 {
@@ -429,6 +440,7 @@ impl AddressBus for Bus<'_> {
             }
         }
         self.record(address, false);
+        self.look_at_clock(address);
         let value = self.0.read_long(address);
         if let Some(rec) = &mut self.6 {
             if rec.classify(address) == PageType::Io {
@@ -456,7 +468,7 @@ impl AddressBus for Bus<'_> {
             }
         }
         trace_serial(self.2, "Wb", address, value as u16);
-        self.0.write_byte(address, value);
+        self.write_through(address, |bus| bus.write_byte(address, value));
         if let Some(dm) = &mut self.5 {
             dm.sync(&self.0);
         }
@@ -486,7 +498,7 @@ impl AddressBus for Bus<'_> {
             }
         }
         trace_serial(self.2, "W", address, value);
-        self.0.write_word(address, value);
+        self.write_through(address, |bus| bus.write_word(address, value));
         if let Some(dm) = &mut self.5 {
             dm.sync(&self.0);
         }
@@ -522,7 +534,7 @@ impl AddressBus for Bus<'_> {
         }
         trace_serial(self.2, "W", address, (value >> 16) as u16);
         trace_serial(self.2, "W", address.wrapping_add(2), value as u16);
-        self.0.write_long(address, value);
+        self.write_through(address, |bus| bus.write_long(address, value));
         if let Some(dm) = &mut self.5 {
             dm.sync(&self.0);
         }
@@ -542,6 +554,7 @@ impl AddressBus for Bus<'_> {
             }
         }
         self.record(address, true);
+        self.look_at_clock(address);
         let value = self.0.read_word(address);
         trace_serial(self.2, "R", address, value);
         value
@@ -631,7 +644,7 @@ mod direct_map_differential {
         fast: &'a mut [u8],
     ) -> Bus<'a> {
         let mb = MachineBus::new(chip, rom).with_fast_ram(fast);
-        Bus(mb, None, false, false, None, None, None, None)
+        Bus(mb, None, false, None, None, None, None, None)
     }
 
     /// Build a direct-map `Bus` over its own shm-backed chip RAM, ROM
@@ -648,7 +661,7 @@ mod direct_map_differential {
         let mb = MachineBus::new(chip_slice, rom).with_fast_ram(fast_slice);
         let dm = DirectMap::new(chip_fd, Some(fast_fd), rom, &mb)
             .expect("direct map construction must succeed in this test environment");
-        Bus(mb, None, false, false, None, Some(dm), None, None)
+        Bus(mb, None, false, None, None, Some(dm), None, None)
     }
 
     /// Configure fast RAM at [`FAST_BASE`] and clear the ROM overlay on

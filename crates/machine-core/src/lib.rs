@@ -58,6 +58,7 @@ pub mod graffity;
 pub mod hostblk;
 pub mod input;
 pub mod mirage;
+pub mod pace;
 pub mod pci;
 pub mod pci_ecam;
 pub mod pcibridge;

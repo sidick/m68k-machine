@@ -66,8 +66,7 @@
 //! `run_for_cycles_with_hook` call) and *how much* device time each tick
 //! advances by (a wall-clock-derived deadline instead of the chunk's own
 //! retired cycles) change. See `run_guest_max`'s own doc comment for the
-//! timing model, and the module-level constants above it
-//! (`MAX_MODE_CHUNK_TARGET_US` etc.) for the tuning knobs.
+//! timing model, and `machine_core::pace` for the clock and its tuning knobs.
 //!
 //! The per-instruction hook's other duties -- serial/input scripts,
 //! screenshots, the overlay-cleared marker, `--max-instructions`/
@@ -106,12 +105,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use machine_core::block::BlockDevice;
-use machine_core::{pci, GuestMemory, MachineBus, CHIP_RAM_SIZE, CPU_CLOCKS_PER_ECLOCK};
+use machine_core::pace::Pace;
+use machine_core::{pci, GuestMemory, MachineBus, CHIP_RAM_SIZE};
 
 use crate::bus::Bus;
 use crate::cli::Args;
 use crate::console::Console;
-use crate::cpu::{GuestBatchResult, GuestCpu, GuestExit, HookControl, HookCpu, M68kRsCore};
+use crate::cpu::{GuestCpu, GuestExit, HookControl, HookCpu, M68kRsCore};
 use crate::hd_image::FileBlockDevice;
 use crate::input_script::InputScript;
 use crate::rom_image;
@@ -162,51 +162,6 @@ pub const DEFAULT_INSTRUCTIONS_PER_LINE: u32 = 424;
 /// line (see `run_guest_fixed`'s own handling of that case) rather than
 /// mis-advancing device time.
 const FIXED_MODE_BATCH_CYCLES: i32 = 200_000_000;
-
-/// `--cpu-speed max` (`docs/adr-0006-cycle-budgeted-and-wall-clock-paced-timing.md`,
-/// `run_guest_max`): the adaptive chunk size's real-time target. Bounds
-/// the worst-case lateness of the IPL being set after a device event or a
-/// guest interrupt-raising write that didn't itself request a boundary --
-/// well under one raster line's real time (~64 µs at PAL's line rate).
-const MAX_MODE_CHUNK_TARGET_US: f64 = 50.0;
-
-/// `run_guest_max`'s adaptive chunk size never goes below this many CPU
-/// cycles, however slow the host measures itself to be -- a floor against
-/// a chunk size of zero (which would spin `run_for_cycles` uselessly) and
-/// against a single pathologically slow measurement collapsing the chunk
-/// size to nothing.
-const MAX_MODE_MIN_CHUNK_CYCLES: i32 = 256;
-
-/// `run_guest_max`'s adaptive chunk size never exceeds this many CPU
-/// cycles, however fast the host measures itself to be -- a ceiling that
-/// keeps a single chunk from running long enough to blow well past
-/// `MAX_MODE_CHUNK_TARGET_US`'s latency bound if the rate estimate is
-/// ever wrong (e.g. right after a STOP-path resync, before a fresh
-/// measurement corrects it).
-const MAX_MODE_MAX_CHUNK_CYCLES: i32 = 400_000;
-
-/// `--cpu-backend batch`'s adaptive chunk size floor, in instructions
-/// rather than cycles: `run_batch` is instruction-budgeted and reports no
-/// cycle count at all (`m68k`'s own doc comment on `run_batch` -- it
-/// clobbers `cycles_remaining`), so this chunk-size estimate is derived
-/// entirely from wall-clock time per retired instruction, never from
-/// cycles or `cycles_remaining` (plan step 7.2's own requirement). Same
-/// floor rationale as [`MAX_MODE_MIN_CHUNK_CYCLES`].
-const MAX_MODE_MIN_CHUNK_INSTRS: u32 = 64;
-
-/// `--cpu-backend batch`'s adaptive chunk size ceiling, in instructions.
-/// Same rationale as [`MAX_MODE_MAX_CHUNK_CYCLES`]: bounds how far a
-/// single chunk can overshoot `MAX_MODE_CHUNK_TARGET_US` if the rate
-/// estimate is stale.
-const MAX_MODE_MAX_CHUNK_INSTRS: u32 = 100_000;
-
-/// `run_guest_max`'s backlog cap (ADR 0006, "When the host can't keep
-/// up"): device time is never allowed to fall more than this far behind
-/// the wall clock. Beyond it, the excess is discarded (device time jumps
-/// forward to wall clock minus this cap) rather than being replayed as a
-/// burst of back-to-back interrupts. A tuning constant, not measured
-/// against real hardware -- 100 ms is ADR 0006's own starting figure.
-const MAX_MODE_BACKLOG_CAP: Duration = Duration::from_millis(100);
 
 /// `run_guest_max`'s STOP-path sleep granularity: the CPU is parked
 /// (real-time-idle, not busy-spinning) between checks of the next
@@ -1323,7 +1278,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         machine_bus,
         blitter_trace,
         serial_trace_enabled,
-        cpu_speed_max,
+        None, // `run_guest_max` starts the clock.
         bus_coverage_enabled.then(crate::bus::Coverage::default),
         direct_map,
         recorder,
@@ -1992,28 +1947,25 @@ fn run_guest<C: GuestCpu>(
     }
 }
 
-/// Guest clocks per real second: the same 14.19 MHz-equivalent rate every
-/// device's arithmetic already runs on (`CPU_CLOCKS_PER_COLOUR_CLOCK`'s
-/// own doc comment), derived rather than hardcoded so it can never drift
-/// out of step with `machine-core`'s own constants -- the PAL E-clock
-/// (`machine_core::cia::E_CLOCK_HZ`, 709.379 kHz) times
-/// `CPU_CLOCKS_PER_ECLOCK` (20) is exactly 14,187,580 Hz.
-fn max_mode_clock_hz() -> f64 {
-    machine_core::cia::E_CLOCK_HZ as f64 * CPU_CLOCKS_PER_ECLOCK as f64
+/// The clock `--cpu-speed max` runs on: nanoseconds since it was first asked.
+fn host_nanos() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
+const HOST_HZ: u64 = 1_000_000_000;
 
-/// Convert a clock count in `MachineBus`'s CPU-clock-equivalent units
-/// into the real-time [`Duration`] it represents under
-/// [`max_mode_clock_hz`].
-fn duration_from_clocks(clocks: u32, clock_hz: f64) -> Duration {
-    Duration::from_secs_f64(clocks as f64 / clock_hz)
+/// The machine and the clock [`run_guest_max`] gave its bus.
+fn max_mode_parts<'b, 'a>(bus: &'b mut Bus<'a>) -> (&'b mut MachineBus<'a>, &'b mut Pace) {
+    let pace = bus.3.as_mut().expect("run_guest_max starts the clock");
+    (&mut bus.0, pace)
 }
 
 /// `--cpu-speed max`'s run loop: ADR 0006's wall-clock-paced timing model
 /// (`docs/adr-0006-cycle-budgeted-and-wall-clock-paced-timing.md`).
 /// Device time follows the wall clock one event at a time instead of
 /// retired-instruction cycles, and the CPU runs unbudgeted in hook-free
-/// [`CpuCore::run_for_cycles`] chunks between device deadlines --
+/// [`CpuCore::run_for_cycles`] chunks between device deadlines
+/// (`machine_core::pace`, which the boards share) --
 /// `run_guest`'s hook-driven cycle-mode loop is untouched by any of this
 /// (this is a separate function, per the plan's own step 7.1).
 ///
@@ -2026,7 +1978,7 @@ fn duration_from_clocks(clocks: u32, clock_hz: f64) -> Duration {
 /// second to size a count against. STOP sleeps the host rather than
 /// ticking device time in slices (cycle mode's `GuestExit::Stopped`
 /// arm), and a host that falls behind real time slips device time rather
-/// than bursting through the backlog (`MAX_MODE_BACKLOG_CAP`).
+/// than bursting through the backlog.
 #[allow(clippy::too_many_arguments)]
 fn run_guest_max<C: GuestCpu>(
     args: &Args,
@@ -2083,270 +2035,90 @@ fn run_guest_max<C: GuestCpu>(
     let wall_start = Instant::now();
     let mut slept = Duration::ZERO;
 
-    let clock_hz = max_mode_clock_hz();
-    // The wall-clock instant device time is caught up to. Advanced by
-    // exactly one event's worth of real time per iteration (ADR 0006
-    // step 3), never reset to `Instant::now()` except by the backlog cap
-    // below -- resetting it every iteration would be "catch up", which
-    // the ADR explicitly rejects in favour of slipping.
-    let mut anchor = Instant::now();
-    // Adaptive chunk size in CPU cycles, corrected from the previous
-    // chunk's measured rate every iteration -- seeded low (a fast host's
-    // first chunk undershoots `MAX_MODE_CHUNK_TARGET_US`, which only
-    // costs one extra `run_for_cycles` call before the estimate catches
-    // up) rather than high (which could blow the latency bound on a slow
-    // host's very first chunk). Used only by the `interp` back end.
-    let mut chunk_cycles: i32 = 4_000;
-    // The `batch` back end's equivalent, in instructions rather than
-    // cycles (`run_batch` reports no cycle count -- `MAX_MODE_MIN_CHUNK_INSTRS`'s
-    // own doc comment on why this never touches `cycles_remaining`).
-    let mut chunk_instrs: u32 = 1_000;
+    bus.3 = Some(Pace::new(host_nanos, HOST_HZ));
 
     let outcome = 'outer: loop {
-        let deadline = bus.0.next_event_deadline_clocks();
-        let t_event = anchor + duration_from_clocks(deadline, clock_hz);
-
         let mut hook_wedge: Option<String> = None;
         let mut hook_limit: Option<&'static str> = None;
-        let mut stopped_exit = false;
 
-        // Run the CPU in adaptive chunks until the host clock reaches
-        // `t_event`, the CPU stops, or a boundary request ends a chunk
-        // early (ADR 0006 step 2). The first chunk always runs regardless
-        // of whether `t_event` has already passed -- the "minimum CPU
-        // share between events" guarantee (ADR 0006, "When the host
-        // can't keep up") falls out of this being a do/while rather than
-        // a while loop.
-        loop {
-            let chunk_start = Instant::now();
-            let result: GuestBatchResult = match backend {
-                crate::cli::CpuBackend::Interp => {
-                    let budget =
-                        chunk_cycles.clamp(MAX_MODE_MIN_CHUNK_CYCLES, MAX_MODE_MAX_CHUNK_CYCLES);
-                    cpu.run_for_cycles(bus, budget)
-                }
-                crate::cli::CpuBackend::Batch => {
-                    let budget =
-                        chunk_instrs.clamp(MAX_MODE_MIN_CHUNK_INSTRS, MAX_MODE_MAX_CHUNK_INSTRS);
-                    // `run_batch_instructions` reports no cycle count at
-                    // all (`.cycles` is always `0`); nothing below reads
-                    // it for the `Batch` arm (the chunk-size update below
-                    // is instruction-based instead), and device time is
-                    // advanced from `deadline`, never from this field, in
-                    // both back ends. This is the one `GuestCpu` method
-                    // that is not required of a second core -- see its
-                    // doc comment and `docs/cpu-core-trait.md`.
-                    cpu.run_batch_instructions(bus, budget)
-                }
-            };
-            let chunk_elapsed = chunk_start.elapsed();
-
-            total_instructions += result.instructions as u64;
-
-            // Correct the chunk-size estimate from this chunk's actual
-            // rate -- skipped when nothing ran (e.g. an already-stopped
-            // CPU's zero-cycle exit), which would corrupt the estimate
-            // rather than refine it. Each back end adapts its own chunk
-            // unit (cycles for `interp`, instructions for `batch`) from
-            // its own measured rate; neither reads the other's budget or
-            // `cycles_remaining`.
-            match backend {
-                crate::cli::CpuBackend::Interp => {
-                    if result.cycles > 0 && chunk_elapsed > Duration::ZERO {
-                        let cycles_per_us =
-                            result.cycles as f64 / chunk_elapsed.as_secs_f64() / 1e6;
-                        let target = (cycles_per_us * MAX_MODE_CHUNK_TARGET_US).round();
-                        if target.is_finite() {
-                            chunk_cycles = (target as i64).clamp(
-                                MAX_MODE_MIN_CHUNK_CYCLES as i64,
-                                MAX_MODE_MAX_CHUNK_CYCLES as i64,
-                            ) as i32;
-                        }
-                    }
-                }
-                crate::cli::CpuBackend::Batch => {
-                    if result.instructions > 0 && chunk_elapsed > Duration::ZERO {
-                        let instrs_per_us =
-                            result.instructions as f64 / chunk_elapsed.as_secs_f64() / 1e6;
-                        let target = (instrs_per_us * MAX_MODE_CHUNK_TARGET_US).round();
-                        if target.is_finite() {
-                            chunk_instrs = (target as i64).clamp(
-                                MAX_MODE_MIN_CHUNK_INSTRS as i64,
-                                MAX_MODE_MAX_CHUNK_INSTRS as i64,
-                            ) as u32;
-                        }
-                    }
-                }
+        // The IPL must be current before the next fetch, whatever ended the
+        // last chunk and whatever the host has fed the devices since.
+        cpu.set_irq(bus.0.pending_irq_level());
+        let (machine, pace) = max_mode_parts(bus);
+        let budget = pace.budget(machine);
+        // The budget is in whatever the back end counts, and `Pace` learns its
+        // speed in the same unit. `run_batch_instructions` reports no cycles.
+        // It is also the one `GuestCpu` method that is not required of a
+        // second core -- see its doc comment and `docs/cpu-core-trait.md`.
+        let (result, units) = match backend {
+            crate::cli::CpuBackend::Interp => {
+                let result = cpu.run_for_cycles(bus, budget as i32);
+                (result, result.cycles.max(0) as u32)
             }
-
-            // The IPL must be current before the next fetch regardless of
-            // why this chunk ended -- there is no per-instruction hook to
-            // do this after every retired instruction the way cycle
-            // mode's does, so it happens once per chunk instead (the
-            // "check interval" bound on interrupt latency, ADR 0006).
-            cpu.set_irq(bus.0.pending_irq_level());
-            drain_serial(bus, console, serial_tcp);
-
-            // "With the CPU not stopped" (ADR 0006): a `Stopped` exit
-            // retires no instructions and leaves `cpu.pc()` unchanged by
-            // definition (Kickstart's idle dispatcher parks on the same
-            // STOP over and over, exactly like a real wedge would look),
-            // so it must reset the streak rather than extend it -- an
-            // idle Workbench sitting in STOP for longer than
-            // `MAX_MODE_WEDGE_SECONDS` is the expected, healthy case this
-            // detector must never fire on.
-            if result.exit == GuestExit::Stopped {
-                loop_window.reset(cpu.pc());
-                wedge_since = Instant::now();
-            } else if loop_window.extend(cpu.pc()) {
-                let stuck_for = wedge_since.elapsed();
-                if stuck_for.as_secs_f64() >= MAX_MODE_WEDGE_SECONDS {
-                    hook_wedge = Some(format!(
-                        "tight loop in PC range {:#010x}-{:#010x} ({:.1}s wall clock with no progress)",
-                        loop_window.lo,
-                        loop_window.hi,
-                        stuck_for.as_secs_f64()
-                    ));
-                }
-            } else {
-                wedge_since = Instant::now();
+            crate::cli::CpuBackend::Batch => {
+                let result = cpu.run_batch_instructions(bus, budget);
+                (result, result.instructions)
             }
+        };
+        // The next event, if it is due and the CPU has had its share. Before the
+        // host's own work below, so that the CPU's speed is measured without it.
+        // In STOP events are for the end of the sleep.
+        if result.exit != GuestExit::Stopped {
+            let (machine, pace) = max_mode_parts(bus);
+            pace.ran(machine, result.instructions, units);
+        }
+        total_instructions += u64::from(result.instructions);
+        drain_serial(bus, console, serial_tcp);
 
-            let frames = max_chunk_boundary(
-                args,
-                console,
-                cpu,
-                bus,
-                serial_script.as_deref_mut(),
-                input_script.as_deref_mut(),
-                serial_tcp,
-                guest_frames,
-                &mut screenshot_job,
-                &mut overlay_was_cleared,
-                &mut overlay_cleared_frame,
-                &mut last_serviced_frame,
-                &mut illegal_triggered,
-                &mut screenshot_last_frame,
-                &mut last_progress_real,
-                total_instructions,
-            );
-
-            if hook_wedge.is_none() {
-                if max_instructions != 0 && total_instructions >= max_instructions {
-                    hook_limit = Some("max-instructions");
-                } else if args.max_frames != 0 && frames >= args.max_frames {
-                    hook_limit = Some("max-frames");
-                }
+        // "With the CPU not stopped" (ADR 0006): a `Stopped` exit
+        // retires no instructions and leaves `cpu.pc()` unchanged by
+        // definition (Kickstart's idle dispatcher parks on the same
+        // STOP over and over, exactly like a real wedge would look),
+        // so it must reset the streak rather than extend it -- an
+        // idle Workbench sitting in STOP for longer than
+        // `MAX_MODE_WEDGE_SECONDS` is the expected, healthy case this
+        // detector must never fire on.
+        if result.exit == GuestExit::Stopped {
+            loop_window.reset(cpu.pc());
+            wedge_since = Instant::now();
+        } else if loop_window.extend(cpu.pc()) {
+            let stuck_for = wedge_since.elapsed();
+            if stuck_for.as_secs_f64() >= MAX_MODE_WEDGE_SECONDS {
+                hook_wedge = Some(format!(
+                    "tight loop in PC range {:#010x}-{:#010x} ({:.1}s wall clock with no progress)",
+                    loop_window.lo,
+                    loop_window.hi,
+                    stuck_for.as_secs_f64()
+                ));
             }
+        } else {
+            wedge_since = Instant::now();
+        }
 
-            if hook_wedge.is_some() || hook_limit.is_some() {
-                break;
-            }
+        let frames = max_chunk_boundary(
+            args,
+            console,
+            cpu,
+            bus,
+            serial_script.as_deref_mut(),
+            input_script.as_deref_mut(),
+            serial_tcp,
+            guest_frames,
+            &mut screenshot_job,
+            &mut overlay_was_cleared,
+            &mut overlay_cleared_frame,
+            &mut last_serviced_frame,
+            &mut illegal_triggered,
+            &mut screenshot_last_frame,
+            &mut last_progress_real,
+            total_instructions,
+        );
 
-            match result.exit {
-                // A boundary request has been served by now: the IPL is set
-                // and the serial buffer is empty. It is no reason to advance
-                // device time early. That would run the guest's clock ahead
-                // of the host's for as long as the requests keep coming.
-                GuestExit::BudgetExhausted | GuestExit::BoundaryRequested => {
-                    if Instant::now() >= t_event {
-                        break;
-                    }
-                }
-                GuestExit::Stopped => {
-                    stopped_exit = true;
-                    break;
-                }
-                GuestExit::AlineTrap { opcode } => {
-                    if track_exception(
-                        "A-line",
-                        cpu.ppc(),
-                        &mut last_exception,
-                        &mut exception_streak,
-                    ) {
-                        hook_wedge = Some(format!(
-                            "exception storm: A-line trap {opcode:#06x} at PC {:#010x} repeated {exception_streak} times",
-                            cpu.ppc()
-                        ));
-                        break;
-                    }
-                    cpu.take_aline_exception(bus);
-                    if Instant::now() >= t_event {
-                        break;
-                    }
-                }
-                GuestExit::FlineTrap { opcode } => {
-                    if track_exception(
-                        "F-line",
-                        cpu.ppc(),
-                        &mut last_exception,
-                        &mut exception_streak,
-                    ) {
-                        hook_wedge = Some(format!(
-                            "exception storm: F-line trap {opcode:#06x} at PC {:#010x} repeated {exception_streak} times",
-                            cpu.ppc()
-                        ));
-                        break;
-                    }
-                    cpu.take_fline_exception(bus);
-                    if Instant::now() >= t_event {
-                        break;
-                    }
-                }
-                GuestExit::TrapInstruction { trap_num } => {
-                    if track_exception(
-                        "TRAP",
-                        cpu.ppc(),
-                        &mut last_exception,
-                        &mut exception_streak,
-                    ) {
-                        hook_wedge = Some(format!(
-                            "exception storm: TRAP #{trap_num} at PC {:#010x} repeated {exception_streak} times",
-                            cpu.ppc()
-                        ));
-                        break;
-                    }
-                    cpu.take_trap_exception(bus, trap_num);
-                    if Instant::now() >= t_event {
-                        break;
-                    }
-                }
-                GuestExit::Breakpoint { bp_num } => {
-                    if track_exception(
-                        "BKPT",
-                        cpu.ppc(),
-                        &mut last_exception,
-                        &mut exception_streak,
-                    ) {
-                        hook_wedge = Some(format!(
-                            "exception storm: BKPT #{bp_num} at PC {:#010x} repeated {exception_streak} times",
-                            cpu.ppc()
-                        ));
-                        break;
-                    }
-                    cpu.take_bkpt_exception(bus);
-                    if Instant::now() >= t_event {
-                        break;
-                    }
-                }
-                GuestExit::IllegalInstruction { opcode } => {
-                    if track_exception(
-                        "illegal",
-                        cpu.ppc(),
-                        &mut last_exception,
-                        &mut exception_streak,
-                    ) {
-                        hook_wedge = Some(format!(
-                            "exception storm: illegal opcode {opcode:#06x} at PC {:#010x} repeated {exception_streak} times",
-                            cpu.ppc()
-                        ));
-                        break;
-                    }
-                    cpu.take_illegal_exception(bus);
-                    if Instant::now() >= t_event {
-                        break;
-                    }
-                }
+        if hook_wedge.is_none() {
+            if max_instructions != 0 && total_instructions >= max_instructions {
+                hook_limit = Some("max-instructions");
+            } else if args.max_frames != 0 && frames >= args.max_frames {
+                hook_limit = Some("max-frames");
             }
         }
 
@@ -2357,7 +2129,45 @@ fn run_guest_max<C: GuestCpu>(
             break 'outer Outcome::LimitReached(which);
         }
 
-        if stopped_exit {
+        let trap = match result.exit {
+            GuestExit::BudgetExhausted | GuestExit::BoundaryRequested | GuestExit::Stopped => None,
+            GuestExit::AlineTrap { .. } => Some("A-line"),
+            GuestExit::FlineTrap { .. } => Some("F-line"),
+            GuestExit::TrapInstruction { .. } => Some("TRAP"),
+            GuestExit::Breakpoint { .. } => Some("BKPT"),
+            GuestExit::IllegalInstruction { .. } => Some("illegal"),
+        };
+        if let Some(kind) = trap {
+            if track_exception(kind, cpu.ppc(), &mut last_exception, &mut exception_streak) {
+                let what = match result.exit {
+                    GuestExit::AlineTrap { opcode } | GuestExit::FlineTrap { opcode } => {
+                        format!("{kind} trap {opcode:#06x}")
+                    }
+                    GuestExit::TrapInstruction { trap_num: n }
+                    | GuestExit::Breakpoint { bp_num: n } => format!("{kind} #{n}"),
+                    GuestExit::IllegalInstruction { opcode } => {
+                        format!("illegal opcode {opcode:#06x}")
+                    }
+                    _ => unreachable!("not a trap"),
+                };
+                break 'outer Outcome::Wedged(format!(
+                    "exception storm: {what} at PC {:#010x} repeated {exception_streak} times",
+                    cpu.ppc()
+                ));
+            }
+        }
+        // The handler's first instruction is next. What the exception costs in
+        // cycles is nothing to this mode.
+        let _cycles = match result.exit {
+            GuestExit::BudgetExhausted | GuestExit::BoundaryRequested | GuestExit::Stopped => 0,
+            GuestExit::AlineTrap { .. } => cpu.take_aline_exception(bus),
+            GuestExit::FlineTrap { .. } => cpu.take_fline_exception(bus),
+            GuestExit::TrapInstruction { trap_num } => cpu.take_trap_exception(bus, trap_num),
+            GuestExit::Breakpoint { .. } => cpu.take_bkpt_exception(bus),
+            GuestExit::IllegalInstruction { .. } => cpu.take_illegal_exception(bus),
+        };
+
+        if result.exit == GuestExit::Stopped {
             // See `run_guest`'s matching `GuestExit::Stopped` arm for
             // why SR mask 7 (and only that) is a real clean halt.
             if cpu.int_mask() & 0x0700 == 0x0700 {
@@ -2377,10 +2187,11 @@ fn run_guest_max<C: GuestCpu>(
             // running-CPU path, since nothing else drains the bridge
             // while stopped.
             loop {
-                let now = Instant::now();
-                if now >= t_event {
+                let (machine, pace) = max_mode_parts(bus);
+                let Some(due) = pace.wait_until(machine) else {
                     break;
-                }
+                };
+                let wait = Duration::from_nanos(due - host_nanos().min(due));
                 if let Some(bridge) = serial_tcp {
                     if bus.0.chipset.serial_in_has_room() {
                         if let Some(byte) = bridge.try_recv_host_byte() {
@@ -2389,7 +2200,7 @@ fn run_guest_max<C: GuestCpu>(
                         }
                     }
                 }
-                let slice = (t_event - now).min(MAX_MODE_STOP_SLEEP_SLICE);
+                let slice = wait.min(MAX_MODE_STOP_SLEEP_SLICE);
                 let sleep_started = Instant::now();
                 std::thread::sleep(slice);
                 // Measured elapsed time, not the nominal `slice` requested:
@@ -2405,28 +2216,10 @@ fn run_guest_max<C: GuestCpu>(
                 slept += sleep_started.elapsed();
             }
 
-            // Advance device time event by event up to the real now, the
-            // same one-event-at-a-time discipline the running path uses
-            // above (never several events in one gulp -- this module's
-            // doc comment on why cycle mode's own STOP resync learned
-            // that the hard way), capped by the same backlog limit.
-            if let Some(behind) = Instant::now().checked_duration_since(anchor) {
-                if behind > MAX_MODE_BACKLOG_CAP {
-                    anchor = Instant::now() - MAX_MODE_BACKLOG_CAP;
-                }
-            }
-            loop {
-                let d = bus.0.next_event_deadline_clocks();
-                let this_t_event = anchor + duration_from_clocks(d, clock_hz);
-                if this_t_event > Instant::now() {
-                    break;
-                }
-                bus.0.tick(d);
-                anchor = this_t_event;
-                if bus.0.pending_irq_level() != 0 {
-                    break;
-                }
-            }
+            // Event by event up to the real now, but no further than one
+            // that raises an interrupt.
+            let (machine, pace) = max_mode_parts(bus);
+            pace.waited(machine);
             cpu.set_irq(bus.0.pending_irq_level());
             drain_serial(bus, console, serial_tcp);
 
@@ -2455,24 +2248,6 @@ fn run_guest_max<C: GuestCpu>(
             }
             continue 'outer;
         }
-
-        // Advance device time by exactly this event's deadline (ADR 0006
-        // step 3) regardless of which reason above ended the chunk loop --
-        // `deadline` was fixed before the chunk loop ran, so a chunk that
-        // ended early (a boundary request, or an exception mid-event)
-        // still advances device time the same amount a chunk that ran to
-        // `t_event` would have.
-        bus.0.tick(deadline);
-        anchor += duration_from_clocks(deadline, clock_hz);
-        // Backlog cap (ADR 0006, "When the host can't keep up"): never
-        // let device time fall more than `MAX_MODE_BACKLOG_CAP` behind
-        // the wall clock. Discards the excess rather than replaying it.
-        if let Some(behind) = Instant::now().checked_duration_since(anchor) {
-            if behind > MAX_MODE_BACKLOG_CAP {
-                anchor = Instant::now() - MAX_MODE_BACKLOG_CAP;
-            }
-        }
-        cpu.set_irq(bus.0.pending_irq_level());
     };
 
     Report {
