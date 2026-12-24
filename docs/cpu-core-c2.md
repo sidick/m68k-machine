@@ -150,9 +150,11 @@ Limits:
   ADDX, ABCD or the like is not undone for the restart.
 - An odd vector for an address or access error halts the CPU, as a double
   bus fault. m68k-rs goes on stacking frames.
-- For an access split by a page end, the frame gives the address and size of
-  the refused part, as in m68k-rs. The manual says those of the whole
-  operand, and m68k-rs is about to (its PR #343).
+- For an access split by a page end, the frame gives the address, size and data
+  of the whole operand (M68040UM 8.4.6.2, 8.4.6.4); MA says that the second page
+  was the one refused. A handler that clears WB3S.V takes over all of it. The part
+  on the first page is stored when the instruction restarts, whatever the handler
+  did; the manual has it stored before the fault, and then again.
 - The 68030's MMU instructions (`$F0xx`: PMOVE, and its PFLUSH and PTEST) take
   Line-F, as on a real 68040; Emu68 does the same. The owner's decision,
   2026-12-23. m68k-rs accepts them in supervisor state, so a guest that uses
@@ -260,13 +262,14 @@ still writes the old value back is checked on a bus that records writes.
 Under translation these differences from m68k-rs are allowed, not matched:
 
 - the size field for a refused instruction fetch, and for a refused bit
-  field access, whose half and data fields are not compared either;
+  field access, whose address, half and data fields are not compared either;
 - which fault wins when an instruction near a page end has more than one,
   and how much of an illegal or privileged one is fetched there;
 - LINK.L after a refused push: m68k-rs goes on fetching;
-- split writes, where m68k-rs is wrong;
-- the FPU issues in `docs/m68k-rs-issues.md`, and how far an undefined FPU
-  encoding gets before it is recognized;
+- split writes: m68k-rs stores the part that was allowed before the refusal;
+- how far an undefined FPU encoding gets before it is recognized, and when an
+  FScc raises BSUN;
+- FETOXM1 of a number above 11,000: m68k-rs can be one off in the last place;
 - blocks that end in a fault: registers and PC are compared, not the frame.
 
 m68k-rs is the only oracle here. A mistake both cores share is invisible
@@ -357,6 +360,12 @@ build of CoreMark: about 7 times. Either way it is past the floor of twice a
   raised OPERR, not SNAN (table 9-11); the undefined FPU opmode `$17` ran as
   FMOVECR; and a busy frame saved for an overflow lacked the bit in NMCEXC that
   frames from a real A4000 have (m68k-rs PR #328).
+- The pin of 2026-12-24 (`435a93d`) showed three more. FTANH above 32 gave
+  exactly 1 when rounding toward zero or down. A busy frame saved for an overflow
+  always had a clear sticky bit, which a real A4000 sets for an inexact extended result
+  (m68k-rs issue 326). What it does with the bits that single or double precision
+  drops is not known; both cores leave them out. And the frame for a split access described only
+  the refused part, as said above. m68k-rs had done the same in all three.
 - The ROMWack break-in tests passed by luck of timing. They failed with the new
   pin's instruction timings, and with some numbers of DELs on either core
   (`docs/serial-debugging.md`).

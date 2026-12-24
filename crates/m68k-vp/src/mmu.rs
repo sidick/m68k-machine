@@ -56,7 +56,9 @@ const EMPTY: Entry = Entry {
     phys: 0,
 };
 
-/// An access the MMU refused, with what the format 7 frame reports.
+/// An access the MMU refused, with what the format 7 frame reports: the
+/// operand as the instruction asked for it, whichever part of it was refused
+/// (M68040UM 8.4.6.2, 8.4.6.4).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Fault {
     addr: u32,
@@ -65,7 +67,7 @@ pub(crate) struct Fault {
     write: bool,
     fc: u8,
     locked: bool,
-    /// On a later part of an operand that crosses a page.
+    /// On the second page of an operand that crosses a page.
     tail: bool,
     /// Raised by exception entry itself: a double bus fault.
     pub(crate) fatal: bool,
@@ -84,6 +86,9 @@ struct Absorbed {
     /// (bit 0 for the lowest address) that covers.
     old: u32,
     known: u8,
+    /// Only the second page refused it, so its bytes on the first are stored
+    /// whatever the handler did.
+    tail: bool,
 }
 
 const NO_WRITE: Absorbed = Absorbed {
@@ -91,12 +96,12 @@ const NO_WRITE: Absorbed = Absorbed {
     size: 0,
     old: 0,
     known: 0,
+    tail: false,
 };
 
 /// The most writes one instruction can have refused one at a time: FSAVE of
-/// a busy frame, 25 longs, one of them split in three by a page end because
-/// its address is odd.
-const MAX_ABSORBED: usize = 27;
+/// a busy frame, 25 longs.
+const MAX_ABSORBED: usize = 25;
 
 /// What an access error left unfinished. An address alone does not say
 /// which instruction is meant: tasks share code, and handlers fault too.
@@ -151,6 +156,9 @@ pub struct Mmu {
     /// Function code MOVES imposes on its operand.
     space: Option<u8>,
     locked: bool,
+    /// The operand being accessed in parts because it crosses a page: address,
+    /// size and, of a write, value.
+    whole: Option<(u32, u32, u32)>,
     tail: bool,
     in_exception: bool,
     pub(crate) fault: Option<Fault>,
@@ -194,6 +202,7 @@ impl Mmu {
             supervisor: true,
             space: None,
             locked: false,
+            whole: None,
             tail: false,
             in_exception: false,
             fault: None,
@@ -373,8 +382,8 @@ impl Mmu {
         })
     }
 
-    fn is_absorbed(&self, addr: u32) -> bool {
-        self.absorbed().iter().any(|a| a.addr == addr)
+    fn absorbed_at(&self, addr: u32) -> Option<&Absorbed> {
+        self.absorbed().iter().find(|a| a.addr == addr)
     }
 
     /// `v`, just read from memory, with any absorbed write's bytes as they
@@ -406,6 +415,11 @@ impl Mmu {
                 (old << 8, known)
             }
         })
+    }
+
+    /// Of a data access.
+    fn function_code(&self) -> u8 {
+        self.space.unwrap_or(if self.supervisor { 5 } else { 1 })
     }
 
     fn page_mask(&self) -> u32 {
@@ -533,10 +547,7 @@ impl<B: VpBus> MmuBus<'_, B> {
 
     /// Translate a data access, recording the fault if it is refused.
     fn operand(&mut self, addr: u32, size: u32, write: bool, data: u32) -> Option<u32> {
-        let fc = self
-            .mmu
-            .space
-            .unwrap_or(if self.mmu.supervisor { 5 } else { 1 });
+        let fc = self.mmu.function_code();
         // A locked cycle needs write permission from its first read.
         let needs_write = write || self.mmu.locked;
         let phys = self.translate(addr, needs_write, fc & 4 != 0, fc & 3 == 2);
@@ -547,6 +558,7 @@ impl<B: VpBus> MmuBus<'_, B> {
     }
 
     fn refuse(&mut self, addr: u32, size: u32, write: bool, data: u32, fc: u8) {
+        let (addr, size, data) = self.mmu.whole.unwrap_or((addr, size, data));
         self.mmu.fault = Some(Fault {
             addr,
             data,
@@ -570,6 +582,14 @@ impl<B: VpBus> MmuBus<'_, B> {
         (addr & mask) + size - 1 > mask
     }
 
+    /// Access an operand in parts, if it crosses a page.
+    fn whole<T>(&mut self, addr: u32, size: u32, data: u32, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.mmu.whole = self.crosses(addr, size).then_some((addr, size, data));
+        let v = f(self);
+        self.mmu.whole = None;
+        v
+    }
+
     /// Run the second half of an operand that crosses a page.
     fn tail<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let outer = core::mem::replace(&mut self.mmu.tail, true);
@@ -581,13 +601,17 @@ impl<B: VpBus> MmuBus<'_, B> {
     #[cold]
     #[inline(never)]
     fn slow_read(&mut self, addr: u32, size: u32) -> u32 {
+        self.whole(addr, size, 0, |b| b.read_parts(addr, size))
+    }
+
+    fn read_parts(&mut self, addr: u32, size: u32) -> u32 {
         if self.mmu.fault.is_some() {
             return 0;
         }
         if size > 1 && self.crosses(addr, size) {
             let half = size / 2;
-            let hi = self.slow_read(addr, half);
-            let lo = self.tail(|b| b.slow_read(addr.wrapping_add(half), half));
+            let hi = self.read_parts(addr, half);
+            let lo = self.tail(|b| b.read_parts(addr.wrapping_add(half), half));
             return hi << (half * 8) | lo;
         }
         let v = match (self.operand(addr, size, false, 0), size) {
@@ -613,9 +637,50 @@ impl<B: VpBus> MmuBus<'_, B> {
         // Check every part before storing any. A read-modify-write that is
         // restarted must not find its own first half already changed.
         if self.crosses(addr, size) {
-            self.write_parts(addr, v, size, false);
+            self.write_operand(addr, v, size, false);
         }
-        self.write_parts(addr, v, size, true);
+        self.write_operand(addr, v, size, true);
+    }
+
+    /// Store an operand, or only see whether it may be stored.
+    fn write_operand(&mut self, addr: u32, v: u32, size: u32, store: bool) {
+        match self.mmu.absorbed_at(addr) {
+            None => self.whole(addr, size, v, |b| b.write_parts(addr, v, size, store)),
+            Some(a) if a.tail && store => {
+                let last = addr | self.mmu.page_mask();
+                self.write_head(addr, v, size, last)
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Store what an operand has up to `last`, the end of its first page. The
+    /// handler took over the rest.
+    fn write_head(&mut self, addr: u32, v: u32, size: u32, last: u32) {
+        // After a fault, `v` may come from a read that was refused.
+        if self.mmu.fault.is_some() || addr > last || addr & !PAGE != last & !PAGE {
+            return;
+        }
+        if size - 1 > last - addr {
+            let half = size / 2;
+            self.write_head(addr, v >> (half * 8), half, last);
+            self.write_head(addr.wrapping_add(half), v, half, last);
+            return;
+        }
+        let fc = self.mmu.function_code();
+        // Allowed before the fault. If the handler forbade it since, let it be:
+        // this write has had its access error.
+        if let Some(p) = self.translate(addr, true, fc & 4 != 0, fc & 3 == 2) {
+            self.store(p, v, size);
+        }
+    }
+
+    fn store(&mut self, p: u32, v: u32, size: u32) {
+        match size {
+            1 => self.bus.write8(p, v as u8),
+            2 => self.bus.write16(p, v as u16),
+            _ => self.bus.write32(p, v),
+        }
     }
 
     /// Store each part that lies within a page, or only see whether it may
@@ -635,9 +700,6 @@ impl<B: VpBus> MmuBus<'_, B> {
         } else {
             v
         };
-        if self.mmu.is_absorbed(addr) {
-            return;
-        }
         let Some(p) = self.operand(addr, size, true, v) else {
             return;
         };
@@ -650,11 +712,7 @@ impl<B: VpBus> MmuBus<'_, B> {
             }
             return;
         }
-        match size {
-            1 => self.bus.write8(p, v as u8),
-            2 => self.bus.write16(p, v as u16),
-            _ => self.bus.write32(p, v),
-        }
+        self.store(p, v, size);
     }
 
     /// Fast path: both ends of the access are in the page the entry holds.
@@ -797,8 +855,8 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
             self.mmu.withheld.1 = 0;
         }
         for store in [false, true] {
-            self.write_parts(addr, (value >> 8) as u32, size - 1, store);
-            self.write_parts(last, value as u32, 1, store);
+            self.write_operand(addr, (value >> 8) as u32, size - 1, store);
+            self.write_operand(last, value as u32, 1, store);
         }
     }
     #[inline(always)]
@@ -850,6 +908,7 @@ pub(crate) fn access_error<B: VpBus>(cpu: &mut CpuState, t: &mut MmuBus<'_, B>) 
         size: f.size,
         old: f.old.0,
         known: f.old.1,
+        tail: f.tail,
     });
     let context = t.mmu.context(cpu.supervisor(), cpu.ppc, cpu.r[15]);
     t.mmu.suspend(context, write);
@@ -901,6 +960,7 @@ mod tests {
         size: 4,
         old: 0,
         known: 0,
+        tail: false,
     };
 
     fn at(pc: u32) -> Context {
@@ -914,7 +974,7 @@ mod tests {
 
     fn skips(mmu: &mut Mmu, pc: u32) -> bool {
         mmu.begin_instruction(false, pc, 0x4000);
-        mmu.is_absorbed(WRITE.addr)
+        mmu.absorbed_at(WRITE.addr).is_some()
     }
 
     #[test]

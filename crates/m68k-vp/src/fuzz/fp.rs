@@ -348,60 +348,16 @@ pub(super) fn disturbed(before: &FpRegs, vp: &Fpu) -> bool {
     (vp.fp, vp.fpcr, vp.fpsr, vp.fpiar) != (was.fp, was.fpcr, was.fpsr, was.fpiar)
 }
 
-/// FETOXM1 of a number so large that m68k-rs gets a NaN, or below zero
-/// exactly -1 (`known_bugs`). Looks at m68k-rs's result.
-pub(super) fn huge_etoxm1(words: &[u16], rs: &CpuCore) -> bool {
+/// FETOXM1 of a number above 11,000, short of an overflow. m68k-rs computes
+/// it less exactly there, and rounding toward zero, down or up can be one off
+/// in the last place. Looks at m68k-rs's result.
+pub(super) fn rough_etoxm1(words: &[u16], rs: &CpuCore) -> bool {
     let (op, cmd) = (words[0], words.get(1).copied().unwrap_or(0));
-    let v = rs.fpr[(cmd >> 7 & 7) as usize];
+    let result = rs.fpr[(cmd >> 7 & 7) as usize].sign_exp;
     op & 0xFFC0 == 0xF200
         && cmd & 0xA07F == 8
         && !(0x5C00..0x6000).contains(&cmd)
-        && ((v.sign_exp | 0x8000, v.mantissa) == (0xFFFF, u64::MAX)
-            || (v.sign_exp, v.mantissa) == (0xBFFF, 1 << 63))
-}
-
-/// A packed store, or one of the control registers, to a PC-relative address,
-/// which m68k-rs runs (`known_bugs`).
-pub(super) fn not_an_ea(words: &[u16]) -> bool {
-    words[0] & 0xFFFE == 0xF23A && matches!(words[1] >> 13, 3 | 5)
-}
-
-/// More of the kernels' mistakes that this core's copy does not have
-/// (`known_bugs`): FATAN of a number so large that it gives a NaN, FSINH of a
-/// large negative one rounded down or up, FLOG2 of a power of two and FLOG10
-/// of a power of ten, which come out beside the integer or as an inexact one,
-/// and a tiny result below single or double range without its UNFL. Looks at
-/// m68k-rs's result.
-pub(super) fn inexact_kernel(words: &[u16], rs: &CpuCore) -> bool {
-    let (op, cmd) = (words[0], words.get(1).copied().unwrap_or(0));
-    if op & 0xFFC0 != 0xF200 || cmd & 0xA000 != 0 || (0x5C00..0x6000).contains(&cmd) {
-        return false;
-    }
-    let v = rs.fpr[(cmd >> 7 & 7) as usize];
-    let exp = v.sign_exp & 0x7FFF;
-    let precision = (rs.fpcr >> 6 & 3) as usize;
-    let lowest = [0, 0x3F81, 0x3C01, 0][precision];
-    // Rounding can lift it onto the lowest exponent.
-    if exp <= lowest && lowest != 0 && rs.fpsr & 0x0800 == 0 {
-        return matches!(
-            cmd & 0x7F,
-            0x02 | 0x06 | 0x08..=0x0A | 0x0C..=0x0F | 0x30..=0x37
-        );
-    }
-    match cmd & 0x7F {
-        0x0A => (exp, v.mantissa) == (0x7FFF, u64::MAX),
-        0x02 => {
-            let large = [0x7D00, 0x407E, 0x43FE, 0x7D00][precision];
-            rs.fpcr & 0x20 != 0 && v.sign_exp >> 15 != 0 && exp >= large
-        }
-        // Its fraction is within a few units, of the precision, of nothing.
-        0x15 | 0x16 if (0x3FFE..0x400E).contains(&exp) => {
-            let shift = exp - 0x3FFE;
-            let near = [4u64, 4 << 40, 4 << 11, 4][precision] << shift;
-            (v.mantissa << shift).wrapping_add(near) <= 2 * near
-        }
-        _ => false,
-    }
+        && (0x7DFC..0x7FFF).contains(&result)
 }
 
 /// An FScc that raised BSUN. m68k-rs does that before it fetches the rest of
@@ -470,11 +426,11 @@ fn float_sequences_match_m68k_rs() {
             if r.exit == VpExit::Fline && matches!(rs, StepResult::Ok { .. }) {
                 // m68k-rs takes a held exception before noticing that this is
                 // no instruction.
-                if core.cpu.fpu.state_frame().1 > 1 || not_an_ea(&words) {
+                if core.cpu.fpu.state_frame().1 > 1 {
                     break;
                 }
             }
-            if huge_etoxm1(&words, &o.cpu) || inexact_kernel(&words, &o.cpu) {
+            if rough_etoxm1(&words, &o.cpu) {
                 break;
             }
             let d = if !same_exit(r.exit, rs) {
