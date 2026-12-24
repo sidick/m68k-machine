@@ -2173,6 +2173,8 @@ fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layout: &s
         "PCIEPROBE server called via INT2 (count): expected $00000001 got $00000001 PASS",
         "PCIEPROBE no dispatch while masked: expected $00000001 got $00000001 PASS",
         "PCIEPROBE dispatch after unmask (count): expected $00000002 got $00000002 PASS",
+        "PCIEPROBE INTX_ENABLE, masked before the server: expected $00000000 got $00000000 PASS",
+        "PCIEPROBE INTX_ENABLE, then unmasked: expected $00000001 got $00000001 PASS",
         "PCIEPROBE legacy server called via INT2 (count): expected $00000001 got $00000001 PASS",
         "PCIEPROBE intx: observed INTA via INT2 through both interfaces",
         "PCIEPROBE result: ALL PASS",

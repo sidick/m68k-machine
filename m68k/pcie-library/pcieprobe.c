@@ -781,7 +781,21 @@ int main(void)
         FreeIntVectors(net);
         check((CONST_STRPTR)"intx type after free", 0, GetIntVectorType(net));
 
-        /* The legacy pair rides the same machinery. */
+        /* A mask set before the server holds for it, until it is unmasked. */
+        (void)AllocIntVectors(net, 1, 1, PCI_IRQ_INTX);
+        (void)CheckSetINTxMask(net, TRUE);
+        (void)AddIntVectorServer(net, 0, &g_intr);
+        check((CONST_STRPTR)"INTX_ENABLE, masked before the server", 0,
+              *enable);
+        (void)UnmaskIntVector(net, 0);
+        check((CONST_STRPTR)"INTX_ENABLE, then unmasked", PCIB_INTX_A,
+              *enable);
+        RemIntVectorServer(net, 0, &g_intr);
+        FreeIntVectors(net);
+
+        /* The legacy pair rides the same machinery. It must not mind a mask
+         * that somebody left on a function nobody holds. */
+        (void)CheckSetINTxMask(net, TRUE);
         g_intx.counter = 0;
         check((CONST_STRPTR)"pci_add_intserver", 1,
               (ULONG)pci_add_intserver(&g_intr, net));
