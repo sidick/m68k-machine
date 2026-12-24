@@ -3,6 +3,7 @@
 extern crate std;
 use std::{boxed::Box, cell::Cell, vec, vec::Vec};
 
+use machine_core::pace::Pace;
 use machine_core::{MachineBus, CHIP_RAM_SIZE, ROM_BASE, ROM_WINDOW_SIZE};
 
 use crate::paced::{self, Host};
@@ -335,11 +336,8 @@ fn the_beam_is_everywhere_on_a_slow_host() {
     }
 }
 
-/// The CPU was let go for too long, once, and then the guest looks, perhaps to start
-/// a timer. It finds the last clock before the event, not the time of the one
-/// before: a timer would end early by as much.
-#[test]
-fn being_late_once_does_not_turn_the_clock_back() {
+/// A machine for [`Pace`] alone, with a clock that only moves when told to.
+fn level(test: impl FnOnce(&mut MachineBus, &mut Pace)) {
     NOW.set(0);
     COST.set(0);
     let rom = rom(COUNTER);
@@ -347,18 +345,59 @@ fn being_late_once_does_not_turn_the_clock_back() {
         .into_boxed_slice()
         .try_into()
         .unwrap();
-    let mut bus = MachineBus::new(&mut chip, &rom);
-    let mut pace = machine_core::pace::Pace::new(Simulated::now, HZ);
-    for _ in 0..3 {
-        // An event on time, and then most of a line and 10 us more.
-        pace.budget(&bus);
-        NOW.set(pace.wait_until(&bus).unwrap_or(NOW.get()));
-        pace.waited(&mut bus);
-        assert!(bus.next_event_deadline_clocks() > 800);
-        NOW.set(NOW.get() + 74 * US);
-        pace.read(&mut bus);
-        assert_eq!(bus.next_event_deadline_clocks(), 1);
+    test(
+        &mut MachineBus::new(&mut chip, &rom),
+        &mut Pace::new(Simulated::now, HZ),
+    );
+}
+
+/// The CPU was let go for too long, once, and then the guest looks, perhaps to start
+/// a timer. It finds the last clock before the event, not the time of the one
+/// before: a timer would end early by as much.
+#[test]
+fn being_late_once_does_not_turn_the_clock_back() {
+    for late in [74, 140, 300, 1000, 5000] {
+        level(|bus, pace| {
+            NOW.set(late * US);
+            for _ in 0..3 {
+                pace.read(bus);
+                assert_eq!(bus.next_event_deadline_clocks(), 1, "{late} us");
+                pace.ran(bus, 1000, 0);
+                NOW.set(NOW.get() + 74 * US);
+            }
+        });
     }
+}
+
+/// The same when the host was behind for long before, with a short timer. The guest
+/// stops that, which makes the machine level without an event.
+#[test]
+fn having_been_behind_does_not_turn_the_clock_back() {
+    let mut checked = 0;
+    for events in 101..130 {
+        level(|bus, pace| {
+            for (register, value) in [(0x4, 9), (0x5, 0), (0xE, 0x11)] {
+                bus.write_byte(0x00BF_E001 + (register << 8), value);
+            }
+            NOW.set(1450 * US);
+            for _ in 0..events {
+                pace.ran(bus, 1000, 0);
+            }
+            pace.write(bus, |bus| bus.write_byte(0x00BF_EE01, 0));
+            pace.read(bus);
+            // Level if the line ends where it should: every 908 clocks from the start.
+            let left = bus.next_event_deadline_clocks();
+            let now = (NOW.get() * 14_187_580 / HZ) as u32;
+            if (now + left + 1) % 908 > 2 {
+                return;
+            }
+            NOW.set(NOW.get() + 74 * US);
+            pace.read(bus);
+            assert_eq!(bus.next_event_deadline_clocks(), 1, "{events} {left}");
+            checked += 1;
+        });
+    }
+    assert!(checked > 0);
 }
 
 /// Time CIA-A one-shots of 35 and 5 E-clocks, 49 and 7 µs, from every part of a
