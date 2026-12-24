@@ -38,6 +38,7 @@ use uefi::proto::console::pointer::{AbsolutePointer, Pointer};
 use uefi::proto::console::text::{Key, ScanCode};
 
 use super::print_line;
+use super::sleep::Sleeper;
 use super::virtio_input::{Event as VirtioEvent, VirtioInput};
 
 /// What `\M68K.CFG` asked for. One `key = value` per line, `#` comments.
@@ -121,6 +122,7 @@ impl Config {
 /// `Stall`) on x86, the generic timer's virtual count on aarch64.
 pub struct Clock {
     hz: u64,
+    sleeper: Option<Sleeper>,
 }
 
 impl Clock {
@@ -153,7 +155,27 @@ impl Clock {
             boot::stall(Duration::from_millis(20));
             (Self::count() - t0) * 50
         };
-        Clock { hz }
+        let sleeper = match Sleeper::new(Self::count, hz) {
+            Ok((sleeper, trial)) => {
+                print_line(&alloc::format!(
+                    "interactive: idle halts the processor (firmware's tick was {} us, wakes {} us late, costs {}%)",
+                    trial.tick_us, trial.late_us, trial.cost
+                ));
+                Some(sleeper)
+            }
+            Err(why) => {
+                print_line(&alloc::format!("interactive: idle spins, as {why}"));
+                None
+            }
+        };
+        Clock { hz, sleeper }
+    }
+
+    /// The guest has run since the clock was at `start`.
+    pub fn ran_since(&mut self, start: u64) {
+        if let Some(sleeper) = &mut self.sleeper {
+            sleeper.ran(Self::count().saturating_sub(start));
+        }
     }
 }
 
@@ -166,9 +188,10 @@ impl Host for Clock {
         self.hz
     }
 
-    /// Spins: this board takes no interrupts, so nothing could end a `hlt` or
-    /// `wfi` in time. The firmware's own timer tick is far too slow for it.
     fn wait_until(&mut self, deadline: u64) {
+        if let Some(sleeper) = &mut self.sleeper {
+            return sleeper.sleep(deadline);
+        }
         while Self::count() < deadline {
             core::hint::spin_loop();
         }

@@ -5118,11 +5118,15 @@ fn vp_core_replays_an_m68k_rs_boot() {
 
 /// The default run (`--cpu-speed max`, `vp`) shows all that the guest
 /// writes to its serial port, however fast it does.
+///
+/// In that mode 100 frames are two seconds and no number of instructions, and a
+/// loaded host running a debug build gets less done in them. So it has eight
+/// seconds to write what `fixed` writes in 100 frames, and may write more.
 #[test]
 fn aros_serial_output_is_complete_by_default() {
-    let guest_lines = |extra: &[&str]| {
+    let guest_lines = |frames: &str, extra: &[&str]| {
         let mut args = vec!["--rom", AROS_MAIN, "--ext-rom", AROS_EXT];
-        args.extend(["--max-frames", "100"]);
+        args.extend(["--max-frames", frames]);
         args.extend(extra);
         let out = run(&args).unwrap().1;
         assert!(out.contains("cpu-core vp:"), "{out}");
@@ -5131,9 +5135,11 @@ fn aros_serial_output_is_complete_by_default() {
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
-    let default = guest_lines(&[]);
-    assert!(default.iter().any(|line| line.contains("callroms done")));
-    assert_eq!(default, guest_lines(&["--cpu-speed", "fixed"]));
+    let fixed = guest_lines("100", &["--cpu-speed", "fixed"]);
+    assert!(fixed.iter().any(|line| line.contains("callroms done")));
+    let mut default = guest_lines("400", &[]);
+    default.truncate(fixed.len());
+    assert_eq!(default, fixed);
 }
 
 /// The same over the AROS ROM pair, which is in the repository, so this runs

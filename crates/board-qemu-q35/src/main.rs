@@ -29,6 +29,7 @@ mod fast_ram;
 mod interactive;
 mod pci;
 mod present;
+mod sleep;
 mod storage;
 mod virtio_input;
 
@@ -39,7 +40,8 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::fmt::Write;
 
-use board_cpu::{paced, Bus, Cpu, Exit, Storage};
+use board_cpu::paced::{self, Host};
+use board_cpu::{Bus, Cpu, Exit, Storage};
 use core::ptr::addr_of_mut;
 use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::render::Renderer;
@@ -1042,7 +1044,9 @@ fn run_interactive(
     let mut overlay_was_cleared = false;
 
     loop {
+        let start = interactive::Clock::now();
         let step = paced::step(cpu, bus);
+        clock.ran_since(start);
         *total_instructions += u64::from(step.instructions);
         drain_serial(bus, guest_line);
         match step.exit {

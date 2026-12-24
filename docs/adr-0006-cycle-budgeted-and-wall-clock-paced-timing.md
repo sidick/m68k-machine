@@ -390,9 +390,12 @@ above no longer bears on it.
 *2026-12-24:* the UEFI board's interactive mode is wall-clock-paced, through
 `crates/board-cpu/src/paced.rs`. The board supplies a counter and a wait that
 may end early (`Host`), so a timer or device interrupt can end the wait later
-without a change to the loop, on x86-64 or aarch64. There is no interrupt yet:
-the wait spins, and an idle guest still keeps one host core busy. The boards'
-CI boots stay counted in instructions, so that they repeat exactly.
+without a change to the loop, on x86-64 or aarch64. The wait halts the processor
+until the next tick of firmware's own timer, which the board sets to 64 µs while
+the guest is idle (`crates/board-qemu-q35/src/sleep.rs`): the timer interrupt and
+the WFI/HLT idling asked for above, by way of firmware. Where that timer is
+missing, inexact or too costly, the wait spins. No device interrupt is taken yet.
+The boards' CI boots stay counted in instructions, so that they repeat exactly.
 `board-qemu-virt` has no interactive mode.
 
 ## Evidence required before max mode is called working
