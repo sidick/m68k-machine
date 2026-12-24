@@ -83,19 +83,14 @@ benchmark image:
 | Simple loops (million instructions/s) | 6.6 | 95 to 395 |
 
 While the guest is idle the board halts the processor between ticks of firmware's
-timer (`sleep.rs`). An idle Workbench then takes this much of a host core, where
-it used to take all of it:
+timer (`sleep.rs`). On ARM64 under HVF an idle Workbench then takes 12% of a host
+core, where it used to take all of it.
 
-| | |
-|---|---|
-| ARM64, HVF on an Apple M3 Pro | 12% |
-| x86-64, TCG on Linux | 84% |
-| x86-64, TCG on macOS | 100% |
-
-Emulating a PC without hardware help, QEMU has much to do for each tick. On
-macOS it also wakes up 1.5 ms late, too late for a raster line, so the board
-finds that out at the start and spins. The serial log says which it does
-(`interactive: idle ...`). KVM and real PCs have not been measured.
+The board tries the timer at the start, and spins as before if it is late or takes
+more than a tenth of the processor. The serial log says which (`interactive: idle
+...`). It spins on x86-64 under TCG: on macOS QEMU wakes up 1.5 ms late, and on
+Linux the ticks cost about a quarter of the emulated processor. KVM and real PCs
+have not been measured.
 
 ## Watching and driving it over VNC
 

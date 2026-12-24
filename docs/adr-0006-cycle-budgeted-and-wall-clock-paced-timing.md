@@ -394,7 +394,7 @@ without a change to the loop, on x86-64 or aarch64. The wait halts the processor
 until the next tick of firmware's own timer, which the board sets to 64 µs while
 the guest is idle (`crates/board-qemu-q35/src/sleep.rs`): the timer interrupt and
 the WFI/HLT idling asked for above, by way of firmware. Where that timer is
-missing or not exact enough, the wait spins. No device interrupt is taken yet.
+missing, inexact or too costly, the wait spins. No device interrupt is taken yet.
 The boards' CI boots stay counted in instructions, so that they repeat exactly.
 `board-qemu-virt` has no interactive mode.
 

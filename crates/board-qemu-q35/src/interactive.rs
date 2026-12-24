@@ -158,9 +158,8 @@ impl Clock {
         let sleeper = match Sleeper::new(Self::count, hz) {
             Ok((sleeper, trial)) => {
                 print_line(&alloc::format!(
-                    "interactive: idle halts the processor (firmware's tick was {} us, wakes {} us late)",
-                    trial.tick_us,
-                    trial.late_us
+                    "interactive: idle halts the processor (firmware's tick was {} us, wakes {} us late, costs {}%)",
+                    trial.tick_us, trial.late_us, trial.cost
                 ));
                 Some(sleeper)
             }
@@ -191,9 +190,7 @@ impl Host for Clock {
 
     fn wait_until(&mut self, deadline: u64) {
         if let Some(sleeper) = &mut self.sleeper {
-            if sleeper.sleep(deadline) {
-                return;
-            }
+            return sleeper.sleep(deadline);
         }
         while Self::count() < deadline {
             core::hint::spin_loop();

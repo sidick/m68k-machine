@@ -10,8 +10,8 @@
 //! Firmware's own timers, which poll USB keyboards among other things, count these ticks.
 //! Setting the period starts a tick afresh, and the part of one that had gone by is
 //! lost to them. So the board does not set it for each sleep, which slowed firmware's clock
-//! down several times over, but stays with the fast tick until the guest has been busy
-//! for a while.
+//! down several times over, but stays with the fast tick until the guest has mostly been
+//! busy for a while.
 //!
 //! It is not part of the UEFI specification itself, and nothing says how short a
 //! period a timer can do. So [`Sleeper::new`] tries it first, and without a good
@@ -22,8 +22,9 @@
 
 use core::arch::asm;
 use core::ptr::NonNull;
+use core::time::Duration;
 
-use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams};
+use uefi::boot::{self, EventType, OpenProtocolAttributes, OpenProtocolParams, TimerTrigger, Tpl};
 use uefi::Status;
 
 /// `EFI_TIMER_ARCH_PROTOCOL` (PI specification, volume 2). Periods are in units of 100 ns.
@@ -43,27 +44,36 @@ const IDLE: u64 = 640;
 /// The tick while it is busy, unless firmware's own is shorter: 1 ms, so that little is
 /// lost when it goes idle again.
 const BUSY: u64 = 10_000;
-/// The guest is busy when it has not slept for this long: 10 ms.
+/// The guest is busy once it has run for this much longer than it slept: 10 ms. It is
+/// idle again once it has slept as much longer than it ran.
 const BUSY_AFTER: u64 = 100_000;
 /// Not worth a halt: 10 µs.
 const SHORTEST: u64 = 100;
 
-/// How [`Sleeper::new`] tries it: this many sleeps of a raster line, of which the
-/// median may end this much late: 200 µs. No event is lost by that, and three lines are
-/// little to a frame of 312. QEMU emulating a PC is 80 µs late on Linux and 1500 µs on
-/// macOS.
+/// [`Sleeper::new`] waits this long for a tick before it dares to halt: 20 ms.
+const NO_TICK: u64 = 200_000;
+/// It then takes this many sleeps of a raster line, of which the median may end this much
+/// late: 200 µs. No event is lost by that, and three lines are little to a frame of 312.
+/// QEMU emulating a PC is 80 µs late on Linux and 1500 µs on macOS.
 const TRIES: usize = 15;
 const LATEST: u64 = 2000;
+/// And it counts what the processor gets done in this long, 5 ms, with either tick. The
+/// fast one may cost a tenth of that: a guest that sleeps now and then pays it too.
+const COUNTED: u64 = 50_000;
 
 pub struct Sleeper {
     timer: NonNull<TimerArch>,
     now: fn() -> u64,
     hz: u64,
-    /// The tick while the guest is busy.
+    /// Firmware's own tick, and the one while the guest is busy.
+    period: u64,
     busy: u64,
     /// The tick is [`IDLE`].
     fast: bool,
-    slept: u64,
+    /// How much longer the guest ran than it slept lately, from 0 to [`BUSY_AFTER`], and
+    /// up to when.
+    ran: u64,
+    seen: u64,
 }
 
 /// How it went, for the log.
@@ -72,6 +82,8 @@ pub struct Trial {
     pub tick_us: u64,
     /// How late the median sleep ended, in µs.
     pub late_us: u64,
+    /// What the fast tick takes of the processor, in percent.
+    pub cost: u64,
 }
 
 impl Sleeper {
@@ -84,37 +96,92 @@ impl Sleeper {
         if status.is_error() || period == 0 {
             return Err("firmware's timer is off");
         }
+        // From here on dropping it gives firmware its tick back.
         let mut sleeper = Sleeper {
             timer,
             now,
             hz,
+            period,
             busy: period.min(BUSY),
             fast: false,
-            slept: now(),
+            ran: 0,
+            seen: now(),
         };
+        if !sleeper.set_fast(true) {
+            return Err("firmware's timer refuses a short period");
+        }
+        if !sleeper.ticks() {
+            return Err("firmware's timer stops at a short period");
+        }
         let mut late = [0; TRIES];
         for late in &mut late {
-            let deadline = now() + IDLE * hz / UNITS_PER_SECOND;
-            // It may end early for an interrupt of firmware's.
+            let deadline = now() + sleeper.count(IDLE);
             while now() < deadline {
-                if !sleeper.sleep(deadline) {
-                    sleeper.set(period);
-                    return Err("firmware's timer refuses a short period");
-                }
+                sleeper.sleep(deadline);
             }
             *late = (now() - deadline) * UNITS_PER_SECOND / hz;
         }
         late.sort_unstable();
-        let median = late[TRIES / 2];
-        if median > LATEST {
-            sleeper.set(period);
+        let late = late[TRIES / 2];
+        if late > LATEST {
             return Err("firmware's timer is not exact enough");
         }
+        let with = sleeper.work();
+        if !sleeper.set_fast(false) {
+            return Err("firmware's timer refuses its own period");
+        }
+        let without = sleeper.work().max(1);
+        let cost = 100 - (with * 100 / without).min(100);
+        if cost > 10 {
+            return Err("firmware's timer takes too much of the processor");
+        }
+        sleeper.seen = now();
         let trial = Trial {
             tick_us: period / 10,
-            late_us: median / 10,
+            late_us: late / 10,
+            cost,
         };
         Ok((sleeper, trial))
+    }
+
+    /// Whether ticks come at all. A halt would not end without them.
+    fn ticks(&self) -> bool {
+        // SAFETY: no callback.
+        let Ok(event) =
+            (unsafe { boot::create_event(EventType::TIMER, Tpl::APPLICATION, None, None) })
+        else {
+            return false;
+        };
+        let come = (0..TRIES).all(|_| {
+            let until = (self.now)() + self.count(NO_TICK);
+            // The shortest there is. Firmware's clock moves only at a tick, so that is when
+            // it comes due. With none at all it would come at once, tick or no tick.
+            boot::set_timer(&event, TimerTrigger::Relative(Duration::from_nanos(100))).is_ok()
+                && loop {
+                    match boot::check_event(&event) {
+                        Ok(true) => break true,
+                        Ok(false) if (self.now)() < until => core::hint::spin_loop(),
+                        _ => break false,
+                    }
+                }
+        });
+        let _ = boot::close_event(event);
+        come
+    }
+
+    /// How often the clock can be read in [`COUNTED`].
+    fn work(&self) -> u64 {
+        let until = (self.now)() + self.count(COUNTED);
+        let mut n = 0;
+        while (self.now)() < until {
+            n += 1;
+        }
+        n
+    }
+
+    /// Units of 100 ns in terms of the clock.
+    fn count(&self, units: u64) -> u64 {
+        units * self.hz / UNITS_PER_SECOND
     }
 
     fn find() -> Option<NonNull<TimerArch>> {
@@ -138,31 +205,51 @@ impl Sleeper {
         !status.is_error()
     }
 
-    /// Halt until the next tick or any other interrupt, unless `deadline` is upon us.
-    /// So it may end early, or up to a tick late. `false` if the timer would not have it.
-    pub fn sleep(&mut self, deadline: u64) -> bool {
-        if !self.fast {
-            if !self.set(IDLE) {
-                return false;
-            }
-            self.fast = true;
+    fn set_fast(&mut self, fast: bool) -> bool {
+        let done = self.set(if fast { IDLE } else { self.busy });
+        if done {
+            self.fast = fast;
         }
-        if deadline.saturating_sub((self.now)()) > SHORTEST * self.hz / UNITS_PER_SECOND {
+        done
+    }
+
+    /// The guest sleeps: halt until the next tick or any other interrupt, unless `deadline`
+    /// is upon us. So it may end early, or up to a tick late. While the guest is
+    /// mostly busy this spins instead.
+    pub fn sleep(&mut self, deadline: u64) {
+        if !self.fast && self.ran == 0 {
+            self.set_fast(true);
+        }
+        if self.fast && deadline.saturating_sub((self.now)()) > self.count(SHORTEST) {
             halt();
         } else {
             while (self.now)() < deadline {
                 core::hint::spin_loop();
             }
         }
-        self.slept = (self.now)();
-        true
+        self.ran = self.ran.saturating_sub(self.passed());
     }
 
-    /// The guest runs. After a while of that it need not be interrupted so often.
+    /// The guest runs.
     pub fn awake(&mut self) {
-        if self.fast && (self.now)() - self.slept > BUSY_AFTER * self.hz / UNITS_PER_SECOND {
-            self.fast = !self.set(self.busy);
+        let most = self.count(BUSY_AFTER);
+        self.ran = (self.ran + self.passed()).min(most);
+        if self.fast && self.ran == most {
+            self.set_fast(false);
         }
+    }
+
+    fn passed(&mut self) -> u64 {
+        let now = (self.now)();
+        let passed = now.saturating_sub(self.seen);
+        self.seen = now;
+        passed
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        self.set(self.period);
     }
 }
 
