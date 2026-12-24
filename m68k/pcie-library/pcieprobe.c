@@ -275,13 +275,14 @@ static BOOL forget_vector(struct pci_dev *net)
     got = AllocIntVectors(net, 1, 1, PCI_IRQ_MSIX);
     check((CONST_STRPTR)"forgotten vector: allocated", 1, (ULONG)got);
     if (got != 1)
-        return FALSE; /* someone else's, then */
+        return got != PCIE_ERR_BUSY; /* busy: someone else's. After any other
+                                      * error it may still be held for us. */
     check((CONST_STRPTR)"forgotten vector: server", (ULONG)PCIE_OK,
           (ULONG)AddIntVectorServer(net, 0, &g_msg_intr));
     return TRUE;
 }
 
-/* `ours`: forget_vector() did allocate. */
+/* `ours`: what the card holds, if anything, is forget_vector()'s. */
 static void probe_expunge(struct pci_dev *net, BOOL ours)
 {
     struct Library *lib;
