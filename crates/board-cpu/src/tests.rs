@@ -298,30 +298,66 @@ fn the_beam_moves_between_events() {
 }
 
 /// A host that cannot keep up, or one that has just been away, shows the guest every
-/// part of the line as well. Kickstart waits for the start of one with
-/// interrupts off, and never got past it.
+/// part of the line as well, also if the guest looks at something else each
+/// time. Kickstart waits for the start of a line with interrupts off, and never
+/// got past it.
 #[test]
 fn the_beam_is_everywhere_on_a_slow_host() {
-    const BCS: u16 = 0x65F4; // until the beam is at or beyond the position
-    const BCC: u16 = 0x64F4; // until it is before it
+    #[rustfmt::skip]
+    let others: [&[u16]; 3] = [
+        &[0x4E71, 0x4E71, 0x4E71, 0x4E71],  // NOPs
+        &[0x3239, 0x00DF, 0xF01E, 0x4E71],  // MOVE.W INTREQR,D1
+        &[0x33FC, 0x0000, 0x00DF, 0xF180],  // MOVE.W #0,COLOR00
+    ];
     for cost in [1, 10, 30, 100] {
-        for (branch, position) in [(BCC, 0x30), (BCC, 0x08), (BCS, 0x60), (BCS, 0xC0)] {
-            #[rustfmt::skip]
-            let code = [
-                0x343C, 0x00FF,             // MOVE.W #255,D2
-                0x1039, 0x00DF, 0xF007,     // MOVE.B VHPOSR+1,D0
-                0x0C00, position,           // CMPI.B #position,D0
-                branch,                     // Bcc.S *-10
-                0x51CA, 0xFFF2,             // DBF D2,*-12
-                0x4E72, 0x2700,             // STOP #$2700
-            ];
-            paced(&code, Simulated::default(), cost * US, 2000, 5);
-            let took = NOW.get() / MS;
-            assert!(
-                took < 1900,
-                "{cost} us, {branch:#x} {position:#x}: {took} ms"
-            );
+        for (from, to) in [(0x00, 0x30), (0x00, 0x08), (0x40, 0x80), (0xC0, 0xE3)] {
+            for other in others {
+                let mut code = vec![0x343C, 0x000F]; // MOVE.W #15,D2
+                code.extend(other);
+                #[rustfmt::skip]
+                code.extend([
+                    0x1039, 0x00DF, 0xF007,     // MOVE.B VHPOSR+1,D0
+                    0x0400, from,               // SUBI.B #from,D0
+                    0x0C00, to - from,          // CMPI.B #to-from,D0
+                    0x64E8,                     // BCC.S *-22
+                    0x51CA, 0xFFE6,             // DBF D2,*-24
+                    0x4E72, 0x2700,             // STOP #$2700
+                ]);
+                paced(&code, Simulated::default(), cost * US, 4000, 5);
+                let took = NOW.get() / MS;
+                assert!(
+                    took < 3900,
+                    "{cost} us, {from:#x} to {to:#x}, {:#x}: {took} ms",
+                    other[0]
+                );
+            }
         }
+    }
+}
+
+/// The CPU was let go for too long, once, and then the guest looks, perhaps to start
+/// a timer. It finds the last clock before the event, not the time of the one
+/// before: a timer would end early by as much.
+#[test]
+fn being_late_once_does_not_turn_the_clock_back() {
+    NOW.set(0);
+    COST.set(0);
+    let rom = rom(COUNTER);
+    let mut chip: Box<[u8; CHIP_RAM_SIZE]> = vec![0u8; CHIP_RAM_SIZE]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    let mut bus = MachineBus::new(&mut chip, &rom);
+    let mut pace = machine_core::pace::Pace::new(Simulated::now, HZ);
+    for _ in 0..3 {
+        // An event on time, and then most of a line and 10 us more.
+        pace.budget(&bus);
+        NOW.set(pace.wait_until(&bus).unwrap_or(NOW.get()));
+        pace.waited(&mut bus);
+        assert!(bus.next_event_deadline_clocks() > 800);
+        NOW.set(NOW.get() + 74 * US);
+        pace.read(&mut bus);
+        assert_eq!(bus.next_event_deadline_clocks(), 1);
     }
 }
 

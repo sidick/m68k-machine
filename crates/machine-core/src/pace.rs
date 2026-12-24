@@ -54,8 +54,12 @@ pub struct Pace {
     owed: u64,
     /// The part of `owed` that has gone by since the devices last moved.
     recent: u64,
-    /// The guest has not looked since the last event.
-    unseen: bool,
+    /// The last event left another one overdue: the host cannot keep up, or
+    /// has yet to catch up.
+    behind: bool,
+    /// How much of what is left of a line the last look could take while `behind`:
+    /// the root of the share, in 1/2^32.
+    reach: u32,
     /// The guest has brought the next event forward.
     sooner: bool,
     /// When the CPU was let go, and for how much.
@@ -81,7 +85,8 @@ impl Pace {
             left_over: 0,
             owed: 0,
             recent: 0,
-            unseen: false,
+            behind: false,
+            reach: 0,
             sooner: false,
             started: seen,
             budget: 0,
@@ -122,11 +127,14 @@ impl Pace {
     /// present, but not to their next event. That is for the run loop to let
     /// happen, between instructions.
     ///
-    /// If that event is overdue, the present is out of reach. Going as near to it as
-    /// possible would show the guest the last clock before the event every time,
-    /// and a wait for any other part of a raster line would never end. So the
-    /// guest first sees the moment of the last event, and from there time goes by as
-    /// it does for the host. [`Self::event`] catches up.
+    /// If that event is overdue, the present is out of reach, and this goes as near
+    /// to it as it can. But when every event is overdue, that would show the guest
+    /// the last clock before one every time, and a wait for any other part of a
+    /// raster line would never end. So while `behind`, time goes by from the last
+    /// event as it does for the host, and no look takes more than a share of what is
+    /// left of the line. The shares are of all sizes, so each part of the line is
+    /// seen sooner or later, however slow the host is and whatever else the guest's
+    /// loop looks at. [`Self::event`] catches up.
     // Out of line: nearly every access is to memory, and pays for what is
     // inlined around it.
     #[cold]
@@ -136,12 +144,18 @@ impl Pace {
         let short_of_event = u64::from(bus.next_event_deadline_clocks()) - 1;
         let clocks = if self.owed <= short_of_event {
             self.owed
-        } else if self.unseen {
-            0
+        } else if self.behind {
+            // Pseudo-random, so that no loop keeps in step with it. Squared, as a
+            // loop with several looks needs all of them short to see the start.
+            self.reach = self
+                .reach
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            let share = (u64::from(self.reach) * u64::from(self.reach)) >> 32;
+            self.recent.min((short_of_event * share) >> 32)
         } else {
-            self.recent.min(short_of_event)
+            short_of_event
         };
-        self.unseen = false;
         self.pay(bus, clocks);
     }
 
@@ -218,7 +232,7 @@ impl Pace {
             return false;
         }
         self.pay(bus, clocks);
-        self.unseen = true;
+        self.behind = self.owed >= u64::from(bus.next_event_deadline_clocks());
         self.share = if bus.pending_irq_level() != 0 {
             INTERRUPTED_SHARE
         } else {

@@ -199,9 +199,11 @@ ROM without asking; on the boards it costs about 5% of CoreMark.
 "as near as possible" was always the last clock of the line, and the opposite wait,
 for the start of one, hung. Kickstart does that with interrupts off
 (`$F90D1E` in 47.115), and the UEFI board with m68k-rs under emulation never got
-past it. While an event is overdue, the guest's first look now finds the moment
-of the event before, and time goes by from there as it does for the host. The
-backlog is worked off at the events, as before.
+past it. While one event leaves the next overdue, time now goes by from there as it
+does for the host, and a look takes at most a varying share of what is left of the
+line, so that every part of it is seen however slow the host is. The backlog is
+worked off at the events, as before. A host that is merely late for one event
+still goes as near to it as it can, so a timer started then does not end early.
 
 Advancing one event at a time is not optional. The STOP path in
 `run.rs` already learned this the hard way: ticking in large gulps
