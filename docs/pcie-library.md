@@ -1349,7 +1349,7 @@ that leaves the machine. A TCP/IP stack runs over it too (§14.6).
 
 ### 14.6 TCP/IP: PrismNet
 
-**Proven 2026-12-24.** [PrismNet](https://github.com/lainejones/PrismNet) 1.0.23, a
+**Proven 2026-12-24.** [PrismNet](https://github.com/lainejones/PrismNet) 1.0.23 and 1.0.24, a
 TCP/IP stack for AmigaOS with its own `bsdsocket.library`, runs on this board over
 Emu68's `virtionet.device`, under a real Kickstart. It is GPL-3.0-only: we run its
 released binaries unmodified, and copy nothing from it. Nothing in the machine had
@@ -1362,17 +1362,18 @@ interrupted by MSI-X. By hand, on ARM: a name looked up by DNS and a page fetche
 the internet, and PrismNet's monitor on the Workbench of a virtio-gpu, so that two
 drivers share `pcie.library`. `scripts/patch-prismnet-hdf.sh` makes such a disk.
 
-One run each on an Apple silicon Mac, from PrismNet's `httpbench`:
+On an Apple silicon Mac, from the `httpbench` of PrismNet 1.0.24 (three downloads of 1.5 MB a
+run; two runs, but one for the emulated ARM):
 
-| QEMU | ping | download | upload | connections |
-|---|---|---|---|---|
-| x86, emulated (MSI-X) | 6.2 ms | 710 KB/s | 558 KB/s | 96/s |
-| ARM, emulated (INTx) | 3.0 ms | 967 KB/s | 989 KB/s | 170/s |
-| ARM, HVF (INTx) | 0.5 ms | 1894 KB/s | 10188 KB/s | 1554/s |
+| QEMU | ping | download | with 1.0.23 | upload | connections |
+|---|---|---|---|---|---|
+| x86, emulated (MSI-X) | 7 ms | 974 KB/s | 706 KB/s | 560 KB/s | 96/s |
+| ARM, emulated (INTx) | 3.6 ms | 1684 KB/s | 967 KB/s | 979 KB/s | 157/s |
+| ARM, HVF (INTx) | 0.6 ms | 10805 KB/s | 1894 KB/s | 9721 KB/s | 1391/s |
 
-**Downloads start slowly on QEMU's user network, and that is not ours.** A packet
-capture shows three waits, about 0.7 s in all, at the start of a download. PrismNet acknowledges
+**Use 1.0.24 or later.** Before it, downloads started slowly on QEMU's user network: a packet
+capture showed three waits, about 0.7 s in all. PrismNet acknowledges
 every 8 full segments, or at once when the sender sets PSH
 (its `docs/PERFORMANCE.md`). QEMU's user network rarely does (4 of 4168 data segments in the capture), so
-while it sends fewer than 8 segments at a time it waits for PrismNet's 250 ms timer. What follows is much
-faster than the average in the table. Whether other networks show it was not tried.
+while it sent fewer than 8 segments at a time it waited for PrismNet's 250 ms timer. 1.0.24
+acknowledges as well when the sender has paused for 20 ms (its release notes).
