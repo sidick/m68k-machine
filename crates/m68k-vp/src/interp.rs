@@ -114,7 +114,8 @@ impl<'a> BlockCache<'a> {
 
     /// `n` instructions have run. Which epoch it is depends only on how many
     /// have in all, not on how they were split into runs: a recording and its
-    /// replay split them differently.
+    /// replay split them differently. (What is cached still does: a run that
+    /// stops inside a block has the next one decode the rest of it again.)
     #[inline(always)]
     fn ran(&mut self, n: u32) {
         self.age = self.age.saturating_add(n);

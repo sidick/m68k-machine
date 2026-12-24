@@ -415,7 +415,8 @@ fn changed_code_is_noticed_in_the_next_epoch() {
 }
 
 /// When changed code is noticed does not depend on how the instructions are
-/// split into runs, which differs between a recording and its replay.
+/// split into runs, which differs between a recording and its replay, as
+/// long as the change is at the start of a block.
 #[test]
 fn changed_code_is_noticed_at_the_same_instruction() {
     #[rustfmt::skip]

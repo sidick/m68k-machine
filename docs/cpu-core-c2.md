@@ -40,7 +40,10 @@ So each block's source is compared, by a hash, the first time it is used in each
 epoch of 2^14 instructions, and decoded again if it has changed. Old code can
 still run for the rest of an epoch, as it can on a real one. Epochs are counted
 in instructions, not time, and do not depend on how a host splits them into runs,
-so that a recording and its replay agree.
+which differs between a recording and its replay. One difference remains, and is older:
+a run that stops inside a block is followed by one that decodes afresh from there,
+where an unsplit run goes on with what it had. If that code was changed without a
+flush, a replay can report a divergence that is not a fault of the core.
 `BlockCache::check_every` sets its length; 0 turns the check off. The runner's
 `cpu-core vp:` line counts the blocks found changed:
 none in any replay or live boot of our Kickstart and AROS images, so what this
