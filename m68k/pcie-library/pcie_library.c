@@ -1086,8 +1086,10 @@ static BOOL Lpci_set_master(struct pci_dev *dev __asm("a0"),
 
     if (!d)
         return FALSE;
+    Disable(); /* an interrupt may change INTx Disable in the same register */
     cmd = (UWORD)(dev_cfg(sh, d, CFG_COMMAND, 2) | CMD_MASTER);
     dev_cfg_w(sh, d, CFG_COMMAND, 2, cmd);
+    Enable();
     d->pub.master = cmd;
     return TRUE;
 }
@@ -1560,7 +1562,9 @@ static void update_enable(struct PcieShared *sh)
     *(volatile ULONG *)(sh->regs + PCIB_INTX_ENABLE) = enable;
 }
 
-/* The function's own switch for INTx, the PCI 2.3 bit in COMMAND. */
+/* The function's own switch for INTx, the PCI 2.3 bit in COMMAND. Caller holds
+ * Disable(), up to where d->masked agrees with it: the line of a function that
+ * is on while it counts as masked is served by nobody. */
 static void intx_disable(struct PcieShared *sh, struct PcieDev *d, BOOL off)
 {
     ULONG cmd = dev_cfg(sh, d, CFG_COMMAND, 2);
@@ -1915,9 +1919,9 @@ static LONG LAddIntVectorServer(struct pci_dev *dev __asm("a0"),
     if (d->vec_type == PCI_IRQ_INTX) {
         /* The host turns INTx off when the guest is reset, and an earlier
          * holder may have. If this one did, it wants it to stay off. */
+        Disable();
         if (!d->masked)
             intx_disable(sh, d, FALSE);
-        Disable();
         update_enable(sh);
         Enable();
     } else {
@@ -1984,9 +1988,9 @@ static BOOL set_mask(struct PcieShared *sh, struct PcieDev *d, ULONG vec,
         enable_slots(sh, vector_slot(d, vec), !mask);
         return TRUE;
     }
+    Disable();
     if (!mask && d->intx_off)
         intx_disable(sh, d, FALSE);
-    Disable();
     d->masked = mask ? 1 : 0;
     update_enable(sh);
     Enable();
@@ -2031,14 +2035,14 @@ static BOOL LCheckSetINTxMask(struct pci_dev *dev __asm("a0"),
         return FALSE;
     if (d->slots) /* it sends messages, and the host turned its INTx off */
         return FALSE;
+    Disable();
     intx_disable(sh, d, mask);
     /* The holder's mask counts for a server it adds later, too. */
     if (d->vec_alloc) {
-        Disable();
         d->masked = mask ? 1 : 0;
         update_enable(sh);
-        Enable();
     }
+    Enable();
     status = *(volatile ULONG *)(sh->regs + PCIB_INTX_STATUS);
     return (status & (1UL << (d->intpin - 1))) ? TRUE : FALSE;
 }
