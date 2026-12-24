@@ -58,8 +58,8 @@ const NO_TICK: u64 = 200_000;
 const TRIES: usize = 15;
 const LATEST: u64 = 2000;
 /// And it counts what the processor gets done in this long, 2 ms, with either tick in turn,
-/// this many times, and compares the best of each: whatever else goes on can only make it
-/// less. The fast tick may cost a tenth: a guest that sleeps now and then pays it too.
+/// this many times, and compares the medians: other work makes a count too low, and ticks
+/// held up make it too high. The fast tick may cost a tenth: a guest that sleeps now and then pays it too.
 const COUNTED: u64 = 20_000;
 const COUNTS: usize = 5;
 
@@ -126,15 +126,18 @@ impl Sleeper {
         if late > LATEST {
             return Err("firmware's timer is not exact enough");
         }
-        let (mut with, mut without) = (0, 1);
-        for _ in 0..COUNTS {
-            for (fast, best) in [(true, &mut with), (false, &mut without)] {
+        let (mut with, mut without) = ([0; COUNTS], [0; COUNTS]);
+        for n in 0..COUNTS {
+            for (fast, counts) in [(true, &mut with), (false, &mut without)] {
                 if !sleeper.set_fast(fast) {
                     return Err("firmware's timer refuses to change its period");
                 }
-                *best = sleeper.work().max(*best);
+                counts[n] = sleeper.work();
             }
         }
+        with.sort_unstable();
+        without.sort_unstable();
+        let (with, without) = (with[COUNTS / 2], without[COUNTS / 2].max(1));
         let cost = 100 - (with * 100 / without).min(100);
         if cost > 10 {
             return Err("firmware's timer takes too much of the processor");
