@@ -15,19 +15,19 @@
 //!   are polled once per frame and fed to the native `input` card --
 //!   positions as absolute screen pixels, the card's own contract
 //!   (`docs/input-protocol.md` §3).
-//! - **Wall-clock pacing.** Emulated time runs on CPU cycles, so an idle
-//!   (STOPped) guest would otherwise race through frames as fast as the
-//!   host can tick them, and every guest timer with it. At each frame
-//!   boundary the loop stalls until real time has caught up with 50 Hz.
-//!   A guest busier than real time is never slowed further.
+//! - **Real time.** Device time follows the host's clock and the CPU runs as
+//!   fast as the host can (`board_cpu::paced`, ADR 0006's wall-clock-paced
+//!   model), where the CI boot counts both in instructions.
 //!
 //! UEFI gives keys as press-only strokes (no release), so each is sent to
 //! the guest as a press immediately followed by its release.
 
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(target_arch = "x86_64")]
 use core::time::Duration;
 
+use board_cpu::paced::Host;
 use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::input::button;
 use machine_core::render::{DisplayLayout, Renderer};
@@ -120,18 +120,18 @@ impl Config {
 /// A free-running counter and its rate: the TSC (calibrated against
 /// `Stall`) on x86, the generic timer's virtual count on aarch64.
 pub struct Clock {
-    ticks_per_us: u64,
+    hz: u64,
 }
 
 impl Clock {
     #[cfg(target_arch = "x86_64")]
-    fn now() -> u64 {
+    fn count() -> u64 {
         // SAFETY: `rdtsc` has no preconditions.
         unsafe { core::arch::x86_64::_rdtsc() }
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn now() -> u64 {
+    fn count() -> u64 {
         let v: u64;
         // SAFETY: reading the virtual count is permitted at EL1/EL2 under
         // UEFI.
@@ -141,58 +141,36 @@ impl Clock {
 
     pub fn new() -> Clock {
         #[cfg(target_arch = "aarch64")]
-        let ticks_per_us = {
+        let hz = {
             let f: u64;
-            // SAFETY: as for `now`.
+            // SAFETY: as for `count`.
             unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f) };
-            (f / 1_000_000).max(1)
+            f
         };
         #[cfg(target_arch = "x86_64")]
-        let ticks_per_us = {
-            let t0 = Self::now();
+        let hz = {
+            let t0 = Self::count();
             boot::stall(Duration::from_millis(20));
-            ((Self::now() - t0) / 20_000).max(1)
+            (Self::count() - t0) * 50
         };
-        Clock { ticks_per_us }
-    }
-
-    pub fn micros(&self) -> u64 {
-        Self::now() / self.ticks_per_us
+        Clock { hz }
     }
 }
 
-/// One PAL frame.
-const FRAME_US: u64 = 20_000;
-
-/// Holds emulated frames to real time.
-pub struct Pacer {
-    clock: Clock,
-    start_us: u64,
-    start_frame: u64,
-}
-
-impl Pacer {
-    pub fn new(frame: u64) -> Pacer {
-        let clock = Clock::new();
-        let start_us = clock.micros();
-        Pacer {
-            clock,
-            start_us,
-            start_frame: frame,
-        }
+impl Host for Clock {
+    fn now() -> u64 {
+        Self::count()
     }
 
-    /// Called at a frame boundary: stall while emulated time is ahead. A
-    /// guest that has fallen more than a second behind re-anchors rather
-    /// than racing to catch up.
-    pub fn frame(&mut self, frame: u64) {
-        let due = self.start_us + (frame - self.start_frame) * FRAME_US;
-        let now = self.clock.micros();
-        if due > now {
-            boot::stall(Duration::from_micros(due - now));
-        } else if now - due > 1_000_000 {
-            self.start_us = now;
-            self.start_frame = frame;
+    fn hz(&self) -> u64 {
+        self.hz
+    }
+
+    /// Spins: this board takes no interrupts, so nothing could end a `hlt` or
+    /// `wfi` in time. The firmware's own timer tick is far too slow for it.
+    fn wait_until(&mut self, deadline: u64) {
+        while Self::count() < deadline {
+            core::hint::spin_loop();
         }
     }
 }

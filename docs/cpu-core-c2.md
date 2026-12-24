@@ -14,9 +14,10 @@ backup: `--cpu-core m68k-rs`, or the boards' `m68k-rs` feature.
 - `crates/machine-hosted/src/cpu_vp.rs`: the `GuestCpu` adapter.
 - `crates/board-cpu`: what the bare-metal boards drive, either core behind the
   same methods, chosen at build time (`--features m68k-rs`, or `CPU_CORE=m68k-rs` for
-  `scripts/run-qemu-q35.sh`). The boards still tick devices after every
+  `scripts/run-qemu-q35.sh`). The boards' CI boots tick devices after every
   instruction; under this core at a fixed 424 instructions a raster line, as
-  in hosted fixed mode.
+  in hosted fixed mode. The UEFI board's interactive mode keeps real time and
+  runs whole blocks, as in hosted max mode (`paced.rs`).
 - Two run paths. `run` retires whole blocks and checks interrupts between
   them (max mode). `run_hooked` stops after every instruction with exact
   flags (fixed mode, replay).

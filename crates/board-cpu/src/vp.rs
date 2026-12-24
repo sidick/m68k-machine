@@ -5,32 +5,36 @@ use core::mem::MaybeUninit;
 use m68k_vp::cpu::{VEC_ALINE, VEC_FLINE, VEC_ILLEGAL, VEC_TRAP};
 use m68k_vp::{BlockCache, BlockSlot, IrInstr, VpBus, VpCore, VpExit};
 
-use crate::{Bus, Exit, Retired, Trap};
+use crate::{Bus, Exit, Ran, Retired, Trap};
 
 impl VpBus for Bus<'_> {
     #[inline]
     fn read8(&mut self, addr: u32) -> u8 {
-        self.0.read_byte(addr)
+        self.read(addr, |bus| bus.read_byte(addr))
     }
     #[inline]
     fn read16(&mut self, addr: u32) -> u16 {
-        self.0.read_word(addr)
+        self.read(addr, |bus| bus.read_word(addr))
     }
     #[inline]
     fn read32(&mut self, addr: u32) -> u32 {
-        self.0.read_long(addr)
+        self.read(addr, |bus| bus.read_long(addr))
     }
     #[inline]
     fn write8(&mut self, addr: u32, value: u8) {
-        self.0.write_byte(addr, value);
+        self.write(addr, |bus| bus.write_byte(addr, value));
     }
     #[inline]
     fn write16(&mut self, addr: u32, value: u16) {
-        self.0.write_word(addr, value);
+        self.write(addr, |bus| bus.write_word(addr, value));
     }
     #[inline]
     fn write32(&mut self, addr: u32, value: u32) {
-        self.0.write_long(addr, value);
+        self.write(addr, |bus| bus.write_long(addr, value));
+    }
+    #[inline]
+    fn take_boundary_request(&mut self) -> bool {
+        self.boundary_request()
     }
 }
 
@@ -145,15 +149,18 @@ impl<'a> Cpu<'a> {
             cpu.irq_level = bus.0.pending_irq_level() & 7;
             go_on
         });
-        match r.exit {
-            VpExit::BudgetExhausted | VpExit::BoundaryRequested => Exit::Continue,
-            VpExit::Stopped => Exit::Stopped,
-            VpExit::Aline => Exit::Trap(Trap::Aline),
-            VpExit::Fline => Exit::Trap(Trap::Fline),
-            VpExit::Trap(n) => Exit::Trap(Trap::Trap(n)),
-            VpExit::Breakpoint(_) => Exit::Trap(Trap::Breakpoint),
-            VpExit::Illegal => Exit::Trap(Trap::Illegal),
-            VpExit::WatchedPc(_) => unreachable!("run_hooked has no watch list"),
+        exit(r.exit)
+    }
+
+    /// Run without a hook until about `budget` instructions have retired, or a
+    /// device access has changed the interrupt level. The caller sets that
+    /// level and advances the machine.
+    pub fn run_free(&mut self, bus: &mut Bus, budget: u32) -> Ran {
+        let r = self.core.run(bus, budget, &[]);
+        Ran {
+            instructions: r.instructions,
+            units: r.instructions,
+            exit: exit(r.exit),
         }
     }
 
@@ -167,5 +174,18 @@ impl<'a> Cpu<'a> {
             Trap::Breakpoint | Trap::Illegal => (VEC_ILLEGAL, cpu.ppc),
         };
         cpu.exception(bus, vector, pc, None);
+    }
+}
+
+fn exit(exit: VpExit) -> Exit {
+    match exit {
+        VpExit::BudgetExhausted | VpExit::BoundaryRequested => Exit::Continue,
+        VpExit::Stopped => Exit::Stopped,
+        VpExit::Aline => Exit::Trap(Trap::Aline),
+        VpExit::Fline => Exit::Trap(Trap::Fline),
+        VpExit::Trap(n) => Exit::Trap(Trap::Trap(n)),
+        VpExit::Breakpoint(_) => Exit::Trap(Trap::Breakpoint),
+        VpExit::Illegal => Exit::Trap(Trap::Illegal),
+        VpExit::WatchedPc(_) => unreachable!("no watch list is given"),
     }
 }

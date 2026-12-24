@@ -66,8 +66,8 @@ Two modes, selected per run, same machine core:
   2026-09-28:* this mode is still supported and still bit-reproducible
   for m68k-rs, but it is no longer the project's definition of
   "deterministic" — see "The reproducible mode" below. Gates are
-  migrating to `fixed`; the QEMU boards run at `fixed`'s rate on `m68k-vp`,
-  and here on m68k-rs.
+  migrating to `fixed`; the QEMU boards' CI boots run at `fixed`'s rate on
+  `m68k-vp`, and here on m68k-rs.
 - **Wall-clock-paced, fastest possible** (`--cpu-speed max`, hosted
   runner first). Device time advances by real elapsed host time; the
   CPU is not charged cycles against the beam at all.
@@ -372,8 +372,23 @@ RK3588, and whether the difference is worth the host OS.
 JIT, not Cranelift, is the route past an interpreter, so the paragraph
 above no longer bears on it.
 
-The boards stay in cycle mode until a board
-grows the timer and idle support above.
+*2026-12-24:* the UEFI board's interactive mode is wall-clock-paced, through
+`crates/board-cpu/src/paced.rs`. The board supplies a counter and a wait that
+may end early (`Host`), so a timer or device interrupt can end the wait later
+without a change to the loop, on x86-64 or aarch64. There is no interrupt yet:
+the wait spins, and an idle guest still keeps one host core busy. The boards'
+CI boots stay counted in instructions, so that they repeat exactly.
+`board-qemu-virt` has no interactive mode.
+
+It differs from the hosted loop above in two ways. The devices catch up with
+the host's clock whenever the guest touches a CIA or a custom chip, and not only
+at events, so that the beam moves along the line and a timer runs from when it
+was started; this costs about 5% of CoreMark. The CPU's minimum share between
+events is counted in instructions, and not a chunk, since a chunk may end early:
+1000 after an event that leaves an interrupt pending. After any other it is 100,
+little enough for a fast host to keep up with timers of a few microseconds. The hosted loop still ticks whole events and has the faults these mend:
+a wait on the beam's horizontal position can hang, a timer started between
+events ends early, and events closer together than a chunk slow the clock.
 
 ## Evidence required before max mode is called working
 

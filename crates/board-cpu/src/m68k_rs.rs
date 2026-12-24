@@ -2,26 +2,29 @@
 
 use m68k::{AddressBus, CpuCore, CpuType, CycleBatchControl, CycleBatchExit};
 
-use crate::{Bus, Exit, Retired, Trap};
+use crate::{Bus, Exit, Ran, Retired, Trap};
 
 impl AddressBus for Bus<'_> {
     fn read_byte(&mut self, address: u32) -> u8 {
-        self.0.read_byte(address)
+        self.read(address, |bus| bus.read_byte(address))
     }
     fn read_word(&mut self, address: u32) -> u16 {
-        self.0.read_word(address)
+        self.read(address, |bus| bus.read_word(address))
     }
     fn read_long(&mut self, address: u32) -> u32 {
-        self.0.read_long(address)
+        self.read(address, |bus| bus.read_long(address))
     }
     fn write_byte(&mut self, address: u32, value: u8) {
-        self.0.write_byte(address, value);
+        self.write(address, |bus| bus.write_byte(address, value));
     }
     fn write_word(&mut self, address: u32, value: u16) {
-        self.0.write_word(address, value);
+        self.write(address, |bus| bus.write_word(address, value));
     }
     fn write_long(&mut self, address: u32, value: u32) {
-        self.0.write_long(address, value);
+        self.write(address, |bus| bus.write_long(address, value));
+    }
+    fn take_boundary_request(&mut self) -> bool {
+        self.boundary_request()
     }
 }
 
@@ -102,14 +105,20 @@ impl Cpu {
                 CycleBatchControl::Return
             }
         });
-        match r.exit {
-            CycleBatchExit::BudgetExhausted | CycleBatchExit::BoundaryRequested => Exit::Continue,
-            CycleBatchExit::Stopped => Exit::Stopped,
-            CycleBatchExit::AlineTrap { .. } => Exit::Trap(Trap::Aline),
-            CycleBatchExit::FlineTrap { .. } => Exit::Trap(Trap::Fline),
-            CycleBatchExit::TrapInstruction { trap_num } => Exit::Trap(Trap::Trap(trap_num)),
-            CycleBatchExit::Breakpoint { .. } => Exit::Trap(Trap::Breakpoint),
-            CycleBatchExit::IllegalInstruction { .. } => Exit::Trap(Trap::Illegal),
+        exit(r.exit)
+    }
+
+    /// Run without a hook for about `budget` cycles, or until a device access
+    /// has changed the interrupt level. The caller sets that level and
+    /// advances the machine.
+    pub fn run_free(&mut self, bus: &mut Bus, budget: u32) -> Ran {
+        let r = self
+            .0
+            .run_for_cycles(bus, budget.min(i32::MAX as u32) as i32);
+        Ran {
+            instructions: r.instructions,
+            units: r.cycles.max(0) as u32,
+            exit: exit(r.exit),
         }
     }
 
@@ -122,5 +131,17 @@ impl Cpu {
             Trap::Breakpoint => self.0.take_bkpt_exception(bus),
             Trap::Illegal => self.0.take_illegal_exception(bus),
         };
+    }
+}
+
+fn exit(exit: CycleBatchExit) -> Exit {
+    match exit {
+        CycleBatchExit::BudgetExhausted | CycleBatchExit::BoundaryRequested => Exit::Continue,
+        CycleBatchExit::Stopped => Exit::Stopped,
+        CycleBatchExit::AlineTrap { .. } => Exit::Trap(Trap::Aline),
+        CycleBatchExit::FlineTrap { .. } => Exit::Trap(Trap::Fline),
+        CycleBatchExit::TrapInstruction { trap_num } => Exit::Trap(Trap::Trap(trap_num)),
+        CycleBatchExit::Breakpoint { .. } => Exit::Trap(Trap::Breakpoint),
+        CycleBatchExit::IllegalInstruction { .. } => Exit::Trap(Trap::Illegal),
     }
 }
