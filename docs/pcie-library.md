@@ -599,7 +599,9 @@ drops the bridge-side enable, so an asserted line cannot storm.
 bit in the function's own COMMAND register (what real hardware needs;
 our virtual devices ignore it) **and** the bridge-side enable, so it
 cannot storm on a virtual device either; a registered client's mask is
-the same flag `MaskIntVector` sets.
+the same flag `MaskIntVector` sets. A mask set before there is a server
+holds for the one added later. Otherwise adding a server clears `INTx
+Disable`, which the host sets when the guest is reset (`warm-reset.md`).
 
 **Exclusivity hazard (design rule):** `INTX_ENABLE` is one register
 for the whole card. If `prometheus.library` *and* `pcie.library` were

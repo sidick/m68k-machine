@@ -1802,7 +1802,6 @@ static LONG LAllocIntVectors(struct pci_dev *dev __asm("a0"),
 
     d->vec_type = 0;
     d->slots = 0;
-    d->masked = 0;
     result = alloc_vectors(b->sh, d, min, max, flags, &touched);
     /* After a failed write nobody knows what the function will do. It stays
      * allocated until FreeIntVectors sees it off (section 8.5.1). */
@@ -1902,9 +1901,12 @@ static LONG LAddIntVectorServer(struct pci_dev *dev __asm("a0"),
         AddIntServer(INTB_PORTS, &sh->ports_server);
 
     if (d->vec_type == PCI_IRQ_INTX) {
-        /* The host turns INTx off when the guest is reset. */
-        dev_cfg_w(sh, d, CFG_COMMAND, 2,
-                  dev_cfg(sh, d, CFG_COMMAND, 2) & ~(ULONG)CMD_INTX_DISABLE);
+        /* The host turns INTx off when the guest is reset. A driver that
+         * did so itself, with CheckSetINTxMask(), wants it to stay off. */
+        if (!d->masked)
+            dev_cfg_w(sh, d, CFG_COMMAND, 2,
+                      dev_cfg(sh, d, CFG_COMMAND, 2) &
+                          ~(ULONG)CMD_INTX_DISABLE);
         Disable();
         update_enable(sh);
         Enable();
@@ -2022,12 +2024,11 @@ static BOOL LCheckSetINTxMask(struct pci_dev *dev __asm("a0"),
     cmd = mask ? (UWORD)(cmd | CMD_INTX_DISABLE)
                : (UWORD)(cmd & ~CMD_INTX_DISABLE);
     dev_cfg_w(sh, d, CFG_COMMAND, 2, cmd);
-    if (d->vec_alloc && d->client) {
-        Disable();
-        d->masked = mask ? 1 : 0;
-        update_enable(sh);
-        Enable();
-    }
+    /* Kept for a server that is added later, too. */
+    Disable();
+    d->masked = mask ? 1 : 0;
+    update_enable(sh);
+    Enable();
     status = *(volatile ULONG *)(sh->regs + PCIB_INTX_STATUS);
     return (status & (1UL << (d->intpin - 1))) ? TRUE : FALSE;
 }

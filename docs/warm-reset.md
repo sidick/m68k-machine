@@ -35,11 +35,15 @@ A device added to `MachineBus` has to be added to `reset_devices` too. The PCI a
 On the virtual bus each function goes back to its state after power-on. With a host layout
 (`pcie-library.md` §14) the BARs return to where the "firmware" had put them.
 
-On real ECAM, bus mastering and INTx are taken from every function the guest sees (Command
+On real ECAM, bus mastering and INTx are taken from every function the guest was given (Command
 bits 2 and 10). From then on none of them writes to memory or interrupts. Without that, a
 network card would go on writing received frames to RAM that the next boot has given to something
 else, and an interrupt nobody serves would hold a shared line. Bridges and the
 functions the host keeps for itself are not touched.
+
+The UEFI board splits the bus like that only in interactive mode. In the other one, which is for
+tests, firmware can be driving any function, the one behind the guest's `hostblk` included. So
+`RESET` leaves them all alone there, and a card the guest had running goes on running.
 
 The functions themselves are not reset. A function-level reset loses the BARs firmware
 assigned, and not every function has one. So a driver finds its device as the last boot left

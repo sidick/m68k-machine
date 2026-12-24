@@ -127,3 +127,46 @@ fn stop_with_unmasked_level_resumes_on_vertb_instead_of_ending_the_run() {
          treated as terminal instead of waking on VERTB; stdout:\n{stdout}"
     );
 }
+
+/// `docs/warm-reset.md`: RESET takes the instruction after it along past the end of a
+/// `fixed`-mode line. If that one is a trap, it still has to be delivered.
+#[test]
+fn a_trap_after_reset_is_taken_wherever_the_line_ends() {
+    const TRAP_0_VECTOR: usize = 32 * 4;
+    let mut rom = vec![0u8; ROM_WINDOW_SIZE];
+    rom[..4].copy_from_slice(&(CHIP_RAM_SIZE as u32).to_be_bytes());
+    rom[4..8].copy_from_slice(&(ROM_BASE + 0x100).to_be_bytes());
+    rom[TRAP_0_VECTOR..][..4].copy_from_slice(&(ROM_BASE + 0x200).to_be_bytes());
+    // NOP; RESET; TRAP #0; STOP #$2700, and the handler's STOP #$2700.
+    for (at, word) in [0x4E71, 0x4E70, 0x4E40, STOP, STOP_SR_HALT]
+        .into_iter()
+        .enumerate()
+    {
+        rom[0x100 + 2 * at..][..2].copy_from_slice(&word.to_be_bytes());
+    }
+    rom[0x200..0x202].copy_from_slice(&STOP.to_be_bytes());
+    rom[0x202..0x204].copy_from_slice(&STOP_SR_HALT.to_be_bytes());
+    let rom_path = std::env::temp_dir().join(format!(
+        "machine-hosted-reset-trap-{}.rom",
+        std::process::id()
+    ));
+    fs::write(&rom_path, rom).expect("write synthetic ROM");
+
+    for core in ["vp", "m68k-rs"] {
+        for per_line in ["1", "2", "3", "4"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_machine-hosted"))
+                .args(["--cpu-speed", "fixed", "--cpu-core", core])
+                .args(["--instructions-per-line", per_line, "--max-frames", "5"])
+                .arg("--rom")
+                .arg(&rom_path)
+                .output()
+                .expect("run machine-hosted");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains(&format!("final PC {:#010x}", ROM_BASE + 0x204)),
+                "{core}, {per_line} per line: the handler did not run:\n{stdout}"
+            );
+        }
+    }
+    let _ = fs::remove_file(&rom_path);
+}
