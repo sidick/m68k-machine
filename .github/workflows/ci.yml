@@ -197,6 +197,10 @@ jobs:
             "IDENTIFY data landed in guest RAM through the DMA table" \
             "completion interrupt reaches INTX_STATUS" \
             "INTX_STATUS falls once the guest acknowledges it" \
+            "IRQ SELFTEST PASSED" \
+            "edu interrupts by INTx" \
+            "edu MSI interrupts the processor" \
+            "e1000e MSI-X interrupts the processor" \
             "PHASE1 BOARD-QEMU-Q35: overlay cleared" \
             "GUEST | callroms done" \
             "'chip memory'"
@@ -257,6 +261,7 @@ jobs:
             "function(s), 1 AHCI controller(s)" \
             "IDENTIFY data landed in guest RAM through the DMA table" \
             "completion interrupt reaches INTX_STATUS" \
+            "edu interrupts by INTx" \
             "PHASE1 BOARD-QEMU-Q35: overlay cleared" \
             "'chip memory'"
 

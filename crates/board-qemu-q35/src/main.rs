@@ -27,6 +27,7 @@ extern crate alloc;
 
 mod fast_ram;
 mod interactive;
+mod irq;
 mod pci;
 mod present;
 mod sleep;
@@ -937,8 +938,9 @@ fn run_bounded(
                 }
                 if frames >= last_progress_frame + BOOT_PROGRESS_EVERY_FRAMES {
                     last_progress_frame = frames;
+                    let messages = pci_messages(bus);
                     print_line(&format!(
-                        "progress: frame {frames}, PC {:#010x}, overlay {}, INTENA {:#06x}, INTREQ {:#06x}",
+                        "progress: frame {frames}, PC {:#010x}, overlay {}, INTENA {:#06x}, INTREQ {:#06x}{messages}",
                         retired.pc,
                         if bus.0.overlay() { "mapped" } else { "clear" },
                         bus.0.chipset.intena,
@@ -999,8 +1001,9 @@ fn run_bounded(
                 let frames = bus.0.frames();
                 if frames >= last_progress_frame + BOOT_PROGRESS_EVERY_FRAMES {
                     last_progress_frame = frames;
+                    let messages = pci_messages(bus);
                     print_line(&format!(
-                        "progress: frame {frames}, PC {:#010x} (stopped), overlay {}, INTENA {:#06x}, INTREQ {:#06x}",
+                        "progress: frame {frames}, PC {:#010x} (stopped), overlay {}, INTENA {:#06x}, INTREQ {:#06x}{messages}",
                         cpu.pc(),
                         if bus.0.overlay() { "mapped" } else { "clear" },
                         bus.0.chipset.intena,
@@ -1075,13 +1078,22 @@ fn run_interactive(
         input.poll(&mut bus.0, display.as_ref());
         if frame >= last_progress_frame + BOOT_PROGRESS_EVERY_FRAMES {
             last_progress_frame = frame;
+            let messages = pci_messages(bus);
             print_line(&format!(
-                "progress: frame {frame}, PC {:#010x}, instr {total_instructions}, INTENA {:#06x}, INTREQ {:#06x}",
+                "progress: frame {frame}, PC {:#010x}, instr {total_instructions}, INTENA {:#06x}, INTREQ {:#06x}{messages}",
                 cpu.pc(),
                 bus.0.chipset.intena,
                 bus.0.chipset.intreq,
             ));
         }
+    }
+}
+
+/// For the log: how many message interrupts the guest's PCI functions have sent, if any.
+fn pci_messages(bus: &mut Bus) -> alloc::string::String {
+    match bus.0.pcibridge_mut().map_or(0, |b| b.messages_seen()) {
+        0 => alloc::string::String::new(),
+        n => format!(", {n} MSI or MSI-X interrupt(s)"),
     }
 }
 

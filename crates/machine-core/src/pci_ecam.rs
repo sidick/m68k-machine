@@ -102,6 +102,7 @@
 //! ([`EcamBackend::functions_truncated`], [`EcamBackend::windows_truncated`]).
 
 use crate::acpi::EcamRegion;
+use crate::msi::MessageTarget;
 use crate::pci::{AccessWidth, Bdf, HostLayout, PciBackend};
 
 /// Volatile access to physical memory, implemented by the board layer.
@@ -173,6 +174,7 @@ pub struct EcamBackend<M: Mmio> {
     hidden_count: usize,
     guest_bus: Option<u8>,
     layout: Option<HostLayout>,
+    messages: Option<(MessageTarget, fn() -> u32)>,
 }
 
 fn all_ones(width: AccessWidth) -> u32 {
@@ -207,6 +209,7 @@ impl<M: Mmio> EcamBackend<M> {
             hidden_count: 0,
             guest_bus: None,
             layout: None,
+            messages: None,
         };
         for w in windows {
             if w.len == 0 || w.base.checked_add(w.len).is_none() {
@@ -234,6 +237,12 @@ impl<M: Mmio> EcamBackend<M> {
             });
         backend.enumerate();
         backend
+    }
+
+    /// The board can take message interrupts, sent to `target`: `take` tells which
+    /// slots' have come since it was last called ([`PciBackend::take_messages`]).
+    pub fn set_messages(&mut self, target: MessageTarget, take: fn() -> u32) {
+        self.messages = Some((target, take));
     }
 
     /// Functions found with an interrupt pin (what INTx polling covers).
@@ -567,6 +576,14 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
         Some(host_addr)
     }
 
+    fn message_target(&self) -> Option<MessageTarget> {
+        self.messages.map(|(target, _)| target)
+    }
+
+    fn take_messages(&mut self) -> u32 {
+        self.messages.map_or(0, |(_, take)| take())
+    }
+
     fn intx_levels(&mut self) -> u32 {
         if self.calls_until_refresh == 0 {
             self.cached_levels = self.poll_intx();
@@ -870,6 +887,22 @@ mod tests {
         assert_eq!(b.intx_levels(), 0, "its INTx is the host's");
         // The hide list is untouched and still usable.
         assert!(b.hide(bdf(0, 1, 0)));
+    }
+
+    /// The board says where messages go and which have come; this only passes it on.
+    #[test]
+    fn messages_are_the_boards_to_take() {
+        let (mut b, _) = backend(Host::default());
+        assert_eq!(b.message_target(), None);
+        assert_eq!(b.take_messages(), 0);
+        let target = MessageTarget {
+            address: 0xFEE0_0000,
+            data: 0xA0,
+            count: 32,
+        };
+        b.set_messages(target, || 0b101);
+        assert_eq!(b.message_target(), Some(target));
+        assert_eq!(b.take_messages(), 0b101);
     }
 
     #[test]

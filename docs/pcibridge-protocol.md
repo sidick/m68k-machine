@@ -427,8 +427,9 @@ through one.
 **When.** `FEATURES` bit 4, `MESSAGES`, is set if the backend can take messages
 (`PciBackend::message_target`). Without it every `MSG_OP` answers
 `NOT_SUPPORTED` and the other registers do nothing. `VERSION` stays 2:
-`prometheus.library` never looks here. Today only the hosted runner's virtual
-bus takes messages, with `--pcibridge-msix`; the UEFI board does not yet.
+`prometheus.library` never looks here. The UEFI board takes
+messages on x86 (`docs/pcie-library.md` §14.4), and the hosted runner's virtual
+bus with `--pcibridge-msix`. The UEFI board on ARM does not yet.
 
 **Slots.** There are 32, shared by all functions, each one bit in the registers
 below. A function's vector *n* is its *n*-th lowest slot. A driver that asks for
@@ -476,7 +477,7 @@ that masters the bus can be told to write anywhere, as there is no IOMMU.
 the BAR sizes and checks it; to ask a live function, the host would have to move
 its BARs.
 
-**For another host** (the UEFI boards): a backend supplies `message_target`, an
+**For another host:** a backend supplies `message_target`, an
 address and 32 consecutive values, and `take_messages`, which slots were hit.
 On x86 that is a local APIC and 32 vectors; an ARM GICv2m frame has the same
 shape. Everything above is common.

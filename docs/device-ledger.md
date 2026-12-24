@@ -469,9 +469,11 @@ the functions it uses from the guest (`EcamBackend::hide`,
 
 **Message interrupts (2026-12-24).** `FEATURES` bit 4 `MESSAGES`: MSI and
 MSI-X, 32 slots at `0x90`–`0xAF`, onto the same `INT2`. The host programs the
-function (`msi.rs`) and refuses the guest's own writes to it. So far only the
-hosted virtual bus offers it, with `--pcibridge-msix`; real delivery on the x86
-UEFI board is next. `pcie.library` 3.1 uses it; `prometheus.library` never does.
+function (`msi.rs`) and refuses the guest's own writes to it. Offered by the UEFI
+board on x86, as real interrupts from real functions (`irq.rs`,
+`docs/pcie-library.md` §14.4), and by the hosted virtual bus with
+`--pcibridge-msix`; not on ARM yet.
+`pcie.library` 3.1 uses it; `prometheus.library` never does.
 See `docs/pcibridge-protocol.md` §8a and `docs/pcie-library.md` §8.5.
 
 **Second personality (2026-12-09, host half of `docs/pcie-library.md`
