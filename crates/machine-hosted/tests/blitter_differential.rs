@@ -39,12 +39,12 @@
 //! (Copper, bitplane DMA, CIA) is enabled, so chip RAM is touched by
 //! nothing but this test's own pokes and the blitter itself.
 //!
-//! One empirically-discovered gotcha, load-bearing enough to call out
-//! here as well as in the doc: the low ~1 MiB of chip RAM aliases the
-//! boot ROM overlay at reset (`OVL`), so `mem.write` there silently
-//! writes zero bytes and a hijacked PC pointed into it runs stray ROM
-//! code instead of this test's program. Every address this file uses is
-//! comfortably above that (`ARENA_BASE` below).
+//! One gotcha, load-bearing enough to call out here as well as in the
+//! doc: at reset the boot ROM overlay (`OVL`) covers the low 2 MiB, all of
+//! this machine's chip RAM, so `mem.write` there writes zero bytes and a
+//! hijacked PC pointed into it runs ROM code instead of this test's
+//! program. `Ccp::clear_overlay` first runs two instructions from slow RAM,
+//! which the overlay does not cover, to turn it off through CIA-A.
 //!
 //! A second gotcha, and a real finding about Copperline's timing model
 //! (documented in `docs/blitter-differential.md`): `DMACONR` bit 14
@@ -56,7 +56,7 @@
 //! reintroduces the miss.
 //!
 //! **Why a hand-rolled program instead of an assembler dependency:** the
-//! instruction set needed is exactly four forms (`MOVE.W #imm,ABS.L`,
+//! instruction set needed is exactly five forms (`MOVE.B`/`MOVE.W #imm,ABS.L`,
 //! `MOVE.W ABS.L,Dn`/`Dn,ABS.L` for the one CPU-side register capture
 //! `mem.read` can't reach, `BTST #imm,ABS.L`, and short `Bcc`), all with
 //! fixed, hand-verified encodings -- less surface than a new dependency.
@@ -76,6 +76,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// Fixed seed for every randomised case in this file, printed alongside
@@ -153,6 +154,13 @@ impl Asm {
     fn move_w_imm_absl(&mut self, imm: u16, addr: u32) {
         self.word(0x33FC);
         self.word(imm);
+        self.long(addr);
+    }
+
+    /// `MOVE.B #imm,ABS.L` -- opcode `$13FC`.
+    fn move_b_imm_absl(&mut self, imm: u8, addr: u32) {
+        self.word(0x13FC);
+        self.word(imm as u16);
         self.long(addr);
     }
 
@@ -259,9 +267,12 @@ impl Ccp {
     /// `real_rom.rs`'s ROM-dependent tests skip when their inputs are
     /// absent.
     fn launch() -> Option<Self> {
+        // One file per session: the tests in this file run in parallel.
+        static SESSION: AtomicU32 = AtomicU32::new(0);
         let info_path = std::env::temp_dir().join(format!(
-            "machine-hosted-blitter-differential-{}.json",
-            std::process::id()
+            "machine-hosted-blitter-differential-{}-{}.json",
+            std::process::id(),
+            SESSION.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_file(&info_path);
 
@@ -274,6 +285,9 @@ impl Ccp {
                 "ECS",
                 "--chip",
                 "2M",
+                // Only for `clear_overlay`: writable while the ROM covers chip RAM.
+                "--slow",
+                "512K",
                 "--noaudio",
                 "--control",
                 ":0",
@@ -312,7 +326,21 @@ impl Ccp {
             "Copperline control handshake did not authenticate: {hello:?}"
         );
         let _ = std::fs::remove_file(&info_path);
+        ccp.clear_overlay();
         Some(ccp)
+    }
+
+    /// Take the boot ROM off chip RAM, as Kickstart's first instructions do,
+    /// but without running any of the ROM.
+    fn clear_overlay(&mut self) {
+        const SLOW_RAM: u32 = 0x00C0_0000;
+        let mut asm = Asm::new(SLOW_RAM);
+        asm.move_b_imm_absl(0x03, 0x00BF_E201); // CIA-A DDRA: /LED and OVL are outputs
+        asm.move_b_imm_absl(0x02, 0x00BF_E001); // CIA-A PRA: OVL low
+        let halt_addr = asm.addr();
+        asm.bra_s_self();
+        self.write_mem(SLOW_RAM, &asm.code);
+        self.run_program(SLOW_RAM, halt_addr);
     }
 
     fn call(&mut self, method: &str, params: Value) -> Value {
@@ -498,16 +526,10 @@ impl Arena {
     }
 }
 
-/// Just above the boot-ROM overlay at reset (see module docs). Empirically
-/// re-checked while widening this arena for `workbench_corpus_cases`:
-/// `mem.write` at `0x00100000` itself already succeeds (`written` == the
-/// full request), so the overlay is exactly the first 1 MiB, not "at
-/// least" as originally measured less precisely -- `0x0100_0200` keeps a
-/// 512-byte margin below that edge rather than sitting exactly on it.
-/// This reclaimed the headroom `workbench_corpus_cases`' extra footprint
-/// needed; `ARENA_CEILING` stays comfortably below the true `--chip 2M`
-/// end (`0x0020_0000`), confirmed a hard limit (ECS's chipset maximum --
-/// `copperline` itself refuses `--chip` above 2 MiB for `--chipset ECS`).
+/// The upper half of chip RAM. Older Copperline releases put the reset-time
+/// overlay over the low 1 MiB only, and this range was chosen to stay clear of
+/// it; it has been enough since. `ARENA_CEILING` stays below the end of
+/// `--chip 2M`, the most `copperline` accepts for `--chipset ECS`.
 const ARENA_BASE: u32 = 0x0010_0200;
 const ARENA_CEILING: u32 = 0x001F_FF00;
 
@@ -1218,6 +1240,41 @@ fn mask_cases() -> Vec<AreaCase> {
     ]
 }
 
+/// Masks with no pattern to them, with a shift and in both directions: the
+/// two above, and every other case, have bit 0 of `BLTALWM` set, so a fault
+/// in that bit alone went unseen.
+fn random_mask_cases(rng: &mut Rng) -> Vec<AreaCase> {
+    (0..16u16)
+        .map(|i| {
+            let desc = i & 1 != 0;
+            let width_words = 1 + i % 3;
+            // Bit 0 of each mask is clear in half the cases.
+            let bltafwm = (rng.u16() & !1) | (i >> 1 & 1);
+            let bltalwm = (rng.u16() & !1) | (i >> 2 & 1);
+            let shift = rng.range(0, 15) as u16;
+            AreaCase {
+                name: format!(
+                    "masks #{i} afwm={bltafwm:#06X} alwm={bltalwm:#06X} ash={shift} desc={desc} w={width_words}"
+                ),
+                bltcon0: shift << 12 | blitter::BLTCON0_USEA | blitter::BLTCON0_USED | 0xF0,
+                bltcon1: if desc { blitter::BLTCON1_DESC } else { 0 },
+                bltafwm,
+                bltalwm,
+                amod: 0,
+                bmod: 0,
+                cmod: 0,
+                dmod: 0,
+                adat: 0,
+                bdat: 0,
+                cdat: 0,
+                width_words,
+                height_rows: 3,
+                c_equals_d: false,
+            }
+        })
+        .collect()
+}
+
 /// Inclusive/exclusive fill, with and without carry-in -- fill is only
 /// well-defined descending (see `blitter.rs::execute_area`'s doc
 /// comment), so every case here sets `DESC`.
@@ -1729,6 +1786,7 @@ fn blitter_differential_against_copperline() {
     area_cases.extend(modulo_and_size_cases(&mut rng));
     area_cases.extend(bltsize_zero_field_cases());
     area_cases.extend(workbench_corpus_cases());
+    area_cases.extend(random_mask_cases(&mut rng));
 
     for case in &area_cases {
         ran += 1;

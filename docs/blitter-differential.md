@@ -7,6 +7,11 @@ including all 256 minterms checked against an independently written truth
 table). This document covers the differential half, implemented in
 `crates/machine-hosted/tests/blitter_differential.rs`.
 
+**Current state (2026-12-24): all 1,261 cases agree exactly with Copperline
+1.4.0.** That is the 1,245 below and 16 with irregular first and last word
+masks, added because every other case has bit 0 of `BLTALWM` set: a fault
+planted in that bit alone passed.
+
 **Bottom line: all 1,245 cases agree exactly with Copperline 0.19.0.**
 Re-verified against 0.19.0 (the installed stable release as of this
 update) rather than assumed carried over from the original 0.18.0 run:
@@ -118,21 +123,21 @@ a documented reason).
 
 ### The boot-ROM overlay gotcha
 
-At reset, the low end of chip RAM — exactly the first 1&nbsp;MiB, checked
-directly with `mem.write` probes at and below `$00100000` while widening
-this arena for the Workbench corpus (`$000FFF00` writes zero bytes,
-`$00100000` writes cleanly) — is overlaid with the boot ROM (`OVL`).
-Copperline also logged "1MiB ROM detected" for the AROS ROM it boots
-headless sessions with, consistent with the same boundary. `mem.write`
-under the overlay silently writes zero bytes (its `written` count is less
-than the request), and a hijacked `PC` pointed into it runs stray AROS
-boot code instead of the test's program — which is exactly what happened
-during development: the first attempt placed its program at `$001000`
-and instead of running it, Copperline booted into the real AROS ROM
-sequence, and the `run_until` call blocked until this was noticed and
-killed (`copperline`'s own log showed `ROMInfo:`/`zorro:` boot messages,
-the tell). The harness's `ARENA_BASE` (`$00100200`, a 512-byte margin
-below the confirmed edge) stays clear of this.
+At reset the boot ROM (`OVL`) covers the low 2&nbsp;MiB: all of this
+machine's chip RAM. `mem.write` under the overlay silently writes zero bytes
+(its `written` count is less than the request, which the harness asserts on),
+and a hijacked `PC` pointed into it runs AROS boot code instead of the test's
+program.
+
+So the harness fits 512&nbsp;KiB of slow RAM at `$C00000`, which the overlay
+does not cover, and runs two instructions from there that turn `OVL` off
+through CIA-A (`Ccp::clear_overlay`). No ROM code runs.
+
+Copperline releases before this was written covered only the first 1&nbsp;MiB,
+and the harness simply stayed above it. Copperline 1.4.0 covers 2&nbsp;MiB, as
+Gary and Gayle do (its `docs/internals/architecture.md`), and every case then
+failed at its first `mem.write` until the harness cleared the overlay itself
+(2026-12-24).
 
 ## Recorded Workbench traces
 
@@ -560,7 +565,8 @@ All 256 minterms (`minterm_sweep_cases`), all 16 channel-enable
 combinations × ascending/descending (`channel_enable_cases`), the full
 0–15 A/B barrel shift range × ascending/descending × multi-row
 (`shift_cases`, Finding 1's former repro shape), first/last word masks
-including the one-word-row case (`mask_cases`), inclusive and exclusive
+including the one-word-row case (`mask_cases`) and irregular masks with a
+shift in both directions (`random_mask_cases`), inclusive and exclusive
 fill with and without carry-in (`fill_cases`), signed modulos including
 odd values (`modulo_and_size_cases`, Finding 2's former repro shape) and
 one explicit `C == D` read-modify-write case, the
@@ -685,9 +691,8 @@ ownership rules, this is reported, not fixed, here.
   shift and channel-enable sweeps) and moduli to roughly ±16 bytes,
   chosen so the scratch-arena footprint of a few hundred cases (plus the
   30-signature area-mode Workbench corpus) fits inside the
-  ~980&nbsp;KiB of chip RAM available above the boot-ROM overlay
-  (measured at exactly 1&nbsp;MiB while widening this arena for the
-  Workbench corpus — see `ARENA_BASE`'s doc comment) and below
+  ~1&nbsp;MiB arena in the upper half of chip RAM (see `ARENA_BASE`'s doc
+  comment) and below
   `--chipset ECS`'s hard 2&nbsp;MiB `--chip` ceiling (`copperline` itself
   refuses more). This is wide enough to have found all three real
   findings above; it is not exhaustive. The 791-signature line-mode
