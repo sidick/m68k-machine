@@ -29,6 +29,7 @@ mod fast_ram;
 mod interactive;
 mod pci;
 mod present;
+mod sleep;
 mod storage;
 mod virtio_input;
 
@@ -1045,6 +1046,9 @@ fn run_interactive(
         let step = paced::step(cpu, bus);
         *total_instructions += u64::from(step.instructions);
         drain_serial(bus, guest_line);
+        if step.exit != Exit::Stopped {
+            clock.awake();
+        }
         match step.exit {
             Exit::Continue => {}
             Exit::Stopped if cpu.all_masked() => return BootOutcome::CleanHalt,
