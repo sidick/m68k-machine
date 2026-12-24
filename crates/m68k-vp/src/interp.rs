@@ -605,6 +605,8 @@ impl<'a> VpCore<'a> {
             } else {
                 self.cache.get(bus, cpu.pc)
             };
+            // A stop asked for on RESET, which waits for the instruction after it.
+            let mut owed = false;
             for instr in block {
                 let trace = cpu.sys & (SR_T1 | SR_T0);
                 cpu.took_exception = false;
@@ -659,11 +661,14 @@ impl<'a> VpCore<'a> {
                     cpu.exception(bus, VEC_TRACE, next, Some(instr.pc));
                 }
                 let go = hook(cpu, bus);
-                if bus.take_boundary_request() || !go {
-                    return VpRunResult {
-                        instructions: n,
-                        exit: VpExit::BoundaryRequested,
-                    };
+                if bus.take_boundary_request() || !go || owed {
+                    if !matches!(instr.op, Op::Reset) {
+                        return VpRunResult {
+                            instructions: n,
+                            exit: VpExit::BoundaryRequested,
+                        };
+                    }
+                    owed = true;
                 }
                 if cpu.pc != instr.next_pc()
                     || cpu.irq_serviceable()
@@ -684,6 +689,12 @@ impl<'a> VpCore<'a> {
                         exit: VpExit::BudgetExhausted,
                     };
                 }
+            }
+            if owed {
+                return VpRunResult {
+                    instructions: n,
+                    exit: VpExit::BoundaryRequested,
+                };
             }
         }
     }

@@ -587,37 +587,33 @@ impl<M: Mmio> EcamBackend<M> {
 }
 
 impl<M: Mmio> PciBackend for EcamBackend<M> {
-    /// Takes bus mastering from every function the guest was given, so that none writes
-    /// to memory or sends a message until its driver starts it again. The rest is left
+    /// Takes bus mastering and INTx from every function the guest sees, so that none
+    /// writes to memory or interrupts until its driver starts it again. The rest is left
     /// to that driver: a function's own reset would lose the BARs firmware assigned.
-    /// Does nothing before [`Self::confine_guest_to_bus`], as firmware's drivers may
-    /// still have the functions.
     fn reset(&mut self) {
-        let Some(bus) = self.guest_bus else {
-            return;
+        let buses = match self.guest_bus {
+            Some(bus) => bus..=bus,
+            None => self.region.start_bus..=self.region.end_bus,
         };
-        for n in 0..=u8::MAX {
+        for (bus, n) in buses.flat_map(|bus| (0..=u8::MAX).map(move |n| (bus, n))) {
             let bdf = Bdf {
                 bus,
                 device: n >> 3,
                 function: n & 7,
             };
+            let first = Bdf { function: 0, ..bdf };
             if self.is_hidden(bdf)
+                || self.cfg_read(first, OFF_VENDOR, AccessWidth::W16) == 0xFFFF
                 || self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16) == 0xFFFF
                 || self.is_bridge(bdf)
             {
                 continue;
             }
             let command = self.cfg_read(bdf, OFF_COMMAND, AccessWidth::W16);
-            if command & COMMAND_BUS_MASTER != 0 {
-                self.cfg_write(
-                    bdf,
-                    OFF_COMMAND,
-                    AccessWidth::W16,
-                    command & !COMMAND_BUS_MASTER,
-                );
-            }
+            let quiet = command & !COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE;
+            self.cfg_write(bdf, OFF_COMMAND, AccessWidth::W16, quiet);
         }
+        self.calls_until_refresh = 0;
     }
 
     fn config_read(&mut self, bdf: Bdf, offset: u16, width: AccessWidth) -> u32 {
@@ -998,16 +994,26 @@ mod tests {
             h.borrow()
                 .config
                 .values()
-                .map(|c| c[0x04])
+                .map(|c| (c[0x04], c[0x05]))
                 .collect::<Vec<_>>()
         };
-        b.reset();
-        assert_eq!(commands(&h), [6, 6, 6, 6], "firmware may still have them");
         b.confine_guest_to_bus(0);
         assert!(b.hide(bdf(0, 2, 0)));
         b.reset();
-        assert_eq!(commands(&h), [2, 6, 6, 6]);
+        // Functions in the order 0:1, 0:2, 0:3, 1:0.
+        assert_eq!(commands(&h), [(2, 4), (6, 0), (6, 0), (6, 0)]);
         assert_eq!(h.borrow().config[&(0, 1, 0)][0x13], 0x80, "the BAR stays");
+
+        // A guest that has every bus.
+        let mut host = Host::default();
+        host.function(0, 1, 3, 0x1AF4, 0, false); // not there: there is no function 0
+        host.function(5, 1, 0, 0x1AF4, 0, false);
+        for c in host.config.values_mut() {
+            c[0x04] = 0x06;
+        }
+        let (mut b, h) = backend(host);
+        b.reset();
+        assert_eq!(commands(&h), [(6, 0), (2, 4)]);
     }
 
     #[test]

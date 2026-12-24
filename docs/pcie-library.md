@@ -258,8 +258,13 @@ even though the bridge is not a BCM2711.
      the PCI address a 64-bit BAR really has need not fit a `ULONG`, so the
      32-bit translation calls (§7.2) and `ObtainPCIRegion` decline BARs
      above 4 GiB rather than truncate.
-3. Enable memory decode + bus mastering after assignment, preserving
-   every other COMMAND bit. Only a type-0 header is probed for six
+3. Enable memory decode after assignment, preserving every other COMMAND
+   bit. Bus mastering stays as it was found: a driver turns it on with
+   `pci_set_master` (§6.5), after it has reset its function. After a warm
+   reboot (`warm-reset.md`) it is off, and a card still set up by the last
+   boot must not get it back before that. (Until 2026-12-24 the library
+   turned it on for every function. The Emu68 and AmigaPorts drivers used
+   here all call `pci_set_master`.) Only a type-0 header is probed for six
    BARs; a type-1 (bridge) header for two, a type-2 header for none —
    the offsets after the BARs are bus-number and window registers.
 4. Fill each `struct pci_dev`.

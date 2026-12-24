@@ -746,12 +746,14 @@ static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
             (LONG)at, aligned, size);
     }
 
-    /* Bus master always (docs/pcie-library.md section 4.3); memory decode
-     * only if a BAR was actually placed, or firmware already had it on. A BAR
+    /* Bus mastering stays as it was found, for the driver to turn on with
+     * pci_set_master() once it has reset its function: one that ran before a
+     * warm reboot can still have the last boot's buffers
+     * (docs/pcie-library.md section 4.3). Memory decode only if a BAR was actually placed, or firmware already had it on. A BAR
      * the library refused to place must not be left decoding at whatever
      * address it happens to hold (0 can be RAM on a real host). Everything
      * else in COMMAND is kept. */
-    cmd = (UWORD)(cmd | CMD_MASTER | (placed ? CMD_MEMORY : 0) |
+    cmd = (UWORD)(cmd | (placed ? CMD_MEMORY : 0) |
                   (orig_cmd & CMD_MEMORY));
     dev_cfg_w(sh, d, CFG_COMMAND, 2, cmd);
     d->pub.master = cmd;
@@ -1900,6 +1902,9 @@ static LONG LAddIntVectorServer(struct pci_dev *dev __asm("a0"),
         AddIntServer(INTB_PORTS, &sh->ports_server);
 
     if (d->vec_type == PCI_IRQ_INTX) {
+        /* The host turns INTx off when the guest is reset. */
+        dev_cfg_w(sh, d, CFG_COMMAND, 2,
+                  dev_cfg(sh, d, CFG_COMMAND, 2) & ~(ULONG)CMD_INTX_DISABLE);
         Disable();
         update_enable(sh);
         Enable();

@@ -553,7 +553,8 @@ impl crate::VpBus for Vanishing<'_> {
 fn the_instruction_after_reset_is_fetched_before_it() {
     for cache_on in [false, true] {
         for nops in (0..8).chain(MAX_OPS - 8..MAX_OPS + 8) {
-            for hooked in [false, true] {
+            // Blocks; a hook that goes on; a hook that stops after every instruction.
+            for (hooked, go) in [(false, true), (true, true), (true, false)] {
                 let mut buf = std::vec![0u8; 0x1000];
                 let mut code = std::vec![0x4E71u16; nops];
                 code.extend([0x4E70, 0x4ED0]);
@@ -570,16 +571,21 @@ fn the_instruction_after_reset_is_fetched_before_it() {
                 let mut mem = Vanishing(VpMemory::new(&mut buf), false);
                 for _ in 0..nops + 8 {
                     let exit = if hooked {
-                        core.run_hooked(&mut mem, 1, |_, _| true).exit
+                        core.run_hooked(&mut mem, 1, |_, _| go).exit
                     } else {
                         core.run(&mut mem, 1, &[]).exit
                     };
                     if exit == VpExit::Stopped {
                         break;
                     }
-                    assert_eq!(exit, VpExit::BudgetExhausted, "{cache_on} {nops} {hooked}");
+                    let expected = if go {
+                        VpExit::BudgetExhausted
+                    } else {
+                        VpExit::BoundaryRequested
+                    };
+                    assert_eq!(exit, expected, "{cache_on} {nops} {hooked}");
                 }
-                assert_eq!(core.cpu.r[0], 42, "{cache_on} {nops} {hooked}");
+                assert_eq!(core.cpu.r[0], 42, "{cache_on} {nops} {hooked} {go}");
                 assert!(mem.1);
             }
         }

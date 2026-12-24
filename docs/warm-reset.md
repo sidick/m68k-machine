@@ -35,16 +35,18 @@ A device added to `MachineBus` has to be added to `reset_devices` too. The PCI a
 On the virtual bus each function goes back to its state after power-on. With a host layout
 (`pcie-library.md` §14) the BARs return to where the "firmware" had put them.
 
-On real ECAM, bus mastering is taken from every function the guest was given. From then on
-none of them writes to memory or sends a message. Without that, a network card would go
-on writing received frames to RAM that the next boot has given to something else. Bridges and the
-functions the host keeps for itself are not touched, nor is anything before
-`confine_guest_to_bus` has run.
+On real ECAM, bus mastering and INTx are taken from every function the guest sees (Command
+bits 2 and 10). From then on none of them writes to memory or interrupts. Without that, a
+network card would go on writing received frames to RAM that the next boot has given to something
+else, and an interrupt nobody serves would hold a shared line. Bridges and the
+functions the host keeps for itself are not touched.
 
 The functions themselves are not reset. A function-level reset loses the BARs firmware
 assigned, and not every function has one. So a driver finds its device as the last boot left
-it, apart from bus mastering, and has to reset it itself, as drivers do. It also has to
-turn bus mastering on.
+it, apart from those two bits, and has to reset it itself, as drivers do. Only then may bus
+mastering come back, so `pcie.library` no longer turns it on when it scans the bus: the driver
+does, with `pci_set_master`. The library turns INTx on when a driver adds its server.
+A card older than PCI 2.3 has no INTx bit, and can still hold its line.
 
 ## The instruction after `RESET`
 
@@ -54,10 +56,15 @@ Kickstart 3.2's own `ColdReboot` is in ROM, but SetPatch replaces it with one in
 
 - **`m68k-vp`** decodes the instruction after `RESET` together with it, also with the
   instruction cache off, and does not end a run between the two. `RESET` starts a block of
-  its own, so there is always room for both.
+  its own, so there is always room for both. The exception is a `RESET` in the last word
+  of a page with the MMU on: the next page is not looked at ahead. Code that has the two in one
+  longword, as it should, cannot meet it, and SetPatch turns the MMU off first.
 - **m68k-rs** fetches each instruction when it runs it. `reset_devices_after_prefetch`
   remembers where memory was, and `prefetched_word` serves one instruction word from there.
-  That is enough for `JMP (A0)`, but not for an instruction with extension words.
+  That is enough for `JMP (A0)`, but not for an instruction with extension words. With
+  `--cpu-backend batch` it reads fast RAM directly until the batch ends, `RESET` or not. The
+  word is then used for the jump's target instead: no matter for a target in the ROM, but
+  one in low memory would be read from RAM, not from the overlay.
 
 ## Recording and replay
 
