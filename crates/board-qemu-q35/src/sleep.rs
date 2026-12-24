@@ -57,9 +57,11 @@ const NO_TICK: u64 = 200_000;
 /// QEMU emulating a PC is 80 µs late on Linux and 1500 µs on macOS.
 const TRIES: usize = 15;
 const LATEST: u64 = 2000;
-/// And it counts what the processor gets done in this long, 5 ms, with either tick. The
-/// fast one may cost a tenth of that: a guest that sleeps now and then pays it too.
-const COUNTED: u64 = 50_000;
+/// And it counts what the processor gets done in this long, 2 ms, with either tick in turn,
+/// this many times, and compares the best of each: whatever else goes on can only make it
+/// less. The fast tick may cost a tenth: a guest that sleeps now and then pays it too.
+const COUNTED: u64 = 20_000;
+const COUNTS: usize = 5;
 
 pub struct Sleeper {
     timer: NonNull<TimerArch>,
@@ -70,10 +72,9 @@ pub struct Sleeper {
     busy: u64,
     /// The tick is [`IDLE`].
     fast: bool,
-    /// How much longer the guest ran than it slept lately, from 0 to [`BUSY_AFTER`], and
-    /// up to when.
+    /// How much longer the guest ran than it slept lately, from 0 to [`BUSY_AFTER`]. What
+    /// the board does besides is neither.
     ran: u64,
-    seen: u64,
 }
 
 /// How it went, for the log.
@@ -105,7 +106,6 @@ impl Sleeper {
             busy: period.min(BUSY),
             fast: false,
             ran: 0,
-            seen: now(),
         };
         if !sleeper.set_fast(true) {
             return Err("firmware's timer refuses a short period");
@@ -126,16 +126,19 @@ impl Sleeper {
         if late > LATEST {
             return Err("firmware's timer is not exact enough");
         }
-        let with = sleeper.work();
-        if !sleeper.set_fast(false) {
-            return Err("firmware's timer refuses its own period");
+        let (mut with, mut without) = (0, 1);
+        for _ in 0..COUNTS {
+            for (fast, best) in [(true, &mut with), (false, &mut without)] {
+                if !sleeper.set_fast(fast) {
+                    return Err("firmware's timer refuses to change its period");
+                }
+                *best = sleeper.work().max(*best);
+            }
         }
-        let without = sleeper.work().max(1);
         let cost = 100 - (with * 100 / without).min(100);
         if cost > 10 {
             return Err("firmware's timer takes too much of the processor");
         }
-        sleeper.seen = now();
         let trial = Trial {
             tick_us: period / 10,
             late_us: late / 10,
@@ -220,30 +223,24 @@ impl Sleeper {
         if !self.fast && self.ran == 0 {
             self.set_fast(true);
         }
-        if self.fast && deadline.saturating_sub((self.now)()) > self.count(SHORTEST) {
+        let start = (self.now)();
+        if self.fast && deadline.saturating_sub(start) > self.count(SHORTEST) {
             halt();
         } else {
             while (self.now)() < deadline {
                 core::hint::spin_loop();
             }
         }
-        self.ran = self.ran.saturating_sub(self.passed());
+        self.ran = self.ran.saturating_sub((self.now)().saturating_sub(start));
     }
 
-    /// The guest runs.
-    pub fn awake(&mut self) {
+    /// The guest has run for `time`.
+    pub fn ran(&mut self, time: u64) {
         let most = self.count(BUSY_AFTER);
-        self.ran = (self.ran + self.passed()).min(most);
+        self.ran = self.ran.saturating_add(time).min(most);
         if self.fast && self.ran == most {
             self.set_fast(false);
         }
-    }
-
-    fn passed(&mut self) -> u64 {
-        let now = (self.now)();
-        let passed = now.saturating_sub(self.seen);
-        self.seen = now;
-        passed
     }
 }
 

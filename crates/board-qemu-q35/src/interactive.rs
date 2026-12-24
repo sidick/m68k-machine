@@ -171,10 +171,10 @@ impl Clock {
         Clock { hz, sleeper }
     }
 
-    /// The guest runs, and is not in STOP.
-    pub fn awake(&mut self) {
+    /// The guest has run since the clock was at `start`.
+    pub fn ran_since(&mut self, start: u64) {
         if let Some(sleeper) = &mut self.sleeper {
-            sleeper.awake();
+            sleeper.ran(Self::count().saturating_sub(start));
         }
     }
 }
