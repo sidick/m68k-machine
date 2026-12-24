@@ -2089,17 +2089,19 @@ static APTR LExpunge(struct PcieBase *b __asm("a6"))
     if (!sh->bases[0]->lib_OpenCnt && !sh->bases[1]->lib_OpenCnt) {
         struct DmaNode *n;
 
-        /* First stop interrupts reaching this state (RemIntServer is
-         * atomic against the dispatcher), then release anything a driver
-         * forgot, then drop the shared state. */
+        /* First disable every interrupt at the bridge, while the server is
+         * still there: one that came after it had gone would hold INT2 for
+         * good. Then stop interrupts reaching this state (RemIntServer is
+         * atomic against the dispatcher), release anything a driver forgot,
+         * and drop the shared state. */
+        *(volatile ULONG *)(sh->regs + PCIB_INTX_ENABLE) = 0;
+        if (sh->messages)
+            enable_slots(sh, 0xFFFFFFFFUL, FALSE);
         if (sh->server_clients)
             RemIntServer(INTB_PORTS, &sh->ports_server);
-        *(volatile ULONG *)(sh->regs + PCIB_INTX_ENABLE) = 0;
         if (sh->messages) {
-            /* Nobody is left to clear a message, so INT2 would never end.
-             * A function that does not obey keeps its slots, disabled; the
+            /* A function that does not obey keeps its slots, disabled; the
              * next start of this library tries again. */
-            enable_slots(sh, 0xFFFFFFFFUL, FALSE);
             msg_request(sh, NULL, PCIB_MSG_OP_RELEASE_ALL, 0, NULL);
         }
         while ((n = (struct DmaNode *)RemHead((struct List *)&sh->dma)) != NULL) {

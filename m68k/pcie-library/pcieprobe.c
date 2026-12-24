@@ -276,7 +276,7 @@ static void forget_vector(struct pci_dev *net)
           (ULONG)AddIntVectorServer(net, 0, &g_msg_intr));
 }
 
-static void probe_expunge(void)
+static void probe_expunge(struct pci_dev *net)
 {
     struct Library *lib;
     ULONG count = g_msg.count;
@@ -292,6 +292,17 @@ static void probe_expunge(void)
                                      (CONST_STRPTR)"pcie.library");
     Permit();
     check((CONST_STRPTR)"expunged", 0, (ULONG)lib);
+    if (lib) {
+        /* Someone else has it open. Leave no server in our memory, and their
+         * slots alone. */
+        PCIEBase = OpenLibrary((CONST_STRPTR)"pcie.library", 0);
+        if (PCIEBase) {
+            FreeIntVectors(net);
+            CloseLibrary(PCIEBase);
+            PCIEBase = NULL;
+        }
+        return;
+    }
     check((CONST_STRPTR)"expunged: no message enabled", 0,
           *(volatile ULONG *)(g_regs + PCIB_MSG_ENABLE));
     *(volatile ULONG *)(g_regs + PCIB_MSG_TEST) = 0xFFFFFFFFUL;
@@ -800,7 +811,7 @@ int main(void)
         CloseLibrary(bcm);
     CloseLibrary(PCIEBase);
     PCIEBase = NULL;
-    probe_expunge();
+    probe_expunge(net);
 
     if (g_all_pass) {
         KPrintF((CONST_STRPTR)"PCIEPROBE result: ALL PASS\n");
