@@ -86,6 +86,9 @@ struct Absorbed {
     /// (bit 0 for the lowest address) that covers.
     old: u32,
     known: u8,
+    /// Only the second page refused it, so its bytes on the first are stored
+    /// whatever the handler did.
+    tail: bool,
 }
 
 const NO_WRITE: Absorbed = Absorbed {
@@ -93,6 +96,7 @@ const NO_WRITE: Absorbed = Absorbed {
     size: 0,
     old: 0,
     known: 0,
+    tail: false,
 };
 
 /// The most writes one instruction can have refused one at a time: FSAVE of
@@ -378,8 +382,8 @@ impl Mmu {
         })
     }
 
-    fn is_absorbed(&self, addr: u32) -> bool {
-        self.absorbed().iter().any(|a| a.addr == addr)
+    fn absorbed_at(&self, addr: u32) -> Option<&Absorbed> {
+        self.absorbed().iter().find(|a| a.addr == addr)
     }
 
     /// `v`, just read from memory, with any absorbed write's bytes as they
@@ -411,6 +415,11 @@ impl Mmu {
                 (old << 8, known)
             }
         })
+    }
+
+    /// Of a data access.
+    fn function_code(&self) -> u8 {
+        self.space.unwrap_or(if self.supervisor { 5 } else { 1 })
     }
 
     fn page_mask(&self) -> u32 {
@@ -538,10 +547,7 @@ impl<B: VpBus> MmuBus<'_, B> {
 
     /// Translate a data access, recording the fault if it is refused.
     fn operand(&mut self, addr: u32, size: u32, write: bool, data: u32) -> Option<u32> {
-        let fc = self
-            .mmu
-            .space
-            .unwrap_or(if self.mmu.supervisor { 5 } else { 1 });
+        let fc = self.mmu.function_code();
         // A locked cycle needs write permission from its first read.
         let needs_write = write || self.mmu.locked;
         let phys = self.translate(addr, needs_write, fc & 4 != 0, fc & 3 == 2);
@@ -638,8 +644,41 @@ impl<B: VpBus> MmuBus<'_, B> {
 
     /// Store an operand, or only see whether it may be stored.
     fn write_operand(&mut self, addr: u32, v: u32, size: u32, store: bool) {
-        if !self.mmu.is_absorbed(addr) {
-            self.whole(addr, size, v, |b| b.write_parts(addr, v, size, store));
+        match self.mmu.absorbed_at(addr) {
+            None => self.whole(addr, size, v, |b| b.write_parts(addr, v, size, store)),
+            Some(a) if a.tail && store => {
+                let last = addr | self.mmu.page_mask();
+                self.write_head(addr, v, size, last)
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Store what an operand has up to `last`, the end of its first page. The
+    /// handler took over the rest.
+    fn write_head(&mut self, addr: u32, v: u32, size: u32, last: u32) {
+        if addr > last || addr & !PAGE != last & !PAGE {
+            return;
+        }
+        if size - 1 > last - addr {
+            let half = size / 2;
+            self.write_head(addr, v >> (half * 8), half, last);
+            self.write_head(addr.wrapping_add(half), v, half, last);
+            return;
+        }
+        let fc = self.mmu.function_code();
+        // Allowed before the fault. If the handler forbade it since, let it be:
+        // this write has had its access error.
+        if let Some(p) = self.translate(addr, true, fc & 4 != 0, fc & 3 == 2) {
+            self.store(p, v, size);
+        }
+    }
+
+    fn store(&mut self, p: u32, v: u32, size: u32) {
+        match size {
+            1 => self.bus.write8(p, v as u8),
+            2 => self.bus.write16(p, v as u16),
+            _ => self.bus.write32(p, v),
         }
     }
 
@@ -672,11 +711,7 @@ impl<B: VpBus> MmuBus<'_, B> {
             }
             return;
         }
-        match size {
-            1 => self.bus.write8(p, v as u8),
-            2 => self.bus.write16(p, v as u16),
-            _ => self.bus.write32(p, v),
-        }
+        self.store(p, v, size);
     }
 
     /// Fast path: both ends of the access are in the page the entry holds.
@@ -872,6 +907,7 @@ pub(crate) fn access_error<B: VpBus>(cpu: &mut CpuState, t: &mut MmuBus<'_, B>) 
         size: f.size,
         old: f.old.0,
         known: f.old.1,
+        tail: f.tail,
     });
     let context = t.mmu.context(cpu.supervisor(), cpu.ppc, cpu.r[15]);
     t.mmu.suspend(context, write);
@@ -923,6 +959,7 @@ mod tests {
         size: 4,
         old: 0,
         known: 0,
+        tail: false,
     };
 
     fn at(pc: u32) -> Context {
@@ -936,7 +973,7 @@ mod tests {
 
     fn skips(mmu: &mut Mmu, pc: u32) -> bool {
         mmu.begin_instruction(false, pc, 0x4000);
-        mmu.is_absorbed(WRITE.addr)
+        mmu.absorbed_at(WRITE.addr).is_some()
     }
 
     #[test]

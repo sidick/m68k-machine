@@ -80,7 +80,7 @@ happens twice. So storing early is not itself wrong; reading it back is.
 
 One fix: translate every part for writing before storing any. `m68k-vp` does
 that. m68k-rs still stores the first part, and has the restart skip it, so
-until the handler returns the two differ in memory.
+until that restart the two differ in memory.
 
 ## 4. The address error frame is not translated
 

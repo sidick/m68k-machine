@@ -153,8 +153,8 @@ Limits:
 - For an access split by a page end, the frame gives the address, size and data
   of the whole operand (M68040UM 8.4.6.2, 8.4.6.4); MA says that the second page
   was the one refused. A handler that clears WB3S.V takes over all of it. The part
-  on the first page is not stored until the whole write is allowed; the
-  manual has it stored, and then again.
+  on the first page is stored when the instruction restarts, whatever the handler
+  did; the manual has it stored before the fault, and then again.
 - The 68030's MMU instructions (`$F0xx`: PMOVE, and its PFLUSH and PTEST) take
   Line-F, as on a real 68040; Emu68 does the same. The owner's decision,
   2026-12-23. m68k-rs accepts them in supervisor state, so a guest that uses
@@ -362,8 +362,9 @@ build of CoreMark: about 7 times. Either way it is past the floor of twice a
   frames from a real A4000 have (m68k-rs PR #328).
 - The pin of 2026-12-24 (`435a93d`) showed three more. FTANH above 32 gave
   exactly 1 when rounding toward zero or down. A busy frame saved for an overflow
-  always had a clear sticky bit, which a real A4000 sets if the result was inexact
-  (m68k-rs issue 326). And the frame for a split access described only
+  always had a clear sticky bit, which a real A4000 sets for an inexact extended result
+  (m68k-rs issue 326). What it does with the bits that single or double precision
+  drops is not known; both cores leave them out. And the frame for a split access described only
   the refused part, as said above. m68k-rs had done the same in all three.
 - The ROMWack break-in tests passed by luck of timing. They failed with the new
   pin's instruction timings, and with some numbers of DELs on either core

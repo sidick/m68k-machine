@@ -1979,7 +1979,7 @@ fn a_split_access_reports_the_whole_operand() {
         (READ, &[(6, 0)], 0x0505),
         (READ, &[(7, 0)], 0x0D05),
     ] {
-        let (end, rs) = Program {
+        let end = Program {
             code: &[op, 0xFFFE, 0x7C01, 0x60FE], // MOVEQ #1,D6; BRA.S *
             handler: &[
                 0x5287, // ADDQ.L #1,D7
@@ -1998,17 +1998,39 @@ fn a_split_access_reports_the_whole_operand() {
             pages,
             ..PROGRAM
         }
-        .run_with_d0(0x1234_5678);
+        .agreed_with_d0(0x1234_5678);
         let what = std::format!("{op:04x} {pages:x?}");
-        // Not the memory: this handler does not do the write, and m68k-rs has
-        // already stored the half that was allowed.
-        assert_eq!((end.r, end.pc), (rs.r, rs.pc), "{what}");
         assert_eq!((end.r[7], end.r[6]), (1, 1), "{what}");
         assert_eq!((end.r[1] >> 16, end.r[3]), (status, 0x6FFE), "{what}");
         if op == WRITE {
             let writeback = (end.r[1] & 0xFFFF, end.r[4], end.r[5]);
             assert_eq!(writeback, (0x85, 0x6FFE, 0x1234_5678), "{what}");
+            // This handler drops the write. What was allowed happens anyway.
+            let first = end.long(0x6FFC) as u16;
+            assert_eq!(first == 0x1234, status & 0x0800 != 0, "{what}");
         }
+    }
+}
+
+/// The same for a read-modify-write, which reads what was there before.
+#[test]
+fn a_dropped_split_write_keeps_the_part_that_was_allowed() {
+    // Two, one and three bytes on the first page.
+    for (disp, before) in [(0xFFFE, 0xFFFF), (0xFFFF, 0xFF), (0xFFFD, 0xFF_FFFF)] {
+        let end = Program {
+            code: &[
+                0x52AB, disp,   // ADDQ.L #1,(disp,A3)
+                0x57C2, // SEQ D2
+                0x60FE, // BRA.S *
+            ],
+            handler: TAKE_OVER,
+            pages: &[(7, 0x7005)],
+            data: &[(0x6FFC, before), (0x7000, 0xFFFF_FFFF)],
+            ..PROGRAM
+        }
+        .agreed();
+        assert_eq!((end.r[7], end.r[2]), (1, 0xFF), "{disp:x}");
+        assert_eq!((end.long(0x6FFC), end.long(0x7000)), (0, !0), "{disp:x}");
     }
 }
 
