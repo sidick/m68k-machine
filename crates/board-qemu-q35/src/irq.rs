@@ -180,18 +180,14 @@ mod x86 {
         !status.is_error()
     }
 
-    fn unregister(cpu: NonNull<CpuArch>, base: u32, count: u32) {
-        for vector in base..base + count {
-            register(cpu, vector, None);
-        }
-    }
-
     /// Take the vectors from `base` on: all of them or none. Firmware refuses those that
     /// have a handler.
     fn take_vectors(cpu: NonNull<CpuArch>, base: u32) -> bool {
         for n in 0..SLOTS as u32 {
             if !register(cpu, base + n, Some(handler)) {
-                unregister(cpu, base, n);
+                for taken in 0..n {
+                    register(cpu, base + taken, None);
+                }
                 return false;
             }
         }
@@ -256,7 +252,8 @@ mod x86 {
             .find(free)
             .ok_or("firmware has no 32 vectors free")?;
         if !self_test(base) {
-            unregister(cpu, base, SLOTS as u32);
+            // The handler stays. The one that did not come may do so yet, and firmware
+            // stops the machine at a vector that nobody handles.
             return Err("an interrupt that the processor sent itself did not come");
         }
         Ok(super::Messages {
