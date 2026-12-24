@@ -476,7 +476,7 @@ the library's life.
   NULL if it is neither a BAR nor mapped RAM, and — never truncated —
   NULL if the bus address does not fit the 32 bits a driver can express.
   A BAR above 4 GiB (§14.3) is never matched: its bus address is not a
-  32-bit value.
+  32-bit value. The UEFI board therefore moves such BARs (§14.5).
 - `pci_physic_to_logic_addr(addr, dev)`: the inverse. BAR bus address →
   aperture logical; a bus address inside a mapped RAM region → guest
   address (so on a mapped host the *guest* address is not a RAM bus
@@ -1303,7 +1303,8 @@ vectors, each arriving on its own slot.
 With an Amiga driver: AmigaPorts' unmodified `sata.device` asks for MSI before INTx,
 and gets it on QEMU's AHCI controllers. `scripts/test-q35-sata.sh` (real Kickstart,
 by hand) now also requires that they interrupted by MSI: 48 times for its reads and
-writes, which the host verifies in the disk image as before.
+writes, which the host verifies in the disk image as before. Emu68's
+`virtionet.device` gets MSI-X on QEMU's virtio-net card (§14.5).
 
 Not proven:
 
@@ -1312,7 +1313,26 @@ Not proven:
 - **Interrupt remapping.** Firmware that leaves it on would swallow or redirect
   messages. The self-test cannot see that, as the processor's message to itself
   does not go that way.
-- **MSI-X with an Amiga driver on this board.** Emu68's `virtionet.device` cannot
-  open QEMU's virtio card here, for another reason: firmware puts the card's
-  registers above 4 GiB, and the driver passes that address through a 32-bit
-  argument (§7.2).
+
+### 14.5 BARs within a driver's reach, and the first network card
+
+**Built 2026-12-24.** §14.3 made BARs above 4 GiB reachable for the CPU. A driver
+that turns its BAR's address into a PCI address and back still failed, as those
+calls carry 32 bits (§7.2); Emu68's `virtionet.device` does so, and could not
+open its card.
+
+So in interactive mode the board now moves the guest's 64-bit BARs from above
+4 GiB to free room in the root bridge's lower window, after firmware's drivers
+have let go and before the guest sees the bus (`pci::lower_bars`,
+`EcamBackend::move_bar`). What is free it learns from firmware
+(`EFI_PCI_IO_PROTOCOL.GetBarAttributes`, which has every BAR's size) and from the
+bridges' ranges, so no function that is in use is touched. It moves nothing
+if a BAR in the window is not among those firmware reports, or an expansion ROM
+is switched on. A BAR that finds no room stays, and slices reach it as before.
+The log says which it was.
+
+`scripts/test-q35-virtionet.sh` (real Kickstart, by hand; both architectures) runs
+that unmodified driver on QEMU's virtio-net card: `VNetTest` sends a frame out of
+the virtual machine, `scripts/net-reply-peer.py` answers it, and on x86 the card
+must have interrupted by MSI-X. This is the first network traffic from the guest
+that leaves the machine. No protocol stack has run over it on this board yet.
