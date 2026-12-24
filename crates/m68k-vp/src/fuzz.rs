@@ -289,12 +289,7 @@ impl Case {
     /// The same with translation on, sometimes running across a page end.
     fn random_mapped(rng: &mut Rng, code: Vec<u16>) -> Case {
         let mut case = Case::random(rng, code);
-        let mut mmu = Mapping::random(rng);
-        if case.code.iter().any(|w| w & 0xFFC0 == 0xF200) {
-            // m68k-rs reads the FPU's command word as data (`known_bugs`).
-            (mmu.ttr[2], mmu.ttr[3]) = (mmu.ttr[0], mmu.ttr[1]);
-        }
-        case.mmu = Some(mmu);
+        case.mmu = Some(Mapping::random(rng));
         case.pc = match rng.next() % 4 {
             0 => 0x3FF0 + (rng.next() & 0xE),
             _ => (rng.next() & 0x3F_F000) | 0x800,
@@ -539,7 +534,7 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
     if float && r.exit == VpExit::Fline {
         // By the time m68k-rs finds out it may have used the operand, and so
         // have left traces in the page tables or taken an access error.
-        if case.mmu.is_some() || fp::not_an_ea(&case.code) || o.cpu.dar != case.regs {
+        if case.mmu.is_some() || o.cpu.dar != case.regs {
             return Ok(false);
         }
     }
@@ -594,7 +589,7 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
         // The size of a refused instruction fetch: m68k-rs reports how its
         // decoder asked, a 68040 always fetches longs. And of a bit field
         // three bytes wide: m68k-rs says long, this core makes it a word
-        // and a byte.
+        // and a byte, each with its own address.
         for mem in [&mut *buf, o.bus.as_mut_slice()] {
             let sp = core.cpu.r[15];
             for status in [0x0D, 0x0F] {
@@ -603,7 +598,13 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
             }
             let at = stacked(core, mem, sp.wrapping_add(0x0C)) as usize;
             mem[at] &= !0x08;
-            for data in 0x1C..0x20 {
+            // Effective address, fault address and WB3A; and always WB3D.
+            let addresses = if bitfield {
+                [8..0x0C, 0x14..0x1C]
+            } else {
+                [0..0, 0..0]
+            };
+            for data in addresses.into_iter().flatten().chain(0x1C..0x20) {
                 let at = stacked(core, mem, sp.wrapping_add(data)) as usize;
                 mem[at] = 0;
             }
@@ -635,8 +636,7 @@ fn single(case: &Case, core: &mut VpCore, buf: &mut [u8]) -> Result<bool, String
         // Which part of a missing frame RTE reads first.
         Some(_) if case.code[0] == 0x4E73 && faulted => Ok(false),
         Some(_) if fp::early_bsun(case, &o.cpu) => Ok(false),
-        Some(_) if fp::huge_etoxm1(&case.code, &o.cpu) => Ok(false),
-        Some(_) if fp::inexact_kernel(&case.code, &o.cpu) => Ok(false),
+        Some(_) if fp::rough_etoxm1(&case.code, &o.cpu) => Ok(false),
         Some(d) => Err(d),
         None => Ok(true),
     }
@@ -770,7 +770,7 @@ fn random_block(rng: &mut Rng) -> Vec<u16> {
         words.extend((0..11).map(|_| rng.operand() as u16));
         let op = words[0];
         let divide = op & 0xF0C0 == 0x80C0 || op & 0xFFC0 == 0x4C40;
-        if undefined_flags(op, true) != 0 && !divide || fp::not_an_ea(&words) {
+        if undefined_flags(op, true) != 0 && !divide {
             continue;
         }
         let mut bytes = vec![0u8; 32];
@@ -856,9 +856,11 @@ fn blocks(mapped: bool) {
                 op & 0xF0C0 == 0x80C0 || op & 0xFFC0 == 0x4C40
             };
             o.cpu.step(&mut o.bus);
-            if case.code.get(i..).is_some_and(|w| {
-                !w.is_empty() && (fp::huge_etoxm1(w, &o.cpu) || fp::inexact_kernel(w, &o.cpu))
-            }) {
+            if case
+                .code
+                .get(i..)
+                .is_some_and(|w| !w.is_empty() && fp::rough_etoxm1(w, &o.cpu))
+            {
                 skipped += 1;
                 continue 'case;
             }
@@ -1425,7 +1427,7 @@ fn control_registers_load_downwards_and_store_upwards() {
 }
 
 /// The most writes an instruction can have refused one at a time: a busy
-/// FSAVE whose thirteenth long takes three, around a page end.
+/// FSAVE. The thirteenth is around a page end, and still one write.
 #[test]
 fn every_write_of_a_busy_fsave_can_be_taken_over() {
     let (vp, _) = Program {
@@ -1447,7 +1449,7 @@ fn every_write_of_a_busy_fsave_can_be_taken_over() {
         ..PROGRAM
     }
     .run();
-    assert_eq!((vp.r[7], vp.r[2]), (27, 1));
+    assert_eq!((vp.r[7], vp.r[2]), (25, 1));
 }
 
 #[test]
@@ -1779,196 +1781,260 @@ fn reset_makes_the_float_registers_nans() {
     assert!(crate::fpu::Fpu::new().fp.iter().all(|v| v.is_nan()));
 }
 
-/// Where m68k-rs is wrong and this core is not. Each test pins what m68k-rs
-/// does, so it fails when a new version fixes it: then update
-/// `docs/m68k-rs-issues.md`, which describes them.
-mod known_bugs {
-    use super::*;
+// And these before `435a93d`.
 
-    /// Count, and say the refused write has been dealt with.
-    const TAKE_OVER: &[u16] = &[
-        0x5287, // ADDQ.L #1,D7
-        0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
-        0x4E73, // RTE
-    ];
+/// Count, and say the refused write has been dealt with.
+const TAKE_OVER: &[u16] = &[
+    0x5287, // ADDQ.L #1,D7
+    0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
+    0x4E73, // RTE
+];
 
-    /// A real 68040 may repeat a MOVEM's earlier writes too (it has a
-    /// continuation bit for it); a MOVEP has no such excuse.
-    #[test]
-    fn several_absorbed_writes_in_one_instruction() {
-        let (vp, rs) = Program {
-            code: &[
-                0x01C8, 0x0000, // MOVEP.L D0,(0,A0)
-                0x7401, // MOVEQ #1,D2
-                0x60FE, // BRA.S *
-            ],
-            handler: TAKE_OVER,
+/// A real 68040 may repeat a MOVEM's earlier writes too (it has a
+/// continuation bit for it); a MOVEP has no such excuse.
+#[test]
+fn several_absorbed_writes_in_one_instruction() {
+    let vp = Program {
+        code: &[
+            0x01C8, 0x0000, // MOVEP.L D0,(0,A0)
+            0x7401, // MOVEQ #1,D2
+            0x60FE, // BRA.S *
+        ],
+        handler: TAKE_OVER,
+        ..PROGRAM
+    }
+    .agreed();
+    assert_eq!((vp.r[7], vp.r[2]), (4, 1));
+}
+
+#[test]
+fn read_modify_write_after_the_handler_wrote() {
+    let vp = Program {
+        code: &[
+            0x5390, // SUBQ.L #1,(A0)
+            0x57C2, // SEQ D2
+            0x60FE, // BRA.S *
+        ],
+        handler: &[
+            0x23EF, 0x001C, 0x0000, 0xA000, // MOVE.L (WB3D,A7),$A000.L
+            0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
+            0x4E73, // RTE
+        ],
+        // Page 5 is write-protected; page 10 is a writable alias.
+        pages: &[(5, 0x5005), (10, 0x5001)],
+        data: &[(0x5000, 2)],
+        ..PROGRAM
+    }
+    .agreed();
+    // 2 - 1 is not zero.
+    assert_eq!((vp.long(0x5000), vp.r[2]), (1, 0));
+}
+
+#[test]
+fn overlapping_move_after_the_handler_wrote() {
+    let vp = Program {
+        code: &[
+            0x2150, 0x0002, // MOVE.L (A0),(2,A0)
+            0x57C2, // SEQ D2
+            0x60FE, // BRA.S *
+        ],
+        handler: &[
+            0x23EF, 0x001C, 0x0000, 0xA002, // MOVE.L (WB3D,A7),$A002.L
+            0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
+            0x4E73, // RTE
+        ],
+        pages: &[(5, 0x5005), (10, 0x5001)],
+        data: &[(0x5000, 0x8000)],
+        ..PROGRAM
+    }
+    .agreed();
+    assert_eq!((vp.long(0x5002), vp.r[2]), (0x8000, 0));
+}
+
+#[test]
+fn half_a_split_write_is_stored_before_the_refusal() {
+    let vp = Program {
+        code: &[
+            0x52AB, 0xFFFE, // ADDQ.L #1,(-2,A3)
+            0x60FE, // BRA.S *
+        ],
+        handler: &[
+            0x5287, // ADDQ.L #1,D7
+            0x02A9, 0xFFFF, 0xFFFB, 0x001C, // ANDI.L #~4,(7*4,A1)
+            0xF518, // PFLUSHA
+            0x4E73, // RTE
+        ],
+        pages: &[(7, 0x7005)],
+        data: &[(0x6FFE, 0xFFFF)],
+        ..PROGRAM
+    }
+    .agreed();
+    assert_eq!((vp.r[7], vp.long(0x6FFE)), (1, 0x1_0000));
+}
+
+#[test]
+fn etoxm1_of_a_large_number() {
+    let vp = Program {
+        code: &[
+            0xF23C, 0x4008, 0x0000, 0x4E20, // FETOXM1.L #20000,FP0
+            0xF200, 0x6400, // FMOVE.S FP0,D0
+            0xF23C, 0x4008, 0xFFFF, 0xB1E0, // FETOXM1.L #-20000,FP0
+            0xF202, 0xA800, // FMOVE.L FPSR,D2
+            0xF201, 0x6400, // FMOVE.S FP0,D1
+            0x60FE, // BRA.S *
+        ],
+        ..PROGRAM
+    }
+    .agreed();
+    assert_eq!((vp.r[0], vp.r[1]), (0x7F80_0000, 0xBF80_0000));
+    // INEX2: it is not exactly -1.
+    assert_eq!(vp.r[2] & 0x200, 0x200);
+}
+
+/// FTAN of 2^-140 in single precision. Below single range, so UNFL.
+#[test]
+fn a_tiny_operand_can_underflow() {
+    let vp = Program {
+        code: &[
+            0xF23C, 0x9000, 0x0000, 0x0040, // FMOVE.L #$40,FPCR: single
+            0xF212, 0x480F, // FTAN.X (A2),FP0
+            0xF200, 0xA800, // FMOVE.L FPSR,D0
+            0x60FE, // BRA.S *
+        ],
+        data: &[(0x6000, 0x3F73_0000), (0x6004, 0x8000_0000), (0x6008, 0)],
+        ..PROGRAM
+    }
+    .agreed();
+    // UNFL and INEX2, with their accrued bits.
+    assert_eq!(vp.r[0], 0x0A28);
+}
+
+#[test]
+fn log10_of_a_thousand_is_three() {
+    let vp = Program {
+        code: &[
+            0xF23C, 0x9000, 0x0000, 0x0010, // FMOVE.L #$10,FPCR: to zero
+            0xF23C, 0x4015, 0x0000, 0x03E8, // FLOG10.L #1000,FP0
+            0xF200, 0x6000, // FMOVE.L FP0,D0
+            0x60FE, // BRA.S *
+        ],
+        ..PROGRAM
+    }
+    .agreed();
+    assert_eq!(vp.r[0], 3);
+}
+
+#[test]
+fn a_store_refuses_a_pc_relative_address() {
+    // FMOVE.L, .S, .X, .P{#0}, .W, .D, .B, .P{D0} of FP0; FMOVE.L of FPIAR,
+    // FPSR and FPCR; FMOVEM.L of all three
+    for cmd in [
+        0x6000, 0x6400, 0x6800, 0x6C00, 0x7000, 0x7400, 0x7800, 0x7C00, 0xA400, 0xA800, 0xB000,
+        0xBC00,
+    ] {
+        let vp = Program {
+            code: &[0xF23A, cmd, 0x0100, 0x60FE],
             ..PROGRAM
         }
-        .run();
-        assert_eq!((vp.r[7], vp.r[2]), (4, 1));
-        // Refused for ever: never gets past the MOVEP.
-        assert!(rs.r[7] > 5 && rs.r[2] == 0, "D7={} D2={}", rs.r[7], rs.r[2]);
+        .agreed();
+        assert!(vp.line_f, "{cmd:04x}");
     }
+}
 
-    #[test]
-    fn read_modify_write_after_the_handler_wrote() {
-        let (vp, rs) = Program {
-            code: &[
-                0x5390, // SUBQ.L #1,(A0)
-                0x57C2, // SEQ D2
-                0x60FE, // BRA.S *
-            ],
-            handler: &[
-                0x23EF, 0x001C, 0x0000, 0xA000, // MOVE.L (WB3D,A7),$A000.L
-                0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
-                0x4E73, // RTE
-            ],
-            // Page 5 is write-protected; page 10 is a writable alias.
-            pages: &[(5, 0x5005), (10, 0x5001)],
-            data: &[(0x5000, 2)],
-            ..PROGRAM
-        }
-        .run();
-        // 2 - 1 is not zero.
-        assert_eq!((vp.long(0x5000), vp.r[2]), (1, 0));
-        assert_eq!((rs.long(0x5000), rs.r[2]), (1, 0xFF));
+/// FATAN, FSINH and FLOG2 at the limits of the kernels' double-double.
+#[test]
+fn kernels_at_their_limits() {
+    let vp = Program {
+        code: &[
+            0xF212, 0x480A, // FATAN.X (A2),FP0
+            0xF200, 0x6400, // FMOVE.S FP0,D0
+            0xF23C, 0x9000, 0x0000, 0x0020, // FMOVE.L #$20,FPCR: round down
+            0xF23C, 0x4002, 0xFFFF, 0xD120, // FSINH.L #-12000,FP0
+            0xF201, 0xA800, // FMOVE.L FPSR,D1
+            0xF23C, 0x4016, 0x0000, 0x0008, // FLOG2.L #8,FP0
+            0xF202, 0x6000, // FMOVE.L FP0,D2
+            0x60FE, // BRA.S *
+        ],
+        data: &[(0x6000, 0x7FFE_0000), (0x6004, 0x8000_0000), (0x6008, 0)],
+        ..PROGRAM
     }
+    .agreed();
+    assert_eq!((vp.r[0], vp.r[2]), (0x3FC9_0FDB, 3));
+    // Down from the largest number is infinity.
+    const INFINITE: u32 = 1 << 25;
+    assert_eq!(vp.r[1] & INFINITE, INFINITE);
+}
 
-    #[test]
-    fn overlapping_move_after_the_handler_wrote() {
-        let (vp, rs) = Program {
-            code: &[
-                0x2150, 0x0002, // MOVE.L (A0),(2,A0)
-                0x57C2, // SEQ D2
-                0x60FE, // BRA.S *
-            ],
-            handler: &[
-                0x23EF, 0x001C, 0x0000, 0xA002, // MOVE.L (WB3D,A7),$A002.L
-                0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
-                0x4E73, // RTE
-            ],
-            pages: &[(5, 0x5005), (10, 0x5001)],
-            data: &[(0x5000, 0x8000)],
-            ..PROGRAM
-        }
-        .run();
-        assert_eq!((vp.long(0x5002), vp.r[2]), (0x8000, 0));
-        assert_eq!((rs.long(0x5002), rs.r[2]), (0x8000, 0xFF));
-    }
-
-    #[test]
-    fn half_a_split_write_stored_before_the_refusal() {
-        let (vp, rs) = Program {
-            code: &[
-                0x52AB, 0xFFFE, // ADDQ.L #1,(-2,A3)
-                0x60FE, // BRA.S *
-            ],
+/// The frame gives the whole operand, whichever page was refused. MA says
+/// that it was the second (M68040UM 8.4.6.2, 8.4.6.4). A handler that takes over
+/// the write takes over all of it.
+#[test]
+fn a_split_access_reports_the_whole_operand() {
+    const WRITE: u16 = 0x2740; // MOVE.L D0,(-2,A3)
+    const READ: u16 = 0x242B; // MOVE.L (-2,A3),D2
+    for (op, pages, status) in [
+        (WRITE, &[(6, 0x6005)][..], 0x0405),
+        (WRITE, &[(7, 0x7005)], 0x0C05),
+        (WRITE, &[(6, 0x6005), (7, 0x7005)], 0x0405),
+        (READ, &[(6, 0)], 0x0505),
+        (READ, &[(7, 0)], 0x0D05),
+    ] {
+        let (end, rs) = Program {
+            code: &[op, 0xFFFE, 0x7C01, 0x60FE], // MOVEQ #1,D6; BRA.S *
             handler: &[
                 0x5287, // ADDQ.L #1,D7
-                0x02A9, 0xFFFF, 0xFFFB, 0x001C, // ANDI.L #~4,(7*4,A1)
+                0x222F, 0x000C, // MOVE.L ($C,A7),D1: SSW and WB3S
+                0x262F, 0x0014, // MOVE.L ($14,A7),D3: FA
+                0x282F, 0x0018, // MOVE.L ($18,A7),D4: WB3A
+                0x2A2F, 0x001C, // MOVE.L ($1C,A7),D5: WB3D
+                0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
+                0x0829, 0x0000, 0x001B, // BTST #0,(6*4+3,A1)
+                0x6608, // BNE.S over
+                0x00A9, 0x0000, 0x0001, 0x0018, // ORI.L #1,(6*4,A1)
+                0x00A9, 0x0000, 0x0001, 0x001C, // over: ORI.L #1,(7*4,A1)
                 0xF518, // PFLUSHA
                 0x4E73, // RTE
             ],
-            pages: &[(7, 0x7005)],
-            data: &[(0x6FFE, 0xFFFF)],
+            pages,
             ..PROGRAM
         }
-        .run();
-        assert_eq!((vp.r[7], vp.long(0x6FFE)), (1, 0x1_0000));
-        assert_eq!((rs.r[7], rs.long(0x6FFE)), (1, 0x2_0000));
-    }
-
-    #[test]
-    fn etoxm1_of_a_large_number() {
-        let (vp, rs) = Program {
-            code: &[
-                0xF23C, 0x4008, 0x0000, 0x4E20, // FETOXM1.L #20000,FP0
-                0xF200, 0x6400, // FMOVE.S FP0,D0
-                0xF23C, 0x4008, 0xFFFF, 0xB1E0, // FETOXM1.L #-20000,FP0
-                0xF202, 0xA800, // FMOVE.L FPSR,D2
-                0xF201, 0x6400, // FMOVE.S FP0,D1
-                0x60FE, // BRA.S *
-            ],
-            ..PROGRAM
-        }
-        .run();
-        assert_eq!((vp.r[0], vp.r[1]), (0x7F80_0000, 0xBF80_0000));
-        assert_eq!((rs.r[0] & 0x7FFF_FFFF, rs.r[1]), (0x7FFF_FFFF, 0xBF80_0000));
-        // INEX2: it is not exactly -1.
-        assert_eq!((vp.r[2] & 0x200, rs.r[2] & 0x200), (0x200, 0));
-    }
-
-    /// FTAN of 2^-140 in single precision. Below single range, so UNFL.
-    #[test]
-    fn a_tiny_operand_loses_its_underflow() {
-        let (vp, rs) = Program {
-            code: &[
-                0xF23C, 0x9000, 0x0000, 0x0040, // FMOVE.L #$40,FPCR: single
-                0xF212, 0x480F, // FTAN.X (A2),FP0
-                0xF200, 0xA800, // FMOVE.L FPSR,D0
-                0x60FE, // BRA.S *
-            ],
-            data: &[(0x6000, 0x3F73_0000), (0x6004, 0x8000_0000), (0x6008, 0)],
-            ..PROGRAM
-        }
-        .run();
-        // UNFL and INEX2, with their accrued bits; then only INEX2.
-        assert_eq!((vp.r[0], rs.r[0]), (0x0A28, 0x0208));
-    }
-
-    #[test]
-    fn log10_of_a_thousand_is_not_three() {
-        let (vp, rs) = Program {
-            code: &[
-                0xF23C, 0x9000, 0x0000, 0x0010, // FMOVE.L #$10,FPCR: to zero
-                0xF23C, 0x4015, 0x0000, 0x03E8, // FLOG10.L #1000,FP0
-                0xF200, 0x6000, // FMOVE.L FP0,D0
-                0x60FE, // BRA.S *
-            ],
-            ..PROGRAM
-        }
-        .run();
-        assert_eq!((vp.r[0], rs.r[0]), (3, 2));
-    }
-
-    #[test]
-    fn a_store_takes_a_pc_relative_address() {
-        // FMOVE.P FP0,(d16,PC){#0}; FMOVE.L FPSR,(d16,PC)
-        for cmd in [0x6C00, 0xA800] {
-            let (vp, rs) = Program {
-                code: &[0xF23A, cmd, 0x0100, 0x60FE],
-                ..PROGRAM
-            }
-            .run();
-            assert_eq!((vp.line_f, rs.line_f), (true, false), "{cmd:04x}");
+        .run_with_d0(0x1234_5678);
+        let what = std::format!("{op:04x} {pages:x?}");
+        // Not the memory: this handler does not do the write, and m68k-rs has
+        // already stored the half that was allowed.
+        assert_eq!((end.r, end.pc), (rs.r, rs.pc), "{what}");
+        assert_eq!((end.r[7], end.r[6]), (1, 1), "{what}");
+        assert_eq!((end.r[1] >> 16, end.r[3]), (status, 0x6FFE), "{what}");
+        if op == WRITE {
+            let writeback = (end.r[1] & 0xFFFF, end.r[4], end.r[5]);
+            assert_eq!(writeback, (0x85, 0x6FFE, 0x1234_5678), "{what}");
         }
     }
+}
 
-    /// FATAN, FSINH and FLOG2 where the kernels' double-double fails them.
-    #[test]
-    fn kernels_at_their_limits() {
-        let (vp, rs) = Program {
-            code: &[
-                0xF212, 0x480A, // FATAN.X (A2),FP0
-                0xF200, 0x6400, // FMOVE.S FP0,D0
-                0xF23C, 0x9000, 0x0000, 0x0020, // FMOVE.L #$20,FPCR: round down
-                0xF23C, 0x4002, 0xFFFF, 0xD120, // FSINH.L #-12000,FP0
-                0xF201, 0xA800, // FMOVE.L FPSR,D1
-                0xF23C, 0x4016, 0x0000, 0x0008, // FLOG2.L #8,FP0
-                0xF202, 0x6000, // FMOVE.L FP0,D2
-                0x60FE, // BRA.S *
-            ],
-            data: &[(0x6000, 0x7FFE_0000), (0x6004, 0x8000_0000), (0x6008, 0)],
-            ..PROGRAM
-        }
-        .run();
-        assert_eq!((vp.r[0], vp.r[2]), (0x3FC9_0FDB, 3));
-        assert_eq!((rs.r[0] & 0x7FFF_FFFF, rs.r[2]), (0x7FFF_FFFF, 2));
-        // Down from the largest number is infinity.
-        const INFINITE: u32 = 1 << 25;
-        assert_eq!((vp.r[1] & INFINITE, rs.r[1] & INFINITE), (INFINITE, 0));
+/// Squaring the largest number leaves one bit far below the guard and round
+/// bits. A real A4000 saves it as the sticky bit (m68k-rs issue 326).
+#[test]
+fn an_overflow_frame_keeps_the_sticky_bit() {
+    let vp = Program {
+        code: &[
+            0xF23C, 0x9000, 0x0000, 0x1000, // FMOVE.L #$1000,FPCR: OVFL
+            0xF212, 0x4800, // FMOVE.X (A2),FP0
+            0xF200, 0x0023, // FMUL.X FP0,FP0
+            0xF313, // FSAVE (A3)
+            0x60FE, // BRA.S *
+        ],
+        data: &[
+            (0x6000, 0x7FFE_0000),
+            (0x6004, 0xFFFF_FFFF),
+            (0x6008, 0xFFFF_FFFF),
+        ],
+        ..PROGRAM
     }
+    .agreed();
+    assert_eq!(vp.long(0x7000) >> 16, 0x4160);
+    assert_eq!(vp.long(0x7020), 0xFFFF_FFFE);
+    assert_eq!(vp.mem[0x703D], 0x80);
 }
 
 fn env(name: &str, default: u64) -> u64 {

@@ -469,7 +469,8 @@ impl Fpu {
         let shown = raw.map(|n| {
             let (exp, mant, rest) = if vector == VEC_OVFL {
                 let (exp, mant, _) = n.rounded(self.env().mode, self.precision(kind, cmd));
-                (exp, mant, 0)
+                // Guard and round go into the rounding; the sticky bit stays.
+                (exp, mant, n.rest & (u64::MAX >> 2))
             } else {
                 (n.exp, n.mant, n.rest)
             };

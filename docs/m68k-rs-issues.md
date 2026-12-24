@@ -5,36 +5,31 @@ session working on m68k-rs reproduced 1-6 on upstream master (`c5f6709`),
 checked them against the manual, and filed them the same day with the user's
 approval at <https://github.com/benletchford/m68k-rs>. Links are below.
 
-Our pin since then is upstream `2de671b` (0.19.0 and 16 commits) plus `no_std`,
-revision `d8a7e1c` of the fork. It was `db9cde9` (0.18.4), on which every
-issue here was found.
+All of them are fixed in our pin since 2026-12-24: upstream `435a93d` (0.19.0
+and 23 commits) plus `no_std`, revision `9e93a1c` of the fork. Before that it
+was `2de671b` (from 2026-12-23) and `db9cde9` (0.18.4), on which 1-16 were
+found.
 
-| Issue | Upstream | On our pin |
-|---|---|---|
-| 1, 2, 3 | #329, PR #343 open | wrong |
-| 4 | #330 | fixed |
-| 5, 7 | PR #333 | fixed |
-| 6 | #331 | fixed |
-| 8, 9, 10, 11, 13, 14 | #344-#348, #350 | fixed |
-| 12 | #348 | fixed, but for stores to PC-relative addresses |
-| 15, and FATAN and FSINH of 16 | #358, fixed after our pin | wrong |
-| 16, FLOG2 and FLOG10 | #359, fixed after our pin | wrong |
-| 17 | #364, #365 open | wrong |
+| Issue | Upstream |
+|---|---|
+| 1, 2, 3 | #329, PR #343 |
+| 4 | #330 |
+| 5, 7 | PR #333 |
+| 6 | #331 |
+| 8, 9, 10, 11, 13, 14 | #344-#348, #350 |
+| 12 | #348, and #365 for stores to PC-relative addresses |
+| 15, and FATAN and FSINH of 16 | #358 |
+| 16, FLOG2 and FLOG10 | #359 |
+| 17 | #364, PR #367; #365, PR #366 |
 
-The reproductions of what is still wrong are the tests in
-`mod known_bugs`, `crates/m68k-vp/src/fuzz.rs`:
-
-```sh
-cargo test --release -p m68k-vp known_bugs
-```
-
-Each pins what m68k-rs does today, so it fails when a new pin fixes the bug.
-Then move it out of that module and have it use `agreed()`, as the fixed ones
-do now, and update this file. All are for the 68040; none has been seen to
+The descriptions below are of m68k-rs before its fixes. Each names a test in
+`crates/m68k-vp/src/fuzz.rs`, which now has both cores agree (`agreed()`).
+For a new mistake of m68k-rs, add a test that pins what it does, so that it
+fails when a new pin has the fix. All are for the 68040; none has been seen to
 affect a Kickstart boot. "Correct" is our reading of the MC68040 User's
 Manual, not a measurement on hardware.
 
-Comparing in the other direction, the new pin showed four things that
+Comparing in the other direction, the new pins showed seven things that
 `m68k-vp` had wrong (`docs/cpu-core-c2.md`, "Found on the way").
 
 ## 1. One instruction with several absorbed writes never finishes
@@ -73,7 +68,7 @@ Suggested fix: on that restart, read what was read the first time.
 
 Filed as [#329](https://github.com/benletchford/m68k-rs/issues/329).
 
-`half_a_split_write_stored_before_the_refusal`
+`half_a_split_write_is_stored_before_the_refusal`
 
 `ADDQ.L #1` on `$0000FFFF` two bytes before a page end, with the second page
 write-protected. `write_32` stores the first word, then the second faults.
@@ -83,7 +78,9 @@ the restart reads `$0001FFFF` and stores `$00020000`, not `$00010000`.
 The manual supports that final value, but says the access to the first page
 happens twice. So storing early is not itself wrong; reading it back is.
 
-One fix: translate every part for writing before storing any.
+One fix: translate every part for writing before storing any. `m68k-vp` does
+that. m68k-rs still stores the first part, and has the restart skip it, so
+until the handler returns the two differ in memory.
 
 ## 4. The address error frame is not translated
 
@@ -185,7 +182,7 @@ rounding mode, though e^x - 1 is never exactly -1. `exp`, `sinh` and `cosh` in
 of `exp_dd` overflows (in `dd::split`) or vanishes. `m68k-vp`'s copy of
 the file has the missing checks. Related and minor: `tanh` above 32 returns 1
 in every rounding mode, where rounding toward zero should give the number
-below. `m68k-vp` does that too.
+below. `m68k-vp` did that too, until 2026-12-24.
 
 **16. FATAN, FSINH and FLOG2 at their limits.** `kernels_at_their_limits`
 
@@ -199,7 +196,7 @@ Three more in `transcendental.rs`, found by review of our copy:
   down or to zero can give the number just below. log2(8) rounds to 2.99..., and an FINTRZ
   after it gives 2.
 - FLOG10 of a power of ten likewise, as the m68k-rs session found:
-  `log10_of_a_thousand_is_not_three`. `m68k-vp` had this too.
+  `log10_of_a_thousand_is_three`. `m68k-vp` had this too.
 
 **17. Left over from the fixes for 12 and 14.** Found with the new pin. The
 m68k-rs session reproduced both on upstream master (`581092e`) and filed them
@@ -207,16 +204,16 @@ on 2026-12-24, as
 [#364](https://github.com/benletchford/m68k-rs/issues/364) and
 [#365](https://github.com/benletchford/m68k-rs/issues/365).
 
-- `a_tiny_operand_loses_its_underflow`. `tiny_operand` in `transcendental.rs`
+- `a_tiny_operand_can_underflow`. `tiny_operand` in `transcendental.rs`
   clears UNFL unless the operand is denormalized. Since issue 14 was fixed the
   result can be below single or double range, which is an underflow: FTAN of
   2^-140 in single precision sets INEX2 only. The value is right. The m68k-rs
   session found the same in FSIN, FATAN, FASIN, FSINH, FTANH, FATANH, FETOXM1
   and FLOGNP1, and in double precision.
-- `a_store_takes_a_pc_relative_address`. FMOVE of a data register, in
+- `a_store_refuses_a_pc_relative_address`. FMOVE of a data register, in
   any format, and stores of the control registers to `(d16,PC)` or
-  `(d8,PC,Xn)` still run instead of taking Line-F. The new check of addressing
-  modes covers FMOVEM.X only, and on the 68030 and 68060 not even that, as the
+  `(d8,PC,Xn)` still ran instead of taking Line-F. The new check of addressing
+  modes covered FMOVEM.X only, and on the 68030 and 68060 not even that, as the
   m68k-rs session found. `m68k-vp` takes Line-F for all of them.
 
 ## Not certain, or minor
@@ -231,9 +228,13 @@ on 2026-12-24, as
   NaNs (9.2.1) and clear FPCR (9.2.2); `CpuCore::reset` did neither. Filed as
   #349, fixed.
 
+- **FETOXM1 above 11,000**, since the fix for 15. Rounded down, 11,145 gives a
+  last digit one too high: exactly, the significand is `$E4875026884CF94D`.81,
+  and m68k-rs gives `...4E`. `exp_scaled` is less exact than `expm1_df`, which would
+  do up to about 11,333. Not filed.
 - **Frame for a split access** (part of #329). The manual (8.4.6.4) wants the address and
-  size of the whole operand. m68k-rs reports the refused part: `$6000`, word,
-  for a long at `$5FFE`. `m68k-vp` does the same as m68k-rs.
+  size of the whole operand. Both cores reported the refused part, `$6000`, word,
+  for a long at `$5FFE`, and both follow the manual since 2026-12-24.
 - **T0 and CINV, CPUSH, STOP, FSAVE, FRESTORE, FMOVEM, and an FDBcc that does
   not branch.** The same table lists them as traced. m68k-rs traces none of
   them (the m68k-rs session ran one form of each). `m68k-vp` traced all but the

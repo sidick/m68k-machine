@@ -806,16 +806,16 @@ fn tanh(x: X80, ctx: RoundCtx, f: &mut ExcFlags) -> X80 {
         return x; // tanh(+-0) = +-0
     }
     if x.is_inf() || x.to_f64().abs() > 32.0 {
-        // |x| large: tanh -> +-1 (inexact for finite x).
         let one = if x.is_neg() {
             softfloat::neg(one_x80())
         } else {
             one_x80()
         };
-        if !x.is_inf() {
-            f.raise(ExcFlags::INEX2);
+        if x.is_inf() {
+            return one;
         }
-        return one;
+        // Closer to 1 than any precision shows, but below it.
+        return softfloat::round_inexact(one, false, ctx, f);
     }
     // tanh(x) = (e^{2x}-1)/(e^{2x}+1) = u/(u+2), u = expm1(2x).
     let two_x = softfloat::scale(x, 1, RoundCtx::NEAREST_EXT, &mut noflags());
@@ -1334,6 +1334,19 @@ mod tests {
             let v = at(x, RoundMode::Nearest);
             let e = exp(fx(x), rn(), &mut noflags());
             assert_eq!((v.0, v.1), (e.se, e.mant), "{x}");
+        }
+    }
+
+    #[test]
+    fn tanh_of_a_large_operand_is_below_one() {
+        for (x, mode, want) in [
+            (40.0, RoundMode::Nearest, (0x3FFF, 1 << 63)),
+            (40.0, RoundMode::Zero, (0x3FFE, u64::MAX)),
+            (-40.0, RoundMode::Zero, (0xBFFE, u64::MAX)),
+        ] {
+            let mut f = noflags();
+            let v = eval_unary(0x09, from_f64(x), RoundCtx { mode, bits: 64 }, &mut f).unwrap();
+            assert_eq!(((v.se, v.mant), f.0), (want, ExcFlags::INEX2), "{x}");
         }
     }
 
