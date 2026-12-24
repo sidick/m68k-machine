@@ -59,9 +59,13 @@ const TRIES: usize = 15;
 const LATEST: u64 = 2000;
 /// And it counts what the processor gets done in this long, 2 ms, with either tick in turn,
 /// this many times, and compares the medians: other work makes a count too low, and ticks
-/// held up make it too high. The fast tick may cost a tenth: a guest that sleeps now and then pays it too.
+/// held up make it too high. A change of tick gets 1 ms to settle first.
 const COUNTED: u64 = 20_000;
-const COUNTS: usize = 5;
+const COUNTS: usize = 15;
+const SETTLED: u64 = 10_000;
+/// The fast tick may cost this much, in percent: a guest that sleeps now and then pays it
+/// too. Under HVF it is 0 to 9, and with QEMU emulating a PC 23 to 30.
+const DEAREST: u64 = 15;
 
 pub struct Sleeper {
     timer: NonNull<TimerArch>,
@@ -139,7 +143,7 @@ impl Sleeper {
         without.sort_unstable();
         let (with, without) = (with[COUNTS / 2], without[COUNTS / 2].max(1));
         let cost = 100 - (with * 100 / without).min(100);
-        if cost > 10 {
+        if cost > DEAREST {
             return Err("firmware's timer takes too much of the processor");
         }
         let trial = Trial {
@@ -177,6 +181,8 @@ impl Sleeper {
 
     /// How often the clock can be read in [`COUNTED`].
     fn work(&self) -> u64 {
+        let settled = (self.now)() + self.count(SETTLED);
+        while (self.now)() < settled {}
         let until = (self.now)() + self.count(COUNTED);
         let mut n = 0;
         while (self.now)() < until {

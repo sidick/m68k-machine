@@ -87,10 +87,11 @@ timer (`sleep.rs`). On ARM64 under HVF an idle Workbench then takes 12% of a hos
 core, where it used to take all of it.
 
 The board tries the timer at the start, and spins as before if it is late or takes
-more than a tenth of the processor. The serial log says which (`interactive: idle
+more than 15% of the processor. The serial log says which (`interactive: idle
 ...`). It spins on x86-64 under TCG: on macOS QEMU wakes up 1.5 ms late, and on
 Linux the ticks cost about a quarter of the emulated processor. KVM and real PCs
-have not been measured.
+have not been measured. The choice is made once: started on a busy host, it may spin
+until the next start.
 
 ## Watching and driving it over VNC
 
