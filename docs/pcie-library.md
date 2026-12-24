@@ -1336,4 +1336,34 @@ The log says which it was.
 that unmodified driver on QEMU's virtio-net card: `VNetTest` sends a frame out of
 the virtual machine, `scripts/net-reply-peer.py` answers it, and on x86 the card
 must have interrupted by MSI-X. This is the first network traffic from the guest
-that leaves the machine. No protocol stack has run over it on this board yet.
+that leaves the machine. A TCP/IP stack runs over it too (§14.6).
+
+### 14.6 TCP/IP: PrismNet
+
+**Proven 2026-12-24.** [PrismNet](https://github.com/lainejones/PrismNet) 1.0.23, a
+TCP/IP stack for AmigaOS with its own `bsdsocket.library`, runs on this board over
+Emu68's `virtionet.device`, under a real Kickstart. It is GPL-3.0-only: we run its
+released binaries unmodified, and copy nothing from it. Nothing in the machine had
+to change for it.
+
+`scripts/test-q35-prismnet.sh` (by hand, as it needs a Kickstart ROM) boots with QEMU's
+user network. The guest gets its address by DHCP, pings, downloads 1.5 MB whose MD5
+must be right, and uploads 512 KB to a sink that counts; on x86 the card must have
+interrupted by MSI-X. By hand, on ARM: a name looked up by DNS and a page fetched from
+the internet, and PrismNet's monitor on the Workbench of a virtio-gpu, so that two
+drivers share `pcie.library`. `scripts/patch-prismnet-hdf.sh` makes such a disk.
+
+One run each on an Apple silicon Mac, from PrismNet's `httpbench`:
+
+| QEMU | ping | download | upload | connections |
+|---|---|---|---|---|
+| x86, emulated (MSI-X) | 6.2 ms | 710 KB/s | 558 KB/s | 96/s |
+| ARM, emulated (INTx) | 3.0 ms | 967 KB/s | 989 KB/s | 170/s |
+| ARM, HVF (INTx) | 0.5 ms | 1894 KB/s | 10188 KB/s | 1554/s |
+
+**Downloads start slowly on QEMU's user network, and that is not ours.** A packet
+capture shows three waits, about 0.7 s in all, at the start of a download. PrismNet acknowledges
+every 8 full segments, or at once when the sender sets PSH
+(its `docs/PERFORMANCE.md`). QEMU's user network rarely does (4 of 4168 data segments in the capture), so
+while it sends fewer than 8 segments at a time it waits for PrismNet's 250 ms timer. What follows is much
+faster than the average in the table. Whether other networks show it was not tried.
