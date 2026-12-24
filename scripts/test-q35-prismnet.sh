@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# TCP/IP on the PC board, end to end (docs/pcie-library.md section 14.6): Kickstart
+# on q35 (ARCH=aarch64: on virt), PrismNet's released binaries over Emu68's unmodified
+# virtionet.device on QEMU's virtio-net card. It gets its address by DHCP, pings,
+# downloads a file whose checksum must be right, and uploads to a sink that counts.
+# The guest's own output is read back from its disk.
+#
+# Needs what test-q35-virtionet.sh needs, plus a PrismNet release unpacked in
+# nondistribution/prismnet/PrismNet ($PRISMNET), from
+# https://github.com/lainejones/PrismNet/releases. Run by hand.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR/.."
+# shellcheck source=lib/xdf.sh
+. scripts/lib/xdf.sh
+xdf_find
+
+ROM="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}"
+[ -f "$ROM" ] || { echo "error: Kickstart ROM $ROM not found" >&2; exit 1; }
+HTTP_PORT="${HTTP_PORT:-27161}" SINK_PORT="${SINK_PORT:-27162}" UPLOAD_KB=512
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-q35-prismnet.XXXXXX")"
+PEER=
+trap '[ -z "$PEER" ] || kill "$PEER" 2>/dev/null; pkill -f "qemu-system-.*$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+
+head -c 1500000 /dev/urandom >"$TMP/data.bin"
+SUM="$(python3 -I -c 'import hashlib,sys; print(hashlib.md5(open(sys.argv[1],"rb").read()).hexdigest())' "$TMP/data.bin")"
+cat >"$TMP/lines" <<EOF
+FailAt 31
+C:PrismNet START >SYS:net.log
+C:PrismNet STATUS >>SYS:net.log
+C:ping 10.0.2.2 COUNT=3 >>SYS:net.log
+C:wget -O RAM:data.bin http://10.0.2.2:$HTTP_PORT/data.bin >>SYS:net.log
+C:MD5Sum RAM:data.bin >>SYS:net.log
+C:httpbench 10.0.2.2 PORT=$HTTP_PORT PATH=/data.bin COUNT=3 CONNECTS=20 UPLOAD=$UPLOAD_KB SINKPORT=$SINK_PORT >>SYS:net.log
+C:PrismNet LOG >>SYS:net.log
+C:PrismNet STATUS >>SYS:net.log
+C:wget -q -O RAM:done http://10.0.2.2:$HTTP_PORT/done >>SYS:net.log
+FailAt 10
+EOF
+./scripts/patch-prismnet-hdf.sh "${PRISMNET:-nondistribution/prismnet/PrismNet}" "$TMP/boot.hdf" "$TMP/lines" >/dev/null
+
+: >"$TMP/peer.log"
+python3 -I scripts/net-http-peer.py "$HTTP_PORT" "$SINK_PORT" "$TMP/data.bin" "$TMP/peer.log" &
+PEER=$!
+
+LOG="${SERIAL_LOG:-$TMP/serial.log}"
+M68K_CFG=vm/M68K.CFG KICKSTART_ROM="$ROM" BUILD_PROFILE=release \
+    ./scripts/run-qemu-q35.sh \
+    -drive "file=$TMP/boot.hdf,if=none,id=boot,format=raw" \
+    -device virtio-blk-pci,drive=boot \
+    -netdev user,id=net -device virtio-net-pci,netdev=net,disable-legacy=on,romfile= \
+    ${QEMU_EXTRA:-} >"$LOG" 2>&1 &
+QPID=$!
+DONE=
+for _ in $(seq "${TIMEOUT:-400}"); do
+    grep -q "^get /done" "$TMP/peer.log" && { DONE=1; break; }
+    kill -0 "$QPID" 2>/dev/null || break
+    sleep 1
+done
+sleep 5 # the file system writes back
+kill "$QPID" 2>/dev/null || true
+wait "$QPID" 2>/dev/null || true
+
+fail() { echo "FAIL: $1" >&2; exit 1; }
+"$XDFTOOL" -r "$TMP/boot.hdf" read net.log "$TMP/net.log" >/dev/null 2>&1 || { tail -5 "$LOG" >&2; fail "no net.log on the guest's disk; the end of the serial log is above"; }
+echo "--- the guest"; cat "$TMP/net.log"; echo "--- this side"; cat "$TMP/peer.log"
+[ -n "$DONE" ] || fail "the guest did not get to its last request"
+grep -qi "$SUM" "$TMP/net.log" || fail "the downloaded file's checksum is not $SUM"
+grep -q "^sink $((UPLOAD_KB * 1024))\$" "$TMP/peer.log" || fail "the upload did not arrive whole"
+if [ "${ARCH:-x86_64}" = x86_64 ]; then
+    COUNT="$(grep -aoE '[0-9]+ MSI or MSI-X interrupt' "$LOG" | tail -1 || true)"
+    [ -n "$COUNT" ] || fail "the card did not interrupt by MSI-X"
+    echo "$COUNT(s) from the card"
+fi
+echo "ALL PASS: PrismNet over Emu68's virtionet.device, on QEMU's virtio-net"

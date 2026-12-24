@@ -24,6 +24,8 @@ skipped forever while still reporting success.
 | `kickstart-46.143.rom` | A byte-swapped image, which is why it is here: it is the fixture for the transparent byte-swap path | as above |
 | `kickstart-47.7.rom` | Kickstart 3.2's first release | as above |
 | `emu68/virtionet.device` | Emu68's own, unmodified `virtionet.device` (MPL-2.0), run against this project's `pcie.library` | `scripts/build-emu68-virtionet.sh` (fetches and builds their source; also writes `emu68/PROVENANCE.txt`). Not licensed media, but kept out of the tree: it is their work, run as-is, never part of this repository |
+| `prismnet/PrismNet/` | A release of [PrismNet](https://github.com/lainejones/PrismNet), unpacked (GPL-3.0-only; run, never copied from) | Its `.lha`, unpacked here with `lha` |
+| `m68k-machine-prismnet.hdf` | A disk with PrismNet over Emu68's `virtionet.device`, for the UEFI board | `scripts/patch-prismnet-hdf.sh nondistribution/prismnet/PrismNet` |
 | `m68k-machine-emu68-virtionet.hdf` | The image that driver is tested from | `scripts/patch-emu68-virtionet-hdf.sh` |
 | `amigaports/virtiogfx.card` | AmigaPorts' unmodified Picasso96 driver for QEMU's virtio-gpu (MPL-2.0), run against this project's `pcie.library` | `scripts/build-virtiogfx-card.sh` (builds their source in their CI's docker image; also writes `amigaports/virtiogfx-PROVENANCE.txt` and their licence). Their work, run as-is, never part of this repository |
 | `m68k-machine-virtiogfx.hdf` | `m68k-machine.hdf` with that card, a `VirtioGFX` monitor and a screen mode that opens Workbench on the GPU | `scripts/patch-virtiogfx-hdf.sh` |

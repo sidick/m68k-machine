@@ -169,7 +169,7 @@ In the order that closes the most for the least, with the owner's open decisions
 
 1. **Run the try-it image under KVM on a Linux x86 box** (and an ARM one if there is one). Hours, not days; turns "should work" into a proven half of Phase 4's exit, and the same box gives the owed Linux fault-cost number.
 2. **RTG on the UEFI board.** The QEMU route runs (`virtiogfx.card`, above). Left: make the GPU's head the one the user sees, then the native track (attach `rtgboard`, present through GOP), which is what bare metal needs. Closes the larger of the two gaps to "basically usable".
-3. **Network on the UEFI board** with virtio-net-pci (the driver runs and exchanges frames with the host since 2026-12-24, `scripts/test-q35-virtionet.sh`; left: a TCP/IP stack over it), then `e1000`/`rtl8139`, using the AmigaPorts `pcie.library` drivers listed under Phase 4: the project's first path to a real network. Closes the other.
+3. **Network on the UEFI board** with virtio-net-pci (the driver runs and exchanges frames with the host since 2026-12-24, `scripts/test-q35-virtionet.sh`, and PrismNet runs TCP/IP over it, `scripts/test-q35-prismnet.sh`), then `e1000`/`rtl8139`, using the AmigaPorts `pcie.library` drivers listed under Phase 4: the project's first path to a real network. Closes the other.
 4. **Boot the image on a real PC from USB.** Phase 5's first step as a test; what breaks (input, most likely) sets Phase 5's real scope and feeds ADR 0001.
 5. **VFIO and the period-card rig** on an IOMMU-capable x86 box, after `prometheus.library` on real ECAM, with MSI/MSI-X delivered as real interrupts on the x86 UEFI board.
 6. **Rock 5B:** the week-one checks, the image under KVM, the image on edk2-rk3588, and the interpreter numbers.
