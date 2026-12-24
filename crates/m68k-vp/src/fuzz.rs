@@ -333,6 +333,7 @@ impl Case {
         cpu.sp[6] = 0x1E00;
         cpu.pc = self.pc;
         self.fpu.give(&mut cpu);
+        cpu.cacr = CACR_IE; // as in `load`, for a MOVEC that reads it
         if let Some(m) = &self.mmu {
             cpu.mmu_tc = m.tc;
             [cpu.itt0, cpu.itt1, cpu.dtt0, cpu.dtt1] = m.ttr;

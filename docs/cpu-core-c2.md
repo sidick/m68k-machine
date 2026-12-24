@@ -27,8 +27,26 @@ backup: `--cpu-core m68k-rs`, or the boards' `m68k-rs` feature.
 
 | Missing | What happens instead |
 |---|---|
-| Code changed without a cache flush, with the instruction cache on | the old translation keeps running. Only CINV/CPUSH naming the instruction cache, or MOVEC to CACR, discards code. The proposal's §4.7 source check is not built |
 | Bus errors | only the MMU raises them; absent memory is open bus |
+
+## Code changed without a flush
+
+CINV and CPUSH naming the instruction cache, and MOVEC to CACR, discard all
+decoded code. A guest that changes code without one of them is wrong, but often
+gets away with it on a 68040, whose 4 KB cache soon forgets the old code. Decoded
+blocks used to stay until the next flush, however long that was.
+
+So each block's source is compared, by a hash, the first time it is used in each
+epoch of 2^14 instructions, and decoded again if it has changed. Old code can
+still run for the rest of an epoch, as it can on a real one. An epoch ends with a
+run of the core, not inside it, and is counted in instructions, not time.
+`BlockCache::check_every` sets its length; 0 turns the check off. The runner's
+`cpu-core vp:` line counts the blocks found changed:
+none in any replay or live boot of our Kickstart and AROS images, so what this
+protects is software not tried yet.
+
+It costs 1-3% of CoreMark, and the change as a whole about 3%: 842 and 855
+before, 816 and 826 after, 837 and 834 with the check off (two runs each, in turn).
 
 With the guest's instruction cache off (CACR bit 15), as after reset, nothing is kept: every
 instruction is decoded when it runs. AROS depends on that. It patches
