@@ -1322,7 +1322,8 @@ calls carry 32 bits (§7.2); Emu68's `virtionet.device` does so, and could not
 open its card.
 
 So in interactive mode the board now moves the guest's 64-bit BARs from above
-4 GiB to free room in the root bridge's lower window, after firmware's drivers
+4 GiB to free room in the window the bridge tells the guest of (`WINDOW_BASE`), if
+that is the one of bus 0's root bridge, after firmware's drivers
 have let go and before the guest sees the bus (`pci::lower_bars`,
 `EcamBackend::move_bar`). What is free it learns from firmware
 (`EFI_PCI_IO_PROTOCOL.GetBarAttributes`, which has every BAR's size) and from the

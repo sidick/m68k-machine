@@ -38,17 +38,31 @@ M68K_CFG=vm/M68K.CFG KICKSTART_ROM="$ROM" BUILD_PROFILE=release \
     -netdev "dgram,id=net,local.type=inet,local.host=127.0.0.1,local.port=$GUEST_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$PEER_PORT" \
     -device virtio-net-pci,netdev=net,disable-legacy=on,romfile= >"$LOG" 2>&1 &
 QPID=$!
-./scripts/ci-grep-serial.sh "VNETTEST result" "$LOG" 600 "$QPID" || true
-sleep 3 # for the next progress line, which counts the interrupts
+# Wait for the text $1, at most $2 seconds. Not ci-grep-serial.sh, which ends QEMU as
+# soon as it has seen it.
+wait_for() {
+    for _ in $(seq "$2"); do
+        grep -qaF "$1" "$LOG" && return 0
+        kill -0 "$QPID" 2>/dev/null || return 1
+        sleep 1
+    done
+    return 1
+}
+if wait_for "VNETTEST result" 600 && [ "${ARCH:-x86_64}" = x86_64 ]; then
+    # The next progress line counts the interrupts.
+    wait_for "MSI or MSI-X interrupt(s)" 20 || true
+fi
+kill "$QPID" 2>/dev/null || true
 pkill -f "qemu-system-.*$TMP" 2>/dev/null || true
 
-awk '!s[$0]++' "$LOG" | grep -aE "VNETTEST|IRQ SELFTEST|no MSI|takes MSI|1af4:1041" | sed 's/GUEST | //' | cut -c1-150
+awk '!s[$0]++' "$LOG" | grep -aE "VNETTEST|IRQ SELFTEST|no MSI|takes MSI|1af4:1041" | sed 's/GUEST | //' | cut -c1-150 || true
 fail() { echo "FAIL: $1" >&2; exit 1; }
+grep -qa "VNETTEST result" "$LOG" || { tail -5 "$LOG" >&2; fail "VNetTest gave no result; the end of the log is above"; }
 grep -qa "VNETTEST result: ALL PASS" "$LOG" || fail "VNetTest did not report ALL PASS"
 grep -qa "M68KVNET-RX-REPLY-0001" "$LOG" || fail "the peer's answer did not reach the guest"
 grep -q "^frame ffffffffffff.*88b5" "$TMP/peer.log" || fail "the guest's frame did not reach the peer"
 if [ "${ARCH:-x86_64}" = x86_64 ]; then
-    COUNT="$(grep -aoE '[0-9]+ MSI or MSI-X interrupt' "$LOG" | tail -1)"
+    COUNT="$(grep -aoE '[0-9]+ MSI or MSI-X interrupt' "$LOG" | tail -1 || true)"
     [ -n "$COUNT" ] || fail "the card did not interrupt by MSI-X"
     echo "$COUNT(s) from the card"
 fi

@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 
 use machine_core::acpi::{find_ecam, EcamRegion, PhysRead};
-use machine_core::pci::{AccessWidth, Bdf};
+use machine_core::pci::{AccessWidth, Bdf, PciBackend};
 use machine_core::pci_ecam::{find_room, EcamBackend, MemWindow, Mmio};
 use machine_core::pcibridge::{
     features, msg_op, msg_status, reg, status, Personality, APERTURE_BASE_OFFSET,
@@ -116,6 +116,11 @@ fn acpi_rsdp() -> Option<u64> {
 /// The root bridge's memory ranges as firmware assigned them: the only
 /// places the guest's aperture may reach.
 fn root_bridge_windows() -> Vec<MemWindow> {
+    root_bridge_memory(None)
+}
+
+/// The memory ranges of every root bridge, or of the one that has `bus` (of segment 0).
+fn root_bridge_memory(bus: Option<u8>) -> Vec<MemWindow> {
     let mut out = Vec::new();
     let Ok(handles) = boot::find_handles::<PciRootBridgeIo>() else {
         return out;
@@ -142,6 +147,16 @@ fn root_bridge_windows() -> Vec<MemWindow> {
         let Ok(descriptors) = rb.configuration() else {
             continue;
         };
+        let has = |bus: u8| {
+            rb.segment_nr() == 0
+                && descriptors.iter().any(|d| {
+                    matches!(d.resource_range_type, ResourceRangeType::Bus)
+                        && (d.address_min..=d.address_max).contains(&u64::from(bus))
+                })
+        };
+        if bus.is_some_and(|bus| !has(bus)) {
+            continue;
+        }
         for d in descriptors {
             if matches!(d.resource_range_type, ResourceRangeType::Memory) && d.address_length != 0 {
                 out.push(MemWindow {
@@ -367,7 +382,22 @@ fn lower_bars(host: &mut EcamHost, bus: u8, guests: &[Bdf], handles: &[(Bdf, Han
         print_line("PCI: BARs above 4 GiB stay there, as firmware does not say what is free below");
         return;
     };
-    let windows = host.windows().to_vec();
+    // The one window that the guest's library is told of: it leaves alone a BAR that is
+    // elsewhere below 4 GiB. And only if it is this bus's: with several root bridges it
+    // can be another's, where nothing would reach the function.
+    let window = host
+        .host_layout()
+        .map(|layout| MemWindow {
+            base: layout.window_base,
+            len: layout.window_len,
+        })
+        .filter(|window| root_bridge_memory(Some(bus)).contains(window));
+    let Some(window) = window else {
+        print_line(
+            "PCI: BARs above 4 GiB stay there, as this bus has no window that the guest knows",
+        );
+        return;
+    };
     for (bdf, offset, from) in high {
         let name = format!(
             "{:02x}:{:02x}.{} BAR{}",
@@ -377,8 +407,7 @@ fn lower_bars(host: &mut EcamHost, bus: u8, guests: &[Bdf], handles: &[(Bdf, Han
             (offset - 0x10) / 4
         );
         let size = taken.iter().find(|t| t.base == from).map_or(0, |t| t.len);
-        let room = windows.iter().find_map(|w| find_room(*w, &taken, size));
-        match room {
+        match find_room(window, &taken, size) {
             Some(to) if host.move_bar(bdf, offset, to as u32) => {
                 print_line(&format!(
                     "PCI: {name} ({size:#x} bytes) moved from {from:#x} to {to:#x}, within a driver's reach"
