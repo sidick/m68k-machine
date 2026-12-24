@@ -120,6 +120,28 @@ pub struct MemWindow {
     pub len: u64,
 }
 
+/// Where `size` bytes, a power of two, fit in `window` below 4 GiB, aligned to
+/// their size and beside everything in `taken`.
+pub fn find_room(window: MemWindow, taken: &[MemWindow], size: u64) -> Option<u64> {
+    if !size.is_power_of_two() {
+        return None;
+    }
+    let end = window.base.checked_add(window.len)?.min(1 << 32);
+    let mut at = window.base.checked_next_multiple_of(size)?;
+    loop {
+        let past = at.checked_add(size).filter(|past| *past <= end)?;
+        let in_the_way = taken
+            .iter()
+            .map(|t| (t.base, t.base.saturating_add(t.len)))
+            .find(|(from, to)| *from < past && at < *to);
+        match in_the_way {
+            None => return Some(at),
+            // Always further on, as it ends past `at`.
+            Some((_, to)) => at = to.checked_next_multiple_of(size)?,
+        }
+    }
+}
+
 /// Capacity of the allow-list (the root bridge's 32- and 64-bit MMIO
 /// ranges are the realistic content).
 pub const MAX_WINDOWS: usize = 8;
@@ -339,6 +361,38 @@ impl<M: Mmio> EcamBackend<M> {
     /// own use (deciding what to hide), never reachable by the guest.
     pub fn host_config_read(&mut self, bdf: Bdf, offset: u16, width: AccessWidth) -> u32 {
         self.cfg_read(bdf, offset, width)
+    }
+
+    /// Give the 64-bit memory BAR at `offset` another address, below 4 GiB. For the
+    /// board, while nobody uses the function: it does not decode memory
+    /// meanwhile. `false` if there is no such BAR, or it did not take the
+    /// address; it then has its old one.
+    pub fn move_bar(&mut self, bdf: Bdf, offset: u16, to: u32) -> bool {
+        const MEMORY_64: u32 = 0b100;
+        const KIND: u32 = 0b111;
+        const FLAGS: u32 = 0xF;
+        const DECODE_MEMORY: u32 = 1 << 1;
+        let (w16, w32) = (AccessWidth::W16, AccessWidth::W32);
+        if !matches!(offset, 0x10 | 0x14 | 0x18 | 0x1C | 0x20) {
+            return false;
+        }
+        let low = self.cfg_read(bdf, offset, w32);
+        let high = self.cfg_read(bdf, offset + 4, w32);
+        if low & KIND != MEMORY_64 || to & FLAGS != 0 {
+            return false;
+        }
+        let command = self.cfg_read(bdf, OFF_COMMAND, w16);
+        self.cfg_write(bdf, OFF_COMMAND, w16, command & !DECODE_MEMORY);
+        self.cfg_write(bdf, offset, w32, to | low & FLAGS);
+        self.cfg_write(bdf, offset + 4, w32, 0);
+        let moved = self.cfg_read(bdf, offset, w32) & !FLAGS == to
+            && self.cfg_read(bdf, offset + 4, w32) == 0;
+        if !moved {
+            self.cfg_write(bdf, offset, w32, low);
+            self.cfg_write(bdf, offset + 4, w32, high);
+        }
+        self.cfg_write(bdf, OFF_COMMAND, w16, command);
+        moved
     }
 
     /// The ECAM region in use.
@@ -887,6 +941,46 @@ mod tests {
         assert_eq!(b.intx_levels(), 0, "its INTx is the host's");
         // The hide list is untouched and still usable.
         assert!(b.hide(bdf(0, 1, 0)));
+    }
+
+    #[test]
+    fn room_is_found_beside_what_is_taken_and_aligned() {
+        let w = |base, len| MemWindow { base, len };
+        let window = w(0x8000_0000, 0x10_0000);
+        assert_eq!(find_room(window, &[], 0x4000), Some(0x8000_0000));
+        // In any order; the gap at 0x80003000 is too small, that at 0x80005000 not aligned.
+        let taken = [w(0x8000_4000, 0x1000), w(0x8000_0000, 0x3000)];
+        assert_eq!(find_room(window, &taken, 0x4000), Some(0x8000_8000));
+        assert_eq!(find_room(window, &taken, 0x1000), Some(0x8000_3000));
+        assert_eq!(find_room(window, &taken, 0x10_0000), None);
+        assert_eq!(find_room(window, &[w(0, u64::MAX)], 0x1000), None);
+        assert_eq!(find_room(window, &[], 0x3000), None, "not a BAR's size");
+        assert_eq!(find_room(window, &[], 0), None);
+        let across = w(0xFFFF_F000, 0x1_0000);
+        assert_eq!(find_room(across, &[], 0x1000), Some(0xFFFF_F000));
+        assert_eq!(find_room(across, &[], 0x2000), None, "past 4 GiB");
+        assert_eq!(find_room(w(u64::MAX, 1), &[], 0x1000), None);
+    }
+
+    #[test]
+    fn a_64_bit_bar_moves_and_nothing_else_does() {
+        let mut host = Host::default();
+        host.function(0, 3, 0, 0x1AF4, 1, false);
+        let c = host.config.get_mut(&(0, 3, 0)).unwrap();
+        c[0x04] = 6;
+        c[0x14..0x18].copy_from_slice(&0x8115_5000u32.to_le_bytes());
+        c[0x20..0x28].copy_from_slice(&0xC0_0000_400Cu64.to_le_bytes());
+        let (mut b, _) = backend(host);
+        let f = bdf(0, 3, 0);
+        assert!(!b.move_bar(f, 0x14, 0x8000_0000), "a 32-bit BAR");
+        assert!(!b.move_bar(f, 0x24, 0x8000_0000), "its upper half");
+        assert!(!b.move_bar(f, 0x20, 0x8000_0004));
+        assert!(!b.move_bar(bdf(0, 4, 0), 0x20, 0x8000_0000), "nobody there");
+        assert!(b.move_bar(f, 0x20, 0x8000_4000));
+        assert_eq!(b.config_read(f, 0x20, AccessWidth::W32), 0x8000_400C);
+        assert_eq!(b.config_read(f, 0x24, AccessWidth::W32), 0);
+        assert_eq!(b.config_read(f, 0x14, AccessWidth::W32), 0x8115_5000);
+        assert_eq!(b.config_read(f, 0x04, AccessWidth::W16), 6);
     }
 
     /// The board says where messages go and which have come; this only passes it on.

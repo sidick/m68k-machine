@@ -28,8 +28,8 @@ use alloc::vec::Vec;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 
 use machine_core::acpi::{find_ecam, EcamRegion, PhysRead};
-use machine_core::pci::{AccessWidth, Bdf};
-use machine_core::pci_ecam::{EcamBackend, MemWindow, Mmio};
+use machine_core::pci::{AccessWidth, Bdf, PciBackend};
+use machine_core::pci_ecam::{find_room, EcamBackend, MemWindow, Mmio};
 use machine_core::pcibridge::{
     features, msg_op, msg_status, reg, status, Personality, APERTURE_BASE_OFFSET,
 };
@@ -116,6 +116,11 @@ fn acpi_rsdp() -> Option<u64> {
 /// The root bridge's memory ranges as firmware assigned them: the only
 /// places the guest's aperture may reach.
 fn root_bridge_windows() -> Vec<MemWindow> {
+    root_bridge_memory(None)
+}
+
+/// The memory ranges of every root bridge, or of the one that has `bus` (of segment 0).
+fn root_bridge_memory(bus: Option<u8>) -> Vec<MemWindow> {
     let mut out = Vec::new();
     let Ok(handles) = boot::find_handles::<PciRootBridgeIo>() else {
         return out;
@@ -142,6 +147,16 @@ fn root_bridge_windows() -> Vec<MemWindow> {
         let Ok(descriptors) = rb.configuration() else {
             continue;
         };
+        let has = |bus: u8| {
+            rb.segment_nr() == 0
+                && descriptors.iter().any(|d| {
+                    matches!(d.resource_range_type, ResourceRangeType::Bus)
+                        && (d.address_min..=d.address_max).contains(&u64::from(bus))
+                })
+        };
+        if bus.is_some_and(|bus| !has(bus)) {
+            continue;
+        }
         for d in descriptors {
             if matches!(d.resource_range_type, ResourceRangeType::Memory) && d.address_length != 0 {
                 out.push(MemWindow {
@@ -209,13 +224,203 @@ pub fn ecam_region() -> Option<EcamRegion> {
 
 // ---- interactive mode: sharing the bus with the guest -------------------
 
-/// `EFI_PCI_IO_PROTOCOL`, only for `GetLocation`.
+/// `EFI_PCI_IO_PROTOCOL`, only for `GetLocation` and `GetBarAttributes`.
 #[repr(transparent)]
 #[uefi::proto::unsafe_protocol(uefi_raw::protocol::pci::io::PciIoProtocol::GUID)]
 struct PciIo(uefi_raw::protocol::pci::io::PciIoProtocol);
 
 const VENDOR_VIRTIO: u32 = 0x1AF4;
 const DEVICE_VIRTIO_INPUT: u32 = 0x1052;
+
+/// The memory that firmware gave the BARs of a PCI I/O handle's function. Firmware knows
+/// their sizes, so nothing has to be asked of a function that may be at work.
+fn bar_memory(handle: Handle) -> Vec<MemWindow> {
+    /// A QWord address space descriptor (ACPI, "Resource Data Types for ACPI").
+    const DESCRIPTOR: u8 = 0x8A;
+    const DESCRIPTOR_LEN: usize = 46;
+    const TYPE: usize = 3;
+    const BASE: usize = 14;
+    const LENGTH: usize = 38;
+    const MEMORY: u8 = 0;
+
+    let mut out = Vec::new();
+    // SAFETY: as in `pci_location`; `GetBarAttributes` only reports.
+    let Ok(mut io) = (unsafe {
+        boot::open_protocol::<PciIo>(
+            OpenProtocolParams {
+                handle,
+                agent: boot::image_handle(),
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }) else {
+        return out;
+    };
+    let this: *mut uefi_raw::protocol::pci::io::PciIoProtocol = &mut io.0;
+    for bar in 0..6 {
+        let mut list = core::ptr::null_mut();
+        // SAFETY: a valid protocol instance; the attributes may be left out.
+        let status =
+            unsafe { ((*this).get_bar_attributes)(this, bar, core::ptr::null_mut(), &mut list) };
+        let Some(list) = core::ptr::NonNull::new(list.cast::<u8>()) else {
+            continue;
+        };
+        if status.is_success() {
+            // SAFETY: firmware returns a list of descriptors with an end tag, so the
+            // first has its full length if it is one.
+            let first = unsafe {
+                (list.read() == DESCRIPTOR)
+                    .then(|| list.cast::<[u8; DESCRIPTOR_LEN]>().read_unaligned())
+            };
+            if let Some(d) = first.filter(|d| d[TYPE] == MEMORY) {
+                let u64_at = |at: usize| {
+                    let mut bytes = [0; 8];
+                    bytes.copy_from_slice(&d[at..at + 8]);
+                    u64::from_le_bytes(bytes)
+                };
+                let (base, len) = (u64_at(BASE), u64_at(LENGTH));
+                if base != 0 && len != 0 {
+                    out.push(MemWindow { base, len });
+                }
+            }
+        }
+        // SAFETY: firmware allocated it from the pool, for the caller to free.
+        let _ = unsafe { boot::free_pool(list) };
+    }
+    out
+}
+
+/// The memory BARs of a function: offset and address, and whether it is a 64-bit one.
+fn memory_bars(host: &mut EcamHost, bdf: Bdf) -> Vec<(u16, u64, bool)> {
+    let mut out = Vec::new();
+    let header = host.host_config_read(bdf, 0x0E, AccessWidth::W8) & 0x7F;
+    let end = if header == 0 { 0x28 } else { 0x18 };
+    let mut offset = 0x10;
+    while offset < end {
+        let low = host.host_config_read(bdf, offset, AccessWidth::W32);
+        let wide = low & 0b111 == 0b100;
+        let mut address = u64::from(low & !0xF);
+        if wide {
+            address |= u64::from(host.host_config_read(bdf, offset + 4, AccessWidth::W32)) << 32;
+        }
+        if low & 1 == 0 && address != 0 {
+            out.push((offset, address, wide));
+        }
+        offset += if wide { 8 } else { 4 };
+    }
+    out
+}
+
+/// Everything on `bus` that takes up PCI memory. `None` if something does of which
+/// firmware does not say how much.
+fn taken_memory(host: &mut EcamHost, bus: u8, handles: &[(Bdf, Handle)]) -> Option<Vec<MemWindow>> {
+    let mut taken: Vec<MemWindow> = Vec::new();
+    for (_, handle) in handles {
+        taken.extend(bar_memory(*handle));
+    }
+    for n in 0..=u8::MAX {
+        let bdf = Bdf {
+            bus,
+            device: n >> 3,
+            function: n & 7,
+        };
+        if host.host_config_read(bdf, 0, AccessWidth::W16) == 0xFFFF {
+            continue;
+        }
+        for (_, address, _) in memory_bars(host, bdf) {
+            if !taken.iter().any(|t| t.base == address) {
+                return None;
+            }
+        }
+        let bridge = host.host_config_read(bdf, 0x0E, AccessWidth::W8) & 0x7F == 1;
+        let rom = if bridge { 0x38 } else { 0x30 };
+        if host.host_config_read(bdf, rom, AccessWidth::W32) & 1 != 0 {
+            return None; // an expansion ROM that is switched on
+        }
+        if bridge {
+            // What it passes on to the bus behind it: memory, and prefetchable memory.
+            for offset in [0x20, 0x24] {
+                let range = host.host_config_read(bdf, offset, AccessWidth::W32);
+                let (mut base, mut last) = (
+                    u64::from(range & 0xFFF0) << 16,
+                    u64::from(range & 0xFFF0_0000) | 0xF_FFFF,
+                );
+                if offset == 0x24 && range & 0xF == 1 {
+                    base |= u64::from(host.host_config_read(bdf, 0x28, AccessWidth::W32)) << 32;
+                    last |= u64::from(host.host_config_read(bdf, 0x2C, AccessWidth::W32)) << 32;
+                }
+                if base <= last {
+                    taken.push(MemWindow {
+                        base,
+                        len: last - base + 1,
+                    });
+                }
+            }
+        }
+    }
+    Some(taken)
+}
+
+/// Move the guest's BARs that firmware put above 4 GiB to free room below, where there is
+/// any. The calls of `pcie.library` give a driver 32 bits for a PCI address
+/// (`docs/pcie-library.md` section 7.2), so it could not map them where they are.
+fn lower_bars(host: &mut EcamHost, bus: u8, guests: &[Bdf], handles: &[(Bdf, Handle)]) {
+    const LIMIT: u64 = 1 << 32;
+    let mut high = Vec::new();
+    for bdf in guests {
+        for (offset, address, wide) in memory_bars(host, *bdf) {
+            if wide && address >= LIMIT {
+                high.push((*bdf, offset, address));
+            }
+        }
+    }
+    if high.is_empty() {
+        return;
+    }
+    let Some(mut taken) = taken_memory(host, bus, handles) else {
+        print_line("PCI: BARs above 4 GiB stay there, as firmware does not say what is free below");
+        return;
+    };
+    // The one window that the guest's library is told of: it leaves alone a BAR that is
+    // elsewhere below 4 GiB. And only if it is this bus's: with several root bridges it
+    // can be another's, where nothing would reach the function.
+    let window = host
+        .host_layout()
+        .map(|layout| MemWindow {
+            base: layout.window_base,
+            len: layout.window_len,
+        })
+        .filter(|window| root_bridge_memory(Some(bus)).contains(window));
+    let Some(window) = window else {
+        print_line(
+            "PCI: BARs above 4 GiB stay there, as this bus has no window that the guest knows",
+        );
+        return;
+    };
+    for (bdf, offset, from) in high {
+        let name = format!(
+            "{:02x}:{:02x}.{} BAR{}",
+            bdf.bus,
+            bdf.device,
+            bdf.function,
+            (offset - 0x10) / 4
+        );
+        let size = taken.iter().find(|t| t.base == from).map_or(0, |t| t.len);
+        match find_room(window, &taken, size) {
+            Some(to) if host.move_bar(bdf, offset, to as u32) => {
+                print_line(&format!(
+                    "PCI: {name} ({size:#x} bytes) moved from {from:#x} to {to:#x}, within a driver's reach"
+                ));
+                taken.push(MemWindow { base: to, len: size });
+            }
+            Some(_) => print_line(&format!("PCI: {name} would not move from {from:#x}")),
+            None => print_line(&format!(
+                "PCI: {name} stays at {from:#x}, as there is no room for its {size:#x} bytes below 4 GiB"
+            )),
+        }
+    }
+}
 
 /// Where a PCI I/O handle's function sits on the bus.
 fn pci_location(handle: Handle) -> Option<Bdf> {
@@ -479,6 +684,15 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle]) -> bool {
             }
         }
     }
+
+    // Nobody uses the guest's functions now.
+    let guests: Vec<Bdf> = devices
+        .iter()
+        .flatten()
+        .filter(|f| !f.bridge && !host.is_hidden(f.bdf))
+        .map(|f| f.bdf)
+        .collect();
+    lower_bars(host, GUEST_BUS, &guests, &pci_handles);
     true
 }
 
