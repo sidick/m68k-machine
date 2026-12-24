@@ -10,31 +10,31 @@ use crate::{Bus, Exit, Ran, Retired, Trap};
 impl VpBus for Bus<'_> {
     #[inline]
     fn read8(&mut self, addr: u32) -> u8 {
-        self.0.read_byte(addr)
+        self.read(addr, |bus| bus.read_byte(addr))
     }
     #[inline]
     fn read16(&mut self, addr: u32) -> u16 {
-        self.0.read_word(addr)
+        self.read(addr, |bus| bus.read_word(addr))
     }
     #[inline]
     fn read32(&mut self, addr: u32) -> u32 {
-        self.0.read_long(addr)
+        self.read(addr, |bus| bus.read_long(addr))
     }
     #[inline]
     fn write8(&mut self, addr: u32, value: u8) {
-        self.0.write_byte(addr, value);
+        self.write(addr, |bus| bus.write_byte(addr, value));
     }
     #[inline]
     fn write16(&mut self, addr: u32, value: u16) {
-        self.0.write_word(addr, value);
+        self.write(addr, |bus| bus.write_word(addr, value));
     }
     #[inline]
     fn write32(&mut self, addr: u32, value: u32) {
-        self.0.write_long(addr, value);
+        self.write(addr, |bus| bus.write_long(addr, value));
     }
     #[inline]
     fn take_boundary_request(&mut self) -> bool {
-        self.0.take_boundary_request()
+        self.boundary_request()
     }
 }
 

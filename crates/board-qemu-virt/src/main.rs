@@ -352,7 +352,7 @@ pub extern "C" fn main() -> ! {
         unsafe { (*addr_of_mut!(CPU_CHIP_RAM)).assume_init_mut() };
 
     let cpu_bus = MachineBus::new(cpu_chip_ram, &GUEST_ROM);
-    let mut bus = Bus(cpu_bus);
+    let mut bus = Bus::new(cpu_bus);
 
     // SAFETY: single-threaded, and no other CPU is alive.
     let mut cpu = Cpu::new(unsafe { &mut *addr_of_mut!(CPU_STORAGE) });
@@ -680,7 +680,7 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
     }
 
     let machine_bus = MachineBus::new(chip_ram, AROS_ROM).with_ext_rom(AROS_EXT_ROM);
-    let mut bus = Bus(machine_bus);
+    let mut bus = Bus::new(machine_bus);
 
     // SAFETY: single-threaded, and no other CPU is alive.
     let mut cpu = Cpu::new(unsafe { &mut *addr_of_mut!(CPU_STORAGE) });

@@ -158,7 +158,7 @@ impl Clock {
 }
 
 impl Host for Clock {
-    fn now(&mut self) -> u64 {
+    fn now() -> u64 {
         Self::count()
     }
 

@@ -6,25 +6,25 @@ use crate::{Bus, Exit, Ran, Retired, Trap};
 
 impl AddressBus for Bus<'_> {
     fn read_byte(&mut self, address: u32) -> u8 {
-        self.0.read_byte(address)
+        self.read(address, |bus| bus.read_byte(address))
     }
     fn read_word(&mut self, address: u32) -> u16 {
-        self.0.read_word(address)
+        self.read(address, |bus| bus.read_word(address))
     }
     fn read_long(&mut self, address: u32) -> u32 {
-        self.0.read_long(address)
+        self.read(address, |bus| bus.read_long(address))
     }
     fn write_byte(&mut self, address: u32, value: u8) {
-        self.0.write_byte(address, value);
+        self.write(address, |bus| bus.write_byte(address, value));
     }
     fn write_word(&mut self, address: u32, value: u16) {
-        self.0.write_word(address, value);
+        self.write(address, |bus| bus.write_word(address, value));
     }
     fn write_long(&mut self, address: u32, value: u32) {
-        self.0.write_long(address, value);
+        self.write(address, |bus| bus.write_long(address, value));
     }
     fn take_boundary_request(&mut self) -> bool {
-        self.0.take_boundary_request()
+        self.boundary_request()
     }
 }
 

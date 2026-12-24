@@ -79,8 +79,8 @@ benchmark image:
 
 | | before | after |
 |---|---|---|
-| CoreMark (iterations/s) | 21.7 | 806 |
-| Simple loops (million instructions/s) | 6.6 | 99 to 389 |
+| CoreMark (iterations/s) | 21.7 | 748 |
+| Simple loops (million instructions/s) | 6.6 | 95 to 395 |
 
 The board takes no interrupts yet, so it waits by spinning: an idle guest uses
 one host core in full, as before.

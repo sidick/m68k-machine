@@ -11,14 +11,14 @@
 //! this module nor a board's run loop has to know which, or on which
 //! architecture it is.
 
-use machine_core::{cia::E_CLOCK_HZ, CPU_CLOCKS_PER_ECLOCK};
+use machine_core::{cia::E_CLOCK_HZ, MachineBus, CPU_CLOCKS_PER_ECLOCK};
 
 use crate::{Bus, Cpu, Exit};
 
 /// The board's clock.
 pub trait Host {
     /// A free-running counter that never goes back.
-    fn now(&mut self) -> u64;
+    fn now() -> u64;
     /// Its rate.
     fn hz(&self) -> u64;
     /// Wait until `now` is `deadline`, or something happens that the guest may
@@ -26,32 +26,81 @@ pub trait Host {
     fn wait_until(&mut self, deadline: u64);
 }
 
-/// The rate of the clocks [`machine_core::MachineBus::tick`] counts.
+/// The rate of the clocks [`MachineBus::tick`] counts.
 const GUEST_HZ: u64 = E_CLOCK_HZ as u64 * CPU_CLOCKS_PER_ECLOCK as u64;
 
 /// The CPU runs this long at most before the host's clock and the interrupt
 /// level are looked at again. A raster line is 64 µs.
 const LONGEST_CHUNK_US: u64 = 50;
-/// And this long at least, however late the next event is. So a host that
-/// cannot keep up still runs the guest between interrupts.
-const SHORTEST_CHUNK_US: u64 = 25;
+/// The CPU gets this many instructions after an event that left an interrupt
+/// pending before the next event, however late that is. So on a host that cannot
+/// keep up, interrupt handlers do not take all the time there is. A fast host
+/// needs a few microseconds for them.
+const SHARE: u32 = 1000;
 /// Bounds for one chunk, in the core's units, should the measured rate be off.
 const SMALLEST_BUDGET: u64 = 64;
 const LARGEST_BUDGET: u64 = 100_000;
 
-/// How far device time may fall behind. More than that is dropped: a burst
-/// of old interrupts helps nobody.
-const LONGEST_BACKLOG_MS: u64 = 100;
+/// How far device time may fall behind, in guest clocks: 100 ms. More than
+/// that is dropped, as a burst of old interrupts helps nobody.
+const LARGEST_BACKLOG: u64 = GUEST_HZ / 10;
+
+/// Device time against the host's clock. It is part of the [`Bus`], so that a
+/// guest looking at the beam or a timer, or starting one, finds the time it is
+/// and not the time it was when the CPU was last let go.
+pub(crate) struct Time {
+    now: fn() -> u64,
+    hz: u64,
+    /// When the host's clock was last read, and the part of a guest clock left
+    /// over from converting it, in 1/`hz`.
+    seen: u64,
+    left_over: u64,
+    /// Guest clocks that have gone by and that the devices have yet to see.
+    owed: u64,
+    /// The guest has brought the next event forward.
+    pub(crate) sooner: bool,
+}
+
+impl Time {
+    fn read(&mut self) -> u64 {
+        let now = (self.now)();
+        // A second is far beyond the backlog, and cannot overflow.
+        let gone = now.saturating_sub(self.seen).min(self.hz);
+        let exact = gone * GUEST_HZ + self.left_over;
+        self.seen = now;
+        self.left_over = exact % self.hz;
+        self.owed = (self.owed + exact / self.hz).min(LARGEST_BACKLOG);
+        now
+    }
+
+    fn pay(&mut self, bus: &mut MachineBus, clocks: u64) {
+        self.owed -= clocks;
+        // Never more than the distance to the next event, which is a u32.
+        bus.tick(clocks as u32);
+    }
+
+    /// Take the devices to the present, but not to their next event: that is
+    /// for [`Pace`] to let happen, between instructions.
+    pub(crate) fn catch_up(&mut self, bus: &mut MachineBus) {
+        self.read();
+        let short_of_event = u64::from(bus.next_event_deadline_clocks()) - 1;
+        self.pay(bus, self.owed.min(short_of_event));
+    }
+
+    /// When the next event is due, by the host's clock as last read.
+    fn due(&self, bus: &MachineBus) -> u64 {
+        let clocks = u64::from(bus.next_event_deadline_clocks()).saturating_sub(self.owed);
+        let exact = (clocks * self.hz).saturating_sub(self.left_over);
+        self.seen + exact.div_ceil(GUEST_HZ)
+    }
+}
 
 /// Keeps a machine's device time and the host's clock together.
 pub struct Pace {
-    hz: u64,
-    /// The host time that device time has reached, and what is left over of
-    /// the last conversion, in units of 1/`GUEST_HZ` ticks.
-    reached: u64,
-    left_over: u64,
     /// Measured speed of the CPU: units of budget per 2^16 ticks.
     rate: u64,
+    /// Instructions the CPU still has to get of its [`SHARE`].
+    share: u32,
     /// Tests lower this: to a simulated clock the CPU is infinitely fast.
     pub(crate) largest_budget: u64,
 }
@@ -65,55 +114,57 @@ pub struct Step {
 
 impl Pace {
     /// Start with device time and the host's clock level.
-    pub fn new(host: &mut impl Host) -> Self {
+    pub fn new<H: Host>(host: &H, bus: &mut Bus) -> Self {
         let hz = host.hz().max(1);
-        Pace {
+        bus.1 = Some(Time {
+            now: H::now,
             hz,
-            reached: host.now(),
+            seen: H::now(),
             left_over: 0,
+            owed: 0,
+            sooner: false,
+        });
+        Pace {
             // One unit per microsecond: too slow a guess only makes the
             // first chunk short.
             rate: (1_000_000 << 16) / hz,
+            share: 0,
             largest_budget: LARGEST_BUDGET,
         }
     }
 
-    fn ticks(&self, us: u64) -> u64 {
-        self.hz * us / 1_000_000
-    }
-
-    /// Host time of the next device event, with its left-over.
-    fn next_event(&self, clocks: u32) -> (u64, u64) {
-        let exact = u64::from(clocks) * self.hz + self.left_over;
-        (self.reached + exact / GUEST_HZ, exact % GUEST_HZ)
-    }
-
-    /// Run the CPU for a moment, then let the next device event happen if it
-    /// is due.
+    /// Run the CPU for a moment, then let the device events happen that are due.
     ///
     /// On [`Exit::Stopped`] the caller either gives up, if nothing can wake the
     /// CPU, or calls [`Self::wait`]. A trap has to be passed to `Cpu::take`.
-    pub fn step(&mut self, cpu: &mut Cpu, bus: &mut Bus, host: &mut impl Host) -> Step {
-        let start = host.now();
-        let (due, _) = self.next_event(bus.0.next_event_deadline_clocks());
-        let time = due.saturating_sub(start).clamp(
-            self.ticks(SHORTEST_CHUNK_US),
-            self.ticks(LONGEST_CHUNK_US).max(1),
-        );
-        let budget =
-            (time.saturating_mul(self.rate) >> 16).clamp(SMALLEST_BUDGET, self.largest_budget);
+    pub fn step(&mut self, cpu: &mut Cpu, bus: &mut Bus) -> Step {
+        let Bus(machine, Some(time)) = bus else {
+            unreachable!("`new` gave the bus its clock")
+        };
+        let start = time.read();
+        let longest = time.hz * LONGEST_CHUNK_US / 1_000_000;
+        let until = (time.due(machine) - time.seen).min(longest);
+        let budget = (until.saturating_mul(self.rate) >> 16)
+            .max(u64::from(self.share))
+            .clamp(SMALLEST_BUDGET, self.largest_budget);
 
-        cpu.set_irq(bus.0.pending_irq_level());
+        cpu.set_irq(machine.pending_irq_level());
         let ran = cpu.run_free(bus, budget as u32);
-        let now = host.now();
+        let Bus(machine, Some(time)) = bus else {
+            unreachable!("`new` gave the bus its clock")
+        };
+        let took = time.read() - start;
         // A chunk cut short says little about the speed.
-        if u64::from(ran.units) >= budget / 2 && now > start {
-            self.rate = ((u64::from(ran.units) << 16) / (now - start)).max(1);
+        if u64::from(ran.units) >= budget / 2 && took > 0 {
+            self.rate = ((u64::from(ran.units) << 16) / took).max(1);
         }
-        // In STOP that is `wait`'s to do: it would otherwise wait for the event
-        // after the one that wakes the CPU.
-        if !matches!(ran.exit, Exit::Stopped) {
-            self.advance(bus, now);
+        if let Exit::Stopped = ran.exit {
+            // Events are `wait`'s to handle now: it would otherwise wait for
+            // the one after the one that wakes the CPU.
+            self.share = 0;
+        } else {
+            self.share = self.share.saturating_sub(ran.instructions.max(1));
+            self.advance(machine, time);
         }
         Step {
             instructions: ran.instructions,
@@ -124,24 +175,30 @@ impl Pace {
     /// The CPU is in STOP: wait for the next device event and let it happen, or
     /// return sooner if the host has something to look at.
     pub fn wait(&mut self, bus: &mut Bus, host: &mut impl Host) {
-        let (due, _) = self.next_event(bus.0.next_event_deadline_clocks());
-        if host.now() < due {
+        let Bus(machine, Some(time)) = bus else {
+            unreachable!("`new` gave the bus its clock")
+        };
+        let now = time.read();
+        let due = time.due(machine);
+        if now < due {
             host.wait_until(due);
+            time.read();
         }
-        let now = host.now();
-        self.advance(bus, now);
+        self.advance(machine, time);
     }
 
-    /// Let one device event happen if it is due. Never more, so that the
-    /// guest gets to see each.
-    fn advance(&mut self, bus: &mut Bus, now: u64) {
-        let clocks = bus.0.next_event_deadline_clocks();
-        let (due, left_over) = self.next_event(clocks);
-        if now < due {
-            return;
+    /// Let the events happen that are due, up to one that leaves an interrupt
+    /// pending: the guest gets to see that before the next.
+    fn advance(&mut self, bus: &mut MachineBus, time: &mut Time) {
+        while self.share == 0 {
+            let event = u64::from(bus.next_event_deadline_clocks());
+            if time.owed < event {
+                break;
+            }
+            time.pay(bus, event);
+            if bus.pending_irq_level() != 0 {
+                self.share = SHARE;
+            }
         }
-        bus.0.tick(clocks);
-        self.left_over = left_over;
-        self.reached = due.max(now.saturating_sub(self.ticks(LONGEST_BACKLOG_MS * 1000)));
     }
 }

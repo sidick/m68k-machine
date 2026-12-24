@@ -817,7 +817,7 @@ fn boot_guest(
         print_line("input: native input card attached");
     }
 
-    let mut bus = Bus(machine_bus);
+    let mut bus = Bus::new(machine_bus);
 
     // SAFETY: single-threaded, and no other CPU is alive.
     let mut cpu = Cpu::new(unsafe { &mut *addr_of_mut!(CPU_STORAGE) });
@@ -1037,13 +1037,13 @@ fn run_interactive(
     let mut display = interactive::Display::open();
     let mut input = interactive::Input::open();
     let mut clock = interactive::Clock::new();
-    let mut pace = Pace::new(&mut clock);
+    let mut pace = Pace::new(&clock, bus);
     let mut shown_frame = bus.0.frames();
     let mut last_progress_frame: u64 = 0;
     let mut overlay_was_cleared = false;
 
     loop {
-        let step = pace.step(cpu, bus, &mut clock);
+        let step = pace.step(cpu, bus);
         *total_instructions += u64::from(step.instructions);
         drain_serial(bus, guest_line);
         match step.exit {
