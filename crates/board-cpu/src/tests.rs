@@ -248,11 +248,36 @@ fn a_long_delay_is_dropped() {
     assert_eq!(u64::from(ran.d[1]), ran.frames);
 }
 
-/// Reading the clock takes longer than a raster line: frames still keep up.
+/// The clock takes longer to read than a raster line lasts, so events are always
+/// overdue. The guest runs between them all the same.
 #[test]
-fn several_events_can_be_overdue() {
-    let ran = paced(COUNTER, Simulated::default(), 100 * US, 500, 0);
-    assert_eq!((ran.frames, ran.d[1]), (25, 25));
+fn a_slow_host_does_not_starve_the_guest() {
+    let ran = paced(COUNTER, Simulated::default(), 100 * US, 2000, 0);
+    let lines = ran.frames * 312;
+    assert!(lines > 1000, "{lines}");
+    assert!(u64::from(ran.d[0]) > 40 * lines, "{} {lines}", ran.d[0]);
+}
+
+/// A guest that watches the beam sees every line, also those that went by while the
+/// host was away for 5 ms.
+#[test]
+fn no_line_is_skipped() {
+    #[rustfmt::skip]
+    let code = [
+        0x1039, 0x00DF, 0xF006,             // MOVE.B VHPOSR,D0
+        0xB200,                             // CMP.B D0,D1
+        0x67F6,                             // BEQ.S *-8
+        0x1200,                             // MOVE.B D0,D1
+        0x5282,                             // ADDQ.L #1,D2
+        0x60F0,                             // BRA.S *-14
+    ];
+    let ran = paced(&code, Simulated::default(), US, 200, 5);
+    let lines = 200 * 14_187_580 / 1000 / 908;
+    assert!(
+        (lines - 2..=lines).contains(&ran.d[2]),
+        "{} {lines}",
+        ran.d[2]
+    );
 }
 
 /// A guest that watches the beam sees it move along the line.
@@ -294,8 +319,8 @@ fn a_timer_runs_from_when_it_was_started() {
         let ran = paced(&code, host, US, 100, 0);
         // One turn of the last loop reads the clock once, so takes 1 µs, or a few
         // when the CPU is let go in between. The end may be seen late, by less than
-        // a chunk, but never early.
-        let expected = if latch == 35 { 40..=75 } else { 7..=35 };
+        // a chunk and a share, but never early.
+        let expected = if latch == 35 { 40..=100 } else { 7..=70 };
         assert!(expected.contains(&ran.d[2]), "{spin} {latch}: {}", ran.d[2]);
     }
 }
@@ -337,7 +362,7 @@ fn a_sooner_event_ends_the_chunk() {
 
 #[test]
 fn a_fast_timer_does_not_slow_the_clock() {
-    let ran = paced(&fast_timer(0x7F), Simulated::default(), 10 * US, 500, 0);
+    let ran = paced(&fast_timer(0x7F), Simulated::default(), US, 500, 0);
     assert_eq!((ran.frames, ran.d[1]), (25, 25));
 }
 

@@ -32,11 +32,13 @@ const GUEST_HZ: u64 = E_CLOCK_HZ as u64 * CPU_CLOCKS_PER_ECLOCK as u64;
 /// The CPU runs this long at most before the host's clock and the interrupt
 /// level are looked at again. A raster line is 64 µs.
 const LONGEST_CHUNK_US: u64 = 50;
-/// The CPU gets this many instructions after an event that left an interrupt
-/// pending before the next event, however late that is. So on a host that cannot
-/// keep up, interrupt handlers do not take all the time there is. A fast host
-/// needs a few microseconds for them.
-const SHARE: u32 = 1000;
+/// The CPU gets this many instructions after an event before the next, however
+/// late that is: so the guest sees every raster line, and gets on with its work
+/// on a host that cannot keep up. Far less than a microsecond on a fast one.
+const SHARE: u32 = 100;
+/// And this many if the event left an interrupt pending, so that interrupt
+/// handlers do not take all the time there is.
+const INTERRUPTED_SHARE: u32 = 1000;
 /// Bounds for one chunk, in the core's units, should the measured rate be off.
 const SMALLEST_BUDGET: u64 = 64;
 const LARGEST_BUDGET: u64 = 100_000;
@@ -99,7 +101,7 @@ impl Time {
 pub struct Pace {
     /// Measured speed of the CPU: units of budget per 2^16 ticks.
     rate: u64,
-    /// Instructions the CPU still has to get of its [`SHARE`].
+    /// Instructions the CPU still has to get before the next event.
     share: u32,
     /// Tests lower this: to a simulated clock the CPU is infinitely fast.
     pub(crate) largest_budget: u64,
@@ -133,7 +135,8 @@ impl Pace {
         }
     }
 
-    /// Run the CPU for a moment, then let the device events happen that are due.
+    /// Run the CPU for a moment, then let the next device event happen if it
+    /// is due.
     ///
     /// On [`Exit::Stopped`] the caller either gives up, if nothing can wake the
     /// CPU, or calls [`Self::wait`]. A trap has to be passed to `Cpu::take`.
@@ -187,18 +190,18 @@ impl Pace {
         self.advance(machine, time);
     }
 
-    /// Let the events happen that are due, up to one that leaves an interrupt
-    /// pending: the guest gets to see that before the next.
+    /// Let the next event happen if it is due and the CPU has had its share since
+    /// the last. Never more than one, so that the guest gets to see each.
     fn advance(&mut self, bus: &mut MachineBus, time: &mut Time) {
-        while self.share == 0 {
-            let event = u64::from(bus.next_event_deadline_clocks());
-            if time.owed < event {
-                break;
-            }
-            time.pay(bus, event);
-            if bus.pending_irq_level() != 0 {
-                self.share = SHARE;
-            }
+        let event = u64::from(bus.next_event_deadline_clocks());
+        if self.share > 0 || time.owed < event {
+            return;
         }
+        time.pay(bus, event);
+        self.share = if bus.pending_irq_level() != 0 {
+            INTERRUPTED_SHARE
+        } else {
+            SHARE
+        };
     }
 }

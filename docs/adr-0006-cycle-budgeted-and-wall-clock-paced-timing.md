@@ -380,13 +380,13 @@ the wait spins, and an idle guest still keeps one host core busy. The boards'
 CI boots stay counted in instructions, so that they repeat exactly.
 `board-qemu-virt` has no interactive mode.
 
-It differs from the hosted loop above in three ways. The devices catch up with
+It differs from the hosted loop above in two ways. The devices catch up with
 the host's clock whenever the guest touches a CIA or a custom chip, and not only
 at events, so that the beam moves along the line and a timer runs from when it
-was started; this costs about 5% of CoreMark. Overdue events are let happen
-together up to one that leaves an interrupt pending. And the CPU's minimum share
-is 1000 instructions after such an event, not a chunk, since a chunk may end
-early. The hosted loop still ticks whole events and has the faults these mend:
+was started; this costs about 5% of CoreMark. The CPU's minimum share between
+events is counted in instructions, and not a chunk, since a chunk may end early:
+1000 after an event that leaves an interrupt pending. After any other it is 100,
+little enough for a fast host to keep up with timers of a few microseconds. The hosted loop still ticks whole events and has the faults these mend:
 a wait on the beam's horizontal position can hang, a timer started between
 events ends early, and events closer together than a chunk slow the clock.
 
