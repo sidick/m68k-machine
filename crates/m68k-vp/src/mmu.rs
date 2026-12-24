@@ -657,7 +657,8 @@ impl<B: VpBus> MmuBus<'_, B> {
     /// Store what an operand has up to `last`, the end of its first page. The
     /// handler took over the rest.
     fn write_head(&mut self, addr: u32, v: u32, size: u32, last: u32) {
-        if addr > last || addr & !PAGE != last & !PAGE {
+        // After a fault, `v` may come from a read that was refused.
+        if self.mmu.fault.is_some() || addr > last || addr & !PAGE != last & !PAGE {
             return;
         }
         if size - 1 > last - addr {

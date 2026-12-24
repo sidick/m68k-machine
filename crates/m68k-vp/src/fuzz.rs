@@ -2034,6 +2034,40 @@ fn a_dropped_split_write_keeps_the_part_that_was_allowed() {
     }
 }
 
+/// The restart cannot read its source any more. What it would then store is
+/// not data, so the second handler must not find it.
+#[test]
+fn a_restart_that_faults_again_stores_nothing() {
+    let (vp, rs) = Program {
+        code: &[
+            0x2750, 0xFFFE, // MOVE.L (A0),(-2,A3)
+            0x60FE, // BRA.S *
+        ],
+        handler: &[
+            0x5287, // ADDQ.L #1,D7
+            0x0C87, 0x0000, 0x0001, // CMPI.L #1,D7
+            0x6612, // BNE.S second
+            0x026F, 0xFF7F, 0x000E, // ANDI.W #$FF7F,($E,A7)
+            0x02A9, 0xFFFF, 0xFFFE, 0x0014, // ANDI.L #~1,(5*4,A1)
+            0xF518, // PFLUSHA
+            0x4E73, // RTE
+            0x2638, 0x6FFC, // second: MOVE.L $6FFC.W,D3
+            0x00A9, 0x0000, 0x0001, 0x0014, // ORI.L #1,(5*4,A1)
+            0xF518, // PFLUSHA
+            0x4E73, // RTE
+        ],
+        pages: &[(5, 0x5001), (7, 0x7005)],
+        data: &[(0x5000, 0x1234_5678), (0x6FFC, 0xAAAA_BBBB)],
+        ..PROGRAM
+    }
+    .run();
+    assert_eq!((vp.r[7], vp.r[3]), (2, 0xAAAA_BBBB));
+    assert_eq!(
+        (vp.long(0x6FFC), rs.long(0x6FFC)),
+        (0xAAAA_1234, 0xAAAA_1234)
+    );
+}
+
 /// Squaring the largest number leaves one bit far below the guard and round
 /// bits. A real A4000 saves it as the sticky bit (m68k-rs issue 326).
 #[test]
