@@ -41,4 +41,10 @@ awk '!s[$0]++' "$LOG" | grep -E "==> launching|SATAPROBE|\[sata\]" | sed 's/GUES
 grep -q "SATAPROBE result: ALL PASS" "$LOG" || { echo "FAIL: SataProbe did not report ALL PASS" >&2; exit 1; }
 grep -q "pcie.rom: board ROM loader: library started" "$LOG" || { echo "FAIL: pcie.library did not come from the board ROM" >&2; exit 1; }
 python3 -I scripts/make-sata-test-img.py verify "$TMP/sata.img"
+# The driver asks for MSI first, and a PC delivers it (section 14.4). ARM has INTx.
+if [ "${ARCH:-x86_64}" = x86_64 ]; then
+    COUNT="$(grep -aoE '[0-9]+ MSI or MSI-X interrupt' "$LOG" | tail -1 || true)"
+    [ -n "$COUNT" ] || { echo "FAIL: the controller did not interrupt by MSI" >&2; exit 1; }
+    echo "ok: $COUNT(s) from the controllers"
+fi
 echo "ALL PASS: real sata.device + pcie.library, on real AHCI, verified in the image"

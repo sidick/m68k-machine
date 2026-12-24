@@ -30,7 +30,9 @@ use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use machine_core::acpi::{find_ecam, EcamRegion, PhysRead};
 use machine_core::pci::{AccessWidth, Bdf};
 use machine_core::pci_ecam::{EcamBackend, MemWindow, Mmio};
-use machine_core::pcibridge::{reg, status, Personality};
+use machine_core::pcibridge::{
+    features, msg_op, msg_status, reg, status, Personality, APERTURE_BASE_OFFSET,
+};
 use machine_core::{MachineBus, CHIP_RAM_SIZE, ROM_WINDOW_SIZE};
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams};
 use uefi::proto::device_path::DevicePath;
@@ -270,17 +272,38 @@ pub fn describe_location(handle: Handle) -> String {
     }
 }
 
+/// Let the guest have message interrupts, if this host can take them.
+fn offer_messages(host: &mut EcamHost) -> bool {
+    match super::irq::Messages::new() {
+        Ok(messages) => {
+            host.set_messages(messages.target, messages.take);
+            print_line(&format!(
+                "PCI: IRQ SELFTEST PASSED -- MSI and MSI-X go to {:#x}, vectors {:#x} to {:#x}",
+                messages.target.address,
+                messages.target.data,
+                messages.target.data + messages.target.count - 1
+            ));
+            true
+        }
+        Err(why) => {
+            print_line(&format!("PCI: no MSI or MSI-X, as {why}"));
+            false
+        }
+    }
+}
+
 /// The real ECAM bus for an interactive session: the same backend the
 /// self-check builds, without the self-check (which reprograms an AHCI
 /// controller that may carry the user's disk).
 pub fn guest_bus() -> Option<EcamHost> {
     let region = ecam_region()?;
     let windows = root_bridge_windows();
-    let host = EcamBackend::new(VolatileMmio, region, &windows);
+    let mut host = EcamBackend::new(VolatileMmio, region, &windows);
     if host.windows_truncated() || host.functions_truncated() {
         print_line("PCI: the bus does not fit the backend's tables -- guest gets no PCI");
         return None;
     }
+    offer_messages(&mut host);
     Some(host)
 }
 
@@ -509,6 +532,13 @@ pub fn run_check(all_passed: &mut bool) -> Option<EcamHost> {
         all_passed,
     );
 
+    let messages = offer_messages(&mut backend);
+    report_check(
+        "PCI: this host takes message interrupts if it is a PC",
+        messages == cfg!(target_arch = "x86_64"),
+        all_passed,
+    );
+
     check_through_bridge(&mut backend, region, &windows, all_passed);
 
     // After the whole check (the bus, and its borrow of the backend, is
@@ -631,6 +661,8 @@ fn check_through_bridge(
     if let Some(bdf) = target {
         ahci_identify(&mut bus, bdf, all_passed);
     }
+
+    check_interrupts(&mut bus, first_bus, all_passed);
 
     // The aperture's allow-list: addresses outside the root bridge's MMIO
     // windows must read all-ones, even when the guest names them. Targets
@@ -782,6 +814,8 @@ fn check_host_layout(
         | machine_core::pcibridge::features::BARS_PREASSIGNED
         | machine_core::pcibridge::features::DMA_MAP
         | machine_core::pcibridge::features::SLICES;
+    // `check_interrupts` is about the other one.
+    let feat = feat & !features::MESSAGES;
     report_check(
         "PCI: the bridge advertises a host window, preassigned BARs, a DMA map and aperture slices",
         feat == want,
@@ -1119,4 +1153,204 @@ fn ahci_identify(bus: &mut MachineBus, bdf: (u8, u8, u8), all_passed: &mut bool)
     wr(bus, p + ahci_reg::CMD, cmd & !0x10);
     let _ = wait(bus, p + ahci_reg::CMD, 1 << 14, 0);
     wr(bus, p + ahci_reg::P_IE, 0);
+}
+
+// ---- interrupts, from devices that send them when told to -----------------
+
+/// QEMU's device for teaching drivers: it interrupts on a register write, by INTx or
+/// MSI (one vector). Its registers are in BAR0 (QEMU's `docs/specs/edu.rst`).
+mod edu {
+    pub const ID: u32 = 0x11E8_1234;
+    pub const STATUS: u32 = 0x24;
+    pub const RAISE: u32 = 0x60;
+    pub const ACKNOWLEDGE: u32 = 0x64;
+}
+
+/// Intel's 82574L network controller, which has MSI-X. Software can set its interrupt
+/// causes (the datasheet's section 10.2.4). Registers in BAR0.
+mod e1000e {
+    pub const ID: u32 = 0x10D3_8086;
+    /// Which cause goes to which vector, four bits each: the vector and a valid bit.
+    /// `OTHER` is in bits 19-16.
+    pub const IVAR: u32 = 0xE4;
+    pub const CAUSE: u32 = 0xC0;
+    pub const CAUSE_SET: u32 = 0xC8;
+    pub const MASK_SET: u32 = 0xD0;
+    pub const MASK_CLEAR: u32 = 0xD8;
+    pub const LINK_CHANGED: u32 = 1 << 2;
+    pub const OTHER: u32 = 1 << 24;
+}
+
+const COMMAND_MEMORY_MASTER: u32 = 0x0006;
+
+/// A function's register, through the aperture. PCI is little-endian, the guest is not.
+fn rd(bus: &mut MachineBus, register: u32) -> u32 {
+    bus.read_long(BRIDGE_BASE + APERTURE_BASE_OFFSET + register)
+        .swap_bytes()
+}
+
+fn wr(bus: &mut MachineBus, register: u32, value: u32) {
+    let at = BRIDGE_BASE + APERTURE_BASE_OFFSET + register;
+    bus.write_long(at, value.swap_bytes());
+}
+
+/// One operation on a function's messages, as the guest's library asks for it.
+/// Returns the status, and the slots.
+fn message_op(
+    bus: &mut MachineBus,
+    bdf: (u8, u8, u8),
+    op: u8,
+    count: u32,
+    slots: u32,
+) -> (u8, u32) {
+    let function = u32::from(bdf.0) << 20 | u32::from(bdf.1) << 15 | u32::from(bdf.2) << 12;
+    put32(bus, BRIDGE_BASE + reg::MSG_FUNCTION, function);
+    put32(bus, BRIDGE_BASE + reg::MSG_COUNT, count);
+    put32(bus, BRIDGE_BASE + reg::MSG_SLOTS, slots);
+    bus.write_byte(BRIDGE_BASE + reg::MSG_OP + 3, op);
+    (
+        bus.read_byte(BRIDGE_BASE + reg::MSG_STATUS + 3),
+        get32(bus, BRIDGE_BASE + reg::MSG_SLOTS),
+    )
+}
+
+/// Wait up to 100 ms for a bridge register to become `want`.
+fn settles(bus: &mut MachineBus, register: u32, want: u32) -> bool {
+    (0..1000).any(|_| {
+        get32(bus, BRIDGE_BASE + register) == want || {
+            boot::stall(core::time::Duration::from_micros(100));
+            false
+        }
+    })
+}
+
+/// Real interrupts from real functions, through the bridge's registers: INTx on every
+/// host, and MSI and MSI-X on those that take them.
+fn check_interrupts(bus: &mut MachineBus, first_bus: u8, all_passed: &mut bool) {
+    let mut find = |id: u32| {
+        (0..32)
+            .map(|device| (first_bus, device, 0))
+            .find(|bdf| cfg(bus, *bdf, 0, 4, None) == Some(id))
+    };
+    let (edu, e1000e) = (find(edu::ID), find(e1000e::ID));
+    report_check(
+        "PCI: the two devices for the interrupt checks are there (edu, e1000e)",
+        edu.is_some() && e1000e.is_some(),
+        all_passed,
+    );
+    let messages = get32(bus, BRIDGE_BASE + reg::FEATURES) & features::MESSAGES != 0;
+    if let Some(bdf) = edu {
+        check_edu(bus, bdf, messages, all_passed);
+    }
+    if let (Some(bdf), true) = (e1000e, messages) {
+        check_e1000e(bus, bdf, all_passed);
+    }
+}
+
+/// Turn a function on and point the aperture at its BAR0. Returns its COMMAND from before.
+fn open_function(bus: &mut MachineBus, bdf: (u8, u8, u8)) -> u32 {
+    let command = cfg(bus, bdf, 4, 2, None).unwrap_or(0);
+    cfg(bus, bdf, 4, 2, Some(command | COMMAND_MEMORY_MASTER));
+    let bar0 = cfg(bus, bdf, 0x10, 4, None).unwrap_or(0) & !0xF;
+    put32(bus, BRIDGE_BASE + reg::APERTURE_BASE, bar0);
+    command
+}
+
+fn check_edu(bus: &mut MachineBus, bdf: (u8, u8, u8), messages: bool, all_passed: &mut bool) {
+    let command = open_function(bus, bdf);
+    let interrupt = |bus: &mut MachineBus| wr(bus, edu::RAISE, 1);
+    let acknowledge = |bus: &mut MachineBus| wr(bus, edu::ACKNOWLEDGE, 1);
+
+    interrupt(bus);
+    let rose = (0..1000).any(|_| get32(bus, BRIDGE_BASE + reg::INTX_STATUS) != 0);
+    acknowledge(bus);
+    report_check(
+        "PCI: edu interrupts by INTx, and stops when acknowledged",
+        rose && settles(bus, reg::INTX_STATUS, 0),
+        all_passed,
+    );
+
+    if messages {
+        let (status, slots) = message_op(bus, bdf, msg_op::ALLOCATE_MSI, 1 << 16 | 4, 0);
+        let got = status == msg_status::OK && slots.count_ones() == 1;
+        report_check("PCI: edu gets its one MSI vector", got, all_passed);
+        interrupt(bus);
+        boot::stall(core::time::Duration::from_millis(1));
+        let silent = get32(bus, BRIDGE_BASE + reg::MSG_PENDING) == 0;
+        acknowledge(bus);
+        report_check("PCI: edu sends no MSI before it may", silent, all_passed);
+
+        let opened = message_op(bus, bdf, msg_op::OPEN, 0, slots).0 == msg_status::OK;
+        put32(bus, BRIDGE_BASE + reg::MSG_ENABLE, slots);
+        // Twice, as one that was not acknowledged at the APIC would block the next.
+        let come = (0..2).all(|_| {
+            interrupt(bus);
+            let come = settles(bus, reg::MSG_PENDING, slots);
+            let int2 = bus.pcibridge_mut().is_some_and(|b| b.message_irq_pending());
+            let intx = get32(bus, BRIDGE_BASE + reg::INTX_STATUS);
+            let raised = rd(bus, edu::STATUS);
+            acknowledge(bus);
+            put32(bus, BRIDGE_BASE + reg::MSG_PENDING, slots);
+            let cleared = get32(bus, BRIDGE_BASE + reg::MSG_PENDING) == 0;
+            come && int2 && intx == 0 && raised == 1 && cleared
+        });
+        report_check(
+            "PCI: edu MSI interrupts the processor and reaches MSG_PENDING, INT2 and not INTX_STATUS",
+            opened && come,
+            all_passed,
+        );
+
+        let released = message_op(bus, bdf, msg_op::RELEASE, 0, 0).0 == msg_status::OK;
+        interrupt(bus);
+        boot::stall(core::time::Duration::from_millis(1));
+        let silent = get32(bus, BRIDGE_BASE + reg::MSG_PENDING) == 0;
+        acknowledge(bus);
+        report_check(
+            "PCI: edu sends no MSI once released",
+            released && silent,
+            all_passed,
+        );
+    }
+    cfg(bus, bdf, 4, 2, Some(command));
+}
+
+fn check_e1000e(bus: &mut MachineBus, bdf: (u8, u8, u8), all_passed: &mut bool) {
+    let command = open_function(bus, bdf);
+    wr(bus, e1000e::MASK_CLEAR, !0);
+    let (status, slots) = message_op(bus, bdf, msg_op::ALLOCATE_MSIX, 3 << 16 | 3, 0);
+    let got = status == msg_status::OK && slots.count_ones() == 3;
+    report_check("PCI: e1000e gets three MSI-X vectors", got, all_passed);
+    let opened = message_op(bus, bdf, msg_op::OPEN, 0, slots).0 == msg_status::OK;
+
+    // The same cause, sent to each vector in turn: its message must come, and no other.
+    let mut left = if got { slots } else { 0 };
+    let mut right = 0;
+    for vector in 0..3 {
+        let slot = left.isolate_lowest_one();
+        left ^= slot;
+        wr(bus, e1000e::IVAR, (8 | vector) << 16);
+        wr(bus, e1000e::MASK_SET, e1000e::OTHER | e1000e::LINK_CHANGED);
+        wr(bus, e1000e::CAUSE_SET, e1000e::OTHER | e1000e::LINK_CHANGED);
+        let come = settles(bus, reg::MSG_PENDING, slot);
+        wr(bus, e1000e::MASK_CLEAR, !0);
+        rd(bus, e1000e::CAUSE);
+        wr(bus, e1000e::CAUSE, !0);
+        // The card limits how often it interrupts, and sends what it held back 128 us
+        // later. That must not be taken for the next vector's, nor go anywhere else.
+        boot::stall(core::time::Duration::from_millis(2));
+        let pending = get32(bus, BRIDGE_BASE + reg::MSG_PENDING);
+        print_line(&format!(
+            "PCI: e1000e vector {vector}, slot bit {slot:#x}: MSG_PENDING {pending:#x}"
+        ));
+        put32(bus, BRIDGE_BASE + reg::MSG_PENDING, !0);
+        right += u32::from(come && pending == slot && slot != 0);
+    }
+    report_check(
+        "PCI: e1000e MSI-X interrupts the processor, each vector on its own slot",
+        opened && right == 3,
+        all_passed,
+    );
+    let released = message_op(bus, bdf, msg_op::RELEASE, 0, 0).0 == msg_status::OK;
+    report_check("PCI: e1000e gives its vectors back", released, all_passed);
+    cfg(bus, bdf, 4, 2, Some(command));
 }

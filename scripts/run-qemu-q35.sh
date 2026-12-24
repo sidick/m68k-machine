@@ -134,6 +134,8 @@ if [[ "$arch" == aarch64 ]]; then
 else
     machine=(qemu-system-x86_64 -M q35 -drive if=pflash,format=raw,readonly=on,file="$ovmf_code")
 fi
+# edu and e1000e below interrupt when told to: the board's interrupt checks
+# (INTx, MSI, MSI-X). No ROM, or firmware would try to boot from the network.
 display=(-display none)
 if [[ -n "${VNC:-}" ]]; then
     . "$repo_root/vm/vnc.sh"
@@ -152,4 +154,6 @@ exec "${machine[@]}" \
     -device ich9-ahci,id=sata1 \
     "${sata_blockdev[@]}" \
     -device ide-hd,drive=sata0,bus=sata1.0 \
+    -device edu \
+    -device e1000e,romfile= \
     "$@"

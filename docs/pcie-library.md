@@ -613,9 +613,9 @@ the allocation is undone on failure); requires `dev->irq != 0`.
 
 Built 2026-12-24 (library 3.1) for hosts whose bridge offers `MESSAGES`
 (`docs/pcibridge-protocol.md` §8a). The host programs the function; the
-library asks, keeps the servers and dispatches. Today that host is the hosted
-runner with `--pcibridge-msix`. The UEFI board is next, and until then a
-driver there gets INTx or `PCIE_ERR_NOTSUPP`, as before.
+library asks, keeps the servers and dispatches. Those hosts are the UEFI board
+on x86 (§14.4) and the hosted runner with `--pcibridge-msix`. Elsewhere a driver
+gets INTx or `PCIE_ERR_NOTSUPP`, as before.
 
 - **Adding a server** opens its vector at the function, then enables it at the
   bridge. Removing one disables it at the bridge first.
@@ -643,8 +643,8 @@ that placed the BARs
 unmodified `virtionet.device` then gets MSI-X by itself, with its full round
 trip on two messages
 (`kickstart_3_2_2_a1200_emu68_virtionet_device_uses_msix`); without the option
-the same binary uses INTx. MSI proper has only unit tests: no virtual card has
-it.
+the same binary uses INTx. MSI proper is proven on the UEFI board only (§14.4): no
+virtual card has it.
 
 #### 8.5.1 The behaviour this matches
 
@@ -1271,3 +1271,48 @@ top-left corner. Fixed the same day: `docs/input-protocol.md` §16.) Which displ
 in both runs it was not on PCI (ARM's `ramfb`, or firmware's console
 splitter), or the VGA on q35, so the GPU went to the guest. A firmware that
 listed the GPU first would make the board keep it, and say so in the log.
+
+### 14.4 Real message interrupts on x86
+
+**Built 2026-12-24** (`board-qemu-q35/src/irq.rs`). A function's MSI or MSI-X now
+interrupts the host's processor on the x86 UEFI board, and the bridge hands it to
+the guest as `docs/pcibridge-protocol.md` §8a says. Nothing above the backend
+differs from the hosted runner.
+
+- **Vectors.** The board takes 32 of the processor's from firmware, through the PI
+  specification's CPU Architectural Protocol, and points messages at its own
+  local APIC, in xAPIC or x2APIC mode. Firmware keeps its interrupt table and
+  its timer.
+- **The handler** sets the vector's bit in a static and acknowledges the APIC,
+  no more. The bridge collects the bits when it is next asked, at least once a
+  raster line (64 µs), so that is about how late the guest may learn of one. An
+  interrupt also ends the halt of an idle board.
+- **Self-test first.** The processor sends itself all 32 vectors, up and back
+  down, so one that is not acknowledged is noticed too. The log then says `IRQ
+  SELFTEST PASSED`. If anything is missing, it says why, `MESSAGES` stays off
+  and drivers get INTx.
+- **ARM** has none of this yet and stays on polled INTx. A GICv2m frame would fit
+  the same seam (`EcamBackend::set_messages`).
+
+The board's own check, in CI, uses two QEMU devices that interrupt when told to.
+`edu` first proves INTx on both architectures. On x86 it then sends real MSI:
+nothing before the vector is open, one message each time after, to `INT2` and
+not to `INTX_STATUS`, nothing once released. `e1000e` sends MSI-X on three
+vectors, each arriving on its own slot.
+
+With an Amiga driver: AmigaPorts' unmodified `sata.device` asks for MSI before INTx,
+and gets it on QEMU's AHCI controllers. `scripts/test-q35-sata.sh` (real Kickstart,
+by hand) now also requires that they interrupted by MSI: 48 times for its reads and
+writes, which the host verifies in the disk image as before.
+
+Not proven:
+
+- **A real PC, KVM or VFIO.** Only QEMU's emulated processor has run it, in xAPIC
+  mode; x2APIC is untested.
+- **Interrupt remapping.** Firmware that leaves it on would swallow or redirect
+  messages. The self-test cannot see that, as the processor's message to itself
+  does not go that way.
+- **MSI-X with an Amiga driver on this board.** Emu68's `virtionet.device` cannot
+  open QEMU's virtio card here, for another reason: firmware puts the card's
+  registers above 4 GiB, and the driver passes that address through a 32-bit
+  argument (§7.2).
