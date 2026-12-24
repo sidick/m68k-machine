@@ -467,6 +467,13 @@ guest library keeps every firmware-placed BAR, including 64-bit BARs above
 the functions it uses from the guest (`EcamBackend::hide`,
 `docs/pcie-library.md` §14.3).
 
+**Message interrupts (2026-12-24).** `FEATURES` bit 4 `MESSAGES`: MSI and
+MSI-X, 32 slots at `0x90`–`0xAF`, onto the same `INT2`. The host programs the
+function (`msi.rs`) and refuses the guest's own writes to it. So far only the
+hosted virtual bus offers it, with `--pcibridge-msix`; real delivery on the x86
+UEFI board is next. `pcie.library` 3.1 uses it; `prometheus.library` never does.
+See `docs/pcibridge-protocol.md` §8a and `docs/pcie-library.md` §8.5.
+
 **Second personality (2026-12-09, host half of `docs/pcie-library.md`
 step 2).** The same card can present as AUTOCONFIG product `7`
 (`--pcibridge=pcie`) for the planned `pcie.library`; product `6`
@@ -475,7 +482,7 @@ personality per machine. PCIe extended config space (`0x100..0x1000`) now
 reads as present-but-empty. The guest library itself is not built yet
 (`pcie.library`: issue #18). Step 3 landed the same day:
 `m68k/pcie-library/` (`pcie.library` + `bcmpcie.library`, ROM-safe, built
-with the rc27 GCC) and `PCIEProbe`; proven by
+with the AmigaDev 16.2 GCC) and `PCIEProbe`; proven by
 `kickstart_3_2_2_a1200_configures_the_pcie_personality_as_product_7`
 (Kickstart's own `expansion.library` adopts the product-7 board) and
 `kickstart_3_2_2_a1200_pcieprobe_proves_the_pcie_library_api`

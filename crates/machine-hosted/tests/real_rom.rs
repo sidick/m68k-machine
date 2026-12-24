@@ -2010,21 +2010,21 @@ fn kickstart_3_2_2_a1200_pciprobe_proves_the_prometheus_library_api() {
 /// `ALL PASS`, no ` FAIL` anywhere, and **no Prometheus code in the
 /// boot**. The guest's BAR0 PCI address is cross-checked against
 /// `--inspect`'s host-side read of what the device latched.
-fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layout: &str) {
+fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layout: &str, msix: bool) {
     let rom = kickstart_a1200();
     if !have_fixtures(&[&rom, hd]) {
         return;
     }
 
     let serial_log_path = std::env::temp_dir().join(format!(
-        "machine-hosted-kickstart-pcieprobe-{}-{}-{layout}.serial.log",
+        "machine-hosted-kickstart-pcieprobe-{}-{}-{layout}-{msix}.serial.log",
         std::process::id(),
         if from_board_rom { "rom" } else { "disk" }
     ));
     let layout_arg = format!("--pcibridge-layout={layout}");
     let host = layout == "host";
 
-    let (status, stdout) = run(&[
+    let mut args = vec![
         "--cpu-speed",
         "cycle",
         "--rom",
@@ -2040,8 +2040,11 @@ fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layout: &s
         "--serial-log",
         serial_log_path.to_str().unwrap(),
         "--inspect",
-    ])
-    .unwrap();
+    ];
+    if msix {
+        args.push("--pcibridge-msix");
+    }
+    let (status, stdout) = run(&args).unwrap();
     eprintln!("exit: {status:?}");
     eprintln!("{stdout}");
 
@@ -2078,12 +2081,29 @@ fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layout: &s
              serial log:\n{serial_log}"
         );
     }
+    let message_markers: &[&str] = if msix {
+        &[
+            "pcie.library: the host takes MSI and MSI-X",
+            "PCIEPROBE vector type MSI-X: expected $00000004 got $00000004 PASS",
+            "PCIEPROBE message served (vector): expected $00000002 got $00000002 PASS",
+            "PCIEPROBE a message during its server is not lost: expected $00000004 got $00000004 PASS",
+            "PCIEPROBE a masked message waits: expected $00000004 got $00000004 PASS",
+            "PCIEPROBE and comes after unmask: expected $00000005 got $00000005 PASS",
+            "PCIEPROBE freed: no message: expected $00000005 got $00000005 PASS",
+        ]
+    } else {
+        &["PCIEPROBE messages: this host takes none"]
+    };
+    for marker in message_markers {
+        assert!(serial_log.contains(marker), "{marker:?}:\n{serial_log}");
+    }
+    let features = if host { 0x0F } else { 0x08 } | if msix { 0x10 } else { 0 };
     // What the host layout looks like from inside the guest, and that the
     // library followed it (the markers differ by layout; both are positive
     // evidence of WHICH policy was applied).
     if host {
         for marker in [
-            "PCIEPROBE host: features $0F window [$80000000,$81000000) dma regions 2 (BARs preassigned)",
+            &format!("PCIEPROBE host: features ${features:02X} window [$80000000,$81000000) dma regions 2 (BARs preassigned)"),
             "pcie.library: policy: BARs preassigned by the host, window $80000000+$01000000, DMA map 2 region(s), aperture sliced",
             "pcie.library:   RAM $00000000+$00200000 -> bus $00000000:10000000",
             "pcie.library: 00:01.0 BAR0 kept at PCI $00000000:80000000 size $004000 (firmware)",
@@ -2098,7 +2118,7 @@ fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layout: &s
         }
     } else {
         for marker in [
-            "PCIEPROBE host: features $08 window [$20000000,$20800000) dma regions 0 (legacy host)",
+            &format!("PCIEPROBE host: features ${features:02X} window [$20000000,$20800000) dma regions 0 (legacy host)"),
             "pcie.library: policy: legacy fixed BAR region, window $20000000+$00800000, DMA map 0 region(s), aperture sliced",
             "pcie.library: 00:01.0 BAR0 -> PCI $20000000 size $004000",
             "pcie.library: aperture slice 0 -> PCI $00000000:20000000",
@@ -2171,6 +2191,7 @@ fn kickstart_3_2_2_a1200_pcieprobe_proves_the_pcie_library_api() {
         &pcieprobe_hd_image(),
         false,
         "legacy",
+        false,
     );
 }
 
@@ -2182,7 +2203,13 @@ fn kickstart_3_2_2_a1200_pcieprobe_proves_the_pcie_library_api() {
 #[test]
 #[ignore = "requires a user-supplied Kickstart ROM and the patched pcierom HDF on disk; run with --ignored"]
 fn kickstart_3_2_2_a1200_pcie_board_rom_makes_the_library_resident_with_no_files() {
-    run_pcieprobe("--pcibridge=pcie", &pcierom_hd_image(), true, "legacy");
+    run_pcieprobe(
+        "--pcibridge=pcie",
+        &pcierom_hd_image(),
+        true,
+        "legacy",
+        false,
+    );
 }
 
 /// ADR 0005 stage 3's first-packet proof (`docs/virtionet.md`): boot real
@@ -2301,20 +2328,26 @@ fn kickstart_3_2_2_a1200_virtionet_first_packet_round_trip() {
 /// verdicts, the exact recorded frame, no ` FAIL`, no Prometheus code.
 /// (`VNetTest` reads with an explicit packet type: SANA-II has no
 /// wildcard, which this driver -- correctly -- enforces.)
-fn run_emu68_virtionet(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layout: &str) {
+fn run_emu68_virtionet(
+    pcibridge_arg: &str,
+    hd: &str,
+    from_board_rom: bool,
+    layout: &str,
+    msix: bool,
+) {
     let rom = kickstart_a1200();
     if !have_fixtures(&[&rom, hd]) {
         return;
     }
 
     let serial_log_path = std::env::temp_dir().join(format!(
-        "machine-hosted-kickstart-emu68-virtionet-{}-{}-{layout}.serial.log",
+        "machine-hosted-kickstart-emu68-virtionet-{}-{}-{layout}-{msix}.serial.log",
         std::process::id(),
         if from_board_rom { "rom" } else { "disk" }
     ));
     let layout_arg = format!("--pcibridge-layout={layout}");
 
-    let (status, stdout) = run(&[
+    let mut args = vec![
         "--cpu-speed",
         "cycle",
         "--rom",
@@ -2330,8 +2363,11 @@ fn run_emu68_virtionet(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layo
         "--serial-log",
         serial_log_path.to_str().unwrap(),
         "--inspect",
-    ])
-    .unwrap();
+    ];
+    if msix {
+        args.push("--pcibridge-msix");
+    }
+    let (status, stdout) = run(&args).unwrap();
     eprintln!("exit: {status:?}");
     eprintln!("{stdout}");
 
@@ -2387,8 +2423,49 @@ fn run_emu68_virtionet(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layo
         stdout.contains(&format!("frame 0: 60 byte(s): {expected_frame_hex}")),
         "expected the recorded frame's exact bytes:\n{stdout}"
     );
+    // One frame out and one in: a message for each with MSI-X, which the
+    // driver asks for by itself, and INTx without.
+    let messages = if msix { 2 } else { 0 };
+    assert!(
+        stdout.contains(&format!("pcibridge messages: {messages} received, 0 guest")),
+        "expected {messages} message interrupt(s):\n{stdout}"
+    );
 
     let _ = std::fs::remove_file(&serial_log_path);
+}
+
+/// `docs/pcie-library.md` section 8.5: MSI-X through the library's API, on the
+/// disk form and a legacy host.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched pcieprobe HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_pcieprobe_proves_msix() {
+    run_pcieprobe(
+        "--pcibridge=pcie-disk",
+        &pcieprobe_hd_image(),
+        false,
+        "legacy",
+        true,
+    );
+}
+
+/// The same from the board ROM, on a host that placed the BARs.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched pcierom HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_pcie_board_rom_proves_msix_on_a_host_layout() {
+    run_pcieprobe("--pcibridge=pcie", &pcierom_hd_image(), true, "host", true);
+}
+
+/// The card's own messages: Emu68's unmodified driver prefers MSI-X, and gets it.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched emu68-virtionet HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_emu68_virtionet_device_uses_msix() {
+    run_emu68_virtionet(
+        "--pcibridge=pcie-disk",
+        &emu68_virtionet_hd_image(),
+        false,
+        "host",
+        true,
+    );
 }
 
 #[test]
@@ -2400,6 +2477,7 @@ fn kickstart_3_2_2_a1200_emu68_virtionet_device_runs_on_our_pcie_library() {
         &emu68_virtionet_hd_image(),
         false,
         "legacy",
+        false,
     );
 }
 
@@ -2414,6 +2492,7 @@ fn kickstart_3_2_2_a1200_emu68_virtionet_device_runs_on_the_board_rom_library() 
         &emu68_virtionet_rom_hd_image(),
         true,
         "legacy",
+        false,
     );
 }
 
@@ -2431,6 +2510,7 @@ fn kickstart_3_2_2_a1200_pcieprobe_proves_the_pcie_library_on_a_host_layout() {
         &pcieprobe_hd_image(),
         false,
         "host",
+        false,
     );
 }
 
@@ -2438,7 +2518,7 @@ fn kickstart_3_2_2_a1200_pcieprobe_proves_the_pcie_library_on_a_host_layout() {
 #[test]
 #[ignore = "requires a user-supplied Kickstart ROM and the patched pcierom HDF on disk; run with --ignored"]
 fn kickstart_3_2_2_a1200_pcie_board_rom_library_follows_a_host_layout() {
-    run_pcieprobe("--pcibridge=pcie", &pcierom_hd_image(), true, "host");
+    run_pcieprobe("--pcibridge=pcie", &pcierom_hd_image(), true, "host", false);
 }
 
 /// The real-binary version of the above: Emu68's unmodified driver DMAs
@@ -2453,6 +2533,7 @@ fn kickstart_3_2_2_a1200_emu68_virtionet_device_runs_on_a_host_layout() {
         &emu68_virtionet_hd_image(),
         false,
         "host",
+        false,
     );
 }
 
@@ -2465,6 +2546,7 @@ fn kickstart_3_2_2_a1200_emu68_virtionet_device_on_the_board_rom_follows_a_host_
         &emu68_virtionet_rom_hd_image(),
         true,
         "host",
+        false,
     );
 }
 

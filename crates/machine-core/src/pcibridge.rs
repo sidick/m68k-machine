@@ -47,6 +47,7 @@
 //! | `0x24` | [`reg::INTX_TEST`] | u32 | RW (bits 0-3 only) |
 //! | `0x28`..`0x80` | host layout and DMA map ([`reg::FEATURES`] on) | u32 | R |
 //! | `0x80`..`0x88` | [`reg::SLICE_CONTROL`], [`reg::SLICE_COUNT`] | u32 | RW, R |
+//! | `0x90`..`0xB0` | message interrupts ([`reg::MSG_FUNCTION`] on) | u32, byte | see below |
 //! | `0x100`..`0x180` | [`reg::SLICE_TABLE`] | 16 × two u32 | RW |
 //! | [`APERTURE_BASE_OFFSET`]`..`[`super::pcibridge::WINDOW_BYTES`] | BAR aperture | byte, word, long | RW |
 //!
@@ -157,6 +158,18 @@
 //!   `INTX_TEST` as *a* source without changing anything else about the
 //!   contract (`docs/pci-library.md` §6's probe-tool step 4).
 //!
+//! # Message interrupts
+//!
+//! A function that interrupts by message (MSI, MSI-X) shares no line. Where
+//! the host takes messages ([`features::MESSAGES`]) the guest asks for vectors
+//! with [`reg::MSG_OP`], which works at once like a config cycle, and
+//! [`crate::msi`] programs the function. The guest never sees the address or
+//! the value, and writes that would change them are dropped.
+//!
+//! A message is an edge, so it is latched, in [`reg::MSG_PENDING`]. The guest
+//! clears the bit *before* it serves the vector: a message that comes meanwhile
+//! sets it again. A bit that [`reg::MSG_ENABLE`] masks waits there.
+//!
 //! # Hostile input
 //!
 //! On any write to [`reg::CFG_OP`]'s hot byte, the checks below run in
@@ -261,6 +274,7 @@
 //! this guest-visible register file, not blocked on it changing shape.
 
 use crate::autoconfig::{BoardSpec, ERTF_DIAGVALID, ERT_ZORROIII};
+use crate::msi::{Error, Kind, Messages};
 use crate::pci::{all_ones, AccessWidth, Bdf, HostLayout, PciBackend};
 
 /// Reuses `hostblk`/`rtgboard`'s reserved manufacturer ID rather than
@@ -438,6 +452,27 @@ pub mod reg {
     /// How many slices there are ([`super::SLICE_COUNT`]). Read-only. The
     /// slice size is the aperture's 8 MB divided by this.
     pub const SLICE_COUNT: u32 = 0x84;
+    /// The function a [`MSG_OP`] is about, folded as in [`CFG_ADDR`] with a zero
+    /// offset. This register and the rest to [`MSG_TEST`] exist when
+    /// [`super::features::MESSAGES`] is set, and read `0` otherwise (module
+    /// docs, "Message interrupts").
+    pub const MSG_FUNCTION: u32 = 0x90;
+    /// How many vectors an allocation wants: the least in bits 31-16, the most
+    /// in bits 15-0.
+    pub const MSG_COUNT: u32 = 0x94;
+    /// The slots an allocation gave, one bit each, or those to open or close.
+    pub const MSG_SLOTS: u32 = 0x98;
+    /// Hot byte: does a [`super::msg_op`]. Reads `0`.
+    pub const MSG_OP: u32 = 0x9C;
+    /// How the last [`MSG_OP`] went ([`super::msg_status`]). Read-only.
+    pub const MSG_STATUS: u32 = 0xA0;
+    /// Slots whose message has come. Write 1 to clear.
+    pub const MSG_PENDING: u32 = 0xA4;
+    /// Which [`MSG_PENDING`] bits assert `INT2`. The others wait.
+    pub const MSG_ENABLE: u32 = 0xA8;
+    /// Diagnostic, like [`INTX_TEST`]: a 1 has the effect of a message for that
+    /// slot, if a function holds it. Reads `0`.
+    pub const MSG_TEST: u32 = 0xAC;
     /// [`super::SLICE_COUNT`] eight-byte entries, each two big-endian-lane
     /// `u32`s: the PCI address slice `i` maps to, high then low. Plain
     /// scratch, like [`APERTURE_BASE`].
@@ -459,6 +494,29 @@ pub mod features {
     /// based slices ([`super::reg::SLICE_CONTROL`]; module docs, "Aperture
     /// slices"). A property of this card, set on every backend.
     pub const SLICES: u32 = 1 << 3;
+    /// The host takes message interrupts: the `MSG_*` registers work.
+    pub const MESSAGES: u32 = 1 << 4;
+}
+
+/// [`reg::MSG_OP`] values.
+pub mod msg_op {
+    /// Give the function MSI-X vectors, or MSI ones.
+    pub const ALLOCATE_MSIX: u8 = 1;
+    pub const ALLOCATE_MSI: u8 = 2;
+    /// Let the function send for the slots in [`super::reg::MSG_SLOTS`].
+    pub const OPEN: u8 = 3;
+    /// Stop it from sending for them, where it can be told to.
+    pub const CLOSE: u8 = 4;
+    /// Turn the function's messages off and take its slots back.
+    pub const RELEASE: u8 = 5;
+    /// The same for every function.
+    pub const RELEASE_ALL: u8 = 6;
+}
+
+/// [`reg::MSG_STATUS`] values besides those of [`crate::msi::Error`]. `0` is
+/// neither: nothing was asked, or there is nobody to ask.
+pub mod msg_status {
+    pub const OK: u8 = 1;
 }
 
 /// Number of aperture slices ([`reg::SLICE_TABLE`]).
@@ -521,6 +579,16 @@ pub struct PciBridge<'a> {
     slices_on: bool,
     /// [`reg::SLICE_TABLE`]: each slice's PCI base address.
     slice_base: [u64; SLICE_COUNT],
+    messages: Messages,
+    msg_function: u32,
+    msg_count: u32,
+    msg_slots: u32,
+    msg_status: u8,
+    /// [`reg::MSG_PENDING`]: only ever bits of slots that a function holds.
+    msg_pending: u32,
+    msg_enable: u32,
+    /// Messages that came from functions, for `--inspect`.
+    messages_seen: u32,
 }
 
 impl<'a> PciBridge<'a> {
@@ -547,6 +615,14 @@ impl<'a> PciBridge<'a> {
             ram_region_count: 0,
             slices_on: false,
             slice_base: [0; SLICE_COUNT],
+            messages: Messages::default(),
+            msg_function: 0,
+            msg_count: 0,
+            msg_slots: 0,
+            msg_status: 0,
+            msg_pending: 0,
+            msg_enable: 0,
+            messages_seen: 0,
         }
     }
 
@@ -641,6 +717,9 @@ impl<'a> PciBridge<'a> {
         if self.backend.dma_mapped() {
             word |= features::DMA_MAP;
         }
+        if Messages::target(self.backend).is_some() {
+            word |= features::MESSAGES;
+        }
         word | features::SLICES
     }
 
@@ -724,18 +803,17 @@ impl<'a> PciBridge<'a> {
             return;
         }
 
-        let bdf = Bdf {
-            bus: ((self.cfg_addr >> 20) & 0xFF) as u8,
-            device: ((self.cfg_addr >> 15) & 0x1F) as u8,
-            function: ((self.cfg_addr >> 12) & 0x7) as u8,
-        };
+        let bdf = Self::bdf(self.cfg_addr);
 
         if op == 0 {
             // Config read: an absent device answers all-ones (real
             // master-abort semantics) and this still COMPLETES (module
             // docs) -- never REJECTED.
             self.cfg_data = self.backend.config_read(bdf, offset, width);
-        } else {
+        } else if !self
+            .messages
+            .refuses_config(self.backend, bdf, offset, width)
+        {
             self.backend.config_write(bdf, offset, width, self.cfg_data);
         }
         self.cfg_status = status::COMPLETED;
@@ -768,7 +846,9 @@ impl<'a> PciBridge<'a> {
     /// [`Self::read_aperture`].
     fn write_aperture(&mut self, k: u32, value: u8) {
         if let Some(addr) = self.aperture_addr(k) {
-            self.backend.mem_write(addr, AccessWidth::W8, value as u32);
+            if !self.messages.refuses_mem(addr, AccessWidth::W8) {
+                self.backend.mem_write(addr, AccessWidth::W8, value as u32);
+            }
         }
     }
 
@@ -793,8 +873,10 @@ impl<'a> PciBridge<'a> {
     /// swap first, then hand the backend its little-endian value).
     pub fn write_aperture_sized(&mut self, k: u32, width: AccessWidth, value: u32) {
         if let Some(addr) = self.aperture_addr(k) {
-            self.backend
-                .mem_write(addr, width, swap_lanes(value, width));
+            if !self.messages.refuses_mem(addr, width) {
+                self.backend
+                    .mem_write(addr, width, swap_lanes(value, width));
+            }
         }
     }
 
@@ -818,13 +900,97 @@ impl<'a> PciBridge<'a> {
         ((self.backend.intx_levels() | self.intx_test as u32) & 0x0F) as u8
     }
 
+    /// Do what a write to [`reg::MSG_OP`] asks, and set [`reg::MSG_STATUS`].
+    fn msg_op(&mut self, op: u8) {
+        self.msg_status = match self.try_msg_op(op) {
+            Ok(()) => msg_status::OK,
+            Err(error) => error as u8,
+        };
+    }
+
+    fn try_msg_op(&mut self, op: u8) -> Result<(), Error> {
+        if Messages::target(self.backend).is_none() {
+            return Err(Error::NotSupported);
+        }
+        if op == msg_op::RELEASE_ALL {
+            let result = self.messages.release_all(self.backend);
+            self.forget_messages(!self.messages.held());
+            return result;
+        }
+        // The same reserved bits as in CFG_ADDR, and there is no offset here.
+        if self.msg_function & 0xF000_0FFF != 0 {
+            return Err(Error::Invalid);
+        }
+        let bdf = Self::bdf(self.msg_function);
+        let kind = match op {
+            msg_op::ALLOCATE_MSIX => Kind::MsiX,
+            msg_op::ALLOCATE_MSI => Kind::Msi,
+            msg_op::OPEN => return self.messages.open(self.backend, bdf, self.msg_slots),
+            msg_op::CLOSE => return self.messages.close(self.backend, bdf, self.msg_slots),
+            msg_op::RELEASE => {
+                let slots = self.messages.release(self.backend, bdf)?;
+                self.forget_messages(slots);
+                return Ok(());
+            }
+            _ => return Err(Error::Invalid),
+        };
+        let (min, max) = (self.msg_count >> 16, self.msg_count & 0xFFFF);
+        self.msg_slots = 0;
+        // Late messages of a slot's last holder are not the new one's.
+        self.collect_messages();
+        let slots = self.messages.allocate(self.backend, bdf, kind, min, max)?;
+        self.forget_messages(slots);
+        self.msg_slots = slots;
+        Ok(())
+    }
+
+    fn forget_messages(&mut self, slots: u32) {
+        self.msg_pending &= !slots;
+        self.msg_enable &= !slots;
+    }
+
+    /// Latch what has come. A message for a slot that nobody holds is dropped.
+    fn collect_messages(&mut self) {
+        let new = self.backend.take_messages() & self.messages.held();
+        self.messages_seen = self.messages_seen.wrapping_add(new.count_ones());
+        self.msg_pending |= new;
+    }
+
+    /// Whether a message asserts `INT2`. Unlike [`Self::irq_pending`] it asks
+    /// no device.
+    pub fn message_irq_pending(&self) -> bool {
+        self.msg_pending & self.msg_enable != 0
+    }
+
+    /// Messages that functions have sent, not counting [`reg::MSG_TEST`]'s.
+    pub fn messages_seen(&self) -> u32 {
+        self.messages_seen
+    }
+
+    /// Guest writes dropped as they would change how a function sends its
+    /// messages ([`crate::msi`]).
+    pub fn refused_message_writes(&self) -> u32 {
+        self.messages.refused()
+    }
+
+    /// The function a folded address names.
+    fn bdf(addr: u32) -> Bdf {
+        Bdf {
+            bus: ((addr >> 20) & 0xFF) as u8,
+            device: ((addr >> 15) & 0x1F) as u8,
+            function: ((addr >> 12) & 0x7) as u8,
+        }
+    }
+
     /// Whether this card is currently holding `INT2` asserted:
-    /// `(INTX_STATUS & INTX_ENABLE) != 0`, level-triggered (module docs)
+    /// `(INTX_STATUS & INTX_ENABLE) != 0`, level-triggered (module docs),
+    /// or a message that waits and is enabled
     /// -- `MachineBus` polls this after every register write that could
     /// change the answer, and once per raster line besides (backend state
     /// can change with no register write at all).
     pub fn irq_pending(&mut self) -> bool {
-        (self.intx_status() & self.intx_enable) != 0
+        self.collect_messages();
+        self.message_irq_pending() || (self.intx_status() & self.intx_enable) != 0
     }
 
     /// Advance whatever engine the backend holds by one step -- ADR 0005
@@ -917,6 +1083,18 @@ impl<'a> PciBridge<'a> {
                 low_byte(o, reg::SLICE_CONTROL, self.slices_on as u8)
             }
             o if in_slot(o, reg::SLICE_COUNT) => byte_of(SLICE_COUNT as u32, o - reg::SLICE_COUNT),
+            o if in_slot(o, reg::MSG_FUNCTION) => byte_of(self.msg_function, o - reg::MSG_FUNCTION),
+            o if in_slot(o, reg::MSG_COUNT) => byte_of(self.msg_count, o - reg::MSG_COUNT),
+            o if in_slot(o, reg::MSG_SLOTS) => byte_of(self.msg_slots, o - reg::MSG_SLOTS),
+            o if in_slot(o, reg::MSG_STATUS) => low_byte(o, reg::MSG_STATUS, self.msg_status),
+            o if in_slot(o, reg::MSG_PENDING) => {
+                // Once per long, so that its lanes agree.
+                if o == reg::MSG_PENDING {
+                    self.collect_messages();
+                }
+                byte_of(self.msg_pending, o - reg::MSG_PENDING)
+            }
+            o if in_slot(o, reg::MSG_ENABLE) => byte_of(self.msg_enable, o - reg::MSG_ENABLE),
             o if (reg::SLICE_TABLE..reg::SLICE_TABLE + 8 * SLICE_COUNT as u32).contains(&o) => {
                 let rel = o - reg::SLICE_TABLE;
                 byte_of(self.slice_half(rel), rel % 4)
@@ -977,6 +1155,29 @@ impl<'a> PciBridge<'a> {
                 self.slices_on = value & 1 != 0;
             }
             o if in_slot(o, reg::SLICE_CONTROL) => {}
+            o if in_slot(o, reg::MSG_FUNCTION) => {
+                set_byte_of(&mut self.msg_function, o - reg::MSG_FUNCTION, value)
+            }
+            o if in_slot(o, reg::MSG_COUNT) => {
+                set_byte_of(&mut self.msg_count, o - reg::MSG_COUNT, value)
+            }
+            o if in_slot(o, reg::MSG_SLOTS) => {
+                set_byte_of(&mut self.msg_slots, o - reg::MSG_SLOTS, value)
+            }
+            o if in_slot(o, reg::MSG_OP) && o - reg::MSG_OP == 3 => self.msg_op(value),
+            o if in_slot(o, reg::MSG_PENDING) => {
+                let mut clear = 0;
+                set_byte_of(&mut clear, o - reg::MSG_PENDING, value);
+                self.msg_pending &= !clear;
+            }
+            o if in_slot(o, reg::MSG_ENABLE) => {
+                set_byte_of(&mut self.msg_enable, o - reg::MSG_ENABLE, value)
+            }
+            o if in_slot(o, reg::MSG_TEST) => {
+                let mut test = 0;
+                set_byte_of(&mut test, o - reg::MSG_TEST, value);
+                self.msg_pending |= test & self.messages.held();
+            }
             o if (reg::SLICE_TABLE..reg::SLICE_TABLE + 8 * SLICE_COUNT as u32).contains(&o) => {
                 let rel = o - reg::SLICE_TABLE;
                 let mut half = self.slice_half(rel);
@@ -2222,5 +2423,143 @@ mod tests {
         assert_eq!(rd32(&mut dev, at + 8), 1, "bus base high");
         assert_eq!(rd32(&mut dev, at + 12), 0x5000_0000, "bus base low");
         assert_eq!(rd32(&mut dev, at + 16), 0, "past the end reads zero");
+    }
+
+    // ---- message interrupts ------------------------------------------------
+
+    const NET: u32 = 1 << 15; // 00:01.0
+
+    /// A bridge over the virtual bus with an MSI-X virtio-net, placed.
+    fn with_msix_net(messages: bool, test: impl FnOnce(&mut PciBridge)) {
+        let mut net_backend = NullNetBackend;
+        let mut net = VirtioNetStub::new(&mut net_backend).with_msix();
+        let mut slots = [VirtualSlot {
+            bdf: Bdf {
+                bus: 0,
+                device: 1,
+                function: 0,
+            },
+            device: &mut net,
+        }];
+        let mut bus = VirtualPciBus::new(&mut slots);
+        if messages {
+            bus = bus.with_messages();
+        }
+        assert!(bus.firmware_assign(0x2000_0000, 0x10_0000));
+        test(&mut PciBridge::with_personality(
+            &mut bus,
+            Personality::PcieDisk,
+        ));
+    }
+
+    fn msg(dev: &mut PciBridge, op: u8, count: u32, slots: u32) -> u8 {
+        write_u32(dev, reg::MSG_FUNCTION, NET);
+        write_u32(dev, reg::MSG_COUNT, count);
+        write_u32(dev, reg::MSG_SLOTS, slots);
+        dev.write(reg::MSG_OP + 3, op);
+        dev.read(reg::MSG_STATUS + 3)
+    }
+
+    #[test]
+    fn a_message_is_latched_masked_and_cleared_by_slot() {
+        with_msix_net(true, |dev| {
+            assert_ne!(read_u32(dev, reg::FEATURES) & features::MESSAGES, 0);
+            assert_eq!(dev.read(reg::MSG_STATUS + 3), 0, "nothing asked yet");
+            assert_eq!(
+                msg(dev, msg_op::ALLOCATE_MSIX, 1 << 16 | 2, 0),
+                msg_status::OK
+            );
+            assert_eq!(read_u32(dev, reg::MSG_SLOTS), 0b11);
+            assert_eq!(msg(dev, msg_op::OPEN, 0, 0b11), msg_status::OK);
+
+            // Slot 2 belongs to nobody.
+            write_u32(dev, reg::MSG_TEST, 0b111);
+            assert_eq!(read_u32(dev, reg::MSG_PENDING), 0b11);
+            assert!(!dev.irq_pending(), "not enabled");
+            write_u32(dev, reg::MSG_ENABLE, 0b10);
+            assert!(dev.irq_pending());
+            // Served, and again while it is served.
+            write_u32(dev, reg::MSG_PENDING, 0b10);
+            assert!(!dev.irq_pending());
+            write_u32(dev, reg::MSG_TEST, 0b10);
+            assert!(dev.irq_pending());
+
+            // What is pending goes with the slots, and so does the mask.
+            assert_eq!(msg(dev, msg_op::RELEASE, 0, 0), msg_status::OK);
+            assert_eq!(read_u32(dev, reg::MSG_PENDING), 0);
+            assert_eq!(read_u32(dev, reg::MSG_ENABLE), 0);
+            assert!(!dev.irq_pending());
+        });
+    }
+
+    #[test]
+    fn the_guest_cannot_reach_the_msix_table_or_capability() {
+        with_msix_net(true, |dev| {
+            assert_eq!(
+                msg(dev, msg_op::ALLOCATE_MSIX, 1 << 16 | 1, 0),
+                msg_status::OK
+            );
+            let write = |dev: &mut PciBridge, offset: u16, value| {
+                write_u32(dev, reg::CFG_DATA, value);
+                stage_and_op(dev, pack_cfg_addr(0, 1, 0, offset), 4, 1);
+            };
+            let read = |dev: &mut PciBridge, offset: u16| {
+                stage_and_op(dev, pack_cfg_addr(0, 1, 0, offset), 4, 0);
+                read_u32(dev, reg::CFG_DATA)
+            };
+            let bar1 = read(dev, 0x14);
+            write(dev, 0x14, 0x2008_0000);
+            assert_eq!(read(dev, 0x14), bar1);
+            let cap = read(dev, 0x84);
+            assert_eq!(cap & 0xFF, 0x11);
+            write(dev, 0x84, 0x8000_0000);
+            assert_eq!(read(dev, 0x84), cap);
+
+            write_u32(dev, reg::APERTURE_BASE, bar1);
+            assert_eq!(
+                dev.read_aperture_sized(0, AccessWidth::W32),
+                0xFEE0_0000u32.swap_bytes()
+            );
+            dev.write_aperture_sized(0, AccessWidth::W32, 0);
+            dev.write(APERTURE_BASE_OFFSET, 0);
+            assert_eq!(
+                dev.read_aperture_sized(0, AccessWidth::W32),
+                0xFEE0_0000u32.swap_bytes()
+            );
+            assert_eq!(dev.refused_message_writes(), 4);
+        });
+    }
+
+    #[test]
+    fn requests_that_make_no_sense_say_so() {
+        with_msix_net(true, |dev| {
+            let invalid = Error::Invalid as u8;
+            assert_eq!(msg(dev, 0, 1 << 16 | 1, 1), invalid);
+            assert_eq!(msg(dev, 7, 1 << 16 | 1, 1), invalid);
+            assert_eq!(msg(dev, msg_op::OPEN, 0, 1), invalid);
+            assert_eq!(msg(dev, msg_op::ALLOCATE_MSIX, 0, 0), invalid);
+            for function in [NET | 4, NET | 1 << 28] {
+                write_u32(dev, reg::MSG_FUNCTION, function);
+                write_u32(dev, reg::MSG_COUNT, 1 << 16 | 1);
+                dev.write(reg::MSG_OP + 3, msg_op::ALLOCATE_MSIX);
+                assert_eq!(dev.read(reg::MSG_STATUS + 3), invalid);
+            }
+            let no_msi = msg(dev, msg_op::ALLOCATE_MSI, 1 << 16 | 1, 0xFF);
+            assert_eq!(no_msi, Error::NotSupported as u8);
+            assert_eq!(read_u32(dev, reg::MSG_SLOTS), 0, "a failure gives none");
+        });
+    }
+
+    /// `prometheus.library`, and any host that takes no messages.
+    #[test]
+    fn without_messages_nothing_changes() {
+        with_msix_net(false, |dev| {
+            assert_eq!(read_u32(dev, reg::FEATURES) & features::MESSAGES, 0);
+            let status = msg(dev, msg_op::ALLOCATE_MSIX, 1 << 16 | 1, 0);
+            assert_eq!(status, Error::NotSupported as u8);
+            write_u32(dev, reg::MSG_ENABLE, u32::MAX);
+            write_u32(dev, reg::MSG_TEST, u32::MAX);
+            assert!(!dev.irq_pending());
+        });
     }
 }

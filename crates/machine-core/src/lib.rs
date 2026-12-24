@@ -58,6 +58,7 @@ pub mod graffity;
 pub mod hostblk;
 pub mod input;
 pub mod mirage;
+pub mod msi;
 pub mod pace;
 pub mod pci;
 pub mod pci_ecam;
@@ -1458,6 +1459,12 @@ impl<'a> MachineBus<'a> {
         }
         if let Some(card) = &self.graphics {
             if card.irq_pending() {
+                self.chipset.raise_int(chipset::intbit::PORTS);
+            }
+        }
+        // A message that came while the guest served another one.
+        if let Some(bridge) = &self.pcibridge {
+            if bridge.message_irq_pending() {
                 self.chipset.raise_int(chipset::intbit::PORTS);
             }
         }
@@ -4448,6 +4455,55 @@ mod tests {
             0,
             "acknowledging INTREQ clears it once the source is already quiet"
         );
+    }
+
+    /// A message that comes while the guest serves another must raise `INT2`
+    /// again as soon as exec clears the request, not a line later.
+    #[test]
+    fn a_waiting_message_raises_int2_again_when_the_request_is_cleared() {
+        let mut ram = boxed_chip_ram();
+        let rom = [0u8; ROM_WINDOW_SIZE];
+        let mut net_backend = pci::NullNetBackend;
+        let mut net = pci::VirtioNetStub::new(&mut net_backend).with_msix();
+        let mut slots = [pci::VirtualSlot {
+            bdf: pci::Bdf {
+                bus: 0,
+                device: 1,
+                function: 0,
+            },
+            device: &mut net,
+        }];
+        let mut vpci = pci::VirtualPciBus::new(&mut slots).with_messages();
+        assert!(vpci.firmware_assign(0x2000_0000, 0x10_0000));
+        let mut bus = new_bus(&mut ram, &rom).with_pcibridge(&mut vpci);
+        let base = 0x4000_0000u32;
+        configure_zorro_iii(&mut bus, base);
+        let ports = 1u16 << chipset::intbit::PORTS;
+        bus.write_word(
+            CUSTOM_BASE + chipset::reg::INTENA as u32,
+            0x8000 | 1 << chipset::intbit::INTEN | ports,
+        );
+        use pcibridge::reg;
+        for (at, value) in [
+            (reg::MSG_FUNCTION, 1 << 15),
+            (reg::MSG_COUNT, 2 << 16 | 2),
+            (reg::MSG_OP, pcibridge::msg_op::ALLOCATE_MSIX as u32),
+            (reg::MSG_TEST, 0b01),
+        ] {
+            pcibridge_write_u32(&mut bus, base + at, value);
+        }
+        assert_eq!(bus.pending_irq_level(), 0);
+        pcibridge_write_u32(&mut bus, base + reg::MSG_ENABLE, 0b11);
+        assert_eq!(bus.pending_irq_level(), 2);
+
+        let intreq = CUSTOM_BASE + chipset::reg::INTREQ as u32;
+        pcibridge_write_u32(&mut bus, base + reg::MSG_PENDING, 0b01);
+        pcibridge_write_u32(&mut bus, base + reg::MSG_TEST, 0b10);
+        bus.write_word(intreq, ports);
+        assert_eq!(bus.pending_irq_level(), 2, "slot 1 still waits");
+        pcibridge_write_u32(&mut bus, base + reg::MSG_PENDING, 0b10);
+        bus.write_word(intreq, ports);
+        assert_eq!(bus.pending_irq_level(), 0);
     }
 
     /// A [`pci::NetBackend`] for the end-to-end test below: records every

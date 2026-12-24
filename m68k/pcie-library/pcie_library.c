@@ -48,14 +48,14 @@
 
 #define LIBVERSION  3 /* >= MIN_OPENPCI_VERSION, so an OpenLibrary asking
                        * for the interface version succeeds (section 2) */
-#define LIBREVISION 0
+#define LIBREVISION 1
 
 static const char name_pcie[]  = "pcie.library";
 static const char name_bcm[]   = "bcmpcie.library";
 static const char id_pcie[]    =
-    "$VER: pcie.library 3.0 (9.12.2026) m68k-machine\r\n";
+    "$VER: pcie.library 3.1 (24.12.2026) m68k-machine\r\n";
 static const char id_bcm[]     =
-    "$VER: bcmpcie.library 3.0 (9.12.2026) pcie.library alias\r\n";
+    "$VER: bcmpcie.library 3.1 (24.12.2026) pcie.library alias\r\n";
 static const char exp_name[]   = "expansion.library";
 
 /* ---- config-space constants used by this library's own enumeration -- */
@@ -73,6 +73,9 @@ static const char exp_name[]   = "expansion.library";
 #define CFG_SUBSYS_ID     0x2E
 #define CFG_CAP_PTR       0x34
 #define CFG_INT_PIN       0x3D
+
+#define CAP_ID_MSI  0x05
+#define CAP_ID_MSIX 0x11
 
 #define CMD_MEMORY  0x0002U
 #define CMD_MASTER  0x0004U
@@ -93,9 +96,11 @@ struct PcieDev {
     ULONG  barhi[6];          /* its high 32 bits (a 64-bit BAR above 4 GiB) */
     ULONG  barlen[6];         /* 0 = unassigned (barpci may be 0 when set:
                                * 0xC0_0000_0000 has a zero low half) */
-    struct Interrupt *client; /* the registered server, or NULL */
+    struct Interrupt *client; /* the registered INTx server, or NULL */
+    ULONG  slots;             /* message slots held (section 8.5) */
     UBYTE  vec_alloc;         /* AllocIntVectors held */
-    UBYTE  masked;            /* MaskIntVector in force */
+    UBYTE  vec_type;          /* PCI_IRQ_*; 0 = held after a failed write */
+    UBYTE  masked;            /* INTx: MaskIntVector in force */
 };
 
 struct DmaNode {
@@ -142,6 +147,10 @@ struct PcieShared {
 
     struct Interrupt ports_server; /* the one INTB_PORTS server */
     ULONG  server_clients;         /* clients riding it */
+
+    BOOL   messages;               /* the host takes MSI and MSI-X */
+    struct Interrupt *msg_client[PCIB_MSG_SLOTS_MAX]; /* by slot */
+    ULONG  msg_vector[PCIB_MSG_SLOTS_MAX]; /* its number for the client */
 
     struct MinList dma;       /* DmaNode list */
     APTR   seglist;
@@ -1516,7 +1525,7 @@ static BOOL LRemMemHandler(struct pci_dev *dev __asm("a0"),
     return TRUE;
 }
 
-/* ---- MSI, FLR (section 8.5, 6.6): present, minimal --------------------------- */
+/* ---- MSI by hand, FLR (section 8.5, 6.6): present, minimal --------------------------- */
 
 static LONG LEnableMSI(struct pci_dev *dev __asm("a0"))
 { (void)dev; return PCIE_ERR_NOTSUPP; }
@@ -1529,7 +1538,7 @@ static LONG LFLR(struct pci_dev *dev __asm("a0"))
 /* ---- interrupts (section 8) -------------------------------------------------- */
 
 extern void pcie_int_server(void);
-extern ULONG pcie_call_server(APTR code, APTR data);
+extern ULONG pcie_call_server(APTR code, APTR data, ULONG vector);
 
 /* The bridge's INTX_ENABLE bit for a line = "some registered, unmasked
  * client sits on it". Recomputed from the device table every time, so
@@ -1548,16 +1557,157 @@ static void update_enable(struct PcieShared *sh)
     *(volatile ULONG *)(sh->regs + PCIB_INTX_ENABLE) = enable;
 }
 
+/* ---- message interrupts (docs/pcibridge-protocol.md section 8a) ---------- */
+
+static ULONG count_bits(ULONG v)
+{
+    ULONG n = 0;
+
+    for (; v; v &= v - 1)
+        n++;
+    return n;
+}
+
+/* The slot (as a bit) of the function's vector `vec`; 0 if it has none. */
+static ULONG vector_slot(const struct PcieDev *d, ULONG vec)
+{
+    ULONG v = d->slots;
+
+    while (v && vec--)
+        v &= v - 1;
+    return v & (0UL - v);
+}
+
+static ULONG slot_number(ULONG slot)
+{
+    ULONG n = 0;
+
+    while (slot >>= 1)
+        n++;
+    return n;
+}
+
+/* Ask the host. For an allocation `*slots` returns what it gave. A bridge that
+ * does not answer reads 0, which is an error like any other. */
+static LONG msg_request(struct PcieShared *sh, const struct PcieDev *d,
+                        UBYTE op, ULONG count, ULONG *slots)
+{
+    UBYTE *regs = sh->regs;
+    UBYTE status;
+
+    Disable();
+    if (d)
+        *(volatile ULONG *)(regs + PCIB_MSG_FUNCTION) =
+            ((ULONG)d->bus << 20) | ((ULONG)d->dev << 15) |
+            ((ULONG)d->fn << 12);
+    *(volatile ULONG *)(regs + PCIB_MSG_COUNT) = count;
+    if (slots)
+        *(volatile ULONG *)(regs + PCIB_MSG_SLOTS) = *slots;
+    *(volatile UBYTE *)(regs + PCIB_MSG_OP + 3) = op;
+    status = *(volatile UBYTE *)(regs + PCIB_MSG_STATUS + 3);
+    if (slots && status == PCIB_MSG_ST_OK)
+        *slots = *(volatile ULONG *)(regs + PCIB_MSG_SLOTS);
+    Enable();
+
+    switch (status) {
+    case PCIB_MSG_ST_OK:      return PCIE_OK;
+    case PCIB_MSG_ST_INVAL:   return PCIE_ERR_INVAL;
+    case PCIB_MSG_ST_NOTSUPP: return PCIE_ERR_NOTSUPP;
+    case PCIB_MSG_ST_NODEV:   return PCIE_ERR_NODEV;
+    case PCIB_MSG_ST_NOMEM:   return PCIE_ERR_NOMEM;
+    case PCIB_MSG_ST_BUSY:    return PCIE_ERR_BUSY;
+    default:                  return PCIE_ERR_IO;
+    }
+}
+
+/* Whether slots assert INT2. Interrupt-callable. */
+static void enable_slots(struct PcieShared *sh, ULONG slots, BOOL on)
+{
+    volatile ULONG *enable = (volatile ULONG *)(sh->regs + PCIB_MSG_ENABLE);
+
+    Disable();
+    *enable = on ? (*enable | slots) : (*enable & ~slots);
+    Enable();
+}
+
+/* Whether the function already sends messages: PCIE_ERR_BUSY, PCIE_ERR_IO if
+ * it cannot be read, else PCIE_OK. */
+static LONG messages_live(struct PcieShared *sh, struct PcieDev *d)
+{
+    static const UBYTE ids[2] = { CAP_ID_MSI, CAP_ID_MSIX };
+    static const UWORD on[2] = { 0x0001, 0x8000 };
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        ULONG cap = find_cap(sh, d, ids[i]);
+        ULONG control;
+
+        if (!cap)
+            continue;
+        control = dev_cfg(sh, d, cap + 2, 2);
+        if (control == 0xFFFFUL)
+            return PCIE_ERR_IO;
+        if (control & on[i])
+            return PCIE_ERR_BUSY;
+    }
+    return PCIE_OK;
+}
+
+/* Whether `len` bytes at a table's place (its register: offset, and BAR in
+ * bits 2-0) lie in a mapped BAR. The host cannot tell: only this library
+ * knows the sizes. */
+static BOOL table_mapped(const struct PcieDev *d, ULONG place, ULONG len)
+{
+    ULONG bar = place & 7, off = place & ~7UL;
+
+    return bar < 6 && len <= d->barlen[bar] && off <= d->barlen[bar] - len;
+}
+
+static BOOL msix_mapped(struct PcieShared *sh, const struct PcieDev *d,
+                        ULONG cap)
+{
+    ULONG size = (dev_cfg(sh, d, cap + 2, 2) & 0x7FF) + 1;
+
+    return table_mapped(d, dev_cfg(sh, d, cap + 4, 4), size * 16) &&
+           table_mapped(d, dev_cfg(sh, d, cap + 8, 4),
+                        ((size + 63) >> 6) * 8);
+}
+
 void pcie_isr(struct PcieShared *sh); /* called only from pcie_asm.S */
 
 /* INT2 dispatch (called from pcie_int_server, A1 = the shared state):
  * walk the registered clients whose line is asserted, in device order,
  * stopping at the first that claims it. Interrupt context: no
  * allocation, no waiting. */
+static void serve_messages(struct PcieShared *sh)
+{
+    volatile ULONG *pending = (volatile ULONG *)(sh->regs + PCIB_MSG_PENDING);
+    volatile ULONG *enable = (volatile ULONG *)(sh->regs + PCIB_MSG_ENABLE);
+    ULONG come = *pending & *enable;
+
+    while (come) {
+        ULONG slot = come & (0UL - come);
+        ULONG n = slot_number(slot);
+        struct Interrupt *c = sh->msg_client[n];
+
+        come &= ~slot;
+        /* An earlier client may have masked or removed this one. */
+        if (!c || !(*enable & slot))
+            continue;
+        /* Clear first: a message that comes while the client runs must set
+         * the bit again, or it would be lost. */
+        *pending = slot;
+        pcie_call_server((APTR)c->is_Code, c->is_Data, sh->msg_vector[n]);
+    }
+}
+
 void pcie_isr(struct PcieShared *sh)
 {
     ULONG status = *(volatile ULONG *)(sh->regs + PCIB_INTX_STATUS);
     ULONG i;
+
+    if (sh->messages)
+        serve_messages(sh);
 
     status &= *(volatile ULONG *)(sh->regs + PCIB_INTX_ENABLE);
     if (!status)
@@ -1570,9 +1720,61 @@ void pcie_isr(struct PcieShared *sh)
             continue;
         if (!(status & (1UL << (d->intpin - 1))))
             continue;
-        if (pcie_call_server((APTR)c->is_Code, c->is_Data))
+        if (pcie_call_server((APTR)c->is_Code, c->is_Data, 0))
             break;
     }
+}
+
+/* MSI-X, then MSI, then INTx, as far as `flags` allow: section 8.5.1. A step
+ * that cannot serve the request gives way to the next; the last one's error
+ * is the call's. */
+static LONG alloc_vectors(struct PcieShared *sh, struct PcieDev *d,
+                          ULONG min, ULONG max, ULONG flags, BOOL *touched)
+{
+    static const UBYTE types[2] = { PCI_IRQ_MSIX, PCI_IRQ_MSI };
+    static const UBYTE ids[2] = { CAP_ID_MSIX, CAP_ID_MSI };
+    static const UBYTE ops[2] = { PCIB_MSG_OP_ALLOC_MSIX,
+                                  PCIB_MSG_OP_ALLOC_MSI };
+    LONG result = messages_live(sh, d);
+    ULONG slots = 0;
+    int i;
+
+    if (result != PCIE_OK)
+        return result;
+    result = PCIE_ERR_NOTSUPP;
+    /* The bridge counts in 16 bits. No function has as many vectors. */
+    if (max > 0xFFFFUL)
+        max = 0xFFFFUL;
+
+    for (i = 0; i < 2 && sh->messages; i++) {
+        ULONG cap;
+
+        if (!(flags & types[i]) || !(cap = find_cap(sh, d, ids[i])))
+            continue;
+        if (i == 0 && !msix_mapped(sh, d, cap))
+            continue;
+        result = min > max ? PCIE_ERR_NOMEM
+                           : msg_request(sh, d, ops[i], min << 16 | max,
+                                         &slots);
+        if (result == PCIE_OK) {
+            d->slots = slots;
+            d->vec_type = types[i];
+            return (LONG)count_bits(slots);
+        }
+        if (result == PCIE_ERR_IO)
+            *touched = TRUE;
+        if (result != PCIE_ERR_NOMEM && result != PCIE_ERR_NOTSUPP &&
+            result != PCIE_ERR_NODEV)
+            return result;
+    }
+
+    if ((flags & PCI_IRQ_INTX) && min == 1) {
+        if (d->intpin < 1 || d->intpin > 4)
+            return PCIE_ERR_NODEV;
+        d->vec_type = PCI_IRQ_INTX;
+        return 1;
+    }
+    return result;
 }
 
 static LONG LAllocIntVectors(struct pci_dev *dev __asm("a0"),
@@ -1581,34 +1783,54 @@ static LONG LAllocIntVectors(struct pci_dev *dev __asm("a0"),
                              struct PcieBase *b __asm("a6"))
 {
     struct PcieDev *d = valid_dev(b->sh, dev);
+    BOOL busy, touched = FALSE;
     LONG result;
 
-    if (!d || min == 0 || min > max || (flags & ~PCI_IRQ_ALL_TYPES) != 0)
+    if (min == 0)
+        min = 1;
+    if (!d || min > max || (flags & ~PCI_IRQ_ALL_TYPES) != 0)
         return PCIE_ERR_INVAL;
-    if (!(flags & PCI_IRQ_INTX) || min > 1)
-        return PCIE_ERR_NOTSUPP;
-    if (d->intpin < 1 || d->intpin > 4)
-        return PCIE_ERR_NODEV;
 
-    Disable();
-    if (d->vec_alloc) {
-        result = PCIE_ERR_BUSY;
-    } else {
-        d->vec_alloc = 1;
-        d->masked = 0;
-        result = 1;
-    }
+    Disable(); /* claim it, against another task */
+    busy = d->vec_alloc != 0;
+    d->vec_alloc = 1;
     Enable();
+    if (busy)
+        return PCIE_ERR_BUSY;
+
+    d->vec_type = 0;
+    d->slots = 0;
+    d->masked = 0;
+    result = alloc_vectors(b->sh, d, min, max, flags, &touched);
+    /* After a failed write nobody knows what the function will do. It stays
+     * allocated until FreeIntVectors sees it off (section 8.5.1). */
+    if (result < 0 && !touched)
+        d->vec_alloc = 0;
     return result;
 }
 
-/* Detach whatever is on the device; caller holds Disable(). Returns
- * TRUE if it dropped the last client riding the shared PORTS server. */
-static BOOL detach_client(struct PcieShared *sh, struct PcieDev *d)
+/* Where the server of the function's vector `vec` is kept, or NULL. */
+static struct Interrupt **client_of(struct PcieShared *sh, struct PcieDev *d,
+                                    ULONG vec)
 {
-    if (!d->client)
+    ULONG slot;
+
+    if (!d || !d->vec_alloc)
+        return NULL;
+    if (d->vec_type == PCI_IRQ_INTX)
+        return vec == 0 ? &d->client : NULL;
+    slot = vector_slot(d, vec);
+    return slot ? &sh->msg_client[slot_number(slot)] : NULL;
+}
+
+/* Detach whatever is on the vector, whose interrupts are off; caller holds
+ * Disable(). Returns TRUE if it dropped the last client riding the shared
+ * PORTS server. */
+static BOOL detach_client(struct PcieShared *sh, struct Interrupt **client)
+{
+    if (!client || !*client)
         return FALSE;
-    d->client = NULL;
+    *client = NULL;
     update_enable(sh);
     return --sh->server_clients == 0;
 }
@@ -1618,22 +1840,36 @@ static void LFreeIntVectors(struct pci_dev *dev __asm("a0"),
 {
     struct PcieShared *sh = b->sh;
     struct PcieDev *d = valid_dev(sh, dev);
-    BOOL last;
+    BOOL last = FALSE;
+    LONG result = PCIE_OK;
+    ULONG vec;
 
-    if (!d)
+    if (!d || !d->vec_alloc)
         return;
     /* The "last client" decision and the RemIntServer it implies are one
      * unit: Forbid keeps another task from registering in between (the
      * INT2 handler never touches server_clients). */
     Forbid();
+    if (d->vec_type != PCI_IRQ_INTX) {
+        enable_slots(sh, d->slots, FALSE);
+        result = msg_request(sh, d, PCIB_MSG_OP_RELEASE, 0, NULL);
+    }
     Disable();
-    last = detach_client(sh, d);
-    d->vec_alloc = 0;
+    for (vec = 0; vec < PCIB_MSG_SLOTS_MAX; vec++)
+        last |= detach_client(sh, client_of(sh, d, vec));
+    d->slots = 0;
+    d->vec_type = 0;
     d->masked = 0;
+    if (result == PCIE_OK)
+        d->vec_alloc = 0;
     Enable();
     if (last)
         RemIntServer(INTB_PORTS, &sh->ports_server);
     Permit();
+    if (result != PCIE_OK)
+        dbg("pcie.library: %02lx:%02lx.%lx does not stop sending messages "
+            "(error %ld): its vectors stay allocated\n", (ULONG)d->bus,
+            (ULONG)d->dev, (ULONG)d->fn, result);
 }
 
 static LONG LAddIntVectorServer(struct pci_dev *dev __asm("a0"),
@@ -1643,28 +1879,44 @@ static LONG LAddIntVectorServer(struct pci_dev *dev __asm("a0"),
 {
     struct PcieShared *sh = b->sh;
     struct PcieDev *d = valid_dev(sh, dev);
-    BOOL first = FALSE;
+    struct Interrupt **client = client_of(sh, d, vec);
+    BOOL first = FALSE, last = FALSE;
     LONG result = PCIE_OK;
 
-    if (!d || !intr || !intr->is_Code || vec != 0 || !d->vec_alloc)
+    if (!client || !intr || !intr->is_Code)
         return PCIE_ERR_INVAL;
 
     Forbid(); /* decision + AddIntServer are one unit (see LFreeIntVectors) */
-    Disable();
-    if (d->client) {
-        result = (d->client == intr) ? PCIE_OK : PCIE_ERR_BUSY;
-    } else {
-        d->client = intr;
-        first = (sh->server_clients++ == 0);
+    if (*client) {
+        result = (*client == intr) ? PCIE_OK : PCIE_ERR_BUSY;
+        Permit();
+        return result;
     }
+    Disable();
+    *client = intr;
+    first = (sh->server_clients++ == 0);
     Enable();
-
     if (first)
         AddIntServer(INTB_PORTS, &sh->ports_server);
-    if (result == PCIE_OK) {
+
+    if (d->vec_type == PCI_IRQ_INTX) {
         Disable();
         update_enable(sh);
         Enable();
+    } else {
+        ULONG slot = vector_slot(d, vec);
+
+        sh->msg_vector[slot_number(slot)] = vec;
+        result = msg_request(sh, d, PCIB_MSG_OP_OPEN, 0, &slot);
+        if (result == PCIE_OK) {
+            enable_slots(sh, slot, TRUE);
+        } else {
+            Disable();
+            last = detach_client(sh, client);
+            Enable();
+            if (last)
+                RemIntServer(INTB_PORTS, &sh->ports_server);
+        }
     }
     Permit();
     return result;
@@ -1677,25 +1929,44 @@ static void LRemIntVectorServer(struct pci_dev *dev __asm("a0"),
 {
     struct PcieShared *sh = b->sh;
     struct PcieDev *d = valid_dev(sh, dev);
-    BOOL last = FALSE;
+    struct Interrupt **client = client_of(sh, d, vec);
+    BOOL last;
 
-    if (!d || vec != 0 || !intr)
+    if (!client || !intr)
         return;
     Forbid();
+    if (*client != intr) {
+        Permit();
+        return;
+    }
+    if (d->vec_type != PCI_IRQ_INTX) {
+        ULONG slot = vector_slot(d, vec);
+
+        /* The bridge's mask is what counts: a function may have none. */
+        enable_slots(sh, slot, FALSE);
+        msg_request(sh, d, PCIB_MSG_OP_CLOSE, 0, &slot);
+    }
     Disable();
-    if (d->client == intr)
-        last = detach_client(sh, d);
+    last = detach_client(sh, client);
     Enable();
     if (last)
         RemIntServer(INTB_PORTS, &sh->ports_server);
     Permit();
 }
 
-/* ISR-callable: no semaphores, no waiting (section 8.2). */
-static BOOL set_mask(struct PcieShared *sh, struct PcieDev *d, BOOL mask)
+/* ISR-callable: no semaphores, no waiting (section 8.2). A message that comes
+ * while its vector is masked waits in the bridge. */
+static BOOL set_mask(struct PcieShared *sh, struct PcieDev *d, ULONG vec,
+                     BOOL mask)
 {
-    if (!d || !d->vec_alloc || !d->client)
+    struct Interrupt **client = client_of(sh, d, vec);
+
+    if (!client || !*client)
         return FALSE;
+    if (d->vec_type != PCI_IRQ_INTX) {
+        enable_slots(sh, vector_slot(d, vec), !mask);
+        return TRUE;
+    }
     Disable();
     d->masked = mask ? 1 : 0;
     update_enable(sh);
@@ -1707,21 +1978,21 @@ static BOOL LMaskIntVector(struct pci_dev *dev __asm("a0"),
                            ULONG vec __asm("d0"),
                            struct PcieBase *b __asm("a6"))
 {
-    return vec == 0 && set_mask(b->sh, valid_dev(b->sh, dev), TRUE);
+    return set_mask(b->sh, valid_dev(b->sh, dev), vec, TRUE);
 }
 
 static BOOL LUnmaskIntVector(struct pci_dev *dev __asm("a0"),
                              ULONG vec __asm("d0"),
                              struct PcieBase *b __asm("a6"))
 {
-    return vec == 0 && set_mask(b->sh, valid_dev(b->sh, dev), FALSE);
+    return set_mask(b->sh, valid_dev(b->sh, dev), vec, FALSE);
 }
 
 static ULONG LGetIntVectorType(struct pci_dev *dev __asm("a0"),
                                struct PcieBase *b __asm("a6"))
 {
     struct PcieDev *d = valid_dev(b->sh, dev);
-    return d && d->vec_alloc ? PCI_IRQ_INTX : 0;
+    return d && d->vec_alloc ? d->vec_type : 0;
 }
 
 /* Masks or unmasks the function's INTx at BOTH places: the PCI 2.3 INTx
@@ -1739,6 +2010,8 @@ static BOOL LCheckSetINTxMask(struct pci_dev *dev __asm("a0"),
     UWORD cmd;
 
     if (!d || d->intpin < 1 || d->intpin > 4)
+        return FALSE;
+    if (d->slots) /* it sends messages, and the host turned its INTx off */
         return FALSE;
     cmd = (UWORD)dev_cfg(sh, d, CFG_COMMAND, 2);
     cmd = mask ? (UWORD)(cmd | CMD_INTX_DISABLE)
@@ -2033,6 +2306,14 @@ static struct Library *init_resident(APTR seglist __asm("a0"),
     *(volatile ULONG *)(sh->regs + PCIB_INTX_ENABLE) = 0;
 
     read_policy(sh);
+    sh->messages = (sh->features & PCIB_FEAT_MESSAGES) != 0;
+    if (sh->messages) {
+        /* A reset forgot who held what. The BARs cannot be placed before. */
+        LONG result = msg_request(sh, NULL, PCIB_MSG_OP_RELEASE_ALL, 0, NULL);
+
+        dbg("pcie.library: the host takes MSI and MSI-X%s\n",
+            result == PCIE_OK ? "" : ", but a function does not stop sending");
+    }
     enumerate_bus0(sh);
     map_bars(sh);
 

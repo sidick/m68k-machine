@@ -312,6 +312,10 @@ of what was unproven before this stage). The ISR read-to-clear
 line at the device; `INTX_ENABLE` stays `prometheus.library`'s to manage
 (`docs/pci-library.md` §5), never touched here.
 
+With `--pcibridge-msix` the host's card also has MSI-X (three vectors, table in
+BAR1). This driver does not use it, as `prometheus.library` has no message
+interrupts; Emu68's does (`docs/pcie-library.md` §8.5).
+
 ## 8. `C:VNetTest` and delivery
 
 `m68k/vnettest/vnettest.c`: real 68k CLI tool, same startup shape as

@@ -33,10 +33,10 @@ _pcie_int_server:
 	moveq	#0,d0
 	rts
 
-| ---- ULONG _pcie_call_server(APTR code, APTR data): call a client's
+| ---- ULONG _pcie_call_server(APTR code, APTR data, ULONG vector): call a client's
 | struct Interrupt server the way exec would: A0 = custom chip base,
 | A1 = is_Data, A5 = is_Code, A6 = SysBase, D1 = INTF_PORTS (the
-| INTENA bit), D0 = 0. Returns 1 if the client claimed the interrupt,
+| INTENA bit), D0 = the vector number. Returns 1 if the client claimed the interrupt,
 | else 0. "Claimed" is judged by D0 != 0, NOT by the Z flag: a C handler
 | (the style the Emu68 drivers use, `ULONG isr(D0, A1, A6)`) leaves the
 | flags arbitrary, while an assembly server that ends in `moveq #1,d0` /
@@ -49,7 +49,7 @@ _pcie_call_server:
 	move.l	52(sp),a1		| data
 	move.l	4.w,a6
 	lea	0xdff000,a0
-	moveq	#0,d0
+	move.l	56(sp),d0		| vector
 	move.w	#0x0008,d1
 	jsr	(a5)
 	tst.l	d0

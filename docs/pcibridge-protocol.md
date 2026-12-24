@@ -177,13 +177,21 @@ Anything not listed reads `0` and discards writes.
 | `0x1C` | `INTX_STATUS` | u32 | R | live `INTA`–`INTD` line levels (bits 0–3) ORed with `INTX_TEST`'s own bits, recomputed on every read — never stored, never latched (§8). Writes discarded |
 | `0x20` | `INTX_ENABLE` | u32 | RW | mask of which `INTX_STATUS` bits assert `INT2`; only bits 0–3 are writable, the rest always read `0` and discard writes (§8) |
 | `0x24` | `INTX_TEST` | u32 | RW | diagnostic line assertion ORed straight into `INTX_STATUS`, so the `INTx`-to-`INT2` routing is provable before any device has real function logic; only bits 0–3 are writable (§8) |
-| `0x28` | `FEATURES` | u32 | R | what the host has decided about PCI memory and DMA — bit 0 `HOST_WINDOW`, bit 1 `BARS_PREASSIGNED`, bit 2 `DMA_MAP` (§4a); bit 3 `SLICES`, which this card always sets (§5a). **Reads `0` on a card or host that does not implement it**, which is the legacy contract |
+| `0x28` | `FEATURES` | u32 | R | what the host has decided about PCI memory and DMA — bit 0 `HOST_WINDOW`, bit 1 `BARS_PREASSIGNED`, bit 2 `DMA_MAP` (§4a); bit 3 `SLICES`, which this card always sets (§5a); bit 4 `MESSAGES` (§8a). **Reads `0` on a card or host that does not implement it**, which is the legacy contract |
 | `0x2C` | `WINDOW_BASE` | u32 | R | base of the PCI memory window the guest may use (valid with `HOST_WINDOW`) |
 | `0x30` | `WINDOW_LEN` | u32 | R | its length, clipped so `base + len <= 2^32` |
 | `0x34` | `DMA_COUNT` | u32 | R | number of valid `DMA_TABLE` entries (`0` unless `DMA_MAP`) |
 | `0x40`–`0x7F` | `DMA_TABLE` | 4 × 16 B | R | per RAM region: `guest_base`, `len`, `bus_base_hi`, `bus_base_lo` (u32 each, big-endian lanes) |
 | `0x80` | `SLICE_CONTROL` | byte | RW | bit 0: the aperture is sliced (§5a). `0` at reset — the banked aperture of §5. Other bits read `0` |
 | `0x84` | `SLICE_COUNT` | u32 | R | number of slices, `16` (each `0x80000` bytes, 512 KB) |
+| `0x90` | `MSG_FUNCTION` | u32 | RW | the function the next `MSG_OP` is about, folded like `CFG_ADDR` with offset 0 (§8a) |
+| `0x94` | `MSG_COUNT` | u32 | RW | vectors to allocate: least in bits 31–16, most in bits 15–0 |
+| `0x98` | `MSG_SLOTS` | u32 | RW | the slots an allocation gave, one bit each, or those to open or close |
+| `0x9C` | `MSG_OP` | byte | W | does the operation, at once, like `CFG_OP`. Reads `0` |
+| `0xA0` | `MSG_STATUS` | byte | R | how the last `MSG_OP` went; `0` if there was none |
+| `0xA4` | `MSG_PENDING` | u32 | RW | slots whose message has come. Write 1 to clear |
+| `0xA8` | `MSG_ENABLE` | u32 | RW | which `MSG_PENDING` bits assert `INT2` |
+| `0xAC` | `MSG_TEST` | u32 | W | diagnostic: a 1 acts like a message for that slot, if a function holds it. Reads `0` |
 | `0x100`–`0x17F` | `SLICE_TABLE` | 16 × 8 B | RW | per slice: `base_hi`, `base_lo` (u32 each, big-endian lanes), the 64-bit PCI address the slice starts at. Byte-writable; takes effect on the next aperture access |
 | `0x800000`–`0xFFFFFF` | BAR aperture | — | RW (byte, word, long — §5) | 8 MB banked window into PCI memory space (§5) |
 
@@ -408,6 +416,66 @@ marker) without changing anything else about the contract (`docs/
 pci-library.md` §6's probe-tool step 4 still exercises `INTX_TEST`
 itself, unaffected).
 
+## 8a. Messages onto `INT2` (MSI and MSI-X)
+
+A PCI function with MSI or MSI-X interrupts by writing a value to an address.
+Here the **host** picks both and programs the function (`machine-core`'s
+`msi.rs`); the guest only learns that a message came. The guest never sees the
+address in a register of this card, and cannot aim a function's messages
+through one.
+
+**When.** `FEATURES` bit 4, `MESSAGES`, is set if the backend can take messages
+(`PciBackend::message_target`). Without it every `MSG_OP` answers
+`NOT_SUPPORTED` and the other registers do nothing. `VERSION` stays 2:
+`prometheus.library` never looks here. Today only the hosted runner's virtual
+bus takes messages, with `--pcibridge-msix`; the UEFI board does not yet.
+
+**Slots.** There are 32, shared by all functions, each one bit in the registers
+below. A function's vector *n* is its *n*-th lowest slot. A driver that asks for
+many gets them while they last, and leaves fewer for the others.
+
+**Operations** (`MSG_OP`):
+
+| Value | Name | Does |
+|---|---|---|
+| 1 | `ALLOCATE_MSIX` | gives `MSG_FUNCTION` between least and most `MSG_COUNT` slots, programs its table, leaves all vectors masked and MSI-X off. `MSG_SLOTS` = the slots, or `0` on failure |
+| 2 | `ALLOCATE_MSI` | the same with MSI: a power of two, in one aligned block |
+| 3 | `OPEN` | lets the function send the messages in `MSG_SLOTS`, which it must hold. Turns its INTx off |
+| 4 | `CLOSE` | masks them at the function, if it can (MSI often cannot; `MSG_ENABLE` always works) |
+| 5 | `RELEASE` | turns the function's messages off, restores its INTx setting and frees the slots, with their pending and enable bits |
+| 6 | `RELEASE_ALL` | releases every function; `MSG_FUNCTION` is not used. A library asks this when it starts, as a reset guest has forgotten what it held |
+
+**Results** (`MSG_STATUS`): 1 `OK`, 2 `INVALID`, 3 `NOT_SUPPORTED`, 4
+`NO_DEVICE`, 5 `NO_MEMORY` (not enough slots, or vectors in the function), 6
+`BUSY` (it holds slots, or sends messages already), 7 `IO` (it did not take a
+write, or cannot be read). Every write is read back. After an `IO` the function
+may still hold its slots, and does until a `RELEASE` succeeds, which needs its
+messages to be seen to be off.
+
+**Serving.** A message is an edge, not a level, so it is latched in
+`MSG_PENDING`. The server clears the bit **before** it calls the driver: a
+message that comes while the driver runs sets the bit again, and `INT2` with it.
+Clearing afterwards would lose it. A pending slot that `MSG_ENABLE` masks waits.
+Several messages for a slot that is already pending are one. As with INTx, the
+chipset's `PORTS` request stays set until the guest clears `INTREQ`; if a
+message still waits then, it is set again at once.
+
+**What the guest may not write.** While `MESSAGES` is set, config writes to any
+function's MSI or MSI-X capability are dropped. While a function holds MSI-X
+slots, so are writes to its BARs and, through the aperture, to its vector table
+and pending bits. The card counts what it dropped (`--inspect` shows it). This
+stops a driver's mistakes. It does not contain a hostile driver: any function
+that masters the bus can be told to write anywhere, as there is no IOMMU.
+
+**Not checked here:** that the vector table ends within its BAR. The library has
+the BAR sizes and checks it; to ask a live function, the host would have to move
+its BARs.
+
+**For another host** (the UEFI boards): a backend supplies `message_target`, an
+address and 32 consecutive values, and `take_messages`, which slots were hit.
+On x86 that is a local APIC and 32 vectors; an ARM GICv2m frame has the same
+shape. Everything above is common.
+
 ## 9. Verification
 
 *(Filled in as the increments land; see the test names for the actual
@@ -455,6 +523,12 @@ raises_int2`: `INTX_TEST` asserted and deasserted purely through
 gating `pending_irq_level` (reporting `2`, `PORTS`'s level), and the
 chipset's own `INTREQ` acknowledgement behaving exactly as it does for
 every other card sharing that line.
+
+§8a adds tests in `msi.rs` (both kinds, counts, failed writes, overlaps, the
+write guards), in `pci.rs` (the card's MSI-X, with pending bits while masked),
+in `pcibridge.rs` (the registers) and in `lib.rs`
+(`a_waiting_message_raises_int2_again_when_the_request_is_cleared`). Its
+real-ROM proofs are in `docs/pcie-library.md` §8.5.
 
 Real-ROM verification (2026-09-15):
 `kickstart_3_2_2_a1200_configures_the_pcibridge_board`

@@ -900,6 +900,9 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         std::rc::Rc::clone(&guest_frames),
     );
     let mut pcibridge_netstub = pci::VirtioNetStub::new(&mut pcibridge_net_backend);
+    if args.pcibridge_msix {
+        pcibridge_netstub = pcibridge_netstub.with_msix();
+    }
     let mut pcibridge_slots = [
         pci::VirtualSlot {
             bdf: pci::Bdf {
@@ -919,6 +922,16 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         },
     ];
     let mut pcibridge_vpci = pci::VirtualPciBus::new(&mut pcibridge_slots);
+    if args.pcibridge_msix {
+        if args.pcibridge == Some(crate::cli::PcibridgeArg::Prometheus) {
+            return setup_error(
+                console,
+                "--pcibridge-msix needs --pcibridge=pcie or --pcibridge=pcie-disk".to_string(),
+            );
+        }
+        pcibridge_vpci = pcibridge_vpci.with_messages();
+        console.diag("pcibridge: the virtual network card has MSI-X");
+    }
     if args.pcibridge_layout == crate::cli::PcibridgeLayoutArg::Host {
         // Only meaningful for the pcie personalities: prometheus.library is
         // frozen and never reads the host-layout registers, so it would

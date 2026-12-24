@@ -9,7 +9,7 @@
 #
 # TOOLCHAIN: this is the first guest binary built with the AmigaDev 16.2
 # GCC rather than bebbo's GCC 6.5 under /opt/amiga/bin. The committed
-# binaries are rc27 builds. /opt/m68k-amigaos-gcc-16.2 is a symlink to
+# binaries are rc28 builds. /opt/m68k-amigaos-gcc-16.2 is a symlink to
 # whichever release candidate is current, and each one emits different
 # bytes, so a rebuild after a toolchain update changes the binaries
 # without any source change. Override with $M68K_CC. The script refuses
