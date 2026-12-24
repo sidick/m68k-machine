@@ -22,7 +22,7 @@ HTTP_PORT="${HTTP_PORT:-27161}" SINK_PORT="${SINK_PORT:-27162}" UPLOAD_KB=512
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-q35-prismnet.XXXXXX")"
 PEER=
-trap '[ -z "$PEER" ] || kill "$PEER" 2>/dev/null; pkill -f "qemu-system-.*$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+trap '[ -z "$PEER" ] || kill "$PEER" 2>/dev/null || true; pkill -f "qemu-system-.*$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
 head -c 1500000 /dev/urandom >"$TMP/data.bin"
 SUM="$(python3 -I -c 'import hashlib,sys; print(hashlib.md5(open(sys.argv[1],"rb").read()).hexdigest())' "$TMP/data.bin")"
@@ -44,6 +44,12 @@ EOF
 : >"$TMP/peer.log"
 python3 -I scripts/net-http-peer.py "$HTTP_PORT" "$SINK_PORT" "$TMP/data.bin" "$TMP/peer.log" &
 PEER=$!
+for _ in $(seq 50); do
+    grep -q "^ready" "$TMP/peer.log" && break
+    kill -0 "$PEER" 2>/dev/null || break
+    sleep 0.1
+done
+grep -q "^ready" "$TMP/peer.log" || { echo "FAIL: net-http-peer.py did not start (ports $HTTP_PORT and $SINK_PORT)" >&2; exit 1; }
 
 LOG="${SERIAL_LOG:-$TMP/serial.log}"
 M68K_CFG=vm/M68K.CFG KICKSTART_ROM="$ROM" BUILD_PROFILE=release \
@@ -57,6 +63,7 @@ DONE=
 for _ in $(seq "${TIMEOUT:-400}"); do
     grep -q "^get /done" "$TMP/peer.log" && { DONE=1; break; }
     kill -0 "$QPID" 2>/dev/null || break
+    kill -0 "$PEER" 2>/dev/null || { echo "FAIL: net-http-peer.py ended early" >&2; exit 1; }
     sleep 1
 done
 sleep 5 # the file system writes back
@@ -67,6 +74,7 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 "$XDFTOOL" -r "$TMP/boot.hdf" read net.log "$TMP/net.log" >/dev/null 2>&1 || { tail -5 "$LOG" >&2; fail "no net.log on the guest's disk; the end of the serial log is above"; }
 echo "--- the guest"; cat "$TMP/net.log"; echo "--- this side"; cat "$TMP/peer.log"
 [ -n "$DONE" ] || fail "the guest did not get to its last request"
+grep -q "^3 packets transmitted, 3 packets received" "$TMP/net.log" || fail "not every ping was answered"
 grep -qi "$SUM" "$TMP/net.log" || fail "the downloaded file's checksum is not $SUM"
 grep -q "^sink $((UPLOAD_KB * 1024))\$" "$TMP/peer.log" || fail "the upload did not arrive whole"
 if [ "${ARCH:-x86_64}" = x86_64 ]; then

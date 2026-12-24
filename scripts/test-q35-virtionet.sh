@@ -22,7 +22,7 @@ ROM="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-q35-virtionet.XXXXXX")"
 PEER=
-trap '[ -z "$PEER" ] || kill "$PEER" 2>/dev/null; pkill -f "qemu-system-.*$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+trap '[ -z "$PEER" ] || kill "$PEER" 2>/dev/null || true; pkill -f "qemu-system-.*$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
 ./scripts/patch-emu68-virtionet-hdf.sh --rom nondistribution/m68k-machine.hdf "$TMP/boot.hdf" >/dev/null
 

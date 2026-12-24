@@ -4,7 +4,7 @@
 usage: net-http-peer.py HTTP_PORT SINK_PORT DATA_FILE LOG
 
 GET /data.bin gives DATA_FILE, GET /done and the like an empty answer; the sink
-reads until the other side closes. LOG gets one line for each. Both listen on
+reads until the other side closes. LOG gets "ready" once both listen, and then one line for each. Both listen on
 127.0.0.1 only, which QEMU's user network shows the guest as 10.0.2.2.
 """
 import http.server
@@ -41,4 +41,6 @@ class Sink(socketserver.BaseRequestHandler):
 socketserver.ThreadingTCPServer.allow_reuse_address = True
 sink = socketserver.ThreadingTCPServer(("127.0.0.1", int(sink_port)), Sink)
 threading.Thread(target=sink.serve_forever, daemon=True).start()
-http.server.ThreadingHTTPServer(("127.0.0.1", int(http_port)), Http).serve_forever()
+web = http.server.ThreadingHTTPServer(("127.0.0.1", int(http_port)), Http)
+log.write("ready\n")
+web.serve_forever()
