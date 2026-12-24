@@ -343,6 +343,29 @@ impl Chipset {
         }
     }
 
+    /// The reset line. The beam runs on, `frames` with it, as the host counts by them.
+    /// What comes from outside stays too: the mouse, and bytes on the serial line.
+    pub fn reset(&mut self) {
+        *self = Self {
+            total_colour_clocks: self.total_colour_clocks,
+            carry: self.carry,
+            frames: self.frames,
+            lines_per_frame: self.lines_per_frame,
+            lof: self.lof,
+            coarse_tick_streak: self.coarse_tick_streak,
+            joy0dat: self.joy0dat,
+            joy1dat: self.joy1dat,
+            potgor: self.potgor,
+            serial_buf: self.serial_buf,
+            serial_head: self.serial_head,
+            serial_len: self.serial_len,
+            serial_in_buf: self.serial_in_buf,
+            serial_in_head: self.serial_in_head,
+            serial_in_len: self.serial_in_len,
+            ..Self::new()
+        };
+    }
+
     /// Switch the frame clock to NTSC (60 Hz, 262 lines). PAL is the
     /// default; proposal §7.1 asks for 60 Hz to be selectable.
     pub fn set_ntsc(&mut self, ntsc: bool) {

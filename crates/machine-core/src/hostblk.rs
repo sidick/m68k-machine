@@ -634,6 +634,14 @@ pub struct Hostblk<'a> {
 }
 
 impl<'a> Hostblk<'a> {
+    /// The reset line: requests that wait are dropped. The units stay.
+    pub fn reset(&mut self) {
+        *self = Self {
+            units: core::mem::take(&mut self.units),
+            ..Self::new()
+        };
+    }
+
     pub fn new() -> Self {
         Self {
             units: [None, None, None, None, None, None, None, None],

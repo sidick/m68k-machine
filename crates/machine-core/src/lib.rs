@@ -579,6 +579,10 @@ pub struct MachineBus<'a> {
     /// instrumenting them would cost every guest memory write a
     /// `pending_level()` call for no observable benefit.
     boundary_request: bool,
+
+    /// For [`Self::prefetched_word`]: where fast RAM was before RESET, and whether the
+    /// ROM overlay was mapped.
+    before_reset: Option<(Option<(u32, u32)>, bool)>,
 }
 
 /// The address range the ROM overlay covers while OVL is asserted:
@@ -674,6 +678,7 @@ impl<'a> MachineBus<'a> {
             // than duplicated here.
             next_event_clocks: 1,
             boundary_request: false,
+            before_reset: None,
         };
         bus.recompute_next_event();
         bus
@@ -1189,6 +1194,77 @@ impl<'a> MachineBus<'a> {
         self.autoconfig
             .placement(self.pcibridge_board?)
             .map(|p| p.base)
+    }
+
+    /// The 68k's RESET instruction: every device goes back to its state after power-on,
+    /// as `docs/warm-reset.md` lists. RAM keeps its contents, though fast RAM has no
+    /// address until AUTOCONFIG gives it one, and low memory is behind the ROM overlay.
+    pub fn reset_devices(&mut self) {
+        // The time until now happened to the devices as they were.
+        self.flush();
+        // First what writes to RAM, while it can still be told where that is.
+        if let Some(bridge) = &mut self.pcibridge {
+            bridge.reset();
+        }
+        if let Some(card) = &mut self.hostblk {
+            card.reset();
+        }
+        if let Some(card) = &mut self.pktport {
+            card.reset();
+        }
+        if let Some(card) = &mut self.mirage {
+            card.reset();
+        }
+        if let Some(card) = &mut self.graphics {
+            card.reset();
+        }
+        if let Some(card) = &mut self.input {
+            card.reset();
+        }
+        if let Some(card) = &mut self.rtg {
+            card.reset();
+        }
+        if let Some(card) = &mut self.dtboard {
+            card.reset();
+        }
+        self.autoconfig.reset();
+        self.refresh_windows();
+
+        self.chipset.reset();
+        self.cia_a.reset();
+        self.cia_b.reset();
+        self.blitter = Blitter::new();
+        self.floppy = FloppyDrive::new(self.floppy.presence());
+        self.overlay = true;
+        self.recompute_next_event();
+        // No `boundary_request`: the CPU has the next instruction already, and must run
+        // it before it looks for more (`docs/warm-reset.md`).
+    }
+
+    /// [`Self::reset_devices`] for a CPU that fetches the instruction after RESET only
+    /// when it runs it: that one fetch has to ask [`Self::prefetched_word`] first.
+    pub fn reset_devices_after_prefetch(&mut self) {
+        let before = (self.ram.fast_window, self.overlay);
+        self.reset_devices();
+        self.before_reset = Some(before);
+    }
+
+    /// The first instruction word fetched after RESET, from where it was before.
+    #[inline(always)]
+    pub fn prefetched_word(&mut self, address: u32) -> Option<u16> {
+        self.before_reset?;
+        self.word_before_reset(address)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn word_before_reset(&mut self, address: u32) -> Option<u16> {
+        let before = self.before_reset.take()?;
+        let now = (self.ram.fast_window, self.overlay);
+        (self.ram.fast_window, self.overlay) = before;
+        let word = self.read_word(address);
+        (self.ram.fast_window, self.overlay) = now;
+        Some(word)
     }
 
     /// Advance time by `cpu_clocks`. Call this from the CPU's `sync` hook
@@ -3958,6 +4034,8 @@ mod tests {
         ) -> (u32, u32) {
             (0, 0)
         }
+
+        fn reset(&mut self) {}
     }
 
     fn pcibridge_read_u32(bus: &mut MachineBus, addr: u32) -> u32 {
@@ -4060,6 +4138,92 @@ mod tests {
             pcibridge_read_u32(&mut bus, base + pcibridge::reg::CFG_DATA),
             0xFFFF_C000
         );
+    }
+
+    /// `docs/warm-reset.md`: what RESET takes back, and what it leaves.
+    #[test]
+    fn reset_offers_every_board_again_and_keeps_ram_and_time() {
+        let mut ram = boxed_chip_ram();
+        let mut rom = [0u8; ROM_WINDOW_SIZE];
+        rom[0x100] = 0x4E;
+        let mut fast = std::vec![0u8; 0x0100_0000];
+        let mut host_bridge = pci::HostBridge::new();
+        let mut slots = [pci::VirtualSlot {
+            bdf: pci::Bdf {
+                bus: 0,
+                device: 0,
+                function: 0,
+            },
+            device: &mut host_bridge,
+        }];
+        let mut vpci = pci::VirtualPciBus::new(&mut slots);
+        let mut bus = new_bus(&mut ram, &rom)
+            .with_fast_ram(&mut fast)
+            .with_input()
+            .with_pcibridge(&mut vpci);
+        let (ram_at, input_at, bridge_at) = (0x4000_0000u32, 0x5000_0000u32, 0x6000_0000u32);
+        for base in [ram_at, input_at, bridge_at] {
+            configure_zorro_iii(&mut bus, base);
+        }
+        let boards =
+            |bus: &MachineBus| [0, 1, 2].map(|i| bus.autoconfig.placement(i).map(|p| p.base));
+        assert_eq!(
+            boards(&bus),
+            [Some(ram_at), Some(input_at), Some(bridge_at)]
+        );
+
+        bus.write_byte(0x00BF_E201, 0x03);
+        bus.write_byte(0x00BF_E001, 0x02); // OVL low: chip RAM at 0
+        assert!(!bus.overlay());
+        bus.write_byte(0x100, 0x12);
+        bus.write_byte(ram_at + 0x1234, 0xAB);
+        bus.write_word(0x00DF_F09A, 0xC008); // INTENA: master and PORTS
+        bus.write_byte(input_at + input::reg::INT_ENABLE + 3, 1);
+        bus.write_byte(bridge_at + pcibridge::reg::INTX_ENABLE + 3, 1);
+        bus.tick(ONE_LINE_CLOCKS * 400);
+        let frames = bus.frames();
+        assert!(frames > 0);
+
+        bus.reset_devices();
+        assert_eq!(boards(&bus), [None; 3]);
+        assert_eq!(bus.pcibridge_board_base(), None);
+        assert_eq!(bus.read_byte(ram_at + 0x1234), OPEN_BUS_BYTE);
+        assert!(bus.overlay());
+        assert_eq!(bus.read_byte(0x100), 0x4E, "the ROM is over low memory");
+        assert_eq!(bus.chipset.intena, 0);
+        assert_eq!(bus.pending_irq_level(), 0);
+        assert_eq!(bus.frames(), frames, "the host's loops count these");
+        assert!(!bus.take_boundary_request(), "JMP (A0) comes first");
+
+        // A guest that starts again can put them elsewhere.
+        for base in [0x7000_0000u32, 0x4000_0000, 0x5000_0000] {
+            configure_zorro_iii(&mut bus, base);
+        }
+        assert_eq!(bus.read_byte(0x7000_1234), 0xAB, "RAM keeps its contents");
+        assert_eq!(bus.read_byte(0x4000_0000 + input::reg::INT_ENABLE + 3), 0);
+        assert_eq!(
+            bus.read_byte(0x5000_0000 + pcibridge::reg::INTX_ENABLE + 3),
+            0
+        );
+        bus.write_byte(0x00BF_E201, 0x03);
+        bus.write_byte(0x00BF_E001, 0x02);
+        assert_eq!(bus.read_byte(0x100), 0x12);
+    }
+
+    /// For a CPU without a prefetch: one word from the map as it was, then no more.
+    #[test]
+    fn one_word_can_be_fetched_from_where_it_was_before_reset() {
+        let mut ram = boxed_chip_ram();
+        let rom = [0u8; ROM_WINDOW_SIZE];
+        let mut fast = std::vec![0u8; 0x0100_0000];
+        let mut bus = new_bus(&mut ram, &rom).with_fast_ram(&mut fast);
+        configure_zorro_iii(&mut bus, 0x4000_0000);
+        bus.write_word(0x4000_0002, 0x4ED0);
+        assert_eq!(bus.prefetched_word(0x4000_0002), None);
+        bus.reset_devices_after_prefetch();
+        assert_eq!(bus.prefetched_word(0x4000_0002), Some(0x4ED0));
+        assert_eq!(bus.prefetched_word(0x4000_0002), None);
+        assert_eq!(bus.read_word(0x4000_0002), 0xFFFF);
     }
 
     /// The `er_Product` the AUTOCONFIG window currently shows (logical

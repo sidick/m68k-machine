@@ -612,6 +612,7 @@ pub enum FpOp {
 }
 
 impl Op {
+    /// RESET does not, for `BlockCache::decode`'s sake.
     pub fn ends_block(&self) -> bool {
         use Op::*;
         matches!(
@@ -637,7 +638,6 @@ impl Op {
                 | LogicSr { .. }
                 | MoveUsp { .. }
                 | Movec { .. }
-                | Reset
                 | Stop { .. }
                 | CacheOp { .. }
                 | Pflush

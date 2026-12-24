@@ -150,6 +150,14 @@ impl AutoConfig {
         }
     }
 
+    /// The reset line: no board has an address, and the first is offered again.
+    pub fn reset(&mut self) {
+        *self = Self {
+            specs: self.specs,
+            ..Self::new()
+        };
+    }
+
     /// Offer a board to the chain, in the order the OS will see them.
     /// Returns its index, or `None` when the chain is full.
     pub fn add_board(&mut self, spec: BoardSpec) -> Option<usize> {

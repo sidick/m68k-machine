@@ -2602,15 +2602,16 @@ fn run_guest_fixed<C: GuestCpu>(
             // hook's own per-instruction tick above, not applied here in
             // one lump sum (see the hook's own comment on why that
             // matters). Nothing left to do but reset the per-line
-            // counter and start the next line.
+            // counter and start the next line. `result.exit` still counts:
+            // when RESET ends the line, the instruction after it has run
+            // too (`docs/warm-reset.md`), and may have been a trap.
             instr_this_line = 0;
-            continue 'outer;
         }
 
         match result.exit {
             GuestExit::BudgetExhausted | GuestExit::BoundaryRequested => {
-                // The line's quota was not yet met (`hook_line_done` is
-                // `false`); this hooked batch simply returned early for
+                // Either the line is done (above), or its quota was not yet
+                // met and this hooked batch simply returned early for
                 // some other reason (the generous `FIXED_MODE_BATCH_CYCLES`
                 // budget, in practice never reached -- see its own doc
                 // comment). Keep accumulating toward this same line's

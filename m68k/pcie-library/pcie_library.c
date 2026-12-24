@@ -100,7 +100,8 @@ struct PcieDev {
     ULONG  slots;             /* message slots held (section 8.5) */
     UBYTE  vec_alloc;         /* AllocIntVectors held */
     UBYTE  vec_type;          /* PCI_IRQ_*; 0 = held after a failed write */
-    UBYTE  masked;            /* INTx: MaskIntVector in force */
+    UBYTE  masked;            /* INTx: the vector's holder masked it */
+    UBYTE  intx_off;          /* CheckSetINTxMask() set INTx Disable */
 };
 
 struct DmaNode {
@@ -746,12 +747,14 @@ static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
             (LONG)at, aligned, size);
     }
 
-    /* Bus master always (docs/pcie-library.md section 4.3); memory decode
-     * only if a BAR was actually placed, or firmware already had it on. A BAR
+    /* Bus mastering stays as it was found, for the driver to turn on with
+     * pci_set_master() once it has reset its function: one that ran before a
+     * warm reboot can still have the last boot's buffers
+     * (docs/pcie-library.md section 4.3). Memory decode only if a BAR was actually placed, or firmware already had it on. A BAR
      * the library refused to place must not be left decoding at whatever
      * address it happens to hold (0 can be RAM on a real host). Everything
      * else in COMMAND is kept. */
-    cmd = (UWORD)(cmd | CMD_MASTER | (placed ? CMD_MEMORY : 0) |
+    cmd = (UWORD)(cmd | (placed ? CMD_MEMORY : 0) |
                   (orig_cmd & CMD_MEMORY));
     dev_cfg_w(sh, d, CFG_COMMAND, 2, cmd);
     d->pub.master = cmd;
@@ -1083,8 +1086,10 @@ static BOOL Lpci_set_master(struct pci_dev *dev __asm("a0"),
 
     if (!d)
         return FALSE;
+    Disable(); /* an interrupt may change INTx Disable in the same register */
     cmd = (UWORD)(dev_cfg(sh, d, CFG_COMMAND, 2) | CMD_MASTER);
     dev_cfg_w(sh, d, CFG_COMMAND, 2, cmd);
+    Enable();
     d->pub.master = cmd;
     return TRUE;
 }
@@ -1557,6 +1562,18 @@ static void update_enable(struct PcieShared *sh)
     *(volatile ULONG *)(sh->regs + PCIB_INTX_ENABLE) = enable;
 }
 
+/* The function's own switch for INTx, the PCI 2.3 bit in COMMAND. Caller holds
+ * Disable(), up to where d->masked agrees with it: the line of a function that
+ * is on while it counts as masked is served by nobody. */
+static void intx_disable(struct PcieShared *sh, struct PcieDev *d, BOOL off)
+{
+    ULONG cmd = dev_cfg(sh, d, CFG_COMMAND, 2);
+
+    cmd = off ? cmd | CMD_INTX_DISABLE : cmd & ~(ULONG)CMD_INTX_DISABLE;
+    dev_cfg_w(sh, d, CFG_COMMAND, 2, cmd);
+    d->intx_off = off ? 1 : 0;
+}
+
 /* ---- message interrupts (docs/pcibridge-protocol.md section 8a) ---------- */
 
 static ULONG count_bits(ULONG v)
@@ -1800,7 +1817,7 @@ static LONG LAllocIntVectors(struct pci_dev *dev __asm("a0"),
 
     d->vec_type = 0;
     d->slots = 0;
-    d->masked = 0;
+    d->masked = 0; /* not what an earlier holder left */
     result = alloc_vectors(b->sh, d, min, max, flags, &touched);
     /* After a failed write nobody knows what the function will do. It stays
      * allocated until FreeIntVectors sees it off (section 8.5.1). */
@@ -1900,7 +1917,11 @@ static LONG LAddIntVectorServer(struct pci_dev *dev __asm("a0"),
         AddIntServer(INTB_PORTS, &sh->ports_server);
 
     if (d->vec_type == PCI_IRQ_INTX) {
+        /* The host turns INTx off when the guest is reset, and an earlier
+         * holder may have. If this one did, it wants it to stay off. */
         Disable();
+        if (!d->masked)
+            intx_disable(sh, d, FALSE);
         update_enable(sh);
         Enable();
     } else {
@@ -1968,6 +1989,8 @@ static BOOL set_mask(struct PcieShared *sh, struct PcieDev *d, ULONG vec,
         return TRUE;
     }
     Disable();
+    if (!mask && d->intx_off)
+        intx_disable(sh, d, FALSE);
     d->masked = mask ? 1 : 0;
     update_enable(sh);
     Enable();
@@ -2007,22 +2030,19 @@ static BOOL LCheckSetINTxMask(struct pci_dev *dev __asm("a0"),
     struct PcieShared *sh = b->sh;
     struct PcieDev *d = valid_dev(sh, dev);
     ULONG status;
-    UWORD cmd;
 
     if (!d || d->intpin < 1 || d->intpin > 4)
         return FALSE;
     if (d->slots) /* it sends messages, and the host turned its INTx off */
         return FALSE;
-    cmd = (UWORD)dev_cfg(sh, d, CFG_COMMAND, 2);
-    cmd = mask ? (UWORD)(cmd | CMD_INTX_DISABLE)
-               : (UWORD)(cmd & ~CMD_INTX_DISABLE);
-    dev_cfg_w(sh, d, CFG_COMMAND, 2, cmd);
-    if (d->vec_alloc && d->client) {
-        Disable();
+    Disable();
+    intx_disable(sh, d, mask);
+    /* The holder's mask counts for a server it adds later, too. */
+    if (d->vec_alloc) {
         d->masked = mask ? 1 : 0;
         update_enable(sh);
-        Enable();
     }
+    Enable();
     status = *(volatile ULONG *)(sh->regs + PCIB_INTX_STATUS);
     return (status & (1UL << (d->intpin - 1))) ? TRUE : FALSE;
 }

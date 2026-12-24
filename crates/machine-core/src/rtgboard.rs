@@ -360,6 +360,18 @@ impl<'a> RtgBoard<'a> {
         }
     }
 
+    /// The reset line: no mode is set, so the chipset's picture is shown again.
+    pub fn reset(&mut self) {
+        self.mode_index = 0;
+        self.set_width = 0;
+        self.set_height = 0;
+        self.set_format = format::INVALID;
+        self.set_stride = 0;
+        self.set_fb_offset = 0;
+        self.status = 0;
+        self.current = None;
+    }
+
     /// The `BoardSpec` this card registers on the AUTOCONFIG chain: one
     /// Zorro III board, no DiagArea (`ERTF_DIAGVALID` unset) -- this
     /// increment carries no boot ROM and no driver, per the module docs

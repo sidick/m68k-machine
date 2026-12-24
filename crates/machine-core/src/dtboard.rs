@@ -123,6 +123,13 @@ impl<'a> Dtboard<'a> {
         }
     }
 
+    /// The reset line: no tree is served until the guest asks for one.
+    pub fn reset(&mut self) {
+        self.len = 0;
+        self.status = status::NEVER;
+        self.latch_pending = false;
+    }
+
     /// A card that serves `blob[..len]` exactly as given, whatever it
     /// contains, instead of generating the machine's tree: for operators who
     /// bring their own device tree, and for tests that need a guest to meet a

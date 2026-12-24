@@ -281,6 +281,11 @@ impl<'a> Graffity<'a> {
         }
     }
 
+    /// The reset line. VRAM keeps what it has.
+    pub fn reset(&mut self) {
+        self.chip.reset();
+    }
+
     /// The `BoardSpec`s this card wants registered on the chain, for its
     /// variant and the current VRAM size, in offer order.
     pub fn board_specs(&self) -> BoardSpecs {

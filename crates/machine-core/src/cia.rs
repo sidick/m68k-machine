@@ -214,6 +214,16 @@ impl Cia {
         }
     }
 
+    /// The reset line. The pins keep what others drive them with, such as a mouse button.
+    /// Keys that wait are lost.
+    pub fn reset(&mut self) {
+        *self = Self {
+            pra_input: self.pra_input,
+            prb_input: self.prb_input,
+            ..Self::new(self.id)
+        };
+    }
+
     /// True while this CIA-A is asserting the ROM overlay (PRA bit 0).
     ///
     /// Meaningless on CIA-B; the bus only consults CIA-A.

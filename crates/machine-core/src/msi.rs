@@ -755,6 +755,8 @@ mod tests {
         fn message_target(&self) -> Option<MessageTarget> {
             self.target
         }
+
+        fn reset(&mut self) {}
     }
 
     #[test]

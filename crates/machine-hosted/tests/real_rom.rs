@@ -387,6 +387,108 @@ fn dominant_pixel(rgba: &[u8]) -> [u8; 4] {
         .expect("non-empty image")
 }
 
+/// `docs/warm-reset.md`: `C:Reboot` late in a Workbench boot, when SetPatch has moved
+/// exec's `ColdReboot` to fast RAM, which goes away under it. The second boot has to
+/// find the boards again, or it has no disk to leave its file on.
+fn run_warm_reboot(name: &str, options: &[&str]) {
+    let (rom, hd) = (kickstart_a1200(), hd_image());
+    if !have_fixtures(&[&rom, &hd]) {
+        return;
+    }
+    let temp = |what: &str| {
+        let file = format!("machine-hosted-warm-{name}-{}.{what}", std::process::id());
+        let path = std::env::temp_dir().join(file);
+        path.to_str().unwrap().to_string()
+    };
+    let (image, startup, serial) = (temp("hdf"), temp("startup"), temp("serial.log"));
+    std::fs::copy(&hd, &image).expect("copy the disk");
+    let mut script = xdftool_read_bytes(&hd, "S/User-Startup");
+    script.extend_from_slice(
+        b"\nIf EXISTS SYS:rebooted\n  Echo \"BACK AGAIN\" >SYS:second\nElse\n  \
+          Echo \"x\" >SYS:rebooted\n  C:Wait 1\n  C:Reboot\nEndIf\n",
+    );
+    std::fs::write(&startup, script).expect("write the script");
+    let patched = Command::new(find_xdftool())
+        .args([&image, "delete", "S/User-Startup"])
+        .args(["+", "write", &startup, "S/User-Startup"])
+        .output()
+        .expect("spawn xdftool");
+    assert!(patched.status.success(), "{patched:?}");
+
+    let mut args = vec!["--rom", &rom, "--hostblk", &image, "--hostblk-writable"];
+    args.extend(["--serial-log", &serial]);
+    args.extend(["--max-frames", "2500", "--max-instructions", "0"]);
+    args.extend(options);
+    let (_, stdout) = run(&args).unwrap();
+    let log = std::fs::read_to_string(&serial).expect("read the serial log");
+    if options.contains(&"--pcibridge=pcie") {
+        let starts = log.matches("pcie.library: init entry").count();
+        assert_eq!(starts, 2, "one per boot:\n{log}\n{stdout}");
+    }
+    assert_eq!(xdftool_read(&image, "second").trim(), "BACK AGAIN");
+    for path in [startup, serial] {
+        let _ = std::fs::remove_file(path);
+    }
+    // The recording, if one was made, is of a disk that had not rebooted yet.
+    if let Some(at) = options.iter().position(|o| *o == "--record") {
+        let log = Path::new(options[at + 1]);
+        for core in ["vp", "m68k-rs"] {
+            let (ok, stdout) = replay_gate::replay_with(&rom, &hd, log, &["--cpu-core", core]);
+            assert!(ok && stdout.contains("REPLAY CLEAN"), "{core}:\n{stdout}");
+        }
+        let _ = std::fs::remove_file(log);
+    }
+    let _ = std::fs::remove_file(image);
+}
+
+/// Memory changes its places in the middle of a recording, and has to in its replay.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and HD image on disk; run with --ignored"]
+fn a_warm_reboot_replays_on_either_core() {
+    let log = std::env::temp_dir().join(format!("machine-hosted-warm-{}.rec", std::process::id()));
+    let log = log.to_str().unwrap();
+    run_warm_reboot("rec", &["--cpu-speed", "fixed", "--record", log]);
+}
+
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and HD image on disk; run with --ignored"]
+fn a_warm_reboot_finds_the_boards_again() {
+    run_warm_reboot(
+        "vp",
+        &[
+            "--pcibridge=pcie",
+            "--cpu-speed",
+            "fixed",
+            "--cpu-core",
+            "vp",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and HD image on disk; run with --ignored"]
+fn a_warm_reboot_finds_the_boards_again_max_speed() {
+    run_warm_reboot(
+        "max",
+        &["--pcibridge=pcie", "--cpu-speed", "max", "--cpu-core", "vp"],
+    );
+}
+
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and HD image on disk; run with --ignored"]
+fn a_warm_reboot_finds_the_boards_again_on_the_backup_core() {
+    run_warm_reboot(
+        "rs",
+        &[
+            "--pcibridge=pcie",
+            "--cpu-speed",
+            "cycle",
+            "--cpu-core",
+            "m68k-rs",
+        ],
+    );
+}
+
 #[test]
 #[ignore = "requires a user-supplied Kickstart ROM on disk; run with --ignored"]
 fn kickstart_3_2_2_a1200() {
@@ -2071,6 +2173,8 @@ fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layout: &s
         "PCIEPROBE server called via INT2 (count): expected $00000001 got $00000001 PASS",
         "PCIEPROBE no dispatch while masked: expected $00000001 got $00000001 PASS",
         "PCIEPROBE dispatch after unmask (count): expected $00000002 got $00000002 PASS",
+        "PCIEPROBE INTX_ENABLE, masked before the server: expected $00000000 got $00000000 PASS",
+        "PCIEPROBE INTX_ENABLE, then unmasked: expected $00000001 got $00000001 PASS",
         "PCIEPROBE legacy server called via INT2 (count): expected $00000001 got $00000001 PASS",
         "PCIEPROBE intx: observed INTA via INT2 through both interfaces",
         "PCIEPROBE result: ALL PASS",

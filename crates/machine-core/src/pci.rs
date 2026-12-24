@@ -190,6 +190,10 @@ pub trait PciBackend {
     /// [`Self::mem_read`].
     fn mem_write(&mut self, addr: u64, width: AccessWidth, value: u32);
 
+    /// The bus's reset line. When it returns, no function the guest had writes to memory
+    /// or interrupts, whatever it was doing.
+    fn reset(&mut self);
+
     /// Live `INTA`-`INTD` line levels, bits 0-3 = INTA..INTD, ORed
     /// together across every function behind this backend --
     /// `docs/pcibridge-protocol.md` §8's level-triggered INTx-to-INT2
@@ -308,6 +312,9 @@ pub trait PciDevice {
     /// enabled is state this device alone owns ([`ConfigSpace`]'s
     /// `COMMAND` register).
     fn bar_window(&self, bar: usize) -> Option<(u64, u64)>;
+
+    /// The bus's reset line: back to the state after power-on.
+    fn reset(&mut self);
 
     /// Access into BAR `bar` at `offset` bytes from its base. Default: a
     /// device whose function is a later stage's problem — all-ones, the
@@ -511,6 +518,25 @@ impl<'a> VirtualPciBus<'a> {
 }
 
 impl PciBackend for VirtualPciBus<'_> {
+    fn reset(&mut self) {
+        for slot in self.devices.iter_mut() {
+            slot.device.reset();
+        }
+        // Firmware does not run again on a real host, where the BARs stay where it put
+        // them. Without bus mastering, as `EcamBackend` leaves its functions.
+        if let Some(layout) = self.layout {
+            self.firmware_assign(layout.window_base, layout.window_len);
+            for slot in self.devices.iter_mut() {
+                let command = slot.device.config_read(off::COMMAND, AccessWidth::W16);
+                slot.device.config_write(
+                    off::COMMAND,
+                    AccessWidth::W16,
+                    command & !u32::from(command_bits::BUS_MASTER),
+                );
+            }
+        }
+    }
+
     fn config_read(&mut self, bdf: Bdf, offset: u16, width: AccessWidth) -> u32 {
         match self.find_mut(bdf) {
             Some(dev) => dev.config_read(offset, width),
@@ -809,6 +835,12 @@ impl ConfigSpace {
         }
     }
 
+    /// Forget what the guest wrote: the command register and the BARs' addresses.
+    fn reset(&mut self) {
+        self.command = 0;
+        self.bar_regs = [0; 6];
+    }
+
     /// Install a pre-encoded raw capability chain: `bytes` is written
     /// verbatim starting at `first_offset` (the caller has already baked
     /// every `cap_next` pointer and field into it — this method is pure
@@ -1028,6 +1060,10 @@ impl Default for HostBridge {
 }
 
 impl PciDevice for HostBridge {
+    fn reset(&mut self) {
+        self.config.reset();
+    }
+
     fn config_read(&mut self, offset: u16, width: AccessWidth) -> u32 {
         self.config.read(offset, width)
     }
@@ -2470,6 +2506,12 @@ impl<'a> VirtioNetStub<'a> {
 }
 
 impl<'a> PciDevice for VirtioNetStub<'a> {
+    fn reset(&mut self) {
+        VirtioNetStub::reset(self);
+        self.config.reset();
+        self.msix = self.msix.as_ref().map(|_| Msix::new());
+    }
+
     fn config_read(&mut self, offset: u16, width: AccessWidth) -> u32 {
         self.config.read(offset, width)
     }
@@ -2612,6 +2654,10 @@ impl Default for TestMemDevice {
 }
 
 impl PciDevice for TestMemDevice {
+    fn reset(&mut self) {
+        self.config.reset();
+    }
+
     fn config_read(&mut self, offset: u16, width: AccessWidth) -> u32 {
         self.config.read(offset, width)
     }
@@ -2688,6 +2734,11 @@ impl Default for IntxTestDevice {
 }
 
 impl PciDevice for IntxTestDevice {
+    fn reset(&mut self) {
+        self.config.reset();
+        self.asserted = false;
+    }
+
     fn config_read(&mut self, offset: u16, width: AccessWidth) -> u32 {
         self.config.read(offset, width)
     }
@@ -3350,6 +3401,7 @@ mod tests {
             u32::MAX
         }
         fn config_write(&mut self, _offset: u16, _width: AccessWidth, _value: u32) {}
+        fn reset(&mut self) {}
         fn bar_window(&self, bar: usize) -> Option<(u64, u64)> {
             if bar == 0 {
                 self.window
@@ -4053,6 +4105,20 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), seen.len(), "no two BARs share an address");
+
+        // Firmware does not run again after RESET, and its BARs have to be there still.
+        let at = |device| Bdf {
+            bus: 0,
+            device,
+            function: 0,
+        };
+        let before = [1, 2].map(|d| bus.config_read(at(d), 0x10, AccessWidth::W32));
+        bus.reset();
+        for (d, bar) in [1, 2].into_iter().zip(before) {
+            assert_eq!(bus.config_read(at(d), 0x10, AccessWidth::W32), bar);
+            assert_eq!(bus.config_read(at(d), 4, AccessWidth::W16) & 6, 2);
+        }
+        assert!(bus.host_layout().is_some());
     }
 
     #[test]

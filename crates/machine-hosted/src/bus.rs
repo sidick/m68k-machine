@@ -181,6 +181,21 @@ impl<'a> Bus<'a> {
         }
     }
 
+    /// The RESET instruction, as either method of [`MachineBus`] does it. A replay has no
+    /// devices to reset, but its RAM has to go where the log says.
+    pub fn reset(&mut self, reset: impl FnOnce(&mut MachineBus<'a>)) {
+        match &mut self.3 {
+            Some(pace) => pace.write(&mut self.0, reset),
+            None => reset(&mut self.0),
+        }
+        if let Some(dm) = &mut self.5 {
+            dm.sync(&self.0);
+        }
+        if let Some(rec) = &mut self.6 {
+            let _ = rec.transition_after_reset(&self.0);
+        }
+    }
+
     #[inline]
     fn write_through(&mut self, address: u32, write: impl FnOnce(&mut MachineBus<'a>)) {
         match &mut self.3 {
@@ -378,6 +393,10 @@ fn replay_write(player: &mut Player, bus: &mut MachineBus, address: u32, width: 
 }
 
 impl AddressBus for Bus<'_> {
+    fn reset_devices(&mut self) {
+        self.reset(MachineBus::reset_devices_after_prefetch);
+    }
+
     fn take_boundary_request(&mut self) -> bool {
         let Some(pace) = &mut self.3 else {
             return false;
@@ -544,6 +563,9 @@ impl AddressBus for Bus<'_> {
     }
 
     fn read_immediate_word(&mut self, address: u32) -> u16 {
+        if let Some(word) = self.0.prefetched_word(address) {
+            return word;
+        }
         if let Some(player) = &mut self.7 {
             return replay_fetch(player, &mut self.0, address, 2) as u16;
         }

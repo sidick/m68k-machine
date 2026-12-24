@@ -746,6 +746,11 @@ impl NativeInput {
         }
     }
 
+    /// The reset line: events that wait are lost.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
     /// The `BoardSpec` this card registers on the AUTOCONFIG chain: one
     /// Zorro III board, no DiagArea (`ERTF_DIAGVALID` unset) -- this
     /// increment carries no boot ROM, per the module docs and the brief's
