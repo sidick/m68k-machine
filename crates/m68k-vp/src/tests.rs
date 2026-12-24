@@ -414,6 +414,54 @@ fn changed_code_is_noticed_in_the_next_epoch() {
     }
 }
 
+/// When changed code is noticed does not depend on how the instructions are
+/// split into runs, which differs between a recording and its replay.
+#[test]
+fn changed_code_is_noticed_at_the_same_instruction() {
+    #[rustfmt::skip]
+    let code: [u16; 16] = [
+        0x4EB8, 0x2000,         // JSR $2000
+        0xD682,                 // ADD.L D2,D3
+        0x5380,                 // SUBQ.L #1,D0
+        0x66F6,                 // BNE.S to the JSR
+        0x31C1, 0x2000,         // MOVE.W D1,$2000
+        0x203C, 0, 1000,        // MOVE.L #1000,D0
+        0x4EB8, 0x2000,         // the same loop again
+        0xD682, 0x5380, 0x66F6,
+        0x60FE,                 // BRA.S *
+    ];
+    let sum = |chunk: u32| {
+        let mut buf = std::vec![0u8; BUS_SIZE];
+        let mut mem = VpMemory::new(&mut buf);
+        let bytes: std::vec::Vec<u8> = code.iter().flat_map(|w| w.to_be_bytes()).collect();
+        mem.load(0x1000, &bytes);
+        mem.load(0x2000, &[0x74, 1, 0x4E, 0x75]); // MOVEQ #1,D2 ; RTS
+        let mut store = Storage::new();
+        let mut core = store.core();
+        core.cache.check_every = 1024;
+        core.cpu.cacr = crate::cpu::CACR_IE;
+        core.cpu.flush_pending = true;
+        core.cpu.pc = 0x1000;
+        core.cpu.r[0] = 100;
+        core.cpu.r[1] = 0x7402; // MOVEQ #2,D2
+        core.cpu.r[15] = 0x4000;
+        let mut left = 7000;
+        while left != 0 {
+            left -= core
+                .run_hooked(&mut mem, chunk.min(left), |_, _| true)
+                .instructions;
+        }
+        assert_eq!(core.cache.stale, 1);
+        core.cpu.r[3]
+    };
+    let whole = sum(7000);
+    // Some of the 1000 calls ran the old code, and most the new.
+    assert!((1600..2100).contains(&whole), "{whole}");
+    for chunk in [1, 7, 424, 1023, 1025] {
+        assert_eq!(sum(chunk), whole, "runs of {chunk}");
+    }
+}
+
 /// Memory that keeps a list of the writes: address, value, bytes.
 struct Recorded<'a>(VpMemory<'a>, std::vec::Vec<(u32, u32, u32)>);
 

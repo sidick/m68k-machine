@@ -47,8 +47,7 @@ impl BlockSlot {
     };
 }
 
-/// Instructions in an epoch, more or less: it ends with the first run to
-/// bring it to that many.
+/// Instructions in an epoch.
 pub const EPOCH: u32 = 1 << 14;
 
 /// Hash of `bytes` of code at `pc`. Each step is a bijection of the hash so
@@ -113,17 +112,29 @@ impl<'a> BlockCache<'a> {
         }
     }
 
-    /// `n` instructions have run.
+    /// `n` instructions have run. Which epoch it is depends only on how many
+    /// have in all, not on how they were split into runs: a recording and its
+    /// replay split them differently.
+    #[inline(always)]
     fn ran(&mut self, n: u32) {
         self.age = self.age.saturating_add(n);
-        if self.check_every != 0 && self.age >= self.check_every {
-            self.age = 0;
-            self.epoch = self.epoch.wrapping_add(1 << 32);
-            if self.epoch == 0 {
-                self.flush(); // or slots would seem to be from this epoch
-                self.epoch = 1 << 32;
-            }
+        if self.age >= self.check_every && self.check_every != 0 {
+            self.next_epoch();
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn next_epoch(&mut self) {
+        let passed = u64::from(self.age / self.check_every);
+        self.age %= self.check_every;
+        self.epoch = match self.epoch.checked_add(passed << 32) {
+            Some(epoch) => epoch,
+            None => {
+                self.flush(); // or slots would seem to be from this epoch
+                1 << 32
+            }
+        };
     }
 
     pub fn flush(&mut self) {
@@ -326,19 +337,27 @@ impl<'a> VpCore<'a> {
     /// Run whole blocks until at least `budget` instructions have retired.
     /// `watch` addresses are checked before the block starting there runs.
     pub fn run<B: VpBus>(&mut self, bus: &mut B, budget: u32, watch: &[u32]) -> VpRunResult {
-        let r = self.run_blocks(bus, budget, watch);
-        self.cache.ran(r.instructions);
+        let mut counted = 0;
+        let r = self.run_blocks(bus, budget, watch, &mut counted);
+        self.cache.ran(r.instructions - counted);
         r
     }
 
     #[inline(always)]
-    fn run_blocks<B: VpBus>(&mut self, bus: &mut B, budget: u32, watch: &[u32]) -> VpRunResult {
+    fn run_blocks<B: VpBus>(
+        &mut self,
+        bus: &mut B,
+        budget: u32,
+        watch: &[u32],
+        counted: &mut u32,
+    ) -> VpRunResult {
         self.cache.set_liveness(true);
         let mut n = 0u32;
         loop {
             // Tracing needs instruction boundaries.
             if self.cpu.sys & (SR_T1 | SR_T0) != 0 && n < budget {
-                let r = self.run_instructions(bus, 1, |_, _| true);
+                let r = self.run_hooked(bus, 1, |_, _| true);
+                *counted += r.instructions;
                 self.cache.set_liveness(true);
                 n += r.instructions;
                 match r.exit {
@@ -502,8 +521,9 @@ impl<'a> VpCore<'a> {
     where
         F: FnMut(&mut VpCpu, &mut B) -> bool,
     {
-        let r = self.run_instructions(bus, budget, hook);
-        self.cache.ran(r.instructions);
+        let mut counted = 0;
+        let r = self.run_instructions(bus, budget, hook, &mut counted);
+        self.cache.ran(r.instructions - counted);
         r
     }
 
@@ -513,6 +533,7 @@ impl<'a> VpCore<'a> {
         bus: &mut B,
         budget: u32,
         mut hook: F,
+        counted: &mut u32,
     ) -> VpRunResult
     where
         F: FnMut(&mut VpCpu, &mut B) -> bool,
@@ -520,6 +541,8 @@ impl<'a> VpCore<'a> {
         self.cache.set_liveness(false);
         let mut n = 0u32;
         loop {
+            self.cache.ran(n - *counted);
+            *counted = n;
             if let Some(exit) = self.boundary(bus) {
                 return VpRunResult {
                     instructions: n,

@@ -38,15 +38,17 @@ blocks used to stay until the next flush, however long that was.
 
 So each block's source is compared, by a hash, the first time it is used in each
 epoch of 2^14 instructions, and decoded again if it has changed. Old code can
-still run for the rest of an epoch, as it can on a real one. An epoch ends with a
-run of the core, not inside it, and is counted in instructions, not time.
+still run for the rest of an epoch, as it can on a real one. Epochs are counted
+in instructions, not time, and do not depend on how a host splits them into runs,
+so that a recording and its replay agree.
 `BlockCache::check_every` sets its length; 0 turns the check off. The runner's
 `cpu-core vp:` line counts the blocks found changed:
 none in any replay or live boot of our Kickstart and AROS images, so what this
 protects is software not tried yet.
 
-It costs 1-3% of CoreMark, and the change as a whole about 3%: 842 and 855
-before, 816 and 826 after, 837 and 834 with the check off (two runs each, in turn).
+It costs 5% of CoreMark in the guest: 862 before and 819 after (means of three
+runs each, in turn). The check itself is 1-3% of that; with `check_every` 0 the rest
+stays. The guest table below is from before this change.
 
 With the guest's instruction cache off (CACR bit 15), as after reset, nothing is kept: every
 instruction is decoded when it runs. AROS depends on that. It patches
