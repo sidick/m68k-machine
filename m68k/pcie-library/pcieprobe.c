@@ -266,17 +266,23 @@ static void probe_messages(struct pci_dev *net)
 
 /* A driver that closes the library and forgets its message vector: once the
  * library has gone nobody could serve a message, so none may assert INT2. */
-static void forget_vector(struct pci_dev *net)
+static BOOL forget_vector(struct pci_dev *net)
 {
+    LONG got;
+
     if (!(g_features & PCIB_FEAT_MESSAGES))
-        return;
-    check((CONST_STRPTR)"forgotten vector: allocated", 1,
-          (ULONG)AllocIntVectors(net, 1, 1, PCI_IRQ_MSIX));
+        return FALSE;
+    got = AllocIntVectors(net, 1, 1, PCI_IRQ_MSIX);
+    check((CONST_STRPTR)"forgotten vector: allocated", 1, (ULONG)got);
+    if (got != 1)
+        return FALSE; /* someone else's, then */
     check((CONST_STRPTR)"forgotten vector: server", (ULONG)PCIE_OK,
           (ULONG)AddIntVectorServer(net, 0, &g_msg_intr));
+    return TRUE;
 }
 
-static void probe_expunge(struct pci_dev *net)
+/* `ours`: forget_vector() did allocate. */
+static void probe_expunge(struct pci_dev *net, BOOL ours)
 {
     struct Library *lib;
     ULONG count = g_msg.count;
@@ -295,8 +301,8 @@ static void probe_expunge(struct pci_dev *net)
     if (lib) {
         /* Someone else has it open. Leave no server in our memory, and their
          * slots alone. */
-        PCIEBase = OpenLibrary((CONST_STRPTR)"pcie.library", 0);
-        if (PCIEBase) {
+        if (ours &&
+            (PCIEBase = OpenLibrary((CONST_STRPTR)"pcie.library", 0))) {
             FreeIntVectors(net);
             CloseLibrary(PCIEBase);
             PCIEBase = NULL;
@@ -323,6 +329,7 @@ static ULONG wait_count(ULONG want)
 
 int main(void)
 {
+    BOOL forgot;
     struct pci_dev *board, *net;
     struct Library *bcm;
     LONG count = 0;
@@ -800,7 +807,7 @@ int main(void)
                 "through both interfaces\n");
     }
     probe_messages(net);
-    forget_vector(net);
+    forgot = forget_vector(net);
     if (ExpansionBase) {
         CloseLibrary((struct Library *)ExpansionBase);
         ExpansionBase = NULL;
@@ -811,7 +818,7 @@ int main(void)
         CloseLibrary(bcm);
     CloseLibrary(PCIEBase);
     PCIEBase = NULL;
-    probe_expunge(net);
+    probe_expunge(net, forgot);
 
     if (g_all_pass) {
         KPrintF((CONST_STRPTR)"PCIEPROBE result: ALL PASS\n");
