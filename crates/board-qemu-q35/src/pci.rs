@@ -1332,15 +1332,18 @@ fn check_e1000e(bus: &mut MachineBus, bdf: (u8, u8, u8), all_passed: &mut bool) 
         wr(bus, e1000e::MASK_SET, e1000e::OTHER | e1000e::LINK_CHANGED);
         wr(bus, e1000e::CAUSE_SET, e1000e::OTHER | e1000e::LINK_CHANGED);
         let come = settles(bus, reg::MSG_PENDING, slot);
-        print_line(&format!(
-            "PCI: e1000e vector {vector}, slot bit {slot:#x}: MSG_PENDING {:#x}",
-            get32(bus, BRIDGE_BASE + reg::MSG_PENDING)
-        ));
         wr(bus, e1000e::MASK_CLEAR, !0);
         rd(bus, e1000e::CAUSE);
         wr(bus, e1000e::CAUSE, !0);
+        // The card limits how often it interrupts, and sends what it held back 128 us
+        // later. That must not be taken for the next vector's, nor go anywhere else.
+        boot::stall(core::time::Duration::from_millis(2));
+        let pending = get32(bus, BRIDGE_BASE + reg::MSG_PENDING);
+        print_line(&format!(
+            "PCI: e1000e vector {vector}, slot bit {slot:#x}: MSG_PENDING {pending:#x}"
+        ));
         put32(bus, BRIDGE_BASE + reg::MSG_PENDING, !0);
-        right += u32::from(come && slot != 0);
+        right += u32::from(come && pending == slot && slot != 0);
     }
     report_check(
         "PCI: e1000e MSI-X interrupts the processor, each vector on its own slot",
