@@ -275,8 +275,8 @@ static BOOL forget_vector(struct pci_dev *net)
     got = AllocIntVectors(net, 1, 1, PCI_IRQ_MSIX);
     check((CONST_STRPTR)"forgotten vector: allocated", 1, (ULONG)got);
     if (got != 1)
-        return got != PCIE_ERR_BUSY; /* busy: someone else's. After any other
-                                      * error it may still be held for us. */
+        return got == PCIE_ERR_IO; /* the one error that may leave the card
+                                    * held for us */
     check((CONST_STRPTR)"forgotten vector: server", (ULONG)PCIE_OK,
           (ULONG)AddIntVectorServer(net, 0, &g_msg_intr));
     return TRUE;
