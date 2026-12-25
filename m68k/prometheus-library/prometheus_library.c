@@ -207,6 +207,8 @@ static void read_host_layout(struct PrometheusBase *base)
     ULONG features = rd_reg(base, PCIB_FEATURES);
     ULONG i, n;
 
+    base->RealHost =
+        (features & (PCIB_FEAT_HOST_WINDOW | PCIB_FEAT_DMA_MAP)) != 0;
     base->WindowBase = PCIB_PCI_MEM_BASE;
     base->WindowLast = PCIB_PCI_MEM_BASE + (PCIB_PCI_MEM_BYTES - 1UL);
 
@@ -464,7 +466,9 @@ static void assign_bars(struct PrometheusBase *base, struct PciFunction *f,
 
         aligned = (*next_free + (size - 1UL)) & ~(size - 1UL);
 
-        if (aligned < *next_free || aligned > base->WindowLast ||
+        /* next_free is 0 once a window that ends at 4 GiB is full. */
+        if (aligned < *next_free || aligned < base->WindowBase ||
+            aligned > base->WindowLast ||
             size - 1UL > base->WindowLast - aligned) {
             KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx "
                     "BAR%ld (size $%06lx) would exceed the PCI memory "
@@ -492,9 +496,11 @@ static void assign_bars(struct PrometheusBase *base, struct PciFunction *f,
      * (docs/pci-library.md section 2, taken as the literal final value
      * -- this policy assigns no I/O BARs and this library defines no
      * other COMMAND bit any driver here depends on, so there is
-     * nothing worth preserving from the original read). */
+     * nothing worth preserving from the original read). On a real host the
+     * rest stays as it was found, bus mastering above all: keep_bars. */
     cfg_cycle(base, f->Bus, f->Dev, f->Fn, PCICFG_COMMAND, 2, PCIB_OP_WRITE,
-              (ULONG)(PCI_CMD_MEMORY | PCI_CMD_MASTER));
+              base->RealHost ? (ULONG)cmd | PCI_CMD_MEMORY
+                             : (ULONG)(PCI_CMD_MEMORY | PCI_CMD_MASTER));
 }
 
 /* Records one live function (vendor != 0xFFFF already confirmed by the
@@ -961,8 +967,10 @@ static APTR Prm_AllocDMABuffer(ULONG size __asm("d0"),
 
     size = (size + 3UL) & ~3UL;
     mem = AllocMem(size, MEMF_PUBLIC);
-    /* One block lies in one region, so its first byte speaks for it. */
-    if (mem && base->DmaMapped && ram_to_bus(base, (ULONG)mem) == 0) {
+    /* One block lies in one region, but that can cross 4 GiB on the bus. */
+    if (mem && base->DmaMapped &&
+        (ram_to_bus(base, (ULONG)mem) == 0 ||
+         ram_to_bus(base, (ULONG)mem + size - 1UL) == 0)) {
         KPrintF((CONST_STRPTR)"prometheus.library: no device can reach the "
                 "RAM at $%08lx -- DMA buffer refused\n", (ULONG)mem);
         FreeMem(mem, size);

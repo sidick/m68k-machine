@@ -282,6 +282,8 @@ carries the full provenance note.
 runs on QEMU's own virtio-net card on the UEFI board, through `prometheus.library`
 (`docs/pci-library.md` §2a). The card's registers may be in any BAR now (QEMU's are
 in BAR 4), and the driver resets the card before it frees its buffers.
+It says its MTU is 1500 now, not 1512, and drops
+a frame the card claims is longer than its buffer.
 PrismNet, the first TCP/IP stack to use the driver, found three things that
 `VNetTest` had not, as it never did them. `VNetTest` does now:
 
@@ -432,9 +434,9 @@ of complaint.
   `SYS:sanaconform.log` (no assertion passes on absence alone): the probe
   header naming `virtionet.device` unit 0; `OpenDevice: OK`; `CONFIG:
   configured with the driver's own factory address`; `S2_ONLINE: OK`;
-  `S2_DEVICEQUERY: MTU=1512 BPS=1000000000 HardwareType=1` — **1512, not
-  the conventional 1500, is this driver's honest MTU claim**
-  (`VNET_FRAME_MAX` 1526 minus the 14-byte Ethernet header); the Rev 4
+  `S2_DEVICEQUERY: MTU=1500 BPS=1000000000 HardwareType=1`
+  (`VNET_FRAME_MAX` 1514 minus the 14-byte Ethernet header; until 2026-12-25 the
+  driver said 1512, more than an Ethernet carries); the Rev 4
   `RawMTU` line reporting it unsupported (`SizeSupplied=30 bytes,
   pre-Rev-4 driver` — this driver's own `struct Sana2DeviceQuery` carries
   no `RawMTU` field at all); the station address

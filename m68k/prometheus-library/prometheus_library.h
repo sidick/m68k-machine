@@ -95,6 +95,7 @@ struct PrometheusBase {
      * host the window that host names (section 2a). */
     ULONG WindowBase;
     ULONG WindowLast;           /* its last byte, so it may end at 4 GiB */
+    BOOL  RealHost;             /* it told of its window or its DMA map */
     BOOL  HostLayout;           /* the host placed the BARs: keep them */
     BOOL  NoPlacement;          /* its window makes no sense: touch nothing */
 

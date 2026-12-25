@@ -2820,13 +2820,11 @@ fn kickstart_3_2_2_a1200_sanaconform_gates_virtionet_device() {
         // ONLINE (opt-in): now configured, S2_ONLINE succeeds.
         "S2_ONLINE: OK",
         // S2_DEVICEQUERY: the driver's actual reported values --
-        // computed from virtionet_device.h's VNET_FRAME_MAX (1526) minus
-        // VNET_ETH_HDR_LEN (14) = 1512 (docs/virtionet.md records this
-        // is the driver's own honest MTU claim, not the conventional
-        // 1500), BPS is this driver's placeholder link-speed constant
+        // computed from virtionet_device.h's VNET_FRAME_MAX (1514) minus
+        // VNET_ETH_HDR_LEN (14) = 1500, BPS is this driver's placeholder link-speed constant
         // (1000000000, virtio-net models no real link speed), and
         // HardwareType 1 is S2WireType_Ethernet.
-        "S2_DEVICEQUERY: MTU=1512 BPS=1000000000 HardwareType=1",
+        "S2_DEVICEQUERY: MTU=1500 BPS=1000000000 HardwareType=1",
         // Rev 4 RawMTU: this driver's own struct Sana2DeviceQuery (no
         // RawMTU field at all) is smaller than SanaConform's own
         // extended query struct, so SizeSupplied comes back clamped to
@@ -4222,7 +4220,7 @@ fn kickstart_3_2_2_a1200_sanaconform_gates_virtionet_device_fixed_mode() {
         "OpenDevice: OK (Rev 2/3/7 buffer/DMA hooks all accepted without error --",
         "CONFIG: configured with the driver's own factory address",
         "S2_ONLINE: OK",
-        "S2_DEVICEQUERY: MTU=1512 BPS=1000000000 HardwareType=1",
+        "S2_DEVICEQUERY: MTU=1500 BPS=1000000000 HardwareType=1",
         "Station address: 02:6d:36:4b:00:01",
     ] {
         assert!(

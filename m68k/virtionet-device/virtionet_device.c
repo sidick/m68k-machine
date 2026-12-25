@@ -219,7 +219,6 @@ static BOOL find_virtio_caps(struct VNetBase *base, PCIBoard *board)
                     (UBYTE)(cap_ptr + VIRTIO_PCI_CAP_BAR_OFF));
             ULONG off = cfg_long(board,
                     (UBYTE)(cap_ptr + VIRTIO_PCI_CAP_OFFSET_OFF));
-
             ULONG apertureCpu;
 
             if (cfgtype < VIRTIO_PCI_CAP_COMMON_CFG ||
@@ -229,28 +228,40 @@ static BOOL find_virtio_caps(struct VNetBase *base, PCIBoard *board)
             }
             apertureCpu = bar_cpu_addr(board, bar);
             if (apertureCpu == 0) {
-                KPrintF((CONST_STRPTR)"VNETDEV: DevInit: FAIL capability "
-                        "type %ld is in BAR%ld, which has no address\n",
-                        (LONG)cfgtype, (LONG)bar);
-                return FALSE;
+                /* A device may name a structure twice, for this. */
+                KPrintF((CONST_STRPTR)"VNETDEV: DevInit: capability type "
+                        "%ld is in BAR%ld, which has no address -- passed "
+                        "over\n", (LONG)cfgtype, (LONG)bar);
+                cap_ptr = next;
+                continue;
             }
 
+            /* The first of each type that can be reached: the device lists
+             * them in its order of preference. */
             switch (cfgtype) {
             case VIRTIO_PCI_CAP_COMMON_CFG:
+                if (got_common)
+                    break;
                 base->CommonCfg = (APTR)(apertureCpu + off);
                 got_common = TRUE;
                 break;
             case VIRTIO_PCI_CAP_NOTIFY_CFG:
+                if (got_notify)
+                    break;
                 base->NotifyBase = (APTR)(apertureCpu + off);
                 base->NotifyOffMultiplier = cfg_long(board,
                         (UBYTE)(cap_ptr + VIRTIO_PCI_NOTIFY_CAP_MULT_OFF));
                 got_notify = TRUE;
                 break;
             case VIRTIO_PCI_CAP_ISR_CFG:
+                if (got_isr)
+                    break;
                 base->IsrCfg = (APTR)(apertureCpu + off);
                 got_isr = TRUE;
                 break;
             case VIRTIO_PCI_CAP_DEVICE_CFG:
+                if (got_device)
+                    break;
                 base->DeviceCfg = (APTR)(apertureCpu + off);
                 got_device = TRUE;
                 break;
@@ -556,7 +567,9 @@ static void vnet_process_rx_used(struct VNetBase *base)
         buf = q->bufPtrs[descId];
         unit->packetsReceived++;
 
-        if (len > VNET_HDR_SIZE + VNET_ETH_HDR_LEN) {
+        /* The length is the device's word: no more than it had room for. */
+        if (len > VNET_HDR_SIZE + VNET_ETH_HDR_LEN &&
+            len <= VNET_HDR_SIZE + VNET_FRAME_MAX) {
             UBYTE *frame = buf + VNET_HDR_SIZE;
             ULONG ethertype = ((ULONG)frame[12] << 8) | frame[13];
             struct IOSana2Req *head = pending_for(unit, ethertype);
@@ -1172,18 +1185,21 @@ static BPTR VNetExpungeInternal(struct VNetBase *base)
         return (BPTR)0;
     }
 
-    if (base->Ready) {
-        if (base->IntServerAdded)
+    if (base->HasRings) {
+        base->Ready = FALSE; /* whatever comes of it, no more opens */
+        if (base->IntServerAdded) {
             Prm_RemIntServer(base->Board, &base->IntServer);
+            base->IntServerAdded = FALSE;
+        }
 
-        /* A device still running would go on writing into the buffers. */
+        /* A device still running would go on writing into the buffers: stay,
+         * with them, and try again at the next expunge. */
         if (!reset_device(base)) {
             KPrintF((CONST_STRPTR)"VNETDEV: expunge: the device does not "
-                    "reset -- not leaving\n");
-            if (base->IntServerAdded)
-                Prm_AddIntServer(base->Board, &base->IntServer);
+                    "reset -- out of service, but not leaving\n");
             return (BPTR)0;
         }
+        base->HasRings = FALSE;
         free_queue_dma(&base->rxq);
         free_queue_dma(&base->txq);
     }
@@ -1495,6 +1511,7 @@ DevInit(struct VNetBase *base __asm("d0"),
           VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER |
           VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK);
 
+    base->HasRings = TRUE;
     base->Ready = TRUE;
     KPrintF((CONST_STRPTR)"VNETDEV: DevInit complete, DRIVER_OK set\n");
     return base;

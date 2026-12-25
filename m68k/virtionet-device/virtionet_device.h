@@ -22,15 +22,10 @@
  * exchange and leaves headroom for a handful of pipelined reads/writes. */
 #define VNET_QUEUE_CAP 8
 
-/* Ethernet frame + virtio-net header sizing (task brief): "each rx
- * buffer must hold a full frame + header (1526+12, round up)". 1526
- * covers a full untagged Ethernet frame with generous slack (14-byte
- * header + 1500 MTU + a little margin, this project's own choice, not a
- * spec-mandated figure); rounded up to a 4-byte multiple purely so the
- * DMA buffer size itself is longword-friendly (Prm_AllocDMABuffer's own
- * granularity, docs/pci-library.md section 4) -- there is no other
- * significance to landing on a 4-byte boundary here. */
-#define VNET_FRAME_MAX 1526UL
+/* The longest Ethernet frame: a 14-byte header and 1500 bytes, no VLAN tag, no
+ * checksum. A buffer has room for that behind a virtio-net header, rounded up
+ * to a longword. */
+#define VNET_FRAME_MAX 1514UL
 #define VNET_RXBUF_SIZE (((VNET_FRAME_MAX + VNET_HDR_SIZE) + 3UL) & ~3UL)
 
 #define VNET_ETH_HDR_LEN 14 /* dst(6) + src(6) + ethertype(2) */
@@ -149,6 +144,7 @@ struct VNetBase {
     struct VNetUnit Unit0;
 
     BOOL Ready; /* DevInit completed the whole dance successfully */
+    BOOL HasRings; /* the device may be using the rings and buffers */
 };
 
 #define VNETDEV_VERSION  1
