@@ -180,8 +180,9 @@ simulated bus):
 - **The version goes with the machine's**: 3.4 or later is needed since the aperture has 128
   slices (`docs/pcibridge-protocol.md` §5a).
 - **Buses behind bridges** (since 3.4) follow bus 0, as firmware numbered them; the library
-  programs no bridge. `PRM_SlotNumber` is the device number on its own bus, so two
-  boards can have the same: the API has no tag for the bus.
+  programs no bridge. `PRM_SlotNumber` is
+  bus × 32 + device, so that no two boards have the same slot and function: the API has
+  no tag for the bus. On bus 0 that is the device number, as before.
 
 The other limits stay: no expansion ROMs, no message interrupts.
 

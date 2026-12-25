@@ -737,6 +737,14 @@ static void enumerate(struct PrometheusBase *base)
  * Prm_SetBoardAttrsTagList (docs/pci-library.md, the FD's a0/a1
  * register convention throughout) -------------------------------------- */
 
+/* The API has no tag for the bus, so the slot has to tell boards on different
+ * buses apart: a driver may look for its own again by slot and function. On bus
+ * 0 it is the device number, behind bridges it goes on from there. */
+static ULONG slot_number(const struct PciFunction *f)
+{
+    return ((ULONG)f->Bus << 5) | f->Dev;
+}
+
 static PCIBoard *Prm_FindBoardTagList(PCIBoard *previous __asm("a0"),
                                       struct TagItem *taglist __asm("a1"),
                                       struct PrometheusBase *base __asm("a6"))
@@ -775,7 +783,7 @@ static PCIBoard *Prm_FindBoardTagList(PCIBoard *previous __asm("a0"),
                 if (cand->SubClass != (UBYTE)want) match = FALSE;
                 break;
             case PRM_SlotNumber:
-                if (cand->Dev != (UBYTE)want) match = FALSE;
+                if (slot_number(cand) != want) match = FALSE;
                 break;
             case PRM_FunctionNumber:
                 if (cand->Fn != (UBYTE)want) match = FALSE;
@@ -842,7 +850,7 @@ static ULONG Prm_GetBoardAttrsTagList(PCIBoard *board __asm("a0"),
 
         case PRM_ROM_Address:    value = 0; break;
         case PRM_ROM_Size:       value = 0; break;
-        case PRM_SlotNumber:     value = f->Dev; break;
+        case PRM_SlotNumber:     value = slot_number(f); break;
         case PRM_FunctionNumber: value = f->Fn; break;
         case PRM_BoardOwner:     value = (ULONG)f->Owner; break;
 
