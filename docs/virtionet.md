@@ -29,7 +29,8 @@ its BAR0 registers live rather than answering all-ones.
 ## 2. BAR0 map
 
 16 KiB, four capability windows tiling it exactly (module docs on
-`VirtioNetStub`, `crates/machine-core/src/pci.rs`):
+`VirtioNetStub`, `crates/machine-core/src/pci.rs`; the registers and queues are in
+`pci/virtio.rs`):
 
 | BAR0 offset | Region | Behaviour |
 |---|---|---|

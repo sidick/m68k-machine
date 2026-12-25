@@ -82,6 +82,10 @@
 //! crate has no allocator and no `alloc` dependency (crate root doc
 //! comment); nothing in this file changes that.
 
+mod virtio;
+
+use virtio::{desc_flags, Transport};
+
 /// A PCI bus/device/function address.
 ///
 /// `device` is conventionally `< 32` and `function` is conventionally
@@ -1094,42 +1098,6 @@ impl PciDevice for HostBridge {
     }
 }
 
-/// Byte layout of the OASIS virtio 1.x `struct virtio_pci_cap` this file
-/// hand-encodes for [`VirtioNetStub`] — kept as a private module of named
-/// field-offset consts rather than a `#[repr(C)]` struct so the encoding
-/// is visibly explicit (this crate has no reason to trust the host
-/// compiler's layout for a byte format a guest driver parses field by
-/// field), matching the "encode these bytes by hand" instruction this
-/// increment was scoped under.
-mod virtio_cap {
-    /// `PCI_CAP_ID_VNDR` — every virtio structure capability uses this.
-    pub const CAP_VNDR: u8 = 0x09;
-
-    pub const CFG_TYPE_COMMON: u8 = 1;
-    pub const CFG_TYPE_NOTIFY: u8 = 2;
-    pub const CFG_TYPE_ISR: u8 = 3;
-    pub const CFG_TYPE_DEVICE: u8 = 4;
-
-    /// `sizeof(struct virtio_pci_cap)`: cap_vndr, cap_next, cap_len,
-    /// cfg_type, bar, id, padding[2], offset (le32), length (le32).
-    pub const BASIC_LEN: u8 = 16;
-    /// `NOTIFY_CFG`'s capability additionally carries `notify_off_multiplier`
-    /// (le32) after the basic fields.
-    pub const NOTIFY_LEN: u8 = 20;
-
-    /// Field byte offsets *within* one capability structure.
-    pub const F_CAP_VNDR: usize = 0;
-    pub const F_CAP_NEXT: usize = 1;
-    pub const F_CAP_LEN: usize = 2;
-    pub const F_CFG_TYPE: usize = 3;
-    pub const F_BAR: usize = 4;
-    pub const F_ID: usize = 5;
-    // F_PADDING: usize = 6..8
-    pub const F_OFFSET: usize = 8;
-    pub const F_LENGTH: usize = 12;
-    pub const F_NOTIFY_OFF_MULTIPLIER: usize = 16;
-}
-
 /// What backs a [`VirtioNetStub`]'s frame traffic: transmit-out and
 /// inject-in, borrowed the same way every other seam in this crate is
 /// (module docs, "No allocator, caller supplies everything") — not
@@ -1180,360 +1148,32 @@ impl NetBackend for NullNetBackend {
     }
 }
 
-/// Split-virtqueue descriptor flags (module docs, virtio 1.x §2.7.5).
-mod desc_flags {
-    /// This descriptor continues via `next`.
-    pub const NEXT: u16 = 1;
-    /// Device-writable (a receive buffer), rather than device-readable
-    /// (a transmit buffer).
-    pub const WRITE: u16 = 2;
-    /// Indirect descriptor table -- not supported by this device; seeing
-    /// this flag on a chain fails that chain closed (module docs on
-    /// [`VirtioNetStub`]'s hostile-input posture).
-    pub const INDIRECT: u16 = 4;
-}
-
-/// Device-status bits (module docs, virtio 1.x §2.1).
-/// Recorded in full even though this device's own logic only ever tests
-/// `FEATURES_OK`/`DRIVER_OK`/`DEVICE_NEEDS_RESET` by name (the rest are
-/// simply passed through a `device_status` write verbatim) -- a reader
-/// checking this device's behaviour against the spec's status-bit table
-/// should find the whole table here, not just the bits this file happens
-/// to branch on.
-#[allow(dead_code)]
-mod status_bits {
-    pub const ACKNOWLEDGE: u8 = 1;
-    pub const DRIVER: u8 = 2;
-    pub const DRIVER_OK: u8 = 4;
-    pub const FEATURES_OK: u8 = 8;
-    pub const DEVICE_NEEDS_RESET: u8 = 64;
-    pub const FAILED: u8 = 128;
-}
-
-/// Byte offsets within the `COMMON_CFG` window (module docs) -- the
-/// modern virtio-pci `struct virtio_pci_common_cfg` layout (virtio 1.x
-/// §4.1.4.3), hand-encoded the same way [`virtio_cap`] hand-encodes the
-/// capability structures: this crate has no reason to trust the host
-/// compiler's layout for a byte format a guest driver parses field by
-/// field.
-mod common_off {
-    pub const DEVICE_FEATURE_SELECT: u32 = 0x00;
-    pub const DEVICE_FEATURE: u32 = 0x04;
-    pub const DRIVER_FEATURE_SELECT: u32 = 0x08;
-    pub const DRIVER_FEATURE: u32 = 0x0C;
-    pub const MSIX_CONFIG: u32 = 0x10;
-    pub const NUM_QUEUES: u32 = 0x12;
-    pub const DEVICE_STATUS: u32 = 0x14;
-    pub const CONFIG_GENERATION: u32 = 0x15;
-    pub const QUEUE_SELECT: u32 = 0x16;
-    pub const QUEUE_SIZE: u32 = 0x18;
-    pub const QUEUE_MSIX_VECTOR: u32 = 0x1A;
-    pub const QUEUE_ENABLE: u32 = 0x1C;
-    pub const QUEUE_NOTIFY_OFF: u32 = 0x1E;
-    pub const QUEUE_DESC: u32 = 0x20;
-    pub const QUEUE_DRIVER: u32 = 0x28;
-    pub const QUEUE_DEVICE: u32 = 0x30;
-    // Byte 0x38 and up, to `VirtioNetStub::COMMON_CFG_BAR_LEN`, is not
-    // named here at all: it reads `0`/discards writes via
-    // `VirtioNetStub::common_read_byte`/`common_write_byte`'s own
-    // catch-all arm, the same "reserved reads as zero" posture
-    // `ConfigSpace` takes.
-}
-
-/// One virtqueue's negotiated shape and ring position -- both queues
-/// (module docs, `VirtioNetStub::queues`) use this identically; only
-/// which queue index means rx vs tx differs.
-#[derive(Clone, Copy)]
-struct VirtQueueState {
-    /// Driver-selected size, `1..=`[`VirtioNetStub::QUEUE_SIZE_MAX`].
-    /// Never `0`: every place that could set it that way clamps instead
-    /// (module docs) -- so every modulo against `size` elsewhere in this
-    /// file is safe without an extra runtime check at the use site.
-    size: u16,
-    enabled: bool,
-    /// Guest address of the descriptor table.
-    desc_addr: u64,
-    /// Guest address of the avail (driver-owned) ring.
-    driver_addr: u64,
-    /// Guest address of the used (device-owned) ring.
-    device_addr: u64,
-    /// The avail ring index this device has consumed up to -- this
-    /// device's own shadow, compared against the guest's live
-    /// `avail.idx` each poll; never read back out of guest memory.
-    last_avail_idx: u16,
-    /// The next slot this device will publish into the used ring, and
-    /// the value written to `used.idx` after it does -- this device's
-    /// own shadow of state it, not the driver, owns.
-    used_idx: u16,
-}
-
-impl VirtQueueState {
-    /// The state every queue starts in, both at construction and after a
-    /// `device_status` reset-to-zero (module docs) -- `size` starts at
-    /// the device's maximum, matching a real device's queue_size
-    /// register before any driver has negotiated a smaller one down.
-    const fn reset(max_size: u16) -> Self {
-        Self {
-            size: max_size,
-            enabled: false,
-            desc_addr: 0,
-            driver_addr: 0,
-            device_addr: 0,
-            last_avail_idx: 0,
-            used_idx: 0,
-        }
-    }
-}
-
-/// Read a little-endian `u16` from guest memory at `addr`, or `None` if
-/// `addr` does not fit a 32-bit guest address or the span is not fully
-/// mapped -- see [`GuestMemory::ram_slice`]'s own contract. Free function
-/// (not a method) because both directions of ring-walking need it and
-/// neither needs `self`.
-fn gm_read_u16(mem: &dyn crate::GuestMemory, addr: u64) -> Option<u16> {
-    let a = u32::try_from(addr).ok()?;
-    let s = mem.ram_slice(a, 2)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-/// Write a little-endian `u16` into guest memory at `addr`, or `None` on
-/// the same failure conditions as [`gm_read_u16`] -- never partially
-/// written: [`GuestMemory::ram_slice_mut`] hands back the whole span or
-/// nothing.
-fn gm_write_u16(mem: &mut dyn crate::GuestMemory, addr: u64, value: u16) -> Option<()> {
-    let a = u32::try_from(addr).ok()?;
-    let s = mem.ram_slice_mut(a, 2)?;
-    s.copy_from_slice(&value.to_le_bytes());
-    Some(())
-}
-
-/// The `u32` equivalent of [`gm_write_u16`].
-fn gm_write_u32(mem: &mut dyn crate::GuestMemory, addr: u64, value: u32) -> Option<()> {
-    let a = u32::try_from(addr).ok()?;
-    let s = mem.ram_slice_mut(a, 4)?;
-    s.copy_from_slice(&value.to_le_bytes());
-    Some(())
-}
-
-fn lane_u16(value: u16, lane: u32) -> u8 {
-    value.to_le_bytes()[lane as usize]
-}
-
-fn merge_u16(value: u16, lane: u32, byte: u8) -> u16 {
-    let mut bytes = value.to_le_bytes();
-    bytes[lane as usize] = byte;
-    u16::from_le_bytes(bytes)
-}
-
-fn lane_u32_of(value: u32, lane: u32) -> u8 {
-    value.to_le_bytes()[lane as usize]
-}
-
-fn merge_u32_of(value: u32, lane: u32, byte: u8) -> u32 {
-    let mut bytes = value.to_le_bytes();
-    bytes[lane as usize] = byte;
-    u32::from_le_bytes(bytes)
-}
-
-fn lane_u64(value: u64, lane: u32) -> u8 {
-    value.to_le_bytes()[lane as usize]
-}
-
-fn merge_u64(value: u64, lane: u32, byte: u8) -> u64 {
-    let mut bytes = value.to_le_bytes();
-    bytes[lane as usize] = byte;
-    u64::from_le_bytes(bytes)
-}
-
-/// The MSI-X half of a function: its control bits, a table of vectors, and
-/// what it has sent.
-struct Msix {
-    enabled: bool,
-    mask_all: bool,
-    /// Address low and high, data, and control (bit 0 masks the vector).
-    table: [[u32; 4]; VNET_VECTORS],
-    /// Vectors that came up while masked: the pending bit array.
-    pending: u32,
-    /// Vectors whose message is on its way.
-    sent: u32,
-}
-
-impl Msix {
-    /// Where the pending bits are in the BAR that has the table at 0.
-    const PBA: u32 = 0x800;
-
-    fn new() -> Self {
-        Self {
-            enabled: false,
-            mask_all: false,
-            table: [[0, 0, 0, 1]; VNET_VECTORS],
-            pending: 0,
-            sent: 0,
-        }
-    }
-
-    /// The capability, last in its chain, for a table in BAR `bar`.
-    fn capability(bar: u8) -> [u8; VNET_MSIX_CAP_LEN] {
-        let mut cap = [0; VNET_MSIX_CAP_LEN];
-        cap[0] = 0x11;
-        cap[2] = VNET_VECTORS as u8 - 1;
-        cap[4] = bar;
-        cap[8..12].copy_from_slice(&(Self::PBA | bar as u32).to_le_bytes());
-        cap
-    }
-
-    /// The control word's high byte.
-    fn control(&self) -> u8 {
-        (self.enabled as u8) << 7 | (self.mask_all as u8) << 6
-    }
-
-    fn set_control(&mut self, byte: u8) {
-        self.enabled = byte & 0x80 != 0;
-        self.mask_all = byte & 0x40 != 0;
-        self.send_pending();
-    }
-
-    fn raise(&mut self, vector: u16) {
-        if (vector as usize) < VNET_VECTORS {
-            self.pending |= 1 << vector;
-            self.send_pending();
-        }
-    }
-
-    fn send_pending(&mut self) {
-        if !self.enabled || self.mask_all {
-            return;
-        }
-        for (n, entry) in self.table.iter().enumerate() {
-            if entry[3] & 1 == 0 {
-                self.sent |= self.pending & 1 << n;
-                self.pending &= !(1 << n);
-            }
-        }
-    }
-
-    fn take(&mut self) -> Option<(u64, u32)> {
-        let n = self.sent.trailing_zeros() as usize;
-        let entry = self.table.get(n)?;
-        self.sent &= !(1 << n);
-        Some(((entry[1] as u64) << 32 | entry[0] as u64, entry[2]))
-    }
-
-    /// The long at `offset` of the BAR. Like most hardware it only takes whole
-    /// longs.
-    fn read(&self, offset: u64) -> u32 {
-        let entry = self.table.get(offset as usize / 16);
-        match entry {
-            Some(entry) => entry[offset as usize % 16 / 4],
-            None if offset == Self::PBA as u64 => self.pending,
-            None => 0,
-        }
-    }
-
-    fn write(&mut self, offset: u64, value: u32) {
-        if let Some(entry) = self.table.get_mut(offset as usize / 16) {
-            let field = offset as usize % 16 / 4;
-            entry[field] = if field == 3 { value & 1 } else { value };
-            self.send_pending();
-        }
-    }
-}
-
-/// Free-standing (not associated) copies of the handful of
-/// [`VirtioNetStub`] constants used to size a fixed-length array, either
-/// as a struct field type or an array-repeat expression inside
-/// [`VirtioNetStub::new`]/[`VirtioNetStub::build_capability_chain`].
-/// Needed only because `rustc` currently refuses `Self::CONST` in an
-/// anonymous-constant position (an array length or repeat count) once
-/// the type has *any* generic parameter, lifetimes included -- a known
-/// limitation, not a semantic difference; [`VirtioNetStub`]'s own
-/// associated consts of the same names/values remain the public,
-/// documented API and are asserted equal to these in this module's own
-/// tests.
-const VNET_NUM_QUEUES: usize = 2;
-const VNET_VECTORS: usize = VNET_NUM_QUEUES + 1;
-const VNET_MSIX_CAP_LEN: usize = 12;
 const VNET_HDR_LEN: usize = 12;
 const VNET_MAX_ETH_PAYLOAD: usize = 1514;
 const VNET_MAX_FRAME_TOTAL: usize = VNET_HDR_LEN + VNET_MAX_ETH_PAYLOAD;
-const VNET_CAPS_LEN: usize = virtio_cap::BASIC_LEN as usize * 3 + virtio_cap::NOTIFY_LEN as usize;
 
 /// A config-space-complete, functional modern virtio-net device (ADR 0005
 /// stage 3): the enumeration/capability/BAR-sizing surface stage 1 built,
 /// now with real register behaviour and virtqueue processing behind
 /// BAR0's four capability windows.
 ///
-/// # BAR0 region map
+/// The registers, the virtqueues, MSI-X and what happens on hostile input
+/// are [`Transport`]'s (`pci/virtio.rs`). Here
+/// is what makes it a network card: the MAC as its device configuration,
+/// `VIRTIO_NET_F_MAC`, and what it does with a buffer.
 ///
-/// The four capability windows (module docs on [`Self::COMMON_CFG_BAR_OFFSET`]
-/// and siblings) exactly tile all `0x4000` bytes of BAR0 -- there is no
-/// unmapped middle space to fall back to all-ones for, unlike a device
-/// with room to grow:
-///
-/// | BAR0 offset | Region | Behaviour |
-/// |---|---|---|
-/// | `0x0000..0x1000` | `COMMON_CFG` | feature negotiation, status, per-queue registers (below) |
-/// | `0x1000..0x2000` | `NOTIFY` | write-only, content ignored, any offset in range accepted; reads `0` |
-/// | `0x2000..0x3000` | `ISR` | byte `0` is the read-to-clear ISR status; everything else reads `0` |
-/// | `0x3000..0x4000` | `DEVICE_CFG` | bytes `0..6` are the MAC (below); everything else reads `0`, writes discarded |
-///
-/// A BAR other than `0`, or an offset beyond `0x4000` -- unreachable in
-/// practice since [`ConfigSpace::bar_window`] already bounds every access
-/// to BAR0's own `0x4000`-byte window -- keeps this trait's all-ones
-/// default, same as stage 1.
-///
-/// # Feature negotiation and the reset dance
-///
-/// Offers exactly `VIRTIO_F_VERSION_1` (bit 32) and `VIRTIO_NET_F_MAC`
-/// (bit 5); nothing else. `device_status` writes implement the spec's
-/// reset semantics (`0` resets everything, including every queue back to
-/// disabled/max-size) and this device's own fail-closed negotiation
-/// guard: a driver that sets `FEATURES_OK` without having acked
-/// `VIRTIO_F_VERSION_1` gets `FEATURES_OK` silently cleared right back
-/// out of what it wrote (spec 3.1.1's own "re-read and check" contract:
-/// the driver discovers the refusal by reading the register back, not
-/// through any side channel), and a driver that sets `DRIVER_OK` while
-/// `FEATURES_OK` is not (yet) set gets `DRIVER_OK` stripped back out and
-/// [`status_bits::DEVICE_NEEDS_RESET`] set instead -- this platform's
-/// house style is silent failure, but a stuck, narratable status
-/// register beats a device that quietly pretends to be running.
-///
-/// # Virtqueues: two, split, bounded
-///
-/// `num_queues` is fixed at [`Self::NUM_QUEUES`] (`2`): queue `0` is rx,
-/// queue `1` is tx, matching virtio-net's own convention. Every
-/// guest-controlled ring field (descriptor/avail/used addresses,
-/// lengths, `next` indices, ring positions) is walked with checked
-/// arithmetic and validated against the negotiated queue size before
-/// use; anything that fails validation aborts just that poll and sets
-/// [`status_bits::DEVICE_NEEDS_RESET`] (module docs above) rather than
-/// panicking, indexing out of bounds, or wrapping into a false match --
-/// see [`Self::read_desc`], [`Self::process_tx`], [`Self::process_rx`].
-/// A descriptor chain is bounded to at most `size` links (a chain whose
-/// `next` fields cycle back on themselves, however "validly", cannot
-/// loop forever).
+/// Two queues: `0` is rx and `1` is tx, virtio-net's own convention.
+/// [`Self::process_tx`] and [`Self::process_rx`] look at them on every
+/// tick, whether or not the driver wrote to the doorbell
+/// (`docs/virtionet.md` section 2 has the reason).
 ///
 /// Frames are staged through two fixed-size buffers
 /// ([`Self::MAX_FRAME_TOTAL`]/[`Self::MAX_ETH_PAYLOAD`]) rather than
 /// anything allocated -- this crate has no allocator (module docs at the
 /// top of this file).
 pub struct VirtioNetStub<'a> {
-    config: ConfigSpace,
+    transport: Transport<2>,
     backend: &'a mut dyn NetBackend,
-
-    device_feature_select: u32,
-    driver_feature_select: u32,
-    /// Bits the driver has acked, masked down to [`Self::OFFERED_FEATURES`]
-    /// at the moment they are written (module docs) -- so this is always
-    /// a subset of what was offered, never something to re-check later.
-    acked_features: u64,
-    device_status: u8,
-    queue_select: u16,
-    queues: [VirtQueueState; VNET_NUM_QUEUES],
-
-    /// ISR status byte: bit 0 set when a used buffer was added since the
-    /// last read. Read-to-clear (module docs).
-    isr_status: u8,
 
     /// Shared scratch for one frame at a time, header included -- reused
     /// by both directions since `tick` runs them one after the other,
@@ -1550,13 +1190,6 @@ pub struct VirtioNetStub<'a> {
     tx_dropped: u32,
     rx_frames: u32,
     rx_dropped: u32,
-
-    /// Only with [`Self::with_msix`].
-    msix: Option<Msix>,
-    /// The vectors the driver chose for a change of configuration, and for
-    /// each queue.
-    config_vector: u16,
-    queue_vectors: [u16; VNET_NUM_QUEUES],
 }
 
 impl<'a> VirtioNetStub<'a> {
@@ -1577,55 +1210,17 @@ impl<'a> VirtioNetStub<'a> {
 
     /// BAR0: 16 KiB, enough to hold all four capability windows below with
     /// their declared lengths (`0x0000..0x4000`).
-    pub const BAR0_SIZE: u32 = 16 * 1024;
+    pub const BAR0_SIZE: u32 = virtio::BAR0_SIZE;
 
-    /// First byte of the capability chain — chosen the same way
-    /// `rtgboard`'s register file leaves room before it: past the fixed
-    /// header (which ends at `0x3F`), nothing else claims this space.
-    const CAP_COMMON_OFFSET: u16 = 0x40;
-    const CAP_NOTIFY_OFFSET: u16 = Self::CAP_COMMON_OFFSET + virtio_cap::BASIC_LEN as u16;
-    const CAP_ISR_OFFSET: u16 = Self::CAP_NOTIFY_OFFSET + virtio_cap::NOTIFY_LEN as u16;
-    const CAP_DEVICE_OFFSET: u16 = Self::CAP_ISR_OFFSET + virtio_cap::BASIC_LEN as u16;
-
-    /// BAR0-relative windows for the four capability types (offset,
-    /// length), per this file's brief.
-    const COMMON_CFG_BAR_OFFSET: u32 = 0x0000;
-    const COMMON_CFG_BAR_LEN: u32 = 0x1000;
-    const NOTIFY_CFG_BAR_OFFSET: u32 = 0x1000;
-    const NOTIFY_CFG_BAR_LEN: u32 = 0x1000;
-    /// `notify_off_multiplier`: this device has a single queue notify
-    /// address, so any nonzero multiplier is equally valid; `4` matches
-    /// common real virtio-pci device layouts (one `le32` per queue slot).
-    const NOTIFY_OFF_MULTIPLIER: u32 = 4;
-    const ISR_CFG_BAR_OFFSET: u32 = 0x2000;
-    const ISR_CFG_BAR_LEN: u32 = 0x1000;
-    const DEVICE_CFG_BAR_OFFSET: u32 = 0x3000;
-    const DEVICE_CFG_BAR_LEN: u32 = 0x1000;
-
-    /// rx is queue `0`, tx is queue `1` -- virtio-net's own convention,
-    /// and what [`common_off::NUM_QUEUES`] reports.
-    const NUM_QUEUES: u16 = 2;
+    /// rx is queue `0`, tx is queue `1` -- virtio-net's own convention.
     const QUEUE_RX: usize = 0;
     const QUEUE_TX: usize = 1;
     /// The largest queue size a driver may negotiate down from, and what
     /// `queue_size` reads back as before any driver has written a
     /// smaller value -- comfortably above any real SANA-II driver's
     /// working set, and small enough that this device's descriptor-chain
-    /// loop bound ([`Self::read_desc`]) stays cheap.
-    pub const QUEUE_SIZE_MAX: u16 = 256;
-    /// "No vector": what [`common_off::MSIX_CONFIG`] and
-    /// [`common_off::QUEUE_MSIX_VECTOR`] read before the driver chose one, after
-    /// it chose one that does not exist, and always without MSI-X.
-    const NO_VECTOR: u16 = 0xFFFF;
-    /// The MSI-X table and pending bits.
-    const MSIX_BAR: usize = 1;
-    const CAP_MSIX_OFFSET: u16 = Self::CAP_DEVICE_OFFSET + virtio_cap::BASIC_LEN as u16;
-
-    /// `VIRTIO_F_VERSION_1`, bit 32 of the 64-bit feature space (virtio
-    /// 1.x §6): required of every non-transitional device, and the one
-    /// bit [`Self::write_device_status`]'s `FEATURES_OK` guard actually
-    /// checks for.
-    const F_VERSION_1: u64 = 1 << 32;
+    /// loop bound ([`Transport::descriptor`]) stays cheap.
+    pub const QUEUE_SIZE_MAX: u16 = virtio::QUEUE_SIZE_MAX;
     /// `VIRTIO_NET_F_MAC`, bit 5 (virtio 1.x §5.1.3): the device config
     /// carries a MAC and the driver should use it rather than generating
     /// its own.
@@ -1634,8 +1229,8 @@ impl<'a> VirtioNetStub<'a> {
     /// per this increment's brief ("Offer `VIRTIO_F_VERSION_1` and
     /// `VIRTIO_NET_F_MAC`"). Every driver-feature-write path masks
     /// against this, so a driver acking a bit this device never offered
-    /// simply never sticks (module docs on [`Self::acked_features`]).
-    const OFFERED_FEATURES: u64 = Self::F_VERSION_1 | Self::F_MAC;
+    /// simply never sticks (module docs on [`Transport`]).
+    const OFFERED_FEATURES: u64 = virtio::F_VERSION_1 | Self::F_MAC;
 
     /// This device's locally-administered MAC: `02` in the first octet's
     /// low nibble marks it locally administered and unicast (IEEE 802-2014
@@ -1674,586 +1269,33 @@ impl<'a> VirtioNetStub<'a> {
     /// backing store (module docs, "No allocator, caller supplies
     /// everything").
     pub fn new(backend: &'a mut dyn NetBackend) -> Self {
-        let mut config = ConfigSpace::new(
-            ConfigSpaceIdentity {
-                vendor_id: Self::VENDOR_ID,
-                device_id: Self::DEVICE_ID,
-                revision: Self::REVISION,
-                class_base: Self::CLASS_BASE,
-                class_sub: Self::CLASS_SUB,
-                prog_if: Self::PROG_IF,
-                subsystem_vendor: Self::SUBSYSTEM_VENDOR,
-                subsystem_id: Self::SUBSYSTEM_ID,
-                interrupt_pin: Self::INTERRUPT_PIN,
-            },
-            [
-                BarKind::Mem32 {
-                    size: Self::BAR0_SIZE,
-                },
-                BarKind::None,
-                BarKind::None,
-                BarKind::None,
-                BarKind::None,
-                BarKind::None,
-            ],
-        );
-        let caps = Self::build_capability_chain();
-        config.install_capabilities(Self::CAP_COMMON_OFFSET, &caps);
+        let identity = ConfigSpaceIdentity {
+            vendor_id: Self::VENDOR_ID,
+            device_id: Self::DEVICE_ID,
+            revision: Self::REVISION,
+            class_base: Self::CLASS_BASE,
+            class_sub: Self::CLASS_SUB,
+            prog_if: Self::PROG_IF,
+            subsystem_vendor: Self::SUBSYSTEM_VENDOR,
+            subsystem_id: Self::SUBSYSTEM_ID,
+            interrupt_pin: Self::INTERRUPT_PIN,
+        };
         Self {
-            config,
+            transport: Transport::new(identity, Self::OFFERED_FEATURES),
             backend,
-            device_feature_select: 0,
-            driver_feature_select: 0,
-            acked_features: 0,
-            device_status: 0,
-            queue_select: 0,
-            queues: [
-                VirtQueueState::reset(Self::QUEUE_SIZE_MAX),
-                VirtQueueState::reset(Self::QUEUE_SIZE_MAX),
-            ],
-            isr_status: 0,
             scratch: [0u8; VNET_MAX_FRAME_TOTAL],
             rx_frame_buf: [0u8; VNET_MAX_ETH_PAYLOAD],
             tx_frames: 0,
             tx_dropped: 0,
             rx_frames: 0,
             rx_dropped: 0,
-            msix: None,
-            config_vector: Self::NO_VECTOR,
-            queue_vectors: [Self::NO_VECTOR; VNET_NUM_QUEUES],
         }
     }
 
-    /// The same device with MSI-X: a capability after the others, and its table
-    /// in BAR1. One vector for each queue and one for configuration changes.
+    /// The same device with MSI-X: one vector for each queue and one for configuration changes.
     pub fn with_msix(mut self) -> Self {
-        let mut caps = [0; VNET_CAPS_LEN + VNET_MSIX_CAP_LEN];
-        caps[..VNET_CAPS_LEN].copy_from_slice(&Self::build_capability_chain());
-        let last = (Self::CAP_DEVICE_OFFSET - Self::CAP_COMMON_OFFSET) as usize;
-        caps[last + virtio_cap::F_CAP_NEXT] = Self::CAP_MSIX_OFFSET as u8;
-        let cap = Msix::capability(Self::MSIX_BAR as u8);
-        caps[VNET_CAPS_LEN..].copy_from_slice(&cap);
-        self.config
-            .install_capabilities(Self::CAP_COMMON_OFFSET, &caps);
-        self.config.bar_kinds[Self::MSIX_BAR] = BarKind::Mem32 { size: 4096 };
-        self.msix = Some(Msix::new());
+        self.transport = self.transport.with_msix();
         self
-    }
-
-    /// `vector` as the driver reads it back.
-    fn effective_vector(&self, vector: u16) -> u16 {
-        if self.msix.is_some() && (vector as usize) < VNET_VECTORS {
-            vector
-        } else {
-            Self::NO_VECTOR
-        }
-    }
-
-    /// Hand-encode the four `virtio_pci_cap` structures at `0x40..0x84`
-    /// (module docs, `virtio_cap`): little-endian throughout, `cap_next`
-    /// chaining `COMMON_CFG -> NOTIFY_CFG -> ISR_CFG -> DEVICE_CFG -> 0`.
-    fn build_capability_chain() -> [u8; VNET_CAPS_LEN] {
-        let mut buf = [0u8; VNET_CAPS_LEN];
-        Self::write_cap(
-            &mut buf,
-            Self::CAP_COMMON_OFFSET,
-            Self::CAP_NOTIFY_OFFSET,
-            virtio_cap::BASIC_LEN,
-            virtio_cap::CFG_TYPE_COMMON,
-            Self::COMMON_CFG_BAR_OFFSET,
-            Self::COMMON_CFG_BAR_LEN,
-            None,
-        );
-        Self::write_cap(
-            &mut buf,
-            Self::CAP_NOTIFY_OFFSET,
-            Self::CAP_ISR_OFFSET,
-            virtio_cap::NOTIFY_LEN,
-            virtio_cap::CFG_TYPE_NOTIFY,
-            Self::NOTIFY_CFG_BAR_OFFSET,
-            Self::NOTIFY_CFG_BAR_LEN,
-            Some(Self::NOTIFY_OFF_MULTIPLIER),
-        );
-        Self::write_cap(
-            &mut buf,
-            Self::CAP_ISR_OFFSET,
-            Self::CAP_DEVICE_OFFSET,
-            virtio_cap::BASIC_LEN,
-            virtio_cap::CFG_TYPE_ISR,
-            Self::ISR_CFG_BAR_OFFSET,
-            Self::ISR_CFG_BAR_LEN,
-            None,
-        );
-        Self::write_cap(
-            &mut buf,
-            Self::CAP_DEVICE_OFFSET,
-            0, // last capability: cap_next = 0
-            virtio_cap::BASIC_LEN,
-            virtio_cap::CFG_TYPE_DEVICE,
-            Self::DEVICE_CFG_BAR_OFFSET,
-            Self::DEVICE_CFG_BAR_LEN,
-            None,
-        );
-        buf
-    }
-
-    /// Encode one `virtio_pci_cap` (module docs, `virtio_cap`) into `buf`
-    /// at `at` (an absolute config-space offset; `buf` itself starts at
-    /// [`Self::CAP_COMMON_OFFSET`]), with `cap_next` as an absolute offset
-    /// too (`0` terminates the chain, matching real PCI capability lists).
-    #[allow(clippy::too_many_arguments)]
-    fn write_cap(
-        buf: &mut [u8],
-        at: u16,
-        cap_next: u16,
-        cap_len: u8,
-        cfg_type: u8,
-        bar_offset: u32,
-        bar_len: u32,
-        notify_off_multiplier: Option<u32>,
-    ) {
-        let base = (at - Self::CAP_COMMON_OFFSET) as usize;
-        buf[base + virtio_cap::F_CAP_VNDR] = virtio_cap::CAP_VNDR;
-        buf[base + virtio_cap::F_CAP_NEXT] = cap_next as u8;
-        buf[base + virtio_cap::F_CAP_LEN] = cap_len;
-        buf[base + virtio_cap::F_CFG_TYPE] = cfg_type;
-        buf[base + virtio_cap::F_BAR] = 0; // every capability window lives in BAR0
-        buf[base + virtio_cap::F_ID] = 0;
-        // Two padding bytes at F_ID+1..F_OFFSET are left zeroed.
-        buf[base + virtio_cap::F_OFFSET..base + virtio_cap::F_OFFSET + 4]
-            .copy_from_slice(&bar_offset.to_le_bytes());
-        buf[base + virtio_cap::F_LENGTH..base + virtio_cap::F_LENGTH + 4]
-            .copy_from_slice(&bar_len.to_le_bytes());
-        if let Some(mult) = notify_off_multiplier {
-            buf[base + virtio_cap::F_NOTIFY_OFF_MULTIPLIER
-                ..base + virtio_cap::F_NOTIFY_OFF_MULTIPLIER + 4]
-                .copy_from_slice(&mult.to_le_bytes());
-        }
-    }
-
-    /// Whether this device is currently in a state where a driver's next
-    /// action must be a `device_status` reset -- [`Self::tick`] refuses
-    /// to touch the rings while this is true, the same "stop, don't
-    /// pretend" posture the register write path already takes.
-    fn needs_reset(&self) -> bool {
-        self.device_status & status_bits::DEVICE_NEEDS_RESET != 0
-    }
-
-    /// Fail this poll closed: the narratable posture this file's brief
-    /// asks for, in place of this platform's usual silent-failure norm
-    /// (module docs on [`Self`]). Idempotent -- setting the bit twice is
-    /// harmless.
-    fn fail_closed(&mut self) {
-        self.device_status |= status_bits::DEVICE_NEEDS_RESET;
-    }
-
-    /// Return every piece of negotiable state to its power-on default --
-    /// `device_status` write of `0` (virtio 1.x §2.1: "the driver...
-    /// should re-initialize the device") and this struct's own
-    /// construction-time state alike.
-    fn reset(&mut self) {
-        self.device_feature_select = 0;
-        self.driver_feature_select = 0;
-        self.acked_features = 0;
-        self.device_status = 0;
-        self.queue_select = 0;
-        self.queues = [
-            VirtQueueState::reset(Self::QUEUE_SIZE_MAX),
-            VirtQueueState::reset(Self::QUEUE_SIZE_MAX),
-        ];
-        self.isr_status = 0;
-        self.config_vector = Self::NO_VECTOR;
-        self.queue_vectors = [Self::NO_VECTOR; VNET_NUM_QUEUES];
-        // Frame counters are host-side introspection, not guest-visible
-        // state -- deliberately not reset, the same
-        // `pktport::Pktport::doorbell_overflow` posture.
-    }
-
-    /// Queue `idx`'s size, clamped to `1..=QUEUE_SIZE_MAX` -- the value
-    /// every ring-math use site sees, and what a `queue_size` register
-    /// read reports, even if the raw stored value is momentarily `0` or
-    /// out of range mid-write (module docs on [`Self::common_write_byte`]'s
-    /// `QUEUE_SIZE` arm). Never `0`, so every modulo against it
-    /// elsewhere in this file is safe.
-    fn effective_queue_size(&self, idx: usize) -> u16 {
-        self.queues[idx].size.clamp(1, Self::QUEUE_SIZE_MAX)
-    }
-
-    /// The currently `queue_select`-ed queue's index, or `None` if the
-    /// driver has selected past [`Self::NUM_QUEUES`] -- every
-    /// queue-specific register read/write goes through this and treats
-    /// `None` as "reads 0, discards writes", the same fail-closed
-    /// posture an out-of-range `Bdf` gets elsewhere in this file.
-    fn selected_queue(&self) -> Option<usize> {
-        let idx = self.queue_select as usize;
-        (idx < Self::NUM_QUEUES as usize).then_some(idx)
-    }
-
-    /// The 32-bit window of [`Self::OFFERED_FEATURES`] named by
-    /// `device_feature_select`, or `0` for any select value beyond `0`/`1`
-    /// -- there are no more feature bits to report past bit 63, and this
-    /// device only ever offers bits within the first two 32-bit windows
-    /// anyway.
-    fn device_feature_window(&self) -> u32 {
-        match self.device_feature_select {
-            0 => Self::OFFERED_FEATURES as u32,
-            1 => (Self::OFFERED_FEATURES >> 32) as u32,
-            _ => 0,
-        }
-    }
-
-    /// The 32-bit window of [`Self::acked_features`] named by
-    /// `driver_feature_select`, the read-back half of feature negotiation.
-    fn driver_feature_window(&self) -> u32 {
-        match self.driver_feature_select {
-            0 => self.acked_features as u32,
-            1 => (self.acked_features >> 32) as u32,
-            _ => 0,
-        }
-    }
-
-    /// Merge one byte into `driver_feature`'s currently-selected 32-bit
-    /// window of [`Self::acked_features`], masking the result against
-    /// [`Self::OFFERED_FEATURES`] so a driver acking a bit this device
-    /// never offered simply never sticks (module docs on
-    /// [`Self::acked_features`]). A no-op once `FEATURES_OK` is set
-    /// (virtio 1.x: feature negotiation is over at that point) or while
-    /// `driver_feature_select` names a window past bit 63.
-    fn merge_driver_feature_byte(&mut self, lane: u32, byte: u8) {
-        if self.device_status & status_bits::FEATURES_OK != 0 {
-            return;
-        }
-        let sel = self.driver_feature_select;
-        if sel > 1 {
-            return;
-        }
-        let shift = 32 * sel as u64;
-        let window = (self.acked_features >> shift) as u32;
-        let merged = merge_u32_of(window, lane, byte);
-        let mask = 0xFFFF_FFFFu64 << shift;
-        self.acked_features = (self.acked_features & !mask)
-            | (((merged as u64) << shift) & Self::OFFERED_FEATURES & mask);
-    }
-
-    /// Apply a `device_status` write: reset-to-zero (module docs,
-    /// [`Self::reset`]), or the negotiation guard described in [`Self`]'s
-    /// own doc comment ("Feature negotiation and the reset dance").
-    fn write_device_status(&mut self, value: u8) {
-        if value == 0 {
-            self.reset();
-            return;
-        }
-        let mut new_status = value;
-
-        let requesting_features_ok = new_status & status_bits::FEATURES_OK != 0;
-        let already_features_ok = self.device_status & status_bits::FEATURES_OK != 0;
-        if requesting_features_ok
-            && !already_features_ok
-            && self.acked_features & Self::F_VERSION_1 == 0
-        {
-            // Refuse: strip FEATURES_OK back out. The driver discovers
-            // this by reading device_status back, exactly as spec 3.1.1
-            // describes -- no separate error channel invented here.
-            new_status &= !status_bits::FEATURES_OK;
-        }
-
-        if new_status & status_bits::DRIVER_OK != 0 && new_status & status_bits::FEATURES_OK == 0 {
-            // Refuse DRIVER_OK without FEATURES_OK: fail closed with a
-            // narratable, stuck status register rather than silently
-            // pretending to run (module docs, [`Self`]).
-            new_status = (new_status & !status_bits::DRIVER_OK) | status_bits::DEVICE_NEEDS_RESET;
-        }
-
-        self.device_status = new_status;
-    }
-
-    /// Read one byte of the `COMMON_CFG` window at `rel` (module docs,
-    /// [`common_off`]). Reserved/out-of-range bytes read `0`.
-    fn common_read_byte(&self, rel: u32) -> u8 {
-        match rel {
-            common_off::DEVICE_FEATURE_SELECT..=3 => lane_u32_of(
-                self.device_feature_select,
-                rel - common_off::DEVICE_FEATURE_SELECT,
-            ),
-            common_off::DEVICE_FEATURE..=7 => lane_u32_of(
-                self.device_feature_window(),
-                rel - common_off::DEVICE_FEATURE,
-            ),
-            common_off::DRIVER_FEATURE_SELECT..=11 => lane_u32_of(
-                self.driver_feature_select,
-                rel - common_off::DRIVER_FEATURE_SELECT,
-            ),
-            common_off::DRIVER_FEATURE..=15 => lane_u32_of(
-                self.driver_feature_window(),
-                rel - common_off::DRIVER_FEATURE,
-            ),
-            common_off::MSIX_CONFIG..=17 => {
-                let vector = self.effective_vector(self.config_vector);
-                lane_u16(vector, rel - common_off::MSIX_CONFIG)
-            }
-            common_off::NUM_QUEUES..=19 => lane_u16(Self::NUM_QUEUES, rel - common_off::NUM_QUEUES),
-            common_off::DEVICE_STATUS => self.device_status,
-            common_off::CONFIG_GENERATION => 0, // device config never changes post-construction
-            common_off::QUEUE_SELECT..=23 => {
-                lane_u16(self.queue_select, rel - common_off::QUEUE_SELECT)
-            }
-            common_off::QUEUE_SIZE..=25 => {
-                let size = self
-                    .selected_queue()
-                    .map_or(0, |i| self.effective_queue_size(i));
-                lane_u16(size, rel - common_off::QUEUE_SIZE)
-            }
-            common_off::QUEUE_MSIX_VECTOR..=27 => {
-                let vector = self.selected_queue().map_or(Self::NO_VECTOR, |i| {
-                    self.effective_vector(self.queue_vectors[i])
-                });
-                lane_u16(vector, rel - common_off::QUEUE_MSIX_VECTOR)
-            }
-            common_off::QUEUE_ENABLE..=29 => {
-                let enable = self
-                    .selected_queue()
-                    .is_some_and(|i| self.queues[i].enabled);
-                lane_u16(enable as u16, rel - common_off::QUEUE_ENABLE)
-            }
-            common_off::QUEUE_NOTIFY_OFF..=31 => {
-                // One `notify_off_multiplier`-sized slot per queue index
-                // -- see this device's report on notify semantics.
-                let off = self.selected_queue().map_or(0, |i| i as u16);
-                lane_u16(off, rel - common_off::QUEUE_NOTIFY_OFF)
-            }
-            common_off::QUEUE_DESC..=39 => {
-                let addr = self
-                    .selected_queue()
-                    .map_or(0, |i| self.queues[i].desc_addr);
-                lane_u64(addr, rel - common_off::QUEUE_DESC)
-            }
-            common_off::QUEUE_DRIVER..=47 => {
-                let addr = self
-                    .selected_queue()
-                    .map_or(0, |i| self.queues[i].driver_addr);
-                lane_u64(addr, rel - common_off::QUEUE_DRIVER)
-            }
-            common_off::QUEUE_DEVICE..=55 => {
-                let addr = self
-                    .selected_queue()
-                    .map_or(0, |i| self.queues[i].device_addr);
-                lane_u64(addr, rel - common_off::QUEUE_DEVICE)
-            }
-            _ => 0,
-        }
-    }
-
-    /// Write one byte of the `COMMON_CFG` window at `rel`, same contract
-    /// as [`Self::common_read_byte`]. Read-only fields
-    /// (`device_feature`, `num_queues`, `config_generation`,
-    /// `queue_notify_off`) and out-of-range bytes discard the write.
-    fn common_write_byte(&mut self, rel: u32, byte: u8) {
-        match rel {
-            common_off::DEVICE_FEATURE_SELECT..=3 => {
-                self.device_feature_select = merge_u32_of(
-                    self.device_feature_select,
-                    rel - common_off::DEVICE_FEATURE_SELECT,
-                    byte,
-                );
-            }
-            common_off::DRIVER_FEATURE_SELECT..=11 => {
-                self.driver_feature_select = merge_u32_of(
-                    self.driver_feature_select,
-                    rel - common_off::DRIVER_FEATURE_SELECT,
-                    byte,
-                );
-            }
-            common_off::DRIVER_FEATURE..=15 => {
-                self.merge_driver_feature_byte(rel - common_off::DRIVER_FEATURE, byte);
-            }
-            common_off::MSIX_CONFIG..=17 => {
-                self.config_vector =
-                    merge_u16(self.config_vector, rel - common_off::MSIX_CONFIG, byte);
-            }
-            common_off::DEVICE_STATUS => self.write_device_status(byte),
-            common_off::QUEUE_SELECT..=23 => {
-                self.queue_select =
-                    merge_u16(self.queue_select, rel - common_off::QUEUE_SELECT, byte);
-            }
-            common_off::QUEUE_SIZE..=25 => {
-                if let Some(i) = self.selected_queue() {
-                    if !self.queues[i].enabled {
-                        // Not clamped here: a 2-byte write merges one
-                        // byte at a time (this function's own contract),
-                        // and clamping mid-merge would corrupt the
-                        // still-incomplete value the *other* lane is
-                        // about to land on top of. Clamped instead at
-                        // every point this value is actually used --
-                        // [`Self::effective_queue_size`] -- so an
-                        // in-flight two-byte write is never observed
-                        // half-clamped.
-                        self.queues[i].size =
-                            merge_u16(self.queues[i].size, rel - common_off::QUEUE_SIZE, byte);
-                    }
-                }
-            }
-            common_off::QUEUE_MSIX_VECTOR..=27 => {
-                if let Some(i) = self.selected_queue() {
-                    let lane = rel - common_off::QUEUE_MSIX_VECTOR;
-                    self.queue_vectors[i] = merge_u16(self.queue_vectors[i], lane, byte);
-                }
-            }
-            common_off::QUEUE_ENABLE..=29 => {
-                // Only the low byte (bit 0) is defined; only 0 -> 1 is a
-                // legal transition (virtio 1.x §4.1.4.3.2: a driver must
-                // not clear queue_enable except via a full device reset).
-                if rel == common_off::QUEUE_ENABLE {
-                    if let Some(i) = self.selected_queue() {
-                        if byte & 1 != 0 && !self.queues[i].enabled {
-                            self.queues[i].enabled = true;
-                            self.queues[i].last_avail_idx = 0;
-                            self.queues[i].used_idx = 0;
-                        }
-                    }
-                }
-            }
-            common_off::QUEUE_DESC..=39 => {
-                if let Some(i) = self.selected_queue() {
-                    if !self.queues[i].enabled {
-                        self.queues[i].desc_addr =
-                            merge_u64(self.queues[i].desc_addr, rel - common_off::QUEUE_DESC, byte);
-                    }
-                }
-            }
-            common_off::QUEUE_DRIVER..=47 => {
-                if let Some(i) = self.selected_queue() {
-                    if !self.queues[i].enabled {
-                        self.queues[i].driver_addr = merge_u64(
-                            self.queues[i].driver_addr,
-                            rel - common_off::QUEUE_DRIVER,
-                            byte,
-                        );
-                    }
-                }
-            }
-            common_off::QUEUE_DEVICE..=55 => {
-                if let Some(i) = self.selected_queue() {
-                    if !self.queues[i].enabled {
-                        self.queues[i].device_addr = merge_u64(
-                            self.queues[i].device_addr,
-                            rel - common_off::QUEUE_DEVICE,
-                            byte,
-                        );
-                    }
-                }
-            }
-            _ => {} // includes every read-only field: DEVICE_FEATURE,
-                    // NUM_QUEUES, CONFIG_GENERATION, QUEUE_NOTIFY_OFF
-        }
-    }
-
-    /// Compose a `width`-byte read of the `COMMON_CFG` window at `rel`,
-    /// the same byte-lane composition [`ConfigSpace::read`] uses.
-    fn common_cfg_read(&self, rel: u32, width: AccessWidth) -> u32 {
-        let mut value = 0u32;
-        for lane in 0..width.bytes() {
-            value |= (self.common_read_byte(rel + lane) as u32) << (8 * lane);
-        }
-        value
-    }
-
-    /// The `COMMON_CFG` write equivalent of [`Self::common_cfg_read`].
-    fn common_cfg_write(&mut self, rel: u32, width: AccessWidth, value: u32) {
-        for lane in 0..width.bytes() {
-            let byte = (value >> (8 * lane)) as u8;
-            self.common_write_byte(rel + lane, byte);
-        }
-    }
-
-    /// Mark a used buffer added to queue `qidx`: the message the driver chose
-    /// for it with MSI-X on, else ISR bit 0, which is also exactly
-    /// [`PciDevice::intx_level`]'s condition -- see this device's doc
-    /// comment on `INTx`.
-    fn raise_used_irq(&mut self, qidx: usize) {
-        match &mut self.msix {
-            Some(msix) if msix.enabled => msix.raise(self.queue_vectors[qidx]),
-            _ => self.isr_status |= 0x1,
-        }
-    }
-
-    /// Read one descriptor-table entry (virtio 1.x §2.7.5, 16 bytes:
-    /// `addr:u64, len:u32, flags:u16, next:u16`) at table `desc_addr`,
-    /// index `idx`. `None` on anything hostile: `idx >= size` (never
-    /// masked/modulo'd -- a descriptor *index* is not a ring position),
-    /// the entry's own address arithmetic overflowing, or the entry's
-    /// 16 bytes not lying entirely within mapped guest RAM.
-    fn read_desc(
-        mem: &dyn crate::GuestMemory,
-        desc_addr: u64,
-        size: u16,
-        idx: u16,
-    ) -> Option<(u64, u32, u16, u16)> {
-        if idx >= size {
-            return None;
-        }
-        let entry_addr = desc_addr.checked_add(16u64.checked_mul(idx as u64)?)?;
-        let a = u32::try_from(entry_addr).ok()?;
-        let s = mem.ram_slice(a, 16)?;
-        let addr = u64::from_le_bytes(s[0..8].try_into().ok()?);
-        let len = u32::from_le_bytes(s[8..12].try_into().ok()?);
-        let flags = u16::from_le_bytes(s[12..14].try_into().ok()?);
-        let next = u16::from_le_bytes(s[14..16].try_into().ok()?);
-        Some((addr, len, flags, next))
-    }
-
-    /// The guest address of avail ring position `pos` (module docs on
-    /// [`VirtQueueState::last_avail_idx`]) -- `driver_addr + 4 + 2*pos`,
-    /// checked throughout since `driver_addr` is guest-controlled.
-    fn avail_ring_slot_addr(driver_addr: u64, pos: u16) -> Option<u64> {
-        driver_addr
-            .checked_add(4)?
-            .checked_add(2u64.checked_mul(pos as u64)?)
-    }
-
-    /// The guest address of used ring element `pos` -- `device_addr + 4 +
-    /// 8*pos`, same checked-arithmetic posture as
-    /// [`Self::avail_ring_slot_addr`].
-    fn used_ring_elem_addr(device_addr: u64, pos: u16) -> Option<u64> {
-        device_addr
-            .checked_add(4)?
-            .checked_add(8u64.checked_mul(pos as u64)?)
-    }
-
-    /// Publish one used-buffer completion for queue `qidx`: the used
-    /// element (`id`, `len`) at this device's own shadow `used_idx`, then
-    /// bump `used.idx` in guest memory and raise the ISR/`INTx`. `false`
-    /// (never a panic) on any hostile `device_addr`/arithmetic failure --
-    /// the caller treats that exactly like every other ring failure
-    /// (module docs, [`Self::fail_closed`]).
-    fn complete_used(
-        &mut self,
-        mem: &mut dyn crate::GuestMemory,
-        qidx: usize,
-        desc_id: u16,
-        len: u32,
-    ) -> bool {
-        let (device_addr, used_idx) = {
-            let q = &self.queues[qidx];
-            (q.device_addr, q.used_idx)
-        };
-        let size = self.effective_queue_size(qidx);
-        let slot = used_idx % size;
-        let Some(elem_addr) = Self::used_ring_elem_addr(device_addr, slot) else {
-            return false;
-        };
-        if gm_write_u32(mem, elem_addr, desc_id as u32).is_none() {
-            return false;
-        }
-        if gm_write_u32(mem, elem_addr.wrapping_add(4), len).is_none() {
-            return false;
-        }
-        let new_used_idx = used_idx.wrapping_add(1);
-        if gm_write_u16(mem, device_addr.wrapping_add(2), new_used_idx).is_none() {
-            return false;
-        }
-        self.queues[qidx].used_idx = new_used_idx;
-        self.raise_used_irq(qidx);
-        true
     }
 
     /// Walk a device-readable (tx) descriptor chain starting at `head`,
@@ -2261,21 +1303,15 @@ impl<'a> VirtioNetStub<'a> {
     /// `None` on: a descriptor flagged device-writable or indirect (this
     /// device supports neither on the tx side), the accumulated length
     /// exceeding [`Self::MAX_FRAME_TOTAL`], or anything
-    /// [`Self::read_desc`] itself already fails on. The chain is bounded
+    /// [`Transport::descriptor`] itself already fails on. The chain is bounded
     /// to at most `size` links, so a `next` cycle cannot loop forever
     /// even though every individual link it visits is individually valid
     /// (module docs on [`Self`], "Virtqueues").
-    fn copy_chain_out(
-        &mut self,
-        mem: &dyn crate::GuestMemory,
-        desc_addr: u64,
-        size: u16,
-        head: u16,
-    ) -> Option<usize> {
+    fn copy_chain_out(&mut self, mem: &dyn crate::GuestMemory, head: u16) -> Option<usize> {
         let mut total = 0usize;
         let mut idx = head;
-        for _ in 0..size {
-            let (addr, len, flags, next) = Self::read_desc(mem, desc_addr, size, idx)?;
+        for _ in 0..self.transport.effective_queue_size(Self::QUEUE_TX) {
+            let (addr, len, flags, next) = self.transport.descriptor(mem, Self::QUEUE_TX, idx)?;
             if flags & (desc_flags::WRITE | desc_flags::INDIRECT) != 0 {
                 return None;
             }
@@ -2305,52 +1341,30 @@ impl<'a> VirtioNetStub<'a> {
     /// [`Self::VIRTIO_NET_HDR_LEN`]-byte header, hand the remainder to
     /// [`NetBackend::transmit`], and publish a used-buffer completion.
     /// Stops (without panicking) at the first hostile ring content,
-    /// setting [`status_bits::DEVICE_NEEDS_RESET`] (module docs,
-    /// [`Self::fail_closed`]).
+    /// setting [`virtio::status_bits::DEVICE_NEEDS_RESET`] (module docs,
+    /// [`Transport::fail_closed`]).
     fn process_tx(&mut self, mem: &mut dyn crate::GuestMemory) {
-        if self.needs_reset() || !self.queues[Self::QUEUE_TX].enabled {
-            return;
-        }
-        loop {
-            let (driver_addr, desc_addr, last_avail) = {
-                let q = &self.queues[Self::QUEUE_TX];
-                (q.driver_addr, q.desc_addr, q.last_avail_idx)
-            };
-            let size = self.effective_queue_size(Self::QUEUE_TX);
-            let Some(avail_idx) = gm_read_u16(mem, driver_addr.wrapping_add(2)) else {
-                self.fail_closed();
-                return;
-            };
-            if avail_idx == last_avail {
-                return;
-            }
-            let Some(slot_addr) = Self::avail_ring_slot_addr(driver_addr, last_avail % size) else {
-                self.fail_closed();
-                return;
-            };
-            let Some(desc_head) = gm_read_u16(mem, slot_addr) else {
-                self.fail_closed();
-                return;
-            };
-
-            let outcome = self.copy_chain_out(mem, desc_addr, size, desc_head);
+        while let Some(desc_head) = self.transport.next_available(mem, Self::QUEUE_TX) {
+            let outcome = self.copy_chain_out(mem, desc_head);
             let completed = match outcome {
                 Some(len) if len >= Self::VIRTIO_NET_HDR_LEN => {
                     self.backend
                         .transmit(&self.scratch[Self::VIRTIO_NET_HDR_LEN..len]);
                     self.tx_frames = self.tx_frames.wrapping_add(1);
-                    self.complete_used(mem, Self::QUEUE_TX, desc_head, len as u32)
+                    self.transport
+                        .complete_used(mem, Self::QUEUE_TX, desc_head, len as u32)
                 }
                 _ => {
                     self.tx_dropped = self.tx_dropped.wrapping_add(1);
-                    self.complete_used(mem, Self::QUEUE_TX, desc_head, 0)
+                    self.transport
+                        .complete_used(mem, Self::QUEUE_TX, desc_head, 0)
                 }
             };
             if !completed {
-                self.fail_closed();
+                self.transport.fail_closed();
                 return;
             }
-            self.queues[Self::QUEUE_TX].last_avail_idx = last_avail.wrapping_add(1);
+            self.transport.consume(Self::QUEUE_TX);
         }
     }
 
@@ -2368,37 +1382,14 @@ impl<'a> VirtioNetStub<'a> {
     /// frame is lost in that case; a hostile-buffer guest gets no more
     /// service until it resets the device).
     fn process_rx(&mut self, mem: &mut dyn crate::GuestMemory) {
-        if self.needs_reset() || !self.queues[Self::QUEUE_RX].enabled {
-            return;
-        }
-        loop {
-            let (driver_addr, desc_addr, last_avail) = {
-                let q = &self.queues[Self::QUEUE_RX];
-                (q.driver_addr, q.desc_addr, q.last_avail_idx)
-            };
-            let size = self.effective_queue_size(Self::QUEUE_RX);
-            let Some(avail_idx) = gm_read_u16(mem, driver_addr.wrapping_add(2)) else {
-                self.fail_closed();
-                return;
-            };
-            if avail_idx == last_avail {
-                return; // no rx buffer available; leave any pending frame for later
-            }
+        while let Some(desc_head) = self.transport.next_available(mem, Self::QUEUE_RX) {
             let Some(frame_len) = self.backend.poll_receive(&mut self.rx_frame_buf) else {
                 return; // nothing to deliver yet
             };
-
-            let Some(slot_addr) = Self::avail_ring_slot_addr(driver_addr, last_avail % size) else {
-                self.fail_closed();
-                return;
-            };
-            let Some(desc_head) = gm_read_u16(mem, slot_addr) else {
-                self.fail_closed();
-                return;
-            };
-            let Some((addr, len, flags, _next)) = Self::read_desc(mem, desc_addr, size, desc_head)
+            let Some((addr, len, flags, _next)) =
+                self.transport.descriptor(mem, Self::QUEUE_RX, desc_head)
             else {
-                self.fail_closed();
+                self.transport.fail_closed();
                 return;
             };
 
@@ -2409,7 +1400,7 @@ impl<'a> VirtioNetStub<'a> {
                 || total > self.scratch.len()
             {
                 self.rx_dropped = self.rx_dropped.wrapping_add(1);
-                self.fail_closed();
+                self.transport.fail_closed();
                 return;
             }
 
@@ -2420,65 +1411,25 @@ impl<'a> VirtioNetStub<'a> {
                 .copy_from_slice(&self.rx_frame_buf[..frame_len]);
 
             let Some(a) = u32::try_from(addr).ok() else {
-                self.fail_closed();
+                self.transport.fail_closed();
                 return;
             };
             let Some(dst) = mem.ram_slice_mut(a, total as u32) else {
-                self.fail_closed();
+                self.transport.fail_closed();
                 return;
             };
             dst.copy_from_slice(&self.scratch[..total]);
 
-            if !self.complete_used(mem, Self::QUEUE_RX, desc_head, total as u32) {
-                self.fail_closed();
+            if !self
+                .transport
+                .complete_used(mem, Self::QUEUE_RX, desc_head, total as u32)
+            {
+                self.transport.fail_closed();
                 return;
             }
             self.rx_frames = self.rx_frames.wrapping_add(1);
-            self.queues[Self::QUEUE_RX].last_avail_idx = last_avail.wrapping_add(1);
+            self.transport.consume(Self::QUEUE_RX);
         }
-    }
-
-    /// Read from BAR0 at `offset` (module docs, "BAR0 region map").
-    fn bar0_read(&mut self, offset: u64, width: AccessWidth) -> u32 {
-        let rel = offset as u32; // BAR containment already guarantees offset < BAR0_SIZE
-        if rel < Self::COMMON_CFG_BAR_LEN {
-            self.common_cfg_read(rel, width)
-        } else if rel < Self::NOTIFY_CFG_BAR_OFFSET + Self::NOTIFY_CFG_BAR_LEN {
-            0 // write-only in this device's own posture; see this file's report
-        } else if rel < Self::ISR_CFG_BAR_OFFSET + Self::ISR_CFG_BAR_LEN {
-            if rel == Self::ISR_CFG_BAR_OFFSET {
-                let v = self.isr_status;
-                self.isr_status = 0; // read-to-clear
-                v as u32
-            } else {
-                0
-            }
-        } else {
-            // Compose byte lanes so a word/long read of the MAC region is
-            // faithful to natural-width access (virtio 1.x drivers may
-            // read device config at any of the spec's allowed widths),
-            // exactly as `common_cfg_read` composes its own window.
-            let d = rel - Self::DEVICE_CFG_BAR_OFFSET;
-            let mut value = 0u32;
-            for lane in 0..width.bytes() {
-                let byte = Self::MAC.get((d + lane) as usize).copied().unwrap_or(0);
-                value |= (byte as u32) << (8 * lane);
-            }
-            value
-        }
-    }
-
-    /// Write to BAR0 at `offset` (module docs, "BAR0 region map"). The
-    /// notify and device-config windows both discard writes -- notify's
-    /// content is never inspected (this file's own report explains why),
-    /// and device config is read-only from the driver's own perspective.
-    fn bar0_write(&mut self, offset: u64, width: AccessWidth, value: u32) {
-        let rel = offset as u32;
-        if rel < Self::COMMON_CFG_BAR_LEN {
-            self.common_cfg_write(rel, width, value);
-        }
-        // NOTIFY_CFG and DEVICE_CFG: discarded, per this device's own
-        // documented posture above.
     }
 }
 
@@ -2510,67 +1461,49 @@ impl<'a> VirtioNetStub<'a> {
 
     /// The current `device_status` byte -- host-side introspection (a
     /// guest driver reads the same value through
-    /// [`common_off::DEVICE_STATUS`]).
+    /// [`virtio::common_off::DEVICE_STATUS`]).
     pub fn device_status(&self) -> u8 {
-        self.device_status
+        self.transport.device_status
     }
 
     /// The feature bits the driver has successfully acked so far --
     /// host-side introspection.
     pub fn acked_features(&self) -> u64 {
-        self.acked_features
+        self.transport.acked_features
     }
 }
 
 impl<'a> PciDevice for VirtioNetStub<'a> {
     fn reset(&mut self) {
-        VirtioNetStub::reset(self);
-        self.config.reset();
-        self.msix = self.msix.as_ref().map(|_| Msix::new());
+        self.transport.reset_function();
     }
 
     fn config_read(&mut self, offset: u16, width: AccessWidth) -> u32 {
-        self.config.read(offset, width)
+        self.transport.config.read(offset, width)
     }
 
     fn config_write(&mut self, offset: u16, width: AccessWidth, value: u32) {
-        self.config.write(offset, width, value);
-        // The one writable byte of the MSI-X capability.
-        let at = Self::CAP_MSIX_OFFSET + 3;
-        if let (Some(msix), Some(lane)) = (&mut self.msix, at.checked_sub(offset)) {
-            if (lane as u32) < width.bytes() {
-                msix.set_control((value >> (8 * lane)) as u8);
-                self.config.image[at as usize] = msix.control();
-            }
-        }
+        self.transport.config_write(offset, width, value);
     }
 
     fn bar_window(&self, bar: usize) -> Option<(u64, u64)> {
-        self.config.bar_window(bar)
+        self.transport.config.bar_window(bar)
     }
 
     fn bar_read(&mut self, bar: usize, offset: u64, width: AccessWidth) -> u32 {
-        match (bar, &self.msix) {
-            (0, _) => self.bar0_read(offset, width),
-            (Self::MSIX_BAR, Some(msix)) if width == AccessWidth::W32 => msix.read(offset),
-            _ => all_ones(width),
-        }
+        self.transport.bar_read(bar, offset, width, &Self::MAC)
     }
 
     fn bar_write(&mut self, bar: usize, offset: u64, width: AccessWidth, value: u32) {
-        match (bar, &mut self.msix) {
-            (0, _) => self.bar0_write(offset, width, value),
-            (Self::MSIX_BAR, Some(msix)) if width == AccessWidth::W32 => msix.write(offset, value),
-            _ => {}
-        }
+        self.transport.bar_write(bar, offset, width, value);
     }
 
     fn intx_level(&self) -> bool {
-        self.isr_status & 0x1 != 0 && !self.msix.as_ref().is_some_and(|m| m.enabled)
+        self.transport.intx_level()
     }
 
     fn take_message(&mut self) -> Option<(u64, u32)> {
-        self.msix.as_mut()?.take()
+        self.transport.take_message()
     }
 
     fn tick(&mut self, mem: &mut dyn crate::GuestMemory) {
@@ -2775,6 +1708,7 @@ impl PciDevice for IntxTestDevice {
 
 #[cfg(test)]
 mod tests {
+    use super::virtio::{common_off, status_bits, virtio_cap, Msix};
     use super::*;
     use crate::GuestMemory;
 
@@ -3017,7 +1951,7 @@ mod tests {
         );
         let high = net.bar_read(0, common_off::DEVICE_FEATURE as u64, AccessWidth::W32);
         let offered = (low as u64) | ((high as u64) << 32);
-        assert_eq!(offered, VirtioNetStub::F_VERSION_1 | VirtioNetStub::F_MAC);
+        assert_eq!(offered, virtio::F_VERSION_1 | VirtioNetStub::F_MAC);
     }
 
     #[test]
@@ -3027,7 +1961,7 @@ mod tests {
         negotiate(&mut net);
         assert_eq!(
             net.acked_features(),
-            VirtioNetStub::F_VERSION_1 | VirtioNetStub::F_MAC
+            virtio::F_VERSION_1 | VirtioNetStub::F_MAC
         );
     }
 
@@ -3109,7 +2043,7 @@ mod tests {
         for (i, expected) in VirtioNetStub::MAC.iter().enumerate() {
             let byte = net.bar_read(
                 0,
-                VirtioNetStub::DEVICE_CFG_BAR_OFFSET as u64 + i as u64,
+                virtio::DEVICE_CFG_BAR_OFFSET as u64 + i as u64,
                 AccessWidth::W8,
             );
             assert_eq!(byte, *expected as u32, "MAC byte {i}");
@@ -3188,13 +2122,13 @@ mod tests {
 
         assert_eq!(ram.read_u16(layout::USED + 2), 1, "used.idx bumped once");
         assert!(net.intx_level(), "adding a used buffer must assert INTx");
-        let isr = net.bar_read(0, VirtioNetStub::ISR_CFG_BAR_OFFSET as u64, AccessWidth::W8);
+        let isr = net.bar_read(0, virtio::ISR_CFG_BAR_OFFSET as u64, AccessWidth::W8);
         assert_eq!(isr & 1, 1, "ISR bit 0 reports the used-buffer notification");
         assert!(
             !net.intx_level(),
             "reading ISR must clear INTx along with the byte"
         );
-        let isr_again = net.bar_read(0, VirtioNetStub::ISR_CFG_BAR_OFFSET as u64, AccessWidth::W8);
+        let isr_again = net.bar_read(0, virtio::ISR_CFG_BAR_OFFSET as u64, AccessWidth::W8);
         assert_eq!(isr_again, 0, "ISR itself reads back cleared");
     }
 
@@ -3685,7 +2619,7 @@ mod tests {
         // Status bit set -> walk from the capabilities pointer.
         assert_eq!(net.config_read(0x06, AccessWidth::W16) & 0x10, 0x10);
         let first = net.config_read(0x34, AccessWidth::W8) as u16;
-        assert_eq!(first, VirtioNetStub::CAP_COMMON_OFFSET);
+        assert_eq!(first, virtio::CAP_COMMON_OFFSET);
 
         struct Expected {
             cfg_type: u8,
@@ -4217,7 +3151,7 @@ mod tests {
         let mut backend = NullNetBackend;
         let mut net = VirtioNetStub::new(&mut backend).with_msix();
         let (w16, w32) = (AccessWidth::W16, AccessWidth::W32);
-        let control = VirtioNetStub::CAP_MSIX_OFFSET + 2;
+        let control = virtio::CAP_MSIX_OFFSET + 2;
         let vector = common_off::QUEUE_MSIX_VECTOR as u64;
         assert_eq!(net.config_read(control, w16), 2, "three vectors, off");
 
@@ -4228,7 +3162,7 @@ mod tests {
         assert_eq!(net.bar_read(0, vector, w16), 2);
 
         // Off: INTx as before.
-        net.raise_used_irq(1);
+        net.transport.raise_used_irq(1);
         assert!(net.intx_level());
         assert_eq!(net.take_message(), None);
 
@@ -4237,7 +3171,7 @@ mod tests {
         }
         net.config_write(control, w16, 0x8000);
         assert!(!net.intx_level(), "never both");
-        net.raise_used_irq(1);
+        net.transport.raise_used_irq(1);
         assert_eq!(net.take_message(), None);
         assert_eq!(
             net.bar_read(1, Msix::PBA as u64, w32),
@@ -4250,7 +3184,7 @@ mod tests {
         assert_eq!(net.bar_read(1, Msix::PBA as u64, w32), 0);
 
         // A queue without a vector says nothing, and a reset takes them away.
-        net.raise_used_irq(0);
+        net.transport.raise_used_irq(0);
         assert_eq!(net.take_message(), None);
         net.bar_write(0, common_off::DEVICE_STATUS as u64, AccessWidth::W8, 0);
         net.bar_write(0, common_off::QUEUE_SELECT as u64, w16, 1);
@@ -4261,7 +3195,7 @@ mod tests {
     fn the_msix_capability_ends_the_chain_and_only_with_msix() {
         let mut backend = NullNetBackend;
         let mut net = VirtioNetStub::new(&mut backend);
-        let last = VirtioNetStub::CAP_DEVICE_OFFSET + 1;
+        let last = virtio::CAP_DEVICE_OFFSET + 1;
         assert_eq!(net.config_read(last, AccessWidth::W8), 0);
         let mut net = net.with_msix();
         let at = net.config_read(last, AccessWidth::W8) as u16;
