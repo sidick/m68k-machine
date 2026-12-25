@@ -112,7 +112,7 @@ Nothing here is decided.
 
 | Device | Today | A 68k driver | What stands in the way |
 |---|---|---|---|
-| SATA | `hostblk` over UEFI | `sata.device`, this document | speed not compared yet; the ARM limit above |
+| SATA | `hostblk` over UEFI | `sata.device`, this document | slower than `hostblk` for small transfers; the ARM limit above |
 | NVMe | `hostblk` over UEFI | `nvme.device` 1.10 of rondoval's `emu68-driver-stack` boots in QEMU, x86 and ARM | real hardware not tried; it needs fast RAM at its own address (`pcie-library.md` §15) |
 | Network | already the guest's | `virtionet.device` and others | nothing; could start from here too |
 | Keyboard, mouse | `input` card, from UEFI or virtio-input | a USB stack (Poseidon) with an xHCI driver | large; needed before the host can give up USB |
