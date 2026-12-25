@@ -64,7 +64,7 @@ disk = guest
 ```
 
 - `module` can be there more than once. `sata.device` is not ours (MPL-2.0) and not in
-  this repository: `scripts/build-emu68-sata.sh` builds it.
+  this repository: `scripts/build-amigaports-drivers.sh` builds it, and `virtioblk.device`.
 - `disk = guest`: the host serves no disk. It also gives away the
   controller that it started from, as the board, the ROM and the drivers are in memory by then.
   So a PC with one disk works. If the board can tell that no driver will start (no
@@ -87,9 +87,9 @@ disk = guest
   unmodified driver (GPL-2.0; only run, never copied, and not in this repository). Use 1.10 or later:
   its release notes tell of a bug before it that damages files.
 - `NAME=virtioblk.device` with that script: the same from a virtio-blk disk, on x86 (MSI-X and
-  INTx) and ARM (INTx). The driver is a new one, meant for AmigaPorts and so MPL-2.0 and in a
-  repository of its own: its disk half is from their `sata.device`, its virtio half from their
-  `virtionet.device`. Nothing of it is in this repository.
+  INTx) and ARM (INTx). [The driver](https://github.com/AmigaPorts/virtioblk.device) was written for
+  this and is at AmigaPorts, under MPL-2.0: its disk half is from their `sata.device`, its virtio half
+  from their `virtionet.device`. Nothing of it is in this repository.
 - `scripts/test-q35-blank-disk.sh`: a second SATA disk with nothing on it. AmiPart, run on the
   Amiga, gives it partitions; FFS and PFS3 ones mount by themselves after a reset and keep
   files. `NAME=virtioblk.device`: the same on virtio disks.
@@ -129,3 +129,28 @@ Nothing here is decided.
 Finding drivers by themselves (all files in a directory of the EFI partition, or by PCI id)
 would be the next step for the user. A driver that fails leaves no way back but the
 other `M68K.CFG`; a fall-back to `hostblk` cannot be automatic, once the disk is given away.
+
+## 7. Drivers tried
+
+All unmodified, over this project's `pcie.library`, on the UEFI board in QEMU. None on a real
+PC yet. "Boots": from the board ROM, with Kickstart on the driver's disk.
+
+| Driver | Licence | Version | x86 | ARM |
+|---|---|---|---|---|
+| `sata.device` (AmigaPorts) | MPL-2.0 | `cf04345` | boots | runs from `DEVS:`; from the ROM it finds no disk (section 5) |
+| `virtioblk.device` (AmigaPorts) | MPL-2.0 | `057c14c` | boots | boots |
+| `nvme.device` (rondoval) | GPL-2.0 | 1.10 | boots | boots |
+| `virtionet.device` (AmigaPorts) | MPL-2.0 | `7a72d7c` | runs | runs |
+| `virtiogfx.card` (AmigaPorts) | MPL-2.0 | `506cd5c` | runs | runs |
+
+`scripts/build-amigaports-drivers.sh` and `build-virtiogfx-card.sh` build AmigaPorts' ones at these
+commits. Drivers for `prometheus.library` are in `docs/pci-library.md`.
+
+**Where to look for more:** the submodules of
+[x86ume-tools](https://github.com/AmigaPorts/x86ume-tools), the tools of Emu68's PC version. It
+pins a commit of each driver next to the `pcie.library` that it goes with. It is no list of what
+works here, though: it calls itself work in progress, much of it is for the PiStorm alone, and
+its drivers have been tested on Emu68. Not tried here, with a card that QEMU has or may have:
+`intelgigabit.device` (`e1000`, `e1000e`, `igb`), `realteknet.device` (`rtl8139`), `hdaudio.audio` and
+`intelhd.audio` (`intel-hda`), and `xhci.device` with the Neptune USB stack (GPL-2.0). For real
+hardware only: `intelgfx.card`, `nvidia.card`, `matrox.card`, `bcm5720.device`.
