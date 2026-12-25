@@ -830,14 +830,16 @@ fn boot_guest(
             let lost = if !split {
                 print_line("PCI: the bus could not be split safely (above) -- guest gets no PCI");
                 if guest_disk {
-                    pci::take_back();
+                    pci::take_back(None);
                 }
                 ecam = None;
                 Some("the guest gets no PCI")
             } else {
-                // Then firmware's driver has it still.
                 match disk {
                     Some(Some(bdf)) if !pci::guest_sees(host, bdf) => {
+                        if guest_disk {
+                            pci::take_back(Some(bdf));
+                        }
                         Some("the guest did not get its controller (above)")
                     }
                     Some(None) => Some("it is not on PCI"),

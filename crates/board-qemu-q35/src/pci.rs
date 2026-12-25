@@ -665,11 +665,15 @@ pub fn guest_sees(host: &mut EcamHost, bdf: Bdf) -> bool {
         && host.config_read(bdf, 0, AccessWidth::W16) != 0xFFFF
 }
 
-/// Undo a [`hand_over`] that failed halfway: let firmware's drivers have their devices.
-pub fn take_back() {
+/// Let firmware's drivers have their devices again: `only` that function, or all of them
+/// after a [`hand_over`] that failed halfway. Firmware may have stopped some of a
+/// function's drivers before it refused to stop the last.
+pub fn take_back(only: Option<Bdf>) {
     for handle in boot::find_handles::<PciIo>().unwrap_or_default() {
-        // One with no driver fails, and is as it was.
-        let _ = boot::connect_controller(handle, &[], None, true);
+        if only.is_none() || pci_location(handle) == only {
+            // One with no driver fails, and is as it was.
+            let _ = boot::connect_controller(handle, &[], None, true);
+        }
     }
 }
 
