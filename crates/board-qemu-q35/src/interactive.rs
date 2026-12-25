@@ -49,6 +49,10 @@ pub struct Config {
     /// `disk = writable`: attach the found RDB disk writable (default
     /// read-only, as for the CI boot: `main.rs`'s hostblk comment).
     pub disk_writable: bool,
+    /// `interrupts = lines`: take every PCI card for one from before PCI 2.3, which
+    /// interrupts by a line only the PC itself sees (`pic.rs`). For testing that, as
+    /// QEMU has no card so old.
+    pub old_cards: bool,
 }
 
 impl Config {
@@ -97,19 +101,26 @@ impl Config {
                 ("interactive", _, Some(f)) => cfg.interactive = f,
                 ("disk", "writable" | "rw", _) => cfg.disk_writable = true,
                 ("disk", "read-only" | "readonly" | "ro", _) => cfg.disk_writable = false,
-                ("interactive" | "disk", _, _) => print_line(&alloc::format!(
+                ("interrupts", "lines", _) => cfg.old_cards = true,
+                ("interrupts", "best", _) => cfg.old_cards = false,
+                ("interactive" | "disk" | "interrupts", _, _) => print_line(&alloc::format!(
                     "M68K.CFG: {k} = {v:?} not understood -- ignored"
                 )),
                 _ => print_line(&alloc::format!("M68K.CFG: unknown key {k:?} ignored")),
             }
         }
         print_line(&alloc::format!(
-            "M68K.CFG: interactive {}, disk {}",
+            "M68K.CFG: interactive {}, disk {}{}",
             cfg.interactive,
             if cfg.disk_writable {
                 "writable"
             } else {
                 "read-only"
+            },
+            if cfg.old_cards {
+                ", every PCI card taken for an old one"
+            } else {
+                ""
             }
         ));
         cfg

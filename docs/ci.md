@@ -87,7 +87,9 @@ and falling through the polled-INTx path are all asserted.
 **And it proves real interrupts.** The script also adds QEMU's `edu` and `e1000e`
 devices, which interrupt when told to: the job asserts INTx from the first, and
 real MSI and MSI-X from both, taken by the board's own handler
-(`docs/pcie-library.md` §14.4). The ARM job asserts INTx only.
+(`docs/pcie-library.md` §14.4). It then takes `edu` for a card older than PCI 2.3,
+whose interrupt only the PC's own interrupt controller shows (§14.7). The ARM job
+asserts INTx only.
 
 **Poll for the last line you intend to assert.**
 `scripts/ci-grep-serial.sh` kills QEMU the moment its marker matches, so

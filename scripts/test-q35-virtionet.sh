@@ -11,6 +11,9 @@
 #   a Kickstart ROM ($KICKSTART_ROM, default nondistribution/A1200.47.115.rom),
 #   nondistribution/m68k-machine.hdf (amibake), nondistribution/emu68/virtionet.device
 #   (scripts/build-emu68-virtionet.sh), xdftool, QEMU 7.2 or later, and OVMF.
+#
+# CARDS=old: take every card for one from before PCI 2.3. It then interrupts by the
+# PC's own lines, not by message (docs/pcie-library.md section 14.7). x86 only.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,7 +34,13 @@ python3 -I scripts/net-reply-peer.py "$PEER_PORT" "$GUEST_PORT" "$TMP/peer.log" 
 PEER=$!
 
 LOG="${SERIAL_LOG:-$TMP/serial.log}"
-M68K_CFG=vm/M68K.CFG KICKSTART_ROM="$ROM" BUILD_PROFILE=release \
+cp vm/M68K.CFG "$TMP/M68K.CFG"
+KIND="MSI or MSI-X"
+if [ "${CARDS:-}" = old ]; then
+    echo "interrupts = lines" >>"$TMP/M68K.CFG"
+    KIND="older cards'"
+fi
+M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" BUILD_PROFILE=release \
     ./scripts/run-qemu-q35.sh \
     -drive "file=$TMP/boot.hdf,if=none,id=boot,format=raw,snapshot=on" \
     -device virtio-blk-pci,drive=boot \
@@ -50,20 +59,20 @@ wait_for() {
 }
 if wait_for "VNETTEST result" 600 && [ "${ARCH:-x86_64}" = x86_64 ]; then
     # The next progress line counts the interrupts.
-    wait_for "MSI or MSI-X interrupt(s)" 20 || true
+    wait_for "$KIND interrupt(s)" 20 || true
 fi
 kill "$QPID" 2>/dev/null || true
 pkill -f "qemu-system-.*$TMP" 2>/dev/null || true
 
-awk '!s[$0]++' "$LOG" | grep -aE "VNETTEST|IRQ SELFTEST|no MSI|takes MSI|1af4:1041" | sed 's/GUEST | //' | cut -c1-150 || true
+awk '!s[$0]++' "$LOG" | grep -aE "VNETTEST|IRQ SELFTEST|no MSI|older card|takes MSI|1af4:1041" | sed 's/GUEST | //' | cut -c1-150 || true
 fail() { echo "FAIL: $1" >&2; exit 1; }
 grep -qa "VNETTEST result" "$LOG" || { tail -5 "$LOG" >&2; fail "VNetTest gave no result; the end of the log is above"; }
 grep -qa "VNETTEST result: ALL PASS" "$LOG" || fail "VNetTest did not report ALL PASS"
 grep -qa "M68KVNET-RX-REPLY-0001" "$LOG" || fail "the peer's answer did not reach the guest"
 grep -q "^frame ffffffffffff.*88b5" "$TMP/peer.log" || fail "the guest's frame did not reach the peer"
 if [ "${ARCH:-x86_64}" = x86_64 ]; then
-    COUNT="$(grep -aoE '[0-9]+ MSI or MSI-X interrupt' "$LOG" | tail -1 || true)"
-    [ -n "$COUNT" ] || fail "the card did not interrupt by MSI-X"
+    COUNT="$(grep -aoE "[0-9]+ $KIND interrupt" "$LOG" | tail -1 || true)"
+    [ -n "$COUNT" ] || fail "the card sent no interrupts of the expected kind ($KIND)"
     echo "$COUNT(s) from the card"
 fi
 echo "ALL PASS: Emu68's virtionet.device + pcie.library, on QEMU's virtio-net"

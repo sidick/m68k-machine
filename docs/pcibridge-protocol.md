@@ -373,7 +373,8 @@ discipline, drivers poll their device).
 `intx_levels(&mut self) -> u32` (bits 0–3 = live INTA–INTD levels,
 default `0` so a real-ECAM implementation keeps compiling unchanged
 until its own board crate wires up whatever hardware INTx-status
-register its root complex exposes). `PciDevice` gained a defaulted
+register its root complex exposes; the UEFI board's is
+`docs/pcie-library.md` §14 and §14.7). `PciDevice` gained a defaulted
 `intx_level(&self) -> bool` (default `false` — every function-less
 device in this file, `HostBridge` and the virtio-net stub, keeps it).
 `VirtualPciBus::intx_levels` combines the two: for every device
