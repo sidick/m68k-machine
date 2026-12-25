@@ -28,10 +28,10 @@ from pathlib import Path
 SECTOR = 512
 MIB = 1 << 20
 ESP_TYPE = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
-# No registered type exists for an Amiga RDB disk inside a GPT partition;
-# this one is the project's own (random, fixed). The board does not look at
-# it -- it finds the RDB by its 'RDSK' signature.
-AMIGA_RDB_TYPE = uuid.UUID("6D36386B-6D61-4368-B1A9-52444B000001")
+# Emu68's type for an Amiga RDB disk inside a GPT partition, which AmigaPorts' sata.device
+# looks for (docs/boot-modules.md). The board does not: it finds the RDB by its 'RDSK'
+# signature, also in images from before 2026-12-25, which have a type of our own.
+AMIGA_RDB_TYPE = uuid.UUID("3F82EEBC-87C9-4097-8165-89D6540557C0")
 ENTRIES = 128
 ENTRY_SIZE = 128
 

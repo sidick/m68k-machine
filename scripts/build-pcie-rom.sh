@@ -10,13 +10,14 @@
 # toolchain. Run this after rebuilding pcie.library (scripts/build-pcie-
 # library.sh) or editing pcie-diagrom.s, and commit both outputs together:
 # the ROM embeds the library, so a library change without a ROM rebuild
-# would leave the board shipping stale code.
+# would leave the board shipping stale code. It also builds and embeds the program that
+# starts the drivers on the board (m68k/boot-modules, docs/boot-modules.md).
 #
 # `--check` rebuilds into a scratch directory and fails if the committed ROM
 # differs: run it after touching m68k/pcie-library/ to catch a library
 # rebuilt without its ROM.
 #
-# Requires vasm and python3.
+# Requires vasm, the AmigaDev GCC and python3.
 
 set -euo pipefail
 
@@ -59,17 +60,30 @@ assert image % 4 == 0 and resident < image
 print("verified: image %d bytes / %d relocations fit the loader's 16-bit loops" % (image, relocs))
 PY
 
-# 2. loader + blob -> flat ROM. -m68000: runs under any guest CPU model.
+# The program that starts the drivers on the board (docs/boot-modules.md), the same way.
+CC="${M68K_CC:-/opt/m68k-amigaos-gcc-16.2/bin/m68k-amigaos-gcc}"
+[ -x "$CC" ] || { echo "error: $CC not found; set \$M68K_CC" >&2; exit 1; }
+MOD_DIR="$REPO_ROOT/m68k/boot-modules"
+CFLAGS=(-std=c99 -Os -Wall -Wextra -Werror -mcpu=68020 -noixemul -fomit-frame-pointer
+    -fno-tree-loop-distribute-patterns
+    -I"$MOD_DIR" -I"$SRC_DIR" -I"$REPO_ROOT/m68k/prometheus-library")
+"$CC" "${CFLAGS[@]}" -c "$MOD_DIR/modstart.S" -o "$WORK/modstart.o"
+"$CC" "${CFLAGS[@]}" -c "$MOD_DIR/boot_modules.c" -o "$WORK/boot_modules.o"
+"$CC" -noixemul -mcpu=68020 -nostartfiles -nostdlib -o "$WORK/modules" "$WORK/modstart.o" "$WORK/boot_modules.o"
+python3 -I "$SRC_DIR/hunk2blob.py" "$WORK/modules" "$WORK/modules.blob"
+
+# 2. loader + blobs -> flat ROM. -m68000: runs under any guest CPU model.
 cp "$SRC_DIR/pcie-diagrom.s" "$WORK/"
-(cd "$WORK" && "$VASM" -Fbin -m68000 -o pcie-diagrom.bin pcie-diagrom.s >/dev/null)
+(cd "$WORK" && "$VASM" -Fbin -m68000 -DMODULES=1 -o pcie-diagrom.bin pcie-diagrom.s >/dev/null)
 verify_rom() { # path to the ROM to verify
     python3 -I - "$1" "$WORK/pcie.blob" "$REPO_ROOT/crates/machine-core/src/pcibridge.rs" \
-        "$SRC_DIR/pcie-diagrom.s" <<'PY'
+        "$SRC_DIR/pcie-diagrom.s" "$WORK/modules.blob" <<'PY'
 import re, struct, sys
 rom = open(sys.argv[1], 'rb').read()
 blob = open(sys.argv[2], 'rb').read()
 rs = open(sys.argv[3]).read()
 src = open(sys.argv[4]).read()
+modules = open(sys.argv[5], 'rb').read()
 
 # DiagArea header: da_Config, da_Flags, da_Size, da_DiagPoint, da_BootPoint,
 # da_Name, two reserved words (must be zero).
@@ -82,8 +96,10 @@ print("verified: DiagArea header (da_Size %d, DiagPoint +%d, BootPoint +%d)" % (
 # The blob is embedded verbatim, long-aligned, after the copied region.
 at = rom.find(blob)
 assert at >= size and at % 4 == 0 and rom.count(blob) == 1, "blob not embedded once, aligned"
-assert rom[at + len(blob):] == b'', "bytes after the blob"
-print("verified: blob embedded verbatim at +0x%X (%d bytes), nothing after it" % (at, len(blob)))
+end = (at + len(blob) + 3) & ~3
+assert rom[end:] == modules, "what follows is not the module loader's blob"
+print("verified: blobs embedded verbatim at +0x%X (%d bytes) and +0x%X (%d bytes), nothing after them"
+      % (at, len(blob), end, len(modules)))
 
 # The Resident inside the copied region.
 m = re.search(rb'\x4a\xfc', rom[:size])

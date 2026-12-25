@@ -518,7 +518,9 @@ full SANA-II round trip; `docs/pcie-library.md` §12a). Step 5 landed as well: w
 ROM (`assets/pcie-rom/`, DiagArea + in-place loader + relocatable
 blob) that makes `pcie.library`/`bcmpcie.library` resident before DOS on
 an image with no library files; `--pcibridge=pcie-disk` is the same
-product without it. `sata.device` is not done.
+product without it. `sata.device` followed on the UEFI board (`docs/pcie-library.md` §14.1), and since
+2026-12-25 the board ROM can start it before DOS, so that Kickstart boots with no
+`hostblk` drive (`docs/boot-modules.md`, proof of concept; `hostblk` stays the default).
 
 **`dtboard` device-tree card** — `dtboard.rs` + `fdt.rs`, issue #19,
 `docs/devicetree-resource.md`. A Zorro III card (product 8) that serves the

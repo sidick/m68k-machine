@@ -62,6 +62,12 @@ if [[ -n "${M68K_CFG:-}" ]]; then
     cp "$M68K_CFG" "$esp_dir/M68K.CFG"
     echo "==> staged $M68K_CFG as \\M68K.CFG" >&2
 fi
+# ESP_DISK=path boots from that raw disk image instead of the directory assembled here.
+# ESP_FILE=path stages one more file, such as a driver that M68K.CFG's module = names.
+if [[ -n "${ESP_FILE:-}" ]]; then
+    cp "$ESP_FILE" "$esp_dir/"
+    echo "==> staged $ESP_FILE" >&2
+fi
 # A Kickstart ROM (licensed, never in the repo) the board loads from the ESP
 # instead of booting its embedded AROS. Opt-in; CI never sets it.
 if [[ -n "${KICKSTART_ROM:-}" ]]; then
@@ -149,7 +155,7 @@ exec "${machine[@]}" \
     -m 512M \
     "${display[@]}" \
     -serial stdio \
-    -drive format=raw,file="fat:rw:$esp_dir" \
+    -drive format=raw,file="${ESP_DISK:-fat:rw:$esp_dir}" \
     -net none \
     -device ich9-ahci,id=sata1 \
     "${sata_blockdev[@]}" \

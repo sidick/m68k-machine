@@ -22,6 +22,7 @@
 //! UEFI gives keys as press-only strokes (no release), so each is sent to
 //! the guest as a press immediately followed by its release.
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 #[cfg(target_arch = "x86_64")]
@@ -57,6 +58,12 @@ pub struct Config {
     /// the board ROM's `pcie.library`, the default (`pci = pcie`). One bridge takes one
     /// of them (docs/pcie-library.md section 9).
     pub prometheus: bool,
+    /// `disk = guest`: the host serves no disk (`hostblk`) and keeps none for itself. The
+    /// guest has the controllers, and boots with a driver of its own from `modules`.
+    pub guest_disk: bool,
+    /// `module = \SATA.DEVICE`, once for each: 68k drivers on the ESP, name and contents,
+    /// that the PCI bridge's ROM starts before DOS (docs/boot-modules.md).
+    pub modules: Vec<(String, Vec<u8>)>,
 }
 
 impl Config {
@@ -104,6 +111,19 @@ impl Config {
             match (k, v.as_str(), flag) {
                 ("interactive", _, Some(f)) => cfg.interactive = f,
                 ("disk", "writable" | "rw", _) => cfg.disk_writable = true,
+                ("disk", "guest", _) => cfg.guest_disk = true,
+                ("module", path, _) => match read_module(&mut fs, path) {
+                    Ok(module) => {
+                        print_line(&alloc::format!(
+                            "M68K.CFG: module {path:?}: {} bytes",
+                            module.1.len()
+                        ));
+                        cfg.modules.push(module);
+                    }
+                    Err(why) => print_line(&alloc::format!(
+                        "M68K.CFG: module {path:?} NOT loaded: {why}"
+                    )),
+                },
                 ("disk", "read-only" | "readonly" | "ro", _) => cfg.disk_writable = false,
                 ("interrupts", "lines", _) => cfg.old_cards = true,
                 ("interrupts", "best", _) => cfg.old_cards = false,
@@ -115,10 +135,18 @@ impl Config {
                 _ => print_line(&alloc::format!("M68K.CFG: unknown key {k:?} ignored")),
             }
         }
+        // Without the hand-over of interactive mode, firmware drives the same hardware.
+        if !cfg.interactive && (cfg.guest_disk || !cfg.modules.is_empty()) {
+            print_line("M68K.CFG: disk = guest and module need interactive = yes -- ignored");
+            cfg.guest_disk = false;
+            cfg.modules.clear();
+        }
         print_line(&alloc::format!(
             "M68K.CFG: interactive {}, disk {}{}{}",
             cfg.interactive,
-            if cfg.disk_writable {
+            if cfg.guest_disk {
+                "the guest's own"
+            } else if cfg.disk_writable {
                 "writable"
             } else {
                 "read-only"
@@ -136,6 +164,16 @@ impl Config {
         ));
         cfg
     }
+}
+
+fn read_module(fs: &mut uefi::fs::FileSystem, path: &str) -> Result<(String, Vec<u8>), String> {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let path = uefi::CString16::try_from(path.replace('/', "\\").as_str())
+        .map_err(|e| alloc::format!("not a file name ({e:?})"))?;
+    let data = fs
+        .read(path.as_ref())
+        .map_err(|e| alloc::format!("{e:?}"))?;
+    Ok((String::from(name), data))
 }
 
 // ---- time ---------------------------------------------------------------

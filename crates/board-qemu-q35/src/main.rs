@@ -708,10 +708,36 @@ fn boot_guest(
     // Storage: scan every EFI_BLOCK_IO_PROTOCOL handle for the one
     // positively carrying an Amiga Rigid Disk Block, and report exactly
     // what was checked either way (`storage` module doc comment).
-    let mut rdb_scan = storage::find_rdb_disk();
+    let mut rdb_scan = if cfg.guest_disk {
+        storage::RdbScan {
+            device: None,
+            handle: None,
+            log: vec![String::from(
+                "storage: the disks are the guest's (disk = guest in M68K.CFG)",
+            )],
+        }
+    } else {
+        storage::find_rdb_disk()
+    };
     for line in &rdb_scan.log {
         print_line(line);
     }
+
+    let files: Vec<(&str, &[u8])> = (cfg.modules.iter())
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let boot_modules = match machine_core::bootmod::size(&files) {
+        _ if files.is_empty() => Vec::new(),
+        Some(size) => {
+            let mut store = vec![0; size];
+            machine_core::bootmod::build(&files, &mut store);
+            store
+        }
+        None => {
+            print_line("boot modules: NONE started, as they are too many or too big");
+            Vec::new()
+        }
+    };
 
     // The tree the dtboard card generates into (Kickstart boots only, like
     // the pcibridge it describes).
@@ -763,7 +789,11 @@ fn boot_guest(
                     boot::OpenProtocolAttributes::GetProtocol,
                 )
             } {
-                in_use.extend(image.device()); // the ESP's disk
+                // The ESP's disk. All that the board wanted from it is in memory by now, and
+                // a PC with one disk has the Amiga's partitions on the same.
+                if !cfg.guest_disk {
+                    in_use.extend(image.device());
+                }
             }
             // The host's own console input (UEFI keys and pointers are
             // interactive mode's fallback when there is no virtio-input --
@@ -818,6 +848,15 @@ fn boot_guest(
                 };
                 machine_bus = machine_bus.with_pcibridge_personality(host, personality);
                 print_line(&format!("pcibridge: {name} attached to the real ECAM bus"));
+                if !boot_modules.is_empty() {
+                    if personality.has_rom() {
+                        machine_bus = machine_bus.with_boot_modules(&boot_modules);
+                    } else {
+                        print_line(
+                            "boot modules: NOT started, as only pci = pcie has the ROM for it",
+                        );
+                    }
+                }
             }
             None => print_line("pcibridge: no ECAM bus found -- guest has no PCI"),
         }

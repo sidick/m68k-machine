@@ -525,6 +525,12 @@ pub struct Args {
     #[arg(long, requires = "pcibridge")]
     pub pcibridge_msix: bool,
 
+    /// Put a 68k driver on the PCI bridge's board, whose ROM starts it before DOS
+    /// (`docs/boot-modules.md`): a file as it would be in `DEVS:`. Repeat it for more; they
+    /// start in this order. Needs `--pcibridge=pcie`.
+    #[arg(long, value_name = "FILE", requires = "pcibridge")]
+    pub boot_module: Vec<PathBuf>,
+
     /// Record a `docs/cpu-core-proposal.md` §5.3 replay log of this run to
     /// `PATH` (`docs/replay-log.md`). Requires `--cpu-speed fixed` (the
     /// only mode fixed enough to apply a logged IPL/classification event

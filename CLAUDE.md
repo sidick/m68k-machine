@@ -90,8 +90,9 @@ cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
   `hostblk-diagrom.s`'s header for the two addressing regimes and the
   vasm `dc.w` no-spaces trap), and gcc-built drivers/libraries
   (`rtgboard-card`, `prometheus-library`, `pcie-library`, `virtionet-device`,
-  `devicetree-resource`;
-  `pcie-library` and `devicetree-resource` are built with the AmigaDev 16.2 GCC under
+  `devicetree-resource`), and `boot-modules`, which starts drivers from the pcibridge
+  board's ROM before DOS (`docs/boot-modules.md`;
+  `pcie-library`, `boot-modules` and `devicetree-resource` are built with the AmigaDev 16.2 GCC under
   `/opt/m68k-amigaos-gcc-16.2`, a symlink to the current release candidate,
   the rest still with `/opt/amiga/bin`). Different release candidates emit
   different bytes, so a rebuild after a toolchain update changes committed
