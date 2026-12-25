@@ -29,9 +29,12 @@ use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 
 use machine_core::acpi::{find_ecam, EcamRegion, PhysRead};
 use machine_core::pci::{AccessWidth, Bdf, PciBackend};
-use machine_core::pci_ecam::{find_room, EcamBackend, HostLines, MemWindow, Mmio};
+use machine_core::pci_ecam::{
+    find_room, EcamBackend, HostLines, HostPorts, MemWindow, Mmio, PortBar,
+};
 use machine_core::pcibridge::{
     features, msg_op, msg_status, reg, status, Personality, APERTURE_BASE_OFFSET,
+    PORT_WINDOW_OFFSET,
 };
 use machine_core::{MachineBus, CHIP_RAM_SIZE, ROM_WINDOW_SIZE};
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams};
@@ -97,6 +100,75 @@ impl Mmio for VolatileMmio {
             }
         }
     }
+}
+
+/// How this host reaches PCI I/O space: a PC has instructions for it. An ARM machine maps
+/// it into memory, at an address that its firmware names; that is not wired up.
+#[cfg(target_arch = "x86_64")]
+fn host_ports() -> Option<HostPorts> {
+    use core::arch::asm;
+    // SAFETY, of both: the backend asks only for aligned accesses to the ports of the
+    // guest's own functions (`machine_core::pci_ecam`, "Port I/O").
+    Some(HostPorts {
+        read: |port, width| unsafe {
+            let value: u32;
+            match width {
+                AccessWidth::W8 => {
+                    let v: u8;
+                    asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack, preserves_flags));
+                    value = v.into();
+                }
+                AccessWidth::W16 => {
+                    let v: u16;
+                    asm!("in ax, dx", out("ax") v, in("dx") port, options(nomem, nostack, preserves_flags));
+                    value = v.into();
+                }
+                AccessWidth::W32 => {
+                    asm!("in eax, dx", out("eax") value, in("dx") port, options(nomem, nostack, preserves_flags));
+                }
+            }
+            value
+        },
+        // Not `nomem`: it may start a transfer from memory that was written just before.
+        write: |port, width, value| unsafe {
+            match width {
+                AccessWidth::W8 => {
+                    asm!("out dx, al", in("dx") port, in("al") value as u8, options(nostack, preserves_flags))
+                }
+                AccessWidth::W16 => {
+                    asm!("out dx, ax", in("dx") port, in("ax") value as u16, options(nostack, preserves_flags))
+                }
+                AccessWidth::W32 => {
+                    asm!("out dx, eax", in("dx") port, in("eax") value, options(nostack, preserves_flags))
+                }
+            }
+        },
+    })
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn host_ports() -> Option<HostPorts> {
+    None
+}
+
+/// Give the guest the ports of its functions, if this host has any to give.
+fn offer_ports(host: &mut EcamHost) {
+    let Some(ports) = host_ports() else {
+        print_line("PCI: no port I/O on this host yet: cards that need it cannot be used");
+        return;
+    };
+    host.set_ports(ports, |b, bar, what| {
+        let name = format!("{:02x}:{:02x}.{} BAR{bar}", b.bus, b.device, b.function);
+        print_line(&match what {
+            PortBar::Open(first, last) => {
+                format!("PCI: {name}: I/O ports {first:#06x} to {last:#06x} are the guest's")
+            }
+            PortBar::Misplaced(at) => {
+                format!("PCI: {name}: I/O ports at {at:#x}, where no card may have any -- NOT the guest's")
+            }
+            PortBar::NoRoom => format!("PCI: {name}: I/O ports, and the table is full -- NOT the guest's"),
+        });
+    });
 }
 
 /// The ACPI RSDP physical address from the UEFI configuration table
@@ -729,6 +801,7 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
         .collect();
     lower_bars(host, GUEST_BUS, &guests, &pci_handles);
     watch_lines(host, |_| old_cards);
+    offer_ports(host);
     true
 }
 
@@ -792,6 +865,7 @@ pub fn run_check(all_passed: &mut bool) -> Option<EcamHost> {
     check_through_bridge(&mut backend, region, &windows, all_passed);
     if cfg!(target_arch = "x86_64") {
         check_lines(region, &windows, all_passed);
+        check_ports(region, &windows, all_passed);
     }
 
     // After the whole check (the bus, and its borrow of the backend, is
@@ -804,6 +878,20 @@ pub fn run_check(all_passed: &mut bool) -> Option<EcamHost> {
     ));
     report_check("PCI: no config write was refused", refused == 0, all_passed);
     Some(backend)
+}
+
+/// Place the bridge: the two-write Zorro III AUTOCONFIG base sequence.
+fn place_bridge(bus: &mut MachineBus) {
+    bus.write_byte(
+        machine_core::autoconfig::AUTOCONFIG_BASE + machine_core::autoconfig::ec::Z3_BASEADDRESS,
+        (BRIDGE_BASE >> 24) as u8,
+    );
+    bus.write_byte(
+        machine_core::autoconfig::AUTOCONFIG_BASE
+            + machine_core::autoconfig::ec::Z3_BASEADDRESS
+            + 1,
+        (BRIDGE_BASE >> 16) as u8,
+    );
 }
 
 fn check_through_bridge(
@@ -820,17 +908,7 @@ fn check_through_bridge(
     let mut bus =
         MachineBus::new(chip_ram, &ROM).with_pcibridge_personality(backend, Personality::PcieDisk);
 
-    // Place the bridge: the two-write Zorro III AUTOCONFIG base sequence.
-    bus.write_byte(
-        machine_core::autoconfig::AUTOCONFIG_BASE + machine_core::autoconfig::ec::Z3_BASEADDRESS,
-        (BRIDGE_BASE >> 24) as u8,
-    );
-    bus.write_byte(
-        machine_core::autoconfig::AUTOCONFIG_BASE
-            + machine_core::autoconfig::ec::Z3_BASEADDRESS
-            + 1,
-        (BRIDGE_BASE >> 16) as u8,
-    );
+    place_bridge(&mut bus);
     report_check(
         "PCI: pcibridge placed and answering (VERSION 2)",
         bus.pcibridge_board_base() == Some(BRIDGE_BASE)
@@ -1510,38 +1588,109 @@ fn open_function(bus: &mut MachineBus, bdf: (u8, u8, u8)) -> u32 {
     command
 }
 
-/// An older card's way to interrupt: edu, taken for one, has to be seen on the PC's own
-/// line. On a bus of its own, as firmware still drives other functions here, and
-/// [`EcamBackend::set_lines`] writes to those that are not hidden.
-fn check_lines(region: EcamRegion, windows: &[MemWindow], all_passed: &mut bool) {
+/// The bus with nothing on it for the guest but the first function that `wanted` picks by
+/// its place and its first register. On a bus of its own, as firmware still drives other
+/// functions here, and some of what [`EcamBackend`] can do writes to all that are not hidden.
+fn bus_of_one(
+    region: EcamRegion,
+    windows: &[MemWindow],
+    wanted: impl Fn(Bdf, u32) -> bool,
+) -> Option<(EcamHost, Bdf)> {
     let mut host = EcamBackend::new(VolatileMmio, region, windows);
     host.confine_guest_to_bus(region.start_bus);
-    let mut edu = None;
-    let mut hidden = true;
+    let mut one = None;
     for n in 0..=u8::MAX {
         let bdf = Bdf {
             bus: region.start_bus,
             device: n >> 3,
             function: n & 7,
         };
-        match host.host_config_read(bdf, 0, AccessWidth::W32) {
-            edu::ID => edu = Some(bdf),
-            id if id & 0xFFFF != 0xFFFF => hidden &= host.hide(bdf),
-            _ => {}
+        let id = host.host_config_read(bdf, 0, AccessWidth::W32);
+        if id & 0xFFFF == 0xFFFF {
+            continue;
+        }
+        if one.is_none() && wanted(bdf, id) {
+            one = Some(bdf);
+        } else if !host.hide(bdf) {
+            return None;
         }
     }
-    let passed = match edu {
-        Some(bdf) if hidden => {
+    Some((host, one?))
+}
+
+/// An older card's way to interrupt: edu, taken for one, has to be seen on the PC's own
+/// line.
+fn check_lines(region: EcamRegion, windows: &[MemWindow], all_passed: &mut bool) {
+    let passed =
+        bus_of_one(region, windows, |_, id| id == edu::ID).is_some_and(|(mut host, bdf)| {
             watch_lines(&mut host, |b| b == bdf);
             edu_by_line(&mut host, bdf)
-        }
-        _ => false,
-    };
+        });
     report_check(
         "PCI: edu, taken for an older card, interrupts by the PC's own line, and stops when acknowledged",
         passed,
         all_passed,
     );
+}
+
+/// Port I/O through the bridge: an AHCI controller has its registers a second time behind
+/// two ports, an index and the data (the AHCI specification's section 10.14; Intel's have them at 0x10
+/// and 0x14 of BAR4). What they say has to be what the memory BAR says.
+fn check_ports(region: EcamRegion, windows: &[MemWindow], all_passed: &mut bool) {
+    const AHCI: u32 = 0x2922_8086;
+    // Not firmware's, which is at 1f.2 (see `check_through_bridge`).
+    let found = bus_of_one(region, windows, |b, id| id == AHCI && b.device != 0x1F);
+    let passed = found.is_some_and(|(mut host, bdf)| {
+        offer_ports(&mut host);
+        ahci_by_ports(&mut host, bdf)
+    });
+    report_check(
+        "PCI: an AHCI controller's registers read the same by its I/O ports as by memory, and the host's own ports stay shut",
+        passed,
+        all_passed,
+    );
+}
+
+fn ahci_by_ports(host: &mut EcamHost, bdf: Bdf) -> bool {
+    let command = host.host_config_read(bdf, 4, AccessWidth::W16);
+    // SAFETY: as in `check_through_bridge`, whose bus is gone by now.
+    let chip_ram: &mut [u8; CHIP_RAM_SIZE] = unsafe { &mut *addr_of_mut!(CHIP_RAM) };
+    static ROM: [u8; ROM_WINDOW_SIZE / 4] = [0; ROM_WINDOW_SIZE / 4];
+    let mut bus =
+        MachineBus::new(chip_ram, &ROM).with_pcibridge_personality(host, Personality::PcieDisk);
+    place_bridge(&mut bus);
+    let at = (bdf.bus, bdf.device, bdf.function);
+    cfg(&mut bus, at, 4, 2, Some(command | 3)); // I/O and memory
+    let ports = cfg(&mut bus, at, 0x20, 4, None).unwrap_or(0) & !3;
+    let abar = cfg(&mut bus, at, 0x24, 4, None).unwrap_or(0) & !0xF;
+    put32(&mut bus, BRIDGE_BASE + reg::APERTURE_BASE, abar);
+    let window = BRIDGE_BASE + PORT_WINDOW_OFFSET;
+    let (index, data) = (window + ports + 0x10, window + ports + 0x14);
+
+    let offered = get32(&mut bus, BRIDGE_BASE + reg::FEATURES) & features::PORTS != 0;
+    let mut same = true;
+    // Its version, its capabilities, and which SATA ports it has.
+    for register in [0x10, 0x00, ahci_reg::PI] {
+        bus.write_long(index, register.swap_bytes());
+        let by_ports = bus.read_long(data).swap_bytes();
+        let by_memory = rd(&mut bus, register);
+        print_line(&format!(
+            "PCI: AHCI register {register:#04x}: {by_ports:#010x} by port {ports:#06x}, {by_memory:#010x} by memory"
+        ));
+        // And its low half, by a word.
+        same &= by_ports == by_memory
+            && by_ports != u32::MAX
+            && u32::from(bus.read_word(data).swap_bytes()) == by_memory & 0xFFFF;
+    }
+    // COM1's line status and the PC's control port: there, and not for the guest.
+    let shut = host_ports().is_some_and(|ports| {
+        [0x3FD, 0x92].into_iter().all(|port| {
+            (ports.read)(port, AccessWidth::W8) != 0xFF
+                && bus.read_byte(window + u32::from(port)) == 0xFF
+        })
+    });
+    cfg(&mut bus, at, 4, 2, Some(command));
+    offered && same && shut
 }
 
 fn edu_by_line(host: &mut EcamHost, bdf: Bdf) -> bool {

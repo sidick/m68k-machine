@@ -118,8 +118,8 @@ Zorro III shim (`docs/pcibridge-protocol.md`). At init it:
    aperture so a single `APERTURE_BASE = $20000000`, written once at
    init, banks the whole allocated range permanently. A device whose
    BARs cannot fit is left unassigned (attrs read 0) and narrated,
-   never silently truncated. I/O BARs are not assigned (no I/O
-   aperture exists; real Prometheus drivers use memory BARs).
+   never silently truncated. I/O BARs are not assigned: a simulated bus
+   has no port I/O (a real host's: §2a).
    Expansion-ROM BARs are not assigned (`PRM_ROM_Address`/`_Size`
    answer 0). After assignment the device's COMMAND register gets
    memory-decode and bus-master enable.
@@ -150,6 +150,14 @@ simulated bus):
   device would write to. A buffer has to lie in one RAM region, as one `AllocMem`
   block does. `Prm_AllocDMABuffer` takes chip RAM if the RAM it gets first is out of
   the devices' reach, and gives NULL if that is too.
+- **I/O BARs have an address too** (since 3.3), if the host has port I/O
+  (`docs/pcibridge-protocol.md` §5b; the UEFI board on x86). `PRM_MemoryAddrX` is then the
+  CPU address of the BAR's first port, as with the SDK's library, and `PRM_MemorySizeX`
+  their number. Nothing in the attributes says that it is an I/O BAR; bit 0 of the register in config
+  space does. Such a BAR stays where firmware put it, and the library turns I/O decoding
+  on. One at port 0 was never placed: if I/O decoding was off as well, the function's I/O BARs
+  all stay off. `Prm_GetPhysicalAddress` and `Prm_GetVirtualAddress` do not know ports, as
+  no device can address them.
 - **`Prm_AddIntServer` turns on bus mastering and interrupts**, on any bus. The
   Prometheus API has no call for either, and its drivers know neither COMMAND
   bit. The host turns both off when the guest is reset
@@ -170,8 +178,7 @@ simulated bus):
 - **`Prm_RemIntServer`** sets the function's `INTx Disable` when its last server
   goes, and before the server leaves the chain.
 
-The other limits stay: bus 0 only, no port I/O (cards such as the RTL8029 have
-nothing else), no expansion ROMs, no message interrupts.
+The other limits stay: bus 0 only, no expansion ROMs, no message interrupts.
 
 **How to use it.** `pci = prometheus` in the UEFI board's `M68K.CFG` shows the bus to
 this library in place of `pcie.library` (one of them a boot,
@@ -193,7 +200,7 @@ this library in place of `pcie.library` (one of them a boot,
   (`docs/pcie-library.md` §14.6). A warm reboot in the middle of a download left the
   next one intact, on x86, on ARM and with `CARDS=old`.
 
-**Not proven:** any real card. A driver from the time gets as far as §2b says.
+**Not proven:** any real card. A driver from the time runs in QEMU (§2b).
 
 ## 2b. What a period driver found (2026-12-25)
 
@@ -208,13 +215,17 @@ software of the time to call ours. Three things stopped it:
    3.2: on a real host the bit reads as set until a driver claims the card (§2a has the
    rule). It is not really on before that, for the reason there.
 3. **It wants the card's port I/O window.** The SDK's library gives an I/O BAR an address like
-   any other, as its bridge has a window for port I/O. Ours gives 0, and the driver
-   then reports no card. **Not fixed:** the `pcibridge` card has no port I/O.
+   any other, as its bridge has a window for port I/O. Ours gave 0, and the driver
+   then reported no card. Fixed in 3.3, with a port window in the bridge
+   (`docs/pcibridge-protocol.md` §5b).
 
-With a trial library that gave the card's memory BAR in the place of its I/O BAR
-(an RTL8139 has the same registers in both), the unmodified driver worked: PrismNet got its
-address by DHCP, downloaded with the right checksum at about 660 KB/s, and uploaded. So
-port I/O is all this driver still needs.
+**The driver runs, as released.** By hand, in QEMU on x86, with `LIBRARY=openpci
+scripts/test-q35-prismnet.sh`: PrismNet over it gets its address by DHCP, downloads with the
+right checksum at about 650 KB/s and uploads at about 470 KB/s. Also with `CARDS=old`, where the card's
+interrupts come by the PC's own line.
+
+**Not tried:** a real RTL8139, a warm reboot under this driver, and a card that has nothing but ports,
+such as the RTL8029. **Not possible:** ARM, which has no port I/O yet.
 
 ## 3. The byte order of config space
 

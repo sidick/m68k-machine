@@ -59,6 +59,7 @@
 #define PCIB_FEAT_DMA_MAP          0x04UL /* bus address != guest address */
 #define PCIB_FEAT_SLICES           0x08UL /* the aperture can be sliced */
 #define PCIB_FEAT_MESSAGES         0x10UL /* the PCIB_MSG_* registers work */
+#define PCIB_FEAT_PORTS            0x20UL /* the port window works */
 
 #define PCIB_DMA_REGIONS_MAX 4
 #define PCIB_DMA_ENTRY_BYTES 16
@@ -120,6 +121,13 @@
  * DRIVER swaps, exactly as on the real Prometheus bridge. */
 #define PCIB_APERTURE_OFFSET 0x800000UL
 #define PCIB_APERTURE_BYTES  0x800000UL
+
+/* PCI I/O space (docs/pcibridge-protocol.md section 5b): board base +
+ * PCIB_PORT_OFFSET + k is port k, with the aperture's rules for widths and byte
+ * order. The host lets nobody at ports below PCIB_PORT_LOWEST. */
+#define PCIB_PORT_OFFSET 0x400000UL
+#define PCIB_PORT_BYTES  0x10000UL
+#define PCIB_PORT_LOWEST 0x1000UL
 
 /* prometheus.library's BAR allocation policy (docs/pci-library.md
  * section 2): 32-bit memory BARs assigned ascending from this PCI

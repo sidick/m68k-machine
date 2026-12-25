@@ -13,6 +13,8 @@
 # PC's own lines, not by message (docs/pcie-library.md section 14.7). x86 only.
 # LIBRARY=prometheus: over prometheus.library and our own virtionet.device instead
 # (docs/pci-library.md section 2a).
+# LIBRARY=openpci: a driver from the time, openpci_8139.device of 2005, with its
+# openpci.library over our prometheus.library, on QEMU's RTL8139 (section 2b there).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -60,18 +62,24 @@ LOG="${SERIAL_LOG:-$TMP/serial.log}"
 cp vm/M68K.CFG "$TMP/M68K.CFG"
 KIND="MSI or MSI-X"
 export LIBRARY="${LIBRARY:-pcie}" # patch-prismnet-hdf.sh checked it, or its default
-echo "pci = $LIBRARY" >>"$TMP/M68K.CFG"
+DRIVER=virtionet.device ON="$LIBRARY.library" CARD=virtio-net PCI="$LIBRARY"
+NIC=virtio-net-pci,netdev=net,disable-legacy=on,romfile=
+if [ "$LIBRARY" = openpci ]; then
+    DRIVER=openpci_8139.device ON="openpci.library on prometheus.library" CARD=RTL8139 PCI=prometheus
+    NIC=rtl8139,netdev=net,romfile=
+fi
+echo "pci = $PCI" >>"$TMP/M68K.CFG"
 if [ "${CARDS:-}" = old ]; then
     echo "interrupts = lines" >>"$TMP/M68K.CFG"
     KIND="older cards'"
-elif [ "$LIBRARY" = prometheus ]; then
+elif [ "$LIBRARY" != pcie ]; then
     KIND= # INTx, polled: the board has no count of those
 fi
 M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" BUILD_PROFILE=release \
     ./scripts/run-qemu-q35.sh \
     -drive "file=$TMP/boot.hdf,if=none,id=boot,format=raw" \
     -device virtio-blk-pci,drive=boot \
-    -netdev user,id=net -device virtio-net-pci,netdev=net,disable-legacy=on,romfile= \
+    -netdev user,id=net -device "$NIC" \
     ${QEMU_EXTRA:-} >"$LOG" 2>&1 &
 QPID=$!
 DONE=
@@ -92,7 +100,7 @@ echo "--- the guest"; cat "$TMP/net.log"; echo "--- this side"; cat "$TMP/peer.l
 grep -q "^3 packets transmitted, 3 packets received" "$TMP/net.log" || fail "not every ping was answered"
 grep -qi "$SUM" "$TMP/net.log" || fail "the downloaded file's checksum is not $SUM"
 grep -q "^sink $((UPLOAD_KB * 1024))\$" "$TMP/peer.log" || fail "the upload did not arrive whole"
-if [ "$LIBRARY" = prometheus ]; then
+if [ "$PCI" = prometheus ]; then
     grep -qa "prometheus.library: a real host" "$LOG" || fail "prometheus.library did not see a real host"
 fi
 if [ "${ARCH:-x86_64}" = x86_64 ] && [ -n "$KIND" ]; then
@@ -100,4 +108,4 @@ if [ "${ARCH:-x86_64}" = x86_64 ] && [ -n "$KIND" ]; then
     [ -n "$COUNT" ] || fail "the card sent no interrupts of the expected kind ($KIND)"
     echo "$COUNT(s) from the card"
 fi
-echo "ALL PASS: PrismNet over virtionet.device and $LIBRARY.library, on QEMU's virtio-net"
+echo "ALL PASS: PrismNet over $DRIVER and $ON, on QEMU's $CARD"

@@ -49,6 +49,7 @@
 //! | `0x80`..`0x88` | [`reg::SLICE_CONTROL`], [`reg::SLICE_COUNT`] | u32 | RW, R |
 //! | `0x90`..`0xB0` | message interrupts ([`reg::MSG_FUNCTION`] on) | u32, byte | see below |
 //! | `0x100`..`0x180` | [`reg::SLICE_TABLE`] | 16 × two u32 | RW |
+//! | [`PORT_WINDOW_OFFSET`]`..+`[`PORT_WINDOW_BYTES`] | I/O ports ([`features::PORTS`]) | byte, word, long | RW |
 //! | [`APERTURE_BASE_OFFSET`]`..`[`super::pcibridge::WINDOW_BYTES`] | BAR aperture | byte, word, long | RW |
 //!
 //! [`reg::CFG_ADDR`] is ECAM-style: bits `[27:20]` are the target bus,
@@ -372,6 +373,15 @@ pub const PROTOCOL_VERSION: u32 = 2;
 /// aperture placement.
 pub const APERTURE_BASE_OFFSET: u32 = 0x0080_0000;
 
+/// Where the card has PCI I/O space: byte `k` of this window is port `k`, with the
+/// aperture's rules for widths and byte order. It works if [`features::PORTS`] is set,
+/// and reads `0` otherwise, like everything here that is not there. Which ports
+/// answer is the backend's to say.
+pub const PORT_WINDOW_OFFSET: u32 = 0x0040_0000;
+
+/// All of the I/O space that a PC has.
+pub const PORT_WINDOW_BYTES: u32 = 0x1_0000;
+
 /// Register offsets within this board's AUTOCONFIG window. See the
 /// module docs for the reasoning behind each register.
 pub mod reg {
@@ -496,6 +506,8 @@ pub mod features {
     pub const SLICES: u32 = 1 << 3;
     /// The host takes message interrupts: the `MSG_*` registers work.
     pub const MESSAGES: u32 = 1 << 4;
+    /// The guest's functions have I/O ports, at [`super::PORT_WINDOW_OFFSET`].
+    pub const PORTS: u32 = 1 << 5;
 }
 
 /// [`reg::MSG_OP`] values.
@@ -745,6 +757,9 @@ impl<'a> PciBridge<'a> {
         if Messages::target(self.backend).is_some() {
             word |= features::MESSAGES;
         }
+        if self.backend.has_ports() {
+            word |= features::PORTS;
+        }
         word | features::SLICES
     }
 
@@ -874,6 +889,37 @@ impl<'a> PciBridge<'a> {
             if !self.messages.refuses_mem(addr, AccessWidth::W8) {
                 self.backend.mem_write(addr, AccessWidth::W8, value as u32);
             }
+        }
+    }
+
+    /// The port that window offset `offset` is, if it is one.
+    fn port_at(&self, offset: u32) -> Option<u16> {
+        let port = offset.checked_sub(PORT_WINDOW_OFFSET)?;
+        let port = u16::try_from(port).ok()?;
+        self.backend.has_ports().then_some(port)
+    }
+
+    /// Whether an aligned access at window offset `offset` is to reach PCI as one of
+    /// its own width: in the BAR aperture and in the ports, not in the registers.
+    pub fn takes_sized(&self, offset: u32) -> bool {
+        offset >= APERTURE_BASE_OFFSET || self.port_at(offset).is_some()
+    }
+
+    /// One aligned access of `width`, where [`Self::takes_sized`] says so.
+    pub fn read_sized(&mut self, offset: u32, width: AccessWidth) -> u32 {
+        match self.port_at(offset) {
+            Some(port) => swap_lanes(self.backend.port_read(port, width), width),
+            None => self.read_aperture_sized(offset - APERTURE_BASE_OFFSET, width),
+        }
+    }
+
+    /// As [`Self::read_sized`].
+    pub fn write_sized(&mut self, offset: u32, width: AccessWidth, value: u32) {
+        match self.port_at(offset) {
+            Some(port) => self
+                .backend
+                .port_write(port, width, swap_lanes(value, width)),
+            None => self.write_aperture_sized(offset - APERTURE_BASE_OFFSET, width, value),
         }
     }
 
@@ -1137,7 +1183,10 @@ impl<'a> PciBridge<'a> {
             o if (APERTURE_BASE_OFFSET..WINDOW_BYTES).contains(&o) => {
                 self.read_aperture(o - APERTURE_BASE_OFFSET)
             }
-            _ => 0,
+            o => match self.port_at(o) {
+                Some(port) => self.backend.port_read(port, AccessWidth::W8) as u8,
+                None => 0,
+            },
         }
     }
 
@@ -1222,7 +1271,11 @@ impl<'a> PciBridge<'a> {
             o if (APERTURE_BASE_OFFSET..WINDOW_BYTES).contains(&o) => {
                 self.write_aperture(o - APERTURE_BASE_OFFSET, value)
             }
-            _ => {}
+            o => {
+                if let Some(port) = self.port_at(o) {
+                    self.backend.port_write(port, AccessWidth::W8, value.into());
+                }
+            }
         }
     }
 }
@@ -2264,6 +2317,9 @@ mod tests {
     struct Recorder {
         reads: std::vec::Vec<(u64, AccessWidth)>,
         writes: std::vec::Vec<(u64, AccessWidth, u32)>,
+        ports: bool,
+        port_reads: std::vec::Vec<(u16, AccessWidth)>,
+        port_writes: std::vec::Vec<(u16, AccessWidth, u32)>,
     }
 
     impl PciBackend for Recorder {
@@ -2279,6 +2335,63 @@ mod tests {
         fn mem_write(&mut self, addr: u64, width: AccessWidth, value: u32) {
             self.writes.push((addr, width, value));
         }
+        fn has_ports(&self) -> bool {
+            self.ports
+        }
+        fn port_read(&mut self, port: u16, width: AccessWidth) -> u32 {
+            self.port_reads.push((port, width));
+            0x1122_3344 & all_ones(width)
+        }
+        fn port_write(&mut self, port: u16, width: AccessWidth, value: u32) {
+            self.port_writes.push((port, width, value));
+        }
+    }
+
+    #[test]
+    fn the_port_window_reaches_each_port_at_its_own_width() {
+        use AccessWidth::{W16, W32, W8};
+        const AT: u32 = PORT_WINDOW_OFFSET;
+        let mut backend = Recorder {
+            ports: true,
+            ..Default::default()
+        };
+        let mut dev = PciBridge::new(&mut backend);
+        assert_ne!(rd32(&mut dev, reg::FEATURES) & features::PORTS, 0);
+        // Outside it on both sides: nothing, as before.
+        for beside in [AT - 4, AT + PORT_WINDOW_BYTES] {
+            assert!(!dev.takes_sized(beside));
+            assert_eq!(dev.read(beside), 0);
+            dev.write(beside, 1);
+        }
+        assert!(dev.takes_sized(AT) && dev.takes_sized(AT + PORT_WINDOW_BYTES - 4));
+        // Byte k is port k, so the big-endian CPU sees a little-endian register swapped.
+        assert_eq!(dev.read(AT), 0x44);
+        assert_eq!(dev.read_sized(AT + 0x6002, W16), 0x4433);
+        assert_eq!(dev.read_sized(AT + 0xFFFC, W32), 0x4433_2211);
+        dev.write(AT + 0xFFFF, 0x5A);
+        dev.write_sized(AT + 0x6002, W16, 0x1234);
+        dev.write_sized(AT + 0x6004, W32, 0x1234_5678);
+        assert_eq!(backend.port_reads, [(0, W8), (0x6002, W16), (0xFFFC, W32)]);
+        assert_eq!(
+            backend.port_writes,
+            [
+                (0xFFFF, W8, 0x5A),
+                (0x6002, W16, 0x3412),
+                (0x6004, W32, 0x7856_3412)
+            ]
+        );
+        assert!(backend.reads.is_empty() && backend.writes.is_empty());
+    }
+
+    #[test]
+    fn a_bus_without_ports_has_no_port_window() {
+        let mut backend = Recorder::default();
+        let mut dev = PciBridge::new(&mut backend);
+        assert_eq!(rd32(&mut dev, reg::FEATURES) & features::PORTS, 0);
+        assert!(!dev.takes_sized(PORT_WINDOW_OFFSET));
+        assert_eq!(dev.read(PORT_WINDOW_OFFSET + 0x60), 0);
+        dev.write(PORT_WINDOW_OFFSET + 0x60, 1);
+        assert!(backend.port_reads.is_empty() && backend.port_writes.is_empty());
     }
 
     fn set_slice(dev: &mut PciBridge, i: u32, base: u64) {

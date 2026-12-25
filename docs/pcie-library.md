@@ -1436,5 +1436,7 @@ Not proven, or not there:
 - **Cards behind a bridge.** The guest has bus 0 only (§14.3). In a real PC a PCI slot is
   behind a bridge; a card passed through to QEMU can be put on bus 0.
 - **The period drivers.** Their library, `prometheus.library`, runs on the real bus
-  (`docs/pci-library.md` §2a). The one tried, for the RTL8139, needs port I/O, which the
-  bridge does not have (§2b there; `docs/combined-roadmap.md`, Phase 4).
+  (`docs/pci-library.md` §2a). One has been tried and runs in QEMU, for the RTL8139 (§2b there).
+- **Port I/O by this library.** The bridge has a port window on x86 since 2026-12-25
+  (`docs/pcibridge-protocol.md` §5b), and `prometheus.library` uses it. This library
+  still leaves I/O BARs alone, and `legacy_io` is 0: no driver for it has needed them.
