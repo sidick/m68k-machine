@@ -199,6 +199,7 @@ const COMMAND_MEMORY: u32 = 1 << 1;
 
 // A bridge's: the bus behind it, and what it passes on to there, each a start and an end.
 const OFF_SECONDARY_BUS: u16 = 0x19;
+const OFF_LAST_BUS: u16 = 0x1A;
 const OFF_BRIDGE_PORTS: u16 = 0x1C;
 const OFF_BRIDGE_PORTS_HIGH: u16 = 0x30;
 const OFF_BRIDGE_MEMORY: u16 = 0x20;
@@ -745,6 +746,22 @@ impl<M: Mmio> EcamBackend<M> {
         self.confine_guest(buses);
     }
 
+    /// Take back the buses behind a bridge, before anything on them is handed over: for one
+    /// that the guest cannot find.
+    pub fn keep_buses_behind(&mut self, bridge: Bdf) {
+        let place = bridge.device << 3 | bridge.function;
+        let (Some(mut buses), Some((_, first))) =
+            (self.guest_buses, self.bridge_at(bridge.bus, place))
+        else {
+            return;
+        };
+        let last = self.cfg_read(bridge, OFF_LAST_BUS, AccessWidth::W8) as u8;
+        for bus in first..=last.max(first) {
+            buses[usize::from(bus / 32)] &= !(1 << (bus % 32));
+        }
+        self.confine_guest(buses);
+    }
+
     fn confine_guest(&mut self, buses: [u32; 8]) {
         self.guest_buses = Some(buses);
         let mut kept = 0;
@@ -829,6 +846,9 @@ impl<M: Mmio> EcamBackend<M> {
                 let Some((bdf, behind)) = self.bridge_at(bus, place) else {
                     continue;
                 };
+                if !self.guest_buses().any(|b| b == behind) {
+                    continue; // kept
+                }
                 let command = self.cfg_read(bdf, OFF_COMMAND, w16);
                 // A window that nobody set is at 0, where the host's own ports and memory
                 // are. It is shut before the bridge listens: its start put after its end.
@@ -838,6 +858,8 @@ impl<M: Mmio> EcamBackend<M> {
                 {
                     self.bridge_write(bdf, OFF_BRIDGE_PORTS, w8, 0xF0);
                     self.bridge_write(bdf, OFF_BRIDGE_PORTS + 1, w8, 0);
+                    // The upper halves of both, where the end's may be anything.
+                    self.bridge_write(bdf, OFF_BRIDGE_PORTS_HIGH, w32, 0);
                 }
                 if command & COMMAND_MEMORY == 0 {
                     for (offset, high) in [
@@ -2084,6 +2106,27 @@ mod tests {
     }
 
     #[test]
+    fn buses_behind_a_bridge_the_guest_cannot_find_are_kept() {
+        let mut host = host_with_bridges();
+        host.config.get_mut(&(0, 1, 0)).unwrap()[0x1A] = 5;
+        let (mut b, h) = backend(host);
+        b.confine_guest_below(0);
+        b.keep_buses_behind(bdf(0, 3, 0)); // leads nowhere
+        assert_eq!(b.guest_buses().collect::<Vec<_>>(), [0, 2, 5]);
+        b.keep_buses_behind(bdf(0, 1, 0));
+        assert_eq!(
+            b.guest_buses().collect::<Vec<_>>(),
+            [0],
+            "and those behind them"
+        );
+        assert!(b.is_hidden(bdf(2, 1, 0)) && b.is_hidden(bdf(5, 7, 0)));
+        assert_eq!(b.polled_functions(), 1);
+        let before = h.borrow().config.clone();
+        b.open_bridges(|_, _, _| panic!("none is left"));
+        assert_eq!(h.borrow().config, before);
+    }
+
+    #[test]
     fn a_guest_beside_firmware_sees_one_bus_and_its_reset_touches_nothing() {
         let (mut b, h) = backend(host_with_bridges());
         b.show_only_bus(0);
@@ -2107,6 +2150,8 @@ mod tests {
             c[0x24..0x28].copy_from_slice(&[0x01, 0x00, 0x01, 0x00]);
             c[0x28] = 8;
             c[0x2C] = 8;
+            // The second has none, but something in the upper half of where one ends.
+            host.config.get_mut(&(2, 0, 0)).unwrap()[0x32] = 1;
         }
         let set = host.config[&(0, 1, 0)];
         let (mut b, h) = backend(host);
@@ -2127,6 +2172,7 @@ mod tests {
         let second = h.borrow().config[&(2, 0, 0)];
         assert_eq!(second[4], 7);
         assert_eq!(second[0x1C..0x1E], [0xF0, 0]);
+        assert_eq!(second[0x30..0x34], [0; 4]);
         for window in [0x20, 0x24] {
             assert_eq!(second[window..window + 4], [0xF0, 0xFF, 0, 0]);
         }

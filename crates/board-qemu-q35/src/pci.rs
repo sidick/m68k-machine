@@ -782,10 +782,26 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
         true
     };
 
+    // A guest that finds no function 0 looks no further, and does not find a bridge beside it.
+    // What is behind that one stays the host's, with its drivers.
+    let keep_behind = |host: &mut EcamHost, fs: &[Function]| {
+        for f in fs.iter().filter(|f| f.bridge) {
+            let had = host.guest_buses().count();
+            host.keep_buses_behind(f.bdf);
+            if host.guest_buses().count() != had {
+                print_line(&format!(
+                    "PCI: {}: the guest cannot find this bridge, so the host keeps what is behind it",
+                    f.name
+                ));
+            }
+        }
+    };
+
     // Pass 2: hide what the host keeps -- whole devices when function 0 is
     // kept -- before touching any firmware driver.
     for fs in &devices {
         let ok = if fs[0].kept {
+            keep_behind(host, fs);
             hide(host, fs, "the host keeps it")
         } else {
             fs.iter()
@@ -809,6 +825,10 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
     };
     const REFUSED: &str = "firmware's driver would not disconnect";
     for fs in devices.iter().filter(|fs| !fs[0].kept) {
+        // By bus, so a bridge comes before what is behind it.
+        if !host.guest_buses().any(|bus| bus == fs[0].bdf.bus) {
+            continue;
+        }
         for (n, f) in fs.iter().enumerate() {
             if f.kept {
                 continue; // hidden in pass 2
@@ -820,6 +840,7 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
             match disconnect(f.bdf) {
                 Some(what) => print_line(&format!("PCI: {}: the guest's ({what})", f.name)),
                 None if n == 0 => {
+                    keep_behind(host, fs);
                     // The whole device; pass 2's hides are not repeated.
                     let rest: Vec<&Function> = fs.iter().filter(|g| !g.kept).collect();
                     for g in rest {
@@ -859,7 +880,7 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
             }
         ));
     });
-    for bus in guest_buses {
+    for bus in host.guest_buses().collect::<Vec<u8>>() {
         lower_bars(host, bus, &guests, &pci_handles);
     }
     watch_lines(host, |_| old_cards);

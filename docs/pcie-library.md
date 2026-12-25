@@ -1266,7 +1266,8 @@ virtio input devices it reads. `pci::hand_over` now splits the bus:
   its firmware driver will not let go, has all its functions hidden (any
   bridge among them aside), with none disconnected: a guest scan that finds function 0 absent never looks at
   functions 1–7. Function 0 is disconnected first so that this can be
-  decided before the siblings are touched.
+  decided before the siblings are touched. The guest does not find a bridge among them
+  either, so the buses behind that one stay the host's.
 - **What the host keeps is what it uses, and no more** (owner's direction, 2026-12-25): the guest
   is this machine's operating system, so it is not kept from hardware for the PC's
   safety. The SMBus controller is the guest's, for one.
