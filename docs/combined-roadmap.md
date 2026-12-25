@@ -163,6 +163,7 @@ If bare metal, in order of effort and reuse (original list, annotated):
 - Recorded deferrals from Phase 3: a tap/socket `NetBackend` for the hosted runner (without it the hosted runner has no real network), SANA-II multicast.
 - Docs + first public release: README answering "why not WinUAE" (instant boot, no host OS, real-hardware drivers, open stack, no games by design), supported-hardware list, image downloads. The try-it image is the first artefact of this; it is built locally and not yet published anywhere.
 - **An SMBus interface for the Amiga side** (owner's idea, 2026-12-25; unscheduled): temperatures, fans, memory-module details. The PC's own controller is the guest's, with its ports, on the x86 UEFI board (`pcibridge-protocol.md` §5b), so a 68k driver can use it as it is.
+- **68k drivers from a boot ROM for what the host keeps now** (owner's direction, 2026-12-25; unscheduled): the UEFI board hides the disk, display and input devices that it drives itself (`pcie-library.md` §14.3). Eventually they are to need no special handling: passed through like any other card, with 68k drivers that a board ROM brings, as `pcibridge`'s brings `pcie.library`. To settle then: which drivers have to be there before DOS (the boot disk, a display, a keyboard), what the board itself still needs from firmware's drivers, and where a native device stays the faster way (`device-ledger.md`).
 
 ---
 
