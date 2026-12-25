@@ -60,6 +60,10 @@ struct PciFunction {
     ULONG BarSize[6];
     ULONG BarCpu[6];
 
+    /* Somebody has written COMMAND, or added a server: it reads as it is.
+     * Until then bus mastering reads as on (section 2a). */
+    BOOL CommandTaken;
+
     /* Interrupt servers added for this function (section 5). */
     UWORD IntServers;
 

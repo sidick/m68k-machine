@@ -42,15 +42,10 @@
  *
  * ---- Byte-order handling (two independent regimes, never confused) ----
  *
- *   1. PCI CONFIG SPACE, walked via prometheus.library's own accessors
- *      (docs/pci-library.md section 3: each aligned config longword is
- *      presented as a big-endian image of its decoded value). To recover
- *      a PLAIN real PCI byte/word at offset p: Prm_ReadConfigByte(b,
- *      p^3) / Prm_ReadConfigWord(b, p^2) -- see cfg_byte()/cfg_word()
- *      below, used only by find_virtio_caps()'s capability walk.
- *      Aligned longs need no offset transform (Prm_ReadConfigLong(b, p)
- *      already returns the plain decoded value, as pciprobe.c's own BAR0
- *      cross-check documents) -- see cfg_long().
+ *   1. PCI CONFIG SPACE, read by prometheus.library's Prm_ReadConfigLong
+ *      only, which gives the plain value (docs/pci-library.md section 3).
+ *      cfg_byte() takes its byte out of that, so the driver does not
+ *      depend on where a library before 3.2 put bytes and words.
  *   2. THE BAR0 APERTURE (docs/pcibridge-protocol.md section 5):
  *      address-invariant, so a natural-width (16/32-bit) CPU load of a
  *      little-endian virtio register comes back byte-swapped as a whole
@@ -173,7 +168,7 @@ static void wr_le64(APTR addr, ULONG lo, ULONG hi)
 
 static UBYTE cfg_byte(PCIBoard *b, UBYTE p)
 {
-    return Prm_ReadConfigByte(b, (UBYTE)(p ^ 3));
+    return (UBYTE)(Prm_ReadConfigLong(b, (UBYTE)(p & ~3)) >> ((p & 3) * 8));
 }
 
 static ULONG cfg_long(PCIBoard *b, UBYTE p)

@@ -396,10 +396,9 @@ For the virtio-net stub (`1af4:1041`): long@0 = `$10411AF4`, word@0 =
 `$1AF4`, word@2 = `$1041`, byte@0 = `$F4`, byte@3 = `$10`. This is
 exactly what `pcibridge`'s `CFG_DATA` already carries (value-carrying
 shim, `docs/pcibridge-protocol.md` §3), so the library does **no offset
-swapping** — contrast `prometheus.library`'s `^2`/`^3` swaps
-(`docs/pci-library.md` §3). Any "tidied" or "Prometheus-style"
-implementation fails one of these with a different concrete value, and
-the probe asserts all four (§11).
+swapping**, and nor does `prometheus.library` since 3.2 (`docs/pci-library.md`
+§3). An implementation that swaps fails one of these with a different concrete
+value, and the probe asserts all four (§11).
 
 Offsets: a read/write at an offset not aligned to its width is **not
 defined** by the ABI (caller error); the library aligns down. `reg`
@@ -1437,5 +1436,5 @@ Not proven, or not there:
 - **Cards behind a bridge.** The guest has bus 0 only (§14.3). In a real PC a PCI slot is
   behind a bridge; a card passed through to QEMU can be put on bus 0.
 - **The period drivers.** Their library, `prometheus.library`, runs on the real bus
-  (`docs/pci-library.md` §2a), but none of them has been tried, and some need port I/O,
-  which the bridge does not have (`docs/combined-roadmap.md`, Phase 4).
+  (`docs/pci-library.md` §2a). The one tried, for the RTL8139, needs port I/O, which the
+  bridge does not have (§2b there; `docs/combined-roadmap.md`, Phase 4).

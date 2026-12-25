@@ -72,17 +72,17 @@ struct Library *UtilityBase;
 const char LibName[] = "prometheus.library";
 
 /* Contract question decided, not guessed silently: the task brief gave
- * the id-string CONTENT ("prometheus.library 3.1 (25.12.2026)
+ * the id-string CONTENT ("prometheus.library 3.2 (25.12.2026)
  * m68k-machine\r\n") without the "$VER: " lead-in, but every sibling
  * library/card in this project (rtgboard_card.c's own LibIdString) and
  * the AmigaOS version-string convention itself (the string `version`
  * greps for) carry that prefix. Added it here rather than deviating
  * from every other id string in the tree. */
 static const char LibIdString[] =
-    "$VER: prometheus.library 3.1 (25.12.2026) m68k-machine\r\n";
+    "$VER: prometheus.library 3.2 (25.12.2026) m68k-machine\r\n";
 
 #define LIBVERSION  3
-#define LIBREVISION 1   /* written by LibInit; the Resident has no field for it */
+#define LIBREVISION 2   /* written by LibInit; the Resident has no field for it */
 
 /* ---- PCI config-space layout constants used only during LibInit's own
  * enumeration/BAR-assignment walk (not part of the public API, so not
@@ -796,29 +796,24 @@ static ULONG Prm_SetBoardAttrsTagList(PCIBoard *board __asm("a0"),
     return count;
 }
 
-/* ---- public API: config-space accessors (docs/pci-library.md section
- * 3 -- the byte-order contract that must not be tidied) ----------------
+/* ---- public API: config-space accessors (docs/pci-library.md section 3)
  *
- * The SDK autodoc's own worked example (config longword 0 decodes to
- * $12345678, i.e. vendor $5678 device $1234):
+ * Offsets are PCI's own and values are the CPU's: the word at 0 is the vendor
+ * id, the word at 4 is COMMAND. The SDK's autodoc says otherwise, but the
+ * SDK's library does this, and the drivers were written with that.
  *
- *   Prm_ReadConfigLong(board, 0)  == $12345678
- *   Prm_ReadConfigWord(board, 0)  == $1234   (the DEVICE id)
- *   Prm_ReadConfigWord(board, 2)  == $5678   (the VENDOR id)
- *   Prm_ReadConfigByte(board, 0)  == $12
- *   Prm_ReadConfigByte(board, 1)  == $34
- *   Prm_ReadConfigByte(board, 2)  == $56
- *   Prm_ReadConfigByte(board, 3)  == $78
- *
- * i.e. each aligned config longword presents as a big-endian image of
- * its decoded value, which reduces to an offset swap within the
- * longword over this shim's value-carrying config cycle:
- *
- *   Prm_ReadConfigLong(b, o) = cfg_read(width 4, o & ~3)
- *   Prm_ReadConfigWord(b, o) = cfg_read(width 2, (o & ~1) ^ 2)
- *   Prm_ReadConfigByte(b, o) = cfg_read(width 1, o ^ 3)
- *
- * writes symmetric. NULL board: reads return all-ones, writes no-op. */
+ * NULL board: reads return all-ones, writes no-op. */
+
+/* What a read finds of bus mastering before anyone has touched COMMAND. The
+ * library of the time turned it on for every card at start-up, and
+ * openpci.library takes a card without it for one that cannot do it. On a real
+ * host it is not on yet (section 2a), so a read says so and a write does it. */
+static ULONG master_as_read(const struct PrometheusBase *base,
+                            const struct PciFunction *f, UBYTE offset)
+{
+    return base->HostLayout && !f->CommandTaken && offset == PCICFG_COMMAND
+               ? PCI_CMD_MASTER : 0;
+}
 
 static ULONG Prm_ReadConfigLong(PCIBoard *board __asm("a0"),
                                 UBYTE offset __asm("d0"),
@@ -827,8 +822,8 @@ static ULONG Prm_ReadConfigLong(PCIBoard *board __asm("a0"),
     struct PciFunction *f = (struct PciFunction *)board;
     if (!f)
         return 0xFFFFFFFFUL;
-    return cfg_cycle(base, f->Bus, f->Dev, f->Fn,
-                     (UWORD)(offset & ~3), 4, PCIB_OP_READ, 0);
+    offset &= ~3;
+    return fn_cfg(base, f, offset, 4) | master_as_read(base, f, offset);
 }
 
 static UWORD Prm_ReadConfigWord(PCIBoard *board __asm("a0"),
@@ -838,8 +833,9 @@ static UWORD Prm_ReadConfigWord(PCIBoard *board __asm("a0"),
     struct PciFunction *f = (struct PciFunction *)board;
     if (!f)
         return 0xFFFF;
-    return (UWORD)cfg_cycle(base, f->Bus, f->Dev, f->Fn,
-                            (UWORD)((offset & ~1) ^ 2), 2, PCIB_OP_READ, 0);
+    offset &= ~1;
+    return (UWORD)(fn_cfg(base, f, offset, 2) |
+                   master_as_read(base, f, offset));
 }
 
 static UBYTE Prm_ReadConfigByte(PCIBoard *board __asm("a0"),
@@ -849,8 +845,8 @@ static UBYTE Prm_ReadConfigByte(PCIBoard *board __asm("a0"),
     struct PciFunction *f = (struct PciFunction *)board;
     if (!f)
         return 0xFF;
-    return (UBYTE)cfg_cycle(base, f->Bus, f->Dev, f->Fn,
-                            (UWORD)(offset ^ 3), 1, PCIB_OP_READ, 0);
+    return (UBYTE)(fn_cfg(base, f, offset, 1) |
+                   master_as_read(base, f, offset));
 }
 
 static VOID Prm_WriteConfigLong(PCIBoard *board __asm("a0"),
@@ -861,8 +857,10 @@ static VOID Prm_WriteConfigLong(PCIBoard *board __asm("a0"),
     struct PciFunction *f = (struct PciFunction *)board;
     if (!f)
         return;
-    cfg_cycle(base, f->Bus, f->Dev, f->Fn,
-             (UWORD)(offset & ~3), 4, PCIB_OP_WRITE, data);
+    offset &= ~3;
+    if (offset == PCICFG_COMMAND)
+        f->CommandTaken = TRUE;
+    fn_cfg_w(base, f, offset, 4, data);
 }
 
 static VOID Prm_WriteConfigWord(PCIBoard *board __asm("a0"),
@@ -873,8 +871,10 @@ static VOID Prm_WriteConfigWord(PCIBoard *board __asm("a0"),
     struct PciFunction *f = (struct PciFunction *)board;
     if (!f)
         return;
-    cfg_cycle(base, f->Bus, f->Dev, f->Fn,
-             (UWORD)((offset & ~1) ^ 2), 2, PCIB_OP_WRITE, (ULONG)data);
+    offset &= ~1;
+    if (offset == PCICFG_COMMAND)
+        f->CommandTaken = TRUE;
+    fn_cfg_w(base, f, offset, 2, (ULONG)data);
 }
 
 static VOID Prm_WriteConfigByte(PCIBoard *board __asm("a0"),
@@ -885,8 +885,9 @@ static VOID Prm_WriteConfigByte(PCIBoard *board __asm("a0"),
     struct PciFunction *f = (struct PciFunction *)board;
     if (!f)
         return;
-    cfg_cycle(base, f->Bus, f->Dev, f->Fn,
-             (UWORD)(offset ^ 3), 1, PCIB_OP_WRITE, (ULONG)data);
+    if (offset == PCICFG_COMMAND)
+        f->CommandTaken = TRUE;
+    fn_cfg_w(base, f, offset, 1, (ULONG)data);
 }
 
 /* ---- public API: interrupts (docs/pci-library.md section 5) ---------- */
@@ -925,6 +926,7 @@ static BOOL Prm_AddIntServer(PCIBoard *board __asm("a0"),
      * on. Pin 0: on the chain, but no line to let through. */
     Disable();
     f->IntServers++;
+    f->CommandTaken = TRUE;
     cmd = fn_cfg(base, f, PCICFG_COMMAND, 2);
     fn_cfg_w(base, f, PCICFG_COMMAND, 2,
              (cmd | PCI_CMD_MASTER) & ~(ULONG)PCI_CMD_INTX_DISABLE);

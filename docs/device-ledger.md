@@ -541,10 +541,9 @@ Prometheus SDK 3.0 with provenance and the licensing firewall recorded
 in `docs/pci-library.md` §1. The library finds its board through
 `FindConfigDev` (never a hardcoded address), refuses any protocol
 version but 2, enumerates through real config cycles, assigns 32-bit
-memory BARs below the Zorro III window, and presents the *actual*
-Prometheus byte-order contract (`Prm_ReadConfigWord(board, 0)` returns
-the DEVICE id — the SDK's own worked example, not a tidied
-reinterpretation). Proven end to end by `C:PCIProbe`
+memory BARs below the Zorro III window, and reads config space at PCI's own
+offsets, as the SDK's library does (until 3.2, 2026-12-25, by the SDK's autodoc,
+which is wrong: `docs/pci-library.md` §3). Proven end to end by `C:PCIProbe`
 (`m68k/pciprobe/`) on real Kickstart 3.2.2:
 `kickstart_3_2_2_a1200_pciprobe_proves_the_prometheus_library_api`
 pins the serial evidence — all byte-order assertions, BAR0 at
