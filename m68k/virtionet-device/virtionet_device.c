@@ -109,7 +109,7 @@ struct Library *UtilityBase;
 
 const char DevName[] = "virtionet.device";
 static const char DevIdString[] =
-    "$VER: virtionet.device 1.1 (25.12.2026) m68k-machine\r\n";
+    "$VER: virtionet.device 1.2 (25.12.2026) m68k-machine\r\n";
 
 /* asm entry point (vnet_int.S) taking the address of this C function. */
 void vnet_isr_handler(struct VNetBase *base);

@@ -160,7 +160,11 @@ simulated bus):
   set COMMAND bit 2 itself.** This was a choice between two risks: a driver whose DMA
   does nothing, or a card that writes over the new boot's memory.
 - **Bus mastering reads as on before it is**, until somebody writes COMMAND or adds a
-  server (§2b).
+  server (§2b). **So reading COMMAND, changing another bit and writing it back really turns
+  mastering on.** A driver should reset its card first, or write bit 2 as 0: until the
+  reset the card may still use the last boot's buffers. The library cannot tell this from a
+  driver that wants mastering on, and leaving it off would give that one DMA that
+  does nothing, without a word.
 - **`Prm_RemIntServer`** sets the function's `INTx Disable` when its last server
   goes, and before the server leaves the chain.
 
@@ -233,6 +237,10 @@ big-endian picture of each longword. The library was built to that until 3.2, an
 contract not to be tidied. But the SDK's own library 3.0 reads a word at the plain offset and
 swaps its two bytes, and reads a byte at the plain offset. `openpci.library` relies on
 it: it reads COMMAND at 4.
+
+**Library 3.2 needs `virtionet.device` 1.2 or later.** Driver 1.1 and older read config bytes by
+the old order, so with library 3.2 they do not find their card's registers. Driver 1.2 reads
+longs only, and runs with older libraries too.
 
 On the machine's virtio-net stub (`1af4:1041`) the probe tool asserts:
 
