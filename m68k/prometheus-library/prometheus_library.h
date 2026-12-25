@@ -24,14 +24,9 @@
 
 #include "pcibridge_card.h"
 
-/* Fixed cap on recorded PCI functions (docs/pci-library.md section 2 /
- * this increment's brief): allocated once, up front, in LibInit. Bus 0
- * only, 32 devices * up to 8 functions could in principle exceed this,
- * but every real topology this machine presents (the virtual root
- * bridge plus one virtio-net stub, docs/pcibridge-protocol.md section
- * 2) is nowhere near it -- the cap exists so enumeration can never run
- * away, not because it is expected to bind. */
-#define PRM_MAX_BOARDS 32
+/* Cap on recorded PCI functions, allocated once in LibInit. A PC with
+ * several bridges has a few dozen. One too many is said in the log. */
+#define PRM_MAX_BOARDS 64
 
 /* One recorded PCI function -- the opaque object behind every PCIBoard*
  * this library hands to callers. Never exposed by definition to

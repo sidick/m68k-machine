@@ -30,7 +30,7 @@ use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use machine_core::acpi::{find_ecam, EcamRegion, PhysRead};
 use machine_core::pci::{AccessWidth, Bdf, PciBackend};
 use machine_core::pci_ecam::{
-    find_room, EcamBackend, HostLines, HostPorts, MemWindow, Mmio, PortBar,
+    find_room, BridgeState, EcamBackend, HostLines, HostPorts, MemWindow, Mmio, PortBar,
 };
 use machine_core::pcibridge::{
     features, msg_op, msg_status, reg, status, Personality, APERTURE_BASE_OFFSET,
@@ -384,6 +384,42 @@ fn memory_bars(host: &mut EcamHost, bdf: Bdf) -> Vec<(u16, u64, bool)> {
     out
 }
 
+/// What a bridge passes on to the bus behind it: memory, and prefetchable memory.
+fn passed_on(host: &mut EcamHost, bridge: Bdf) -> (Option<MemWindow>, Option<MemWindow>) {
+    let mut window = |offset| {
+        let range = host.host_config_read(bridge, offset, AccessWidth::W32);
+        let (mut base, mut last) = (
+            u64::from(range & 0xFFF0) << 16,
+            u64::from(range & 0xFFF0_0000) | 0xF_FFFF,
+        );
+        if offset == 0x24 && range & 0xF == 1 {
+            base |= u64::from(host.host_config_read(bridge, 0x28, AccessWidth::W32)) << 32;
+            last |= u64::from(host.host_config_read(bridge, 0x2C, AccessWidth::W32)) << 32;
+        }
+        (base <= last).then(|| MemWindow {
+            base,
+            len: last - base + 1,
+        })
+    };
+    (window(0x20), window(0x24))
+}
+
+/// The bridge that `bus` is behind, on one of the guest's buses.
+fn bridge_to(host: &mut EcamHost, bus: u8) -> Option<Bdf> {
+    let from: Vec<u8> = host.guest_buses().filter(|b| *b < bus).collect();
+    from.into_iter()
+        .flat_map(|bus| (0..=u8::MAX).map(move |n| (bus, n)))
+        .map(|(bus, n)| Bdf {
+            bus,
+            device: n >> 3,
+            function: n & 7,
+        })
+        .find(|b| {
+            host.host_config_read(*b, 0x0E, AccessWidth::W8) & 0x7F == 1
+                && host.host_config_read(*b, 0x19, AccessWidth::W8) == u32::from(bus)
+        })
+}
+
 /// Everything on `bus` that takes up PCI memory. `None` if something does of which
 /// firmware does not say how much.
 fn taken_memory(host: &mut EcamHost, bus: u8, handles: &[(Bdf, Handle)]) -> Option<Vec<MemWindow>> {
@@ -411,24 +447,9 @@ fn taken_memory(host: &mut EcamHost, bus: u8, handles: &[(Bdf, Handle)]) -> Opti
             return None; // an expansion ROM that is switched on
         }
         if bridge {
-            // What it passes on to the bus behind it: memory, and prefetchable memory.
-            for offset in [0x20, 0x24] {
-                let range = host.host_config_read(bdf, offset, AccessWidth::W32);
-                let (mut base, mut last) = (
-                    u64::from(range & 0xFFF0) << 16,
-                    u64::from(range & 0xFFF0_0000) | 0xF_FFFF,
-                );
-                if offset == 0x24 && range & 0xF == 1 {
-                    base |= u64::from(host.host_config_read(bdf, 0x28, AccessWidth::W32)) << 32;
-                    last |= u64::from(host.host_config_read(bdf, 0x2C, AccessWidth::W32)) << 32;
-                }
-                if base <= last {
-                    taken.push(MemWindow {
-                        base,
-                        len: last - base + 1,
-                    });
-                }
-            }
+            let (memory, prefetchable) = passed_on(host, bdf);
+            taken.extend(memory);
+            taken.extend(prefetchable);
         }
     }
     Some(taken)
@@ -436,11 +457,12 @@ fn taken_memory(host: &mut EcamHost, bus: u8, handles: &[(Bdf, Handle)]) -> Opti
 
 /// Move the guest's BARs that firmware put above 4 GiB to free room below, where there is
 /// any. The calls of `pcie.library` give a driver 32 bits for a PCI address
-/// (`docs/pcie-library.md` section 7.2), so it could not map them where they are.
+/// (`docs/pcie-library.md` section 7.2), so it could not map them where they are. Behind a
+/// bridge the room is what the bridge passes on.
 fn lower_bars(host: &mut EcamHost, bus: u8, guests: &[Bdf], handles: &[(Bdf, Handle)]) {
     const LIMIT: u64 = 1 << 32;
     let mut high = Vec::new();
-    for bdf in guests {
+    for bdf in guests.iter().filter(|b| b.bus == bus) {
         for (offset, address, wide) in memory_bars(host, *bdf) {
             if wide && address >= LIMIT {
                 high.push((*bdf, offset, address));
@@ -463,7 +485,16 @@ fn lower_bars(host: &mut EcamHost, bus: u8, guests: &[Bdf], handles: &[(Bdf, Han
             base: layout.window_base,
             len: layout.window_len,
         })
-        .filter(|window| root_bridge_memory(Some(bus)).contains(window));
+        .and_then(|window| match bridge_to(host, bus) {
+            None => root_bridge_memory(Some(bus))
+                .contains(&window)
+                .then_some(window),
+            Some(bridge) => {
+                let (memory, _) = passed_on(host, bridge);
+                memory
+                    .filter(|m| m.base >= window.base && m.base + m.len <= window.base + window.len)
+            }
+        });
     let Some(window) = window else {
         print_line(
             "PCI: BARs above 4 GiB stay there, as this bus has no window that the guest knows",
@@ -521,11 +552,9 @@ fn pci_location(handle: Handle) -> Option<Bdf> {
     })
 }
 
-/// The PCI function `handle`'s device sits behind (a disk's controller, a
-/// GOP's display device), or `None` if it is not on PCI (QEMU's `ramfb`).
-fn pci_function_behind(handle: Handle) -> Option<Bdf> {
-    // SAFETY: `GetProtocol`, read-only use of the device path in this scope.
-    let path = unsafe {
+fn device_path(handle: Handle) -> Option<boot::ScopedProtocol<DevicePath>> {
+    // SAFETY: `GetProtocol`, and the callers only read the device path.
+    unsafe {
         boot::open_protocol::<DevicePath>(
             OpenProtocolParams {
                 handle,
@@ -535,7 +564,19 @@ fn pci_function_behind(handle: Handle) -> Option<Bdf> {
             OpenProtocolAttributes::GetProtocol,
         )
     }
-    .ok()?;
+    .ok()
+}
+
+/// Whether there is a device behind `handle`, on PCI or not. What firmware makes up for
+/// itself, such as its console splitter, has no device path.
+pub fn is_a_device(handle: Handle) -> bool {
+    device_path(handle).is_some()
+}
+
+/// The PCI function `handle`'s device sits behind (a disk's controller, a
+/// GOP's display device), or `None` if it is not on PCI (QEMU's `ramfb`).
+fn pci_function_behind(handle: Handle) -> Option<Bdf> {
+    let path = device_path(handle)?;
     let mut rest: &DevicePath = &path;
     pci_location(boot::locate_device_path::<PciIo>(&mut rest).ok()?)
 }
@@ -620,10 +661,9 @@ fn watch_lines(host: &mut EcamHost, as_old: impl Fn(Bdf) -> bool) {
 /// Split the bus between the host and the guest for an interactive
 /// session (`docs/pcie-library.md` §14.3).
 ///
-/// - The guest is confined to bus 0, the only bus `pcie.library`
-///   enumerates ([`EcamBackend::confine_guest_to_bus`]): everything behind
-///   a root port stays the host's, hidden, with its firmware driver.
-/// - On bus 0 the host keeps every function behind a handle in `in_use`
+/// - The guest has bus 0 and every bus behind it ([`EcamBackend::confine_guest_below`]).
+///   Those of another root bridge stay the host's, hidden, with their firmware drivers.
+/// - Of those the host keeps every function behind a handle in `in_use`
 ///   (the hostblk disk, the ESP, the display it presents on, its console
 ///   input and serial devices) and every virtio input device
 ///   (`virtio_input.rs` drives them): those are hidden from the guest.
@@ -645,15 +685,17 @@ fn watch_lines(host: &mut EcamHost, as_old: impl Fn(Bdf) -> bool) {
 ///
 /// `old_cards` takes all of the guest's functions for older than PCI 2.3.
 pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> bool {
+    /// The one that the guest's libraries start from.
     const GUEST_BUS: u8 = 0;
-    host.confine_guest_to_bus(GUEST_BUS);
+    host.confine_guest_below(GUEST_BUS);
+    let guest_buses: Vec<u8> = host.guest_buses().collect();
     let wanted: Vec<Bdf> = in_use
         .iter()
         .filter_map(|&h| pci_function_behind(h))
         .collect();
-    for b in wanted.iter().filter(|b| b.bus != GUEST_BUS) {
+    for b in wanted.iter().filter(|b| !guest_buses.contains(&b.bus)) {
         print_line(&format!(
-            "PCI: {:02x}:{:02x}.{}: the host uses it; off the guest's bus, so hidden with the rest",
+            "PCI: {:02x}:{:02x}.{}: the host uses it; off the guest's buses, so hidden with the rest",
             b.bus, b.device, b.function
         ));
     }
@@ -668,7 +710,7 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
         .filter_map(|h| Some((pci_location(h)?, h)))
         .collect();
 
-    // Pass 1: every present function on the guest's bus, by device.
+    // Pass 1: every present function on the guest's buses, by device.
     struct Function {
         bdf: Bdf,
         name: String,
@@ -676,16 +718,20 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
         kept: bool,
     }
     let mut devices: Vec<Vec<Function>> = Vec::new();
-    for device in 0u8..32 {
+    for (bus, device) in guest_buses
+        .iter()
+        .flat_map(|bus| (0u8..32).map(move |device| (*bus, device)))
+    {
         let mut functions = Vec::new();
         for function in 0u8..8 {
             let bdf = Bdf {
-                bus: GUEST_BUS,
+                bus,
                 device,
                 function,
             };
             let id = host.host_config_read(bdf, 0, AccessWidth::W32);
-            if id & 0xFFFF == 0xFFFF {
+            // Nothing is hidden yet but what is no device of its own.
+            if id & 0xFFFF == 0xFFFF || host.is_hidden(bdf) {
                 if function == 0 {
                     break;
                 }
@@ -699,7 +745,7 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
                 bdf,
                 name: format!(
                     "{:02x}:{:02x}.{} {:04x}:{:04x} class {class:02x}",
-                    GUEST_BUS,
+                    bus,
                     device,
                     function,
                     id & 0xFFFF,
@@ -736,10 +782,26 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
         true
     };
 
+    // A guest that finds no function 0 looks no further, and does not find a bridge beside it.
+    // What is behind that one stays the host's, with its drivers.
+    let keep_behind = |host: &mut EcamHost, fs: &[Function]| {
+        for f in fs.iter().filter(|f| f.bridge) {
+            let had = host.guest_buses().count();
+            host.keep_buses_behind(f.bdf);
+            if host.guest_buses().count() != had {
+                print_line(&format!(
+                    "PCI: {}: the guest cannot find this bridge, so the host keeps what is behind it",
+                    f.name
+                ));
+            }
+        }
+    };
+
     // Pass 2: hide what the host keeps -- whole devices when function 0 is
     // kept -- before touching any firmware driver.
     for fs in &devices {
         let ok = if fs[0].kept {
+            keep_behind(host, fs);
             hide(host, fs, "the host keeps it")
         } else {
             fs.iter()
@@ -763,6 +825,10 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
     };
     const REFUSED: &str = "firmware's driver would not disconnect";
     for fs in devices.iter().filter(|fs| !fs[0].kept) {
+        // By bus, so a bridge comes before what is behind it.
+        if !host.guest_buses().any(|bus| bus == fs[0].bdf.bus) {
+            continue;
+        }
         for (n, f) in fs.iter().enumerate() {
             if f.kept {
                 continue; // hidden in pass 2
@@ -774,6 +840,7 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
             match disconnect(f.bdf) {
                 Some(what) => print_line(&format!("PCI: {}: the guest's ({what})", f.name)),
                 None if n == 0 => {
+                    keep_behind(host, fs);
                     // The whole device; pass 2's hides are not repeated.
                     let rest: Vec<&Function> = fs.iter().filter(|g| !g.kept).collect();
                     for g in rest {
@@ -799,7 +866,23 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
         .filter(|f| !f.bridge && !host.is_hidden(f.bdf))
         .map(|f| f.bdf)
         .collect();
-    lower_bars(host, GUEST_BUS, &guests, &pci_handles);
+    host.open_bridges(|b, behind, state| {
+        print_line(&format!(
+            "PCI: {:02x}:{:02x}.{}: bus {behind:02x} is behind it{}",
+            b.bus,
+            b.device,
+            b.function,
+            match state {
+                BridgeState::WasOn => "",
+                BridgeState::TurnedOn => ", turned on",
+                BridgeState::PartlyOff =>
+                    ", but firmware gave the bridge itself no address: not all of it is turned on",
+            }
+        ));
+    });
+    for bus in host.guest_buses().collect::<Vec<u8>>() {
+        lower_bars(host, bus, &guests, &pci_handles);
+    }
     watch_lines(host, |_| old_cards);
     offer_ports(host);
     true
@@ -877,6 +960,9 @@ pub fn run_check(all_passed: &mut bool) -> Option<EcamHost> {
         backend.refused_absent_writes()
     ));
     report_check("PCI: no config write was refused", refused == 0, all_passed);
+    // Nothing is handed over to the guest that boots next: firmware still drives its
+    // devices, and nobody turns on the bridges.
+    backend.show_only_bus(region.start_bus);
     Some(backend)
 }
 

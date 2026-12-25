@@ -48,14 +48,14 @@
 
 #define LIBVERSION  3 /* >= MIN_OPENPCI_VERSION, so an OpenLibrary asking
                        * for the interface version succeeds (section 2) */
-#define LIBREVISION 1
+#define LIBREVISION 2
 
 static const char name_pcie[]  = "pcie.library";
 static const char name_bcm[]   = "bcmpcie.library";
 static const char id_pcie[]    =
-    "$VER: pcie.library 3.1 (24.12.2026) m68k-machine\r\n";
+    "$VER: pcie.library 3.2 (25.12.2026) m68k-machine\r\n";
 static const char id_bcm[]     =
-    "$VER: bcmpcie.library 3.1 (24.12.2026) pcie.library alias\r\n";
+    "$VER: bcmpcie.library 3.2 (25.12.2026) pcie.library alias\r\n";
 static const char exp_name[]   = "expansion.library";
 
 /* ---- config-space constants used by this library's own enumeration -- */
@@ -68,6 +68,7 @@ static const char exp_name[]   = "expansion.library";
 #define CFG_SUBCLASS      0x0A
 #define CFG_CLASS         0x0B
 #define CFG_HEADER_TYPE   0x0E
+#define CFG_SECONDARY_BUS 0x19 /* of a bridge */
 #define CFG_BAR0          0x10
 #define CFG_SUBSYS_VENDOR 0x2C
 #define CFG_SUBSYS_ID     0x2E
@@ -83,7 +84,7 @@ static const char exp_name[]   = "expansion.library";
 
 #define STATUS_CAPLIST 0x0010U
 
-#define PCIE_MAX_DEVS 32
+#define PCIE_MAX_DEVS 64
 
 /* ---- state ----------------------------------------------------------- */
 
@@ -324,7 +325,7 @@ static void read_policy(struct PcieShared *sh)
     if (sh->features & PCIB_FEAT_SLICES) {
         ULONG n = rd_reg(sh, PCIB_SLICE_COUNT), shift = 0;
 
-        while (shift < 5 && (1UL << shift) < n)
+        while (shift < 31 && (1UL << shift) < n)
             shift++;
         if (n != 0 && n == (1UL << shift) && n <= PCIB_SLICES_MAX) {
             sh->sliced = TRUE;
@@ -607,9 +608,11 @@ static void map_bars_sliced(struct PcieShared *sh)
                             s * PCIB_SLICE_ENTRY_BYTES) = sh->slice_hi[s];
         *(volatile ULONG *)(sh->regs + PCIB_SLICE_TABLE +
                             s * PCIB_SLICE_ENTRY_BYTES + 4) = sh->slice_lo[s];
-        if (sh->slice_end[s])
-            dbg("pcie.library: aperture slice %ld -> PCI $%08lx:%08lx\n",
-                (LONG)s, sh->slice_hi[s], sh->slice_lo[s]);
+        if (sh->slice_end[s] &&
+            (s == 0 || sh->slice_end[s] != sh->slice_end[s - 1]))
+            dbg("pcie.library: aperture slice %ld to %ld -> PCI "
+                "$%08lx:%08lx\n", (LONG)s, (LONG)(sh->slice_end[s] - 1UL),
+                sh->slice_hi[s], sh->slice_lo[s]);
     }
     *(volatile ULONG *)(sh->regs + PCIB_SLICE_CONTROL) = 1;
 }
@@ -640,8 +643,10 @@ static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
 
     cmd = (UWORD)dev_cfg(sh, d, CFG_COMMAND, 2);
     orig_cmd = cmd;
-    if (sh->no_placement) {
-        d->pub.master = cmd; /* a malformed host window: touch nothing */
+    /* A malformed host window: touch nothing. Nor a real host's bridge, which
+     * refuses what is written to it, so that its BARs cannot be sized. */
+    if (sh->no_placement || (sh->preassigned && (d->header & 0x7F) == 1)) {
+        d->pub.master = cmd;
         return;
     }
     dev_cfg_w(sh, d, CFG_COMMAND, 2, (ULONG)(cmd & ~CMD_MEMORY));
@@ -842,50 +847,66 @@ static BOOL record_function(struct PcieShared *sh, UBYTE bus, UBYTE dev,
     return TRUE;
 }
 
-/* Bus 0 only, flat (section 4): devices 0-31, function 0 always,
- * functions 1-7 only under the multifunction header bit. */
-static void scan_bus0(struct PcieShared *sh)
+/* One bus (section 4): devices 0-31, function 0 always, functions 1-7 only
+ * under the multifunction header bit. FALSE: the device cap was reached. */
+static BOOL scan_bus(struct PcieShared *sh, UBYTE bus, ULONG *next_free)
 {
-    ULONG next_free = sh->win_base;
     UWORD dev;
 
     for (dev = 0; dev < 32; dev++) {
-        ULONG vd = cfg_cycle(sh, 0, (UBYTE)dev, 0, CFG_VENDOR_DEVICE, 4,
-                             PCIB_OP_READ, 0);
-        UBYTE hdr;
+        UBYTE fn, fns = 1;
 
-        if ((UWORD)(vd & 0xFFFFUL) == 0xFFFF)
-            continue;
-        if (!record_function(sh, 0, (UBYTE)dev, 0, &next_free)) {
-            dbg("pcie.library: device cap (%ld) reached\n",
-                (LONG)PCIE_MAX_DEVS);
-            return;
-        }
-        hdr = (UBYTE)cfg_cycle(sh, 0, (UBYTE)dev, 0, CFG_HEADER_TYPE, 1,
-                               PCIB_OP_READ, 0);
-        if (hdr & 0x80) {
-            UBYTE fn;
-            for (fn = 1; fn < 8; fn++) {
-                ULONG v = cfg_cycle(sh, 0, (UBYTE)dev, fn, CFG_VENDOR_DEVICE,
-                                    4, PCIB_OP_READ, 0);
-                if ((UWORD)(v & 0xFFFFUL) == 0xFFFF)
-                    continue;
-                if (!record_function(sh, 0, (UBYTE)dev, fn, &next_free)) {
-                    dbg("pcie.library: device cap (%ld) reached\n",
-                        (LONG)PCIE_MAX_DEVS);
-                    return;
-                }
+        for (fn = 0; fn < fns; fn++) {
+            ULONG vd = cfg_cycle(sh, bus, (UBYTE)dev, fn, CFG_VENDOR_DEVICE,
+                                 4, PCIB_OP_READ, 0);
+
+            if ((UWORD)(vd & 0xFFFFUL) == 0xFFFF)
+                continue; /* without function 0, no others */
+            if (!record_function(sh, bus, (UBYTE)dev, fn, next_free)) {
+                dbg("pcie.library: device cap (%ld) reached\n",
+                    (LONG)PCIE_MAX_DEVS);
+                return FALSE;
             }
+            if (fn == 0 && (sh->devs[sh->ndevs - 1].header & 0x80))
+                fns = 8;
         }
     }
-
+    return TRUE;
 }
 
-static void enumerate_bus0(struct PcieShared *sh)
+/* The bus behind a bridge, or 0. Only where firmware has numbered the buses and
+ * placed what is on them: this library programs no bridge. A bus is always
+ * numbered higher than the one its bridge is on, and has one bridge. */
+static UBYTE bus_behind(struct PcieShared *sh, ULONG at)
 {
+    struct PcieDev *d = &sh->devs[at];
+    UBYTE behind;
     ULONG i;
 
-    scan_bus0(sh); /* may stop early at the device cap */
+    if (!sh->preassigned || (d->header & 0x7F) != 1)
+        return 0;
+    behind = (UBYTE)dev_cfg(sh, d, CFG_SECONDARY_BUS, 1);
+    if (behind <= d->bus)
+        return 0;
+    for (i = 0; i < sh->ndevs; i++) {
+        if (sh->devs[i].bus == behind)
+            return 0;
+    }
+    return behind;
+}
+
+/* Bus 0, and those behind the bridges found so far, theirs after them. */
+static void enumerate(struct PcieShared *sh)
+{
+    ULONG i, next_free = sh->win_base;
+    BOOL room = scan_bus(sh, 0, &next_free);
+
+    for (i = 0; room && i < sh->ndevs; i++) {
+        UBYTE behind = bus_behind(sh, i);
+
+        if (behind)
+            room = scan_bus(sh, behind, &next_free);
+    }
 
     /* Link the (private) next/pred pointers in enumeration order, on
      * every exit path of the scan. */
@@ -2388,7 +2409,7 @@ static struct Library *init_resident(APTR seglist __asm("a0"),
         dbg("pcie.library: the host takes MSI and MSI-X%s\n",
             result == PCIE_OK ? "" : ", but a function does not stop sending");
     }
-    enumerate_bus0(sh);
+    enumerate(sh);
     map_bars(sh);
 
     sh->ports_server.is_Node.ln_Type = NT_INTERRUPT;

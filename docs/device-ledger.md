@@ -465,7 +465,7 @@ UEFI board takes `pci = prometheus` in `M68K.CFG` (`docs/pci-library.md` §2a); 
 `docs/pcie-library.md` §14.
 
 **Aperture slices (2026-12-13).** `FEATURES` bit 3 `SLICES`: with
-`SLICE_CONTROL` set, the 8 MB aperture becomes 16 slices of 512 KB, each
+`SLICE_CONTROL` set, the 8 MB aperture becomes 128 slices of 64 KB (16 of 512 KB until 2026-12-25), each
 mapping to its own 64-bit PCI address (`SLICE_TABLE` at `0x100`), so a
 guest library keeps every firmware-placed BAR, including 64-bit BARs above
 4 GiB. Off at reset; the card advertises it whatever the backend.
@@ -489,6 +489,11 @@ board has it on x86, not on ARM yet; the hosted virtual bus has none. `prometheu
 3.3 uses it, `pcie.library` does not. With it a driver from the Prometheus' own time runs
 as released, `openpci_8139.device` of 2005 (`docs/pci-library.md` §2b). New shared drivers
 still do no port I/O (the rule above): ARM does not have it. See `docs/pcibridge-protocol.md` §5b.
+
+**Buses behind bridges (2026-12-25).** No register changed: `CFG_ADDR` always had the bus.
+The UEFI board gives the guest every bus behind bus 0, and turns the bridges to them on;
+`pcie.library` 3.2 and `prometheus.library` 3.4 enumerate them (`docs/pcie-library.md`
+§14.3). The simulated bus stays flat.
 
 **Cards older than PCI 2.3 (2026-12-25).** No register changed. On x86 the UEFI
 board also reports the lines of functions that cannot tell in config space

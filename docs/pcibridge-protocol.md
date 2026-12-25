@@ -36,7 +36,7 @@ One Zorro III AUTOCONFIG board:
 | `er_Type` | `ERT_ZORROIII` (extended-table code 0 → 16 MB window, same as every other Zorro III board here) |
 | `er_Flags` | `ERFF_ZORRO_III \| ERFF_EXTENDED` |
 | `er_InitDiagVec` | `0` — no DiagArea. Stage 2's `pci.library` is disk-loaded first; whether it ever moves into a board ROM is that increment's decision, not this one's. |
-| Window size | 16 MB: the register file in the first `0x80` bytes (`0x00`–`0x28` the original registers, `0x28`–`0x80` the host-layout registers of §4a), the board ROM (pcie personality) at `0x1000`, the BAR aperture as the upper 8 MB (`0x800000`–`0xFFFFFF`), and everything between them unimplemented board space (reads `0`, writes discarded) — room for the register file to grow, the same posture `rtgboard`'s register/VRAM split documents. |
+| Window size | 16 MB: the register file in the first `0x500` bytes (`0x00`–`0x28` the original registers, `0x28`–`0x80` the host-layout registers of §4a, then slices and messages), the board ROM (pcie personality) at `0x1000`, the BAR aperture as the upper 8 MB (`0x800000`–`0xFFFFFF`), and everything between them unimplemented board space (reads `0`, writes discarded) — room for the register file to grow, the same posture `rtgboard`'s register/VRAM split documents. |
 
 ### Personalities
 
@@ -56,7 +56,7 @@ product `7`; only the first carries a **board ROM**: `ERTF_DIAGVALID`,
 `er_InitDiagVec = 0x1000`, and the DiagArea ROM
 (`assets/pcie-rom/pcie-diagrom.bin`) served read-only byte-for-byte from
 `0x1000` in the otherwise unimplemented gap between the register file
-(`0x00`–`0x80`) and the aperture (`0x800000`). Writes there are discarded
+(`0x00`–`0x500`) and the aperture (`0x800000`). Writes there are discarded
 and the other personalities serve nothing at those offsets. See
 `docs/pcie-library.md` §10 for what the ROM does.
 
@@ -183,7 +183,7 @@ Anything not listed reads `0` and discards writes.
 | `0x34` | `DMA_COUNT` | u32 | R | number of valid `DMA_TABLE` entries (`0` unless `DMA_MAP`) |
 | `0x40`–`0x7F` | `DMA_TABLE` | 4 × 16 B | R | per RAM region: `guest_base`, `len`, `bus_base_hi`, `bus_base_lo` (u32 each, big-endian lanes) |
 | `0x80` | `SLICE_CONTROL` | byte | RW | bit 0: the aperture is sliced (§5a). `0` at reset — the banked aperture of §5. Other bits read `0` |
-| `0x84` | `SLICE_COUNT` | u32 | R | number of slices, `16` (each `0x80000` bytes, 512 KB) |
+| `0x84` | `SLICE_COUNT` | u32 | R | number of slices, `128` (each `0x10000` bytes, 64 KB). `16` of 512 KB before 2026-12-25 |
 | `0x90` | `MSG_FUNCTION` | u32 | RW | the function the next `MSG_OP` is about, folded like `CFG_ADDR` with offset 0 (§8a) |
 | `0x94` | `MSG_COUNT` | u32 | RW | vectors to allocate: least in bits 31–16, most in bits 15–0 |
 | `0x98` | `MSG_SLOTS` | u32 | RW | the slots an allocation gave, one bit each, or those to open or close |
@@ -192,7 +192,7 @@ Anything not listed reads `0` and discards writes.
 | `0xA4` | `MSG_PENDING` | u32 | RW | slots whose message has come. Write 1 to clear |
 | `0xA8` | `MSG_ENABLE` | u32 | RW | which `MSG_PENDING` bits assert `INT2` |
 | `0xAC` | `MSG_TEST` | u32 | W | diagnostic: a 1 acts like a message for that slot, if a function holds it. Reads `0` |
-| `0x100`–`0x17F` | `SLICE_TABLE` | 16 × 8 B | RW | per slice: `base_hi`, `base_lo` (u32 each, big-endian lanes), the 64-bit PCI address the slice starts at. Byte-writable; takes effect on the next aperture access |
+| `0x100`–`0x4FF` | `SLICE_TABLE` | 128 × 8 B | RW | per slice: `base_hi`, `base_lo` (u32 each, big-endian lanes), the 64-bit PCI address the slice starts at. Byte-writable; takes effect on the next aperture access |
 | `0x400000`–`0x40FFFF` | port window | — | RW (byte, word, long) | PCI I/O space, with `PORTS` (§5b) |
 | `0x800000`–`0xFFFFFF` | BAR aperture | — | RW (byte, word, long — §5) | 8 MB banked window into PCI memory space (§5) |
 
@@ -281,7 +281,7 @@ probe-and-size machinery it will use.
 ## 5a. Aperture slices
 
 With bit 0 of `SLICE_CONTROL` set, the aperture is `SLICE_COUNT` equal
-slices of `SLICE_BYTES = 0x80000` (512 KB) instead of one bank: aperture
+slices of `SLICE_BYTES = 0x10000` (64 KB) instead of one bank: aperture
 offset `k` reaches PCI address `SLICE_TABLE[k / SLICE_BYTES] + k %
 SLICE_BYTES`, where the table entry is the full 64-bit `base_hi:base_lo`.
 `APERTURE_BASE` is ignored while slicing is on, and keeps its value for
@@ -296,7 +296,7 @@ in one slice, since slices are a multiple of every access width).
 
 What the guest does with it (`docs/pcie-library.md` §14.3): each BAR the
 library maps gets a run of consecutive slices whose bases are consecutive
-512 KB steps from the BAR's address rounded down, so a BAR anywhere in
+64 KB steps from the BAR's address rounded down, so a BAR anywhere in
 64-bit space, and BARs scattered across firmware's window, are all
 reachable at once. The CPU address of BAR byte `b` is then aperture base +
 `slice * SLICE_BYTES + (bar_address % SLICE_BYTES) + b`.
@@ -306,6 +306,12 @@ own address decoding, not a statement about the bus behind it, and on a
 backend whose memory space is all 32-bit it is merely a more flexible
 bank. A library that never sets `SLICE_CONTROL` (`prometheus.library` on a simulated bus, or
 `pcie.library` on a card without the bit) sees exactly §5.
+
+**Count and size are the card's to say**: a library takes them from `SLICE_COUNT`, and
+one that cannot track so many must not slice. They were 16 of 512 KB until 2026-12-25. Behind
+bridges, whose windows begin at whole megabytes, every card needs a slice of its own for a few KB of
+registers: in QEMU, with 16 more cards behind root ports, the network card got none and did not work.
+`prometheus.library` before 3.4 stops at 16, says so, and has no BARs on such a card.
 
 ## 5b. The port window
 
@@ -333,7 +339,7 @@ memory, at an address that its firmware names. The backend asks the board for tw
 a read and a write (`HostPorts`), so that is what ARM would add. The hosted runner's simulated bus
 has no ports.
 
-The register file now runs to `0x17F`; everything up to the aperture at
+The register file now runs to `0x4FF`; everything up to the aperture at
 `0x800000` that is not listed in §4 still reads `0` and discards writes.
 
 ## 6. Config cycles: what `CFG_OP` checks, in order

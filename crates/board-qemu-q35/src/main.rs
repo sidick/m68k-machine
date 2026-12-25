@@ -780,11 +780,17 @@ fn boot_guest(
                 in_use.extend(handles.unwrap_or_default());
             }
             let shown = interactive::Display::handle();
-            for h in boot::find_handles::<GraphicsOutput>().unwrap_or_default() {
+            let displays = boot::find_handles::<GraphicsOutput>().unwrap_or_default();
+            // Firmware's console splitter is no device: it shows the picture on all the
+            // others, so the card with the screen is one of them.
+            let on_all = shown.is_some_and(|h| !pci::is_a_device(h));
+            for &h in &displays {
                 print_line(&format!(
                     "display: GOP on {}{}",
                     pci::describe_location(h),
-                    if Some(h) == shown {
+                    if Some(h) == shown && on_all {
+                        " -- the board presents here, which goes to all displays: the host keeps them"
+                    } else if Some(h) == shown {
                         " -- the board presents here"
                     } else {
                         ""
@@ -792,6 +798,9 @@ fn boot_guest(
                 ));
             }
             in_use.extend(shown);
+            if on_all {
+                in_use.extend(displays);
+            }
             if !pci::hand_over(host, &in_use, cfg.old_cards) {
                 print_line("PCI: the bus could not be split safely (above) -- guest gets no PCI");
                 ecam = None;

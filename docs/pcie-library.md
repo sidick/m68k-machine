@@ -229,8 +229,11 @@ even though the bridge is not a BCM2711.
 
 1. Enumerate bus 0 by config cycles, devices 0–31, functions 1–7 only
    where header-type bit 7 says multifunction; vendor `0xFFFF` is
-   absent. Flat bus, no bridge walking (same recorded limitation as
-   `docs/pci-library.md` §2.2). Order is ascending (bus, device,
+   absent. Since 3.2, then the buses behind the bridges found, in the order of the
+   bridges, if the host says that firmware placed the BARs: it has then numbered
+   the buses too, and the library programs no bridge. On the simulated
+   bus it is bus 0 only. A bridge's own BARs are left out on such a host, which refuses writes to
+   bridges. Up to 64 functions, bridges among them. Order is by bus, then ascending (device,
    function); `FindBoard`'s "previous" continuation depends on a
    stable order.
 2. Place BARs under the **host's policy**, read once from the bridge
@@ -1203,16 +1206,16 @@ first client that needed all three of these.
 64-bit prefetchable register BAR at `0x80_0000_8000` (ARM) or
 `0xC0_0000_8000` (q35), far from its 32-bit BARs at `0x1000_2000` /
 `0x8101_2000`. One 8 MB bank cannot hold both, and a 32-bit `APERTURE_BASE`
-cannot reach the first at all. The card now offers 16 slices of 512 KB, each
+cannot reach the first at all. The card now offers 128 slices of 64 KB (16 of 512 KB at first), each
 with its own 64-bit base (`docs/pcibridge-protocol.md` §5a). With slices
 the library keeps every firmware BAR: each gets a run of consecutive slices
-starting at its address rounded down to 512 KB (BARs sharing a run reuse
+starting at its address rounded down to 64 KB (BARs sharing a run reuse
 it), and `base_address[]` is the aperture address of its first byte. The
 smallest BARs go first (since 2026-12-25), so that a big card's frame buffer
 does not take the slices another card's registers need. The price: a BAR of
 8 MB, the whole aperture, is mapped only if it is the only one. Before, it was
 mapped only if it came first, and then no other card had an address. Serial
-narrates the table: `aperture slice 1 -> PCI $00000080:00000000`. A BAR that
+narrates the table: `aperture slice 1 to 1 -> PCI $00000080:00000000`, a line for each run. A BAR that
 finds no free run, or is larger than the aperture, is unmapped and narrated.
 Without `SLICES` the library falls back to the single bank, exactly as
 before.
@@ -1235,11 +1238,19 @@ host itself drives some functions there: the disk `hostblk` serves through
 firmware's Block I/O, the ESP, the GOP display it presents on, the
 virtio input devices it reads. `pci::hand_over` now splits the bus:
 
-- The guest is confined to bus 0, the only bus this library enumerates
-  (`EcamBackend::confine_guest_to_bus`). Everything behind a root port
-  stays the host's, with its firmware driver, and is hidden as below, so a
-  host disk behind a root port is protected too and its INTx never
-  reaches the guest.
+- The guest has bus 0 and, since 2026-12-25, every bus behind it
+  (`EcamBackend::confine_guest_below`), as firmware numbered them. In a real PC most
+  cards are behind a bridge. The rules below hold on all of them, so a disk behind a root port that
+  the host does not use is the guest's now, and firmware's driver lets go of it. The buses
+  of another root bridge stay the host's. Behind a PCIe port only device 0 is shown: there is a link to
+  one device, and some may answer under the other numbers too.
+  Without interactive mode nothing is divided, and the guest still sees bus 0 only.
+- **The bridges between them are turned on** (`EcamBackend::open_bridges`): memory, ports
+  and bus mastering. Firmware need not have done it for a card it has no driver for, and the guest
+  cannot, as it does not write to bridges. A window that nobody set would be at address 0, over
+  the PC's own ports, so it is shut first. A BAR of the bridge's own that is at 0 would answer there
+  as well: that half, memory or ports, then stays off, and the log says so. OVMF leaves them on; with them turned off by hand
+  the card behind them was dead without this, and ran with it.
 
 - The PCI function behind each handle the board uses (found through its
   device path and `EFI_PCI_IO_PROTOCOL.GetLocation`): the disk, the ESP,
@@ -1255,7 +1266,8 @@ virtio input devices it reads. `pci::hand_over` now splits the bus:
   its firmware driver will not let go, has all its functions hidden (any
   bridge among them aside), with none disconnected: a guest scan that finds function 0 absent never looks at
   functions 1–7. Function 0 is disconnected first so that this can be
-  decided before the siblings are touched.
+  decided before the siblings are touched. The guest does not find a bridge among them
+  either, so the buses behind that one stay the host's.
 - **What the host keeps is what it uses, and no more** (owner's direction, 2026-12-25): the guest
   is this machine's operating system, so it is not kept from hardware for the PC's
   safety. The SMBus controller is the guest's, for one.
@@ -1270,7 +1282,7 @@ virtio input devices it reads. `pci::hand_over` now splits the bus:
   drive one device. A function whose driver will not let go is hidden
   instead.
 - Everything the host keeps is hidden before any driver is disconnected. If
-  one cannot be hidden (the list is capped at 16), the guest gets no PCI at
+  one cannot be hidden (the list is capped at 64), the guest gets no PCI at
   all, and no firmware driver has been touched. A full list met later, at a
   refusing driver, also ends with no PCI, and stops before any further
   disconnect. The serial log lists every function and its fate.
@@ -1289,7 +1301,11 @@ to the chipset canvas at first, which left the pointer in the RTG screen's
 top-left corner. Fixed the same day: `docs/input-protocol.md` §16.) Which display the board presents on is firmware's first GOP handle:
 in both runs it was not on PCI (ARM's `ramfb`, or firmware's console
 splitter), or the VGA on q35, so the GPU went to the guest. A firmware that
-listed the GPU first would make the board keep it, and say so in the log.
+listed the GPU first would make the board keep it, and say so in the log. Since 2026-12-25, when
+the first is the console splitter, the host keeps every function with a GOP: the splitter
+shows on all of them, and in a real PC the one with the screen is usually behind a root port,
+which is the guest's now. So a guest's GPU needs another display beside it that firmware
+lists as a device, as ARM's `ramfb` is.
 
 ### 14.4 Real message interrupts on x86
 
@@ -1344,7 +1360,8 @@ So in interactive mode the board now moves the guest's 64-bit BARs from above
 4 GiB to free room in the window the bridge tells the guest of (`WINDOW_BASE`), if
 that is the one of bus 0's root bridge, after firmware's drivers
 have let go and before the guest sees the bus (`pci::lower_bars`,
-`EcamBackend::move_bar`). What is free it learns from firmware
+`EcamBackend::move_bar`). Behind a bridge the room is what that bridge passes on, within the
+same window. What is free it learns from firmware
 (`EFI_PCI_IO_PROTOCOL.GetBarAttributes`, which has every BAR's size) and from the
 bridges' ranges, so no function that is in use is touched. It moves nothing
 if a BAR in the window is not among those firmware reports, or an expansion ROM
@@ -1437,8 +1454,10 @@ Not proven, or not there:
   when the board sets up is not seen until it rises again. And had firmware used the 8259 itself,
   which OVMF does not, an input that caught something would look up until
   the card's first interrupt.
-- **Cards behind a bridge.** The guest has bus 0 only (§14.3). In a real PC a PCI slot is
-  behind a bridge; a card passed through to QEMU can be put on bus 0.
+- **Cards behind a bridge, on real hardware.** `BEHIND=bridge scripts/test-q35-prismnet.sh` has the
+  network card behind a PCI bridge behind a root port, and the boot disk behind another
+  root port, in QEMU, by hand: both libraries, all kinds of interrupts, on x86 and (this library) ARM. Not
+  tried: a real bridge, and one whose window has no room for what is moved.
 - **The period drivers.** Their library, `prometheus.library`, runs on the real bus
   (`docs/pci-library.md` §2a). One has been tried and runs in QEMU, for the RTL8139 (§2b there).
 - **Port I/O by this library.** The bridge has a port window on x86 since 2026-12-25

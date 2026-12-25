@@ -48,7 +48,7 @@
 //! | `0x28`..`0x80` | host layout and DMA map ([`reg::FEATURES`] on) | u32 | R |
 //! | `0x80`..`0x88` | [`reg::SLICE_CONTROL`], [`reg::SLICE_COUNT`] | u32 | RW, R |
 //! | `0x90`..`0xB0` | message interrupts ([`reg::MSG_FUNCTION`] on) | u32, byte | see below |
-//! | `0x100`..`0x180` | [`reg::SLICE_TABLE`] | 16 × two u32 | RW |
+//! | `0x100`..`0x500` | [`reg::SLICE_TABLE`] | 128 × two u32 | RW |
 //! | [`PORT_WINDOW_OFFSET`]`..+`[`PORT_WINDOW_BYTES`] | I/O ports ([`features::PORTS`]) | byte, word, long | RW |
 //! | [`APERTURE_BASE_OFFSET`]`..`[`super::pcibridge::WINDOW_BYTES`] | BAR aperture | byte, word, long | RW |
 //!
@@ -117,7 +117,7 @@
 //! all. A slice whose base plus offset would pass `u64::MAX` maps nothing:
 //! reads all-ones, writes discarded, the backend never asked. A naturally
 //! aligned access of at most 4 bytes cannot straddle two slices (slices
-//! are 512 KB-aligned within the aperture), so the sized path needs no
+//! are 64 KB-aligned within the aperture), so the sized path needs no
 //! split. Off (the reset state, and what a guest library with BARs of its own wants),
 //! [`reg::APERTURE_BASE`] alone applies, unchanged. The slices are this
 //! card's own machinery, not a host decision, so [`features::SLICES`] is
@@ -342,10 +342,11 @@ impl Personality {
 pub const DIAG_ROM: &[u8] = include_bytes!("../../../assets/pcie-rom/pcie-diagrom.bin");
 
 /// Where [`DIAG_ROM`] sits within the board window — the value
-/// `er_InitDiagVec` advertises. Past the register file (which ends at
-/// `0x80`: the original registers to `0x28`, then the host-layout ones), far below the BAR aperture at `0x800000`; kept in step with the
+/// `er_InitDiagVec` advertises. Past the register file (which ends with
+/// [`reg::SLICE_TABLE`]), far below the BAR aperture at `0x800000`; kept in step with the
 /// loader's own `PCIE_ROM_BASE` by `scripts/build-pcie-rom.sh`.
 pub const ROM_BASE: u32 = 0x1000;
+const _: () = assert!(reg::SLICE_TABLE + 8 * SLICE_COUNT as u32 <= ROM_BASE);
 
 /// The Zorro III AUTOCONFIG window: 16 MB, extended-table code 0 — see
 /// `hostblk.rs`/`rtgboard.rs`'s module docs for why a 16 MB Zorro III
@@ -531,8 +532,9 @@ pub mod msg_status {
     pub const OK: u8 = 1;
 }
 
-/// Number of aperture slices ([`reg::SLICE_TABLE`]).
-pub const SLICE_COUNT: usize = 16;
+/// Number of aperture slices ([`reg::SLICE_TABLE`]). Many small ones, as most cards need
+/// one for a few KB of registers, and behind bridges they lie far apart.
+pub const SLICE_COUNT: usize = 128;
 
 /// Bytes each aperture slice covers: the 8 MB aperture split
 /// [`SLICE_COUNT`] ways.
@@ -2400,10 +2402,10 @@ mod tests {
     }
 
     #[test]
-    fn the_card_offers_sixteen_slices_of_half_a_megabyte_whatever_the_backend() {
+    fn the_card_offers_128_slices_of_64_kb_whatever_the_backend() {
         let mut r = Recorder::default();
         let mut dev = PciBridge::new(&mut r);
-        assert_eq!(SLICE_BYTES, 0x8_0000);
+        assert_eq!(SLICE_BYTES, 0x1_0000);
         assert_eq!(
             SLICE_BYTES * SLICE_COUNT as u32,
             WINDOW_BYTES - APERTURE_BASE_OFFSET
@@ -2422,12 +2424,12 @@ mod tests {
         let mut r = Recorder::default();
         let mut dev = PciBridge::new(&mut r);
         set_slice(&mut dev, 0, 0x0000_00C0_0000_0000);
-        set_slice(&mut dev, 15, 0x1234_5678_9ABC_DEF0);
-        dev.write(reg::SLICE_TABLE + 8 * 15 + 7, 0x01); // one byte of the low half
+        set_slice(&mut dev, 127, 0x1234_5678_9ABC_DEF0);
+        dev.write(reg::SLICE_TABLE + 8 * 127 + 7, 0x01); // one byte of the low half
         assert_eq!(rd32(&mut dev, reg::SLICE_TABLE), 0xC0);
         assert_eq!(rd32(&mut dev, reg::SLICE_TABLE + 4), 0);
-        assert_eq!(rd32(&mut dev, reg::SLICE_TABLE + 8 * 15), 0x1234_5678);
-        assert_eq!(rd32(&mut dev, reg::SLICE_TABLE + 8 * 15 + 4), 0x9ABC_DE01);
+        assert_eq!(rd32(&mut dev, reg::SLICE_TABLE + 8 * 127), 0x1234_5678);
+        assert_eq!(rd32(&mut dev, reg::SLICE_TABLE + 8 * 127 + 4), 0x9ABC_DE01);
         assert_eq!(rd32(&mut dev, reg::SLICE_TABLE + 8), 0, "untouched entry");
     }
 
