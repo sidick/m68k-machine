@@ -669,10 +669,11 @@ void vnet_isr_handler(struct VNetBase *base)
 {
     UBYTE isr;
 
-    if (!base->Ready)
-        return;
-
-    /* Read-to-clear (virtio spec 4.1.4.5): this single access is also
+    /* No test of Ready here. The server is in the chain only while all it uses
+     * is set up, and the card may interrupt from DRIVER_OK on: unanswered, its
+     * line would stay up and INT2 come again and again.
+     *
+     * Read-to-clear (virtio spec 4.1.4.5): this single access is also
      * what deasserts the level-triggered INTx line at the device (task
      * brief: "the ISR read does it") -- never touch INTX_ENABLE here,
      * that register belongs to prometheus.library (docs/pci-library.md
@@ -1190,8 +1191,7 @@ static BPTR VNetExpungeInternal(struct VNetBase *base)
             Prm_RemIntServer(base->Board, &base->IntServer);
             base->IntServerAdded = FALSE;
         }
-        /* Whatever comes of it, no more opens. Not before the server is gone:
-         * it would no longer answer the card, whose line would stay up. */
+        /* Whatever comes of it, no more opens. */
         base->Ready = FALSE;
 
         /* A device still running would go on writing into the buffers: stay,
