@@ -1057,7 +1057,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
                 return setup_error(
                     console,
                     format!(
-                        "--fast-ram-at {base:#x}: {mb} MB has to be at a multiple of 4 KB \
+                        "--fast-ram-at {base:#x}: {mb} MB has to be at a multiple of 64 KB \
                          from 16 MB on, and end below 2 GB"
                     ),
                 );

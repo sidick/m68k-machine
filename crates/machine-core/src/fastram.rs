@@ -154,11 +154,13 @@ fn extended_size_bytes(code: u8) -> u32 {
 /// map, and below 2 GB, where Emu68's drivers stop looking for memory.
 pub const UNBOARDED_RANGE: core::ops::Range<u64> = 0x0100_0000..0x8000_0000;
 
-/// Whether `len` bytes at `base` can be fast RAM without a board.
+/// Whether `len` bytes at `base` can be fast RAM without a board. It is whole pages of 64 KB, as
+/// a Zorro III board is: the hosted runner sorts the address space into those.
 pub fn fits_unboarded(base: u64, len: u64) -> bool {
     len != 0
         && base >= UNBOARDED_RANGE.start
-        && base.is_multiple_of(0x1000)
+        && base.is_multiple_of(0x1_0000)
+        && len.is_multiple_of(0x1_0000)
         && base
             .checked_add(len)
             .is_some_and(|end| end <= UNBOARDED_RANGE.end)

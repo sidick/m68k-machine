@@ -3720,17 +3720,17 @@ mod tests {
         let mut ram = boxed_chip_ram();
         let rom = vec![0u8; ROM_WINDOW_SIZE];
         let mut fast = vec![0u8; 0x2_0000];
-        let mut bus = new_bus(&mut ram, &rom).with_fast_ram_at(&mut fast, 0x0BB6_C000);
-        assert_eq!(bus.autoconfig.board_at(0x0BB6_C000), None);
-        assert_eq!(bus.fast_ram_window(), Some((0x0BB6_C000, 0x2_0000)));
+        let mut bus = new_bus(&mut ram, &rom).with_fast_ram_at(&mut fast, 0x0BB6_0000);
+        assert_eq!(bus.autoconfig.board_at(0x0BB6_0000), None);
+        assert_eq!(bus.fast_ram_window(), Some((0x0BB6_0000, 0x2_0000)));
         assert!(!bus.fast_ram_may_go(), "no board is waiting");
-        bus.write_long(0x0BB8_BFFC, 0x1234_5678);
+        bus.write_long(0x0BB7_FFFC, 0x1234_5678);
         bus.reset_devices();
-        assert_eq!(bus.read_long(0x0BB8_BFFC), 0x1234_5678);
-        assert_eq!(bus.read_byte(0x0BB8_C000), OPEN_BUS_BYTE);
-        assert_eq!(bus.read_byte(0x0BB6_BFFF), OPEN_BUS_BYTE);
+        assert_eq!(bus.read_long(0x0BB7_FFFC), 0x1234_5678);
+        assert_eq!(bus.read_byte(0x0BB8_0000), OPEN_BUS_BYTE);
+        assert_eq!(bus.read_byte(0x0BB5_FFFF), OPEN_BUS_BYTE);
         let tree = bus.machine_description();
-        assert_eq!(tree.unannounced, Some(0x0BB6_C000));
+        assert_eq!(tree.unannounced, Some(0x0BB6_0000));
         assert_eq!(
             tree.memory[0].0, CHIP_RAM_BASE,
             "no PCI says it is the same there"

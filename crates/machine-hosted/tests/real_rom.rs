@@ -5973,7 +5973,7 @@ fn kickstart_3_2_2_a1200_is_told_of_fast_ram_without_a_board() {
     }
     for (at, added) in [
         ("0x10000000", true),
-        ("0x0bb6c000", true), // not on a 64 KB page of the direct map
+        ("0x0bb60000", true),
         ("0x60000000", true),
         ("0x40000000", false), // where the first board goes
     ] {

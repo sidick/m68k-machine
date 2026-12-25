@@ -486,9 +486,7 @@ pub fn build_page_table(
             pages[page] = PageType::Io;
         }
         if let Some((_, len)) = fast_ram_mapped.filter(|&(b, l)| b == base && l != 0) {
-            // Only whole pages of it.
-            let first = (base as usize).div_ceil(1 << PAGE_BITS);
-            for page in first..page_of(base + len) {
+            for page in page_of(base)..page_of(base + len) {
                 pages[page] = PageType::Ram;
             }
         }
@@ -753,8 +751,7 @@ impl DirectMap {
             // is left `Io` by `rebuild` and served through
             // `MachineBus` instead.
             let mapped_len = len - (len % (1 << PAGE_BITS));
-            // Nor can RAM that starts inside a page.
-            if mapped_len > 0 && base.is_multiple_of(1 << PAGE_BITS) {
+            if mapped_len > 0 {
                 if let Err(e) = self.alias(fd, base, mapped_len) {
                     eprintln!(
                         "direct map: aliasing fast RAM at {base:#010x} ({mapped_len} bytes) \
@@ -1055,16 +1052,6 @@ mod tests {
         assert_eq!(dm.page_type_at(base + 256 * 1024 - 1), PageType::Ram);
         assert_eq!(dm.page_type_at(base + 256 * 1024), PageType::OpenBus);
         assert!(matches!(dm.read_word(base + 2), ReadOutcome::Ram(0x1234)));
-
-        // Nothing past its end, or before its start, is RAM: a replay would look there.
-        let mut chip = ShmRegion::create(CHIP_RAM_SIZE).unwrap();
-        let mut fast = vec![0u8; 256 * 1024];
-        let base = 0x0BB6_C000;
-        let bus = new_chip_and_bus(&mut chip, &rom).with_fast_ram_at(&mut fast, base);
-        let pages = build_page_table(&bus, true, bus.fast_ram_window());
-        let types = [0x0BB5, 0x0BB6, 0x0BB7, 0x0BB9, 0x0BBA, 0x0BBB].map(|p: usize| pages[p]);
-        use PageType::{Io, OpenBus, Ram};
-        assert_eq!(types, [OpenBus, Io, Ram, Ram, Io, OpenBus]);
     }
 
     /// Degradation path (a) from the review that found this bug: fast
