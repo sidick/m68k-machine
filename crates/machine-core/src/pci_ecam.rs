@@ -188,6 +188,7 @@ const OFF_COMMAND: u16 = 0x04;
 const OFF_STATUS: u16 = 0x06;
 const OFF_BASE_CLASS: u16 = 0x0B;
 const OFF_HEADER_TYPE: u16 = 0x0E;
+const OFF_CAPABILITIES: u16 = 0x34;
 const OFF_INT_LINE: u16 = 0x3C;
 const OFF_INT_PIN: u16 = 0x3D;
 const STATUS_INTX: u32 = 1 << 3;
@@ -309,6 +310,8 @@ pub struct EcamBackend<M: Mmio> {
     hidden_count: usize,
     /// One bit for each bus that the guest has. `None`: all.
     guest_buses: Option<[u32; 8]>,
+    /// Those of them that are a link to one device ([`Self::confine_guest_below`]).
+    links: [u32; 8],
     /// See [`Self::show_only_bus`].
     shown_bus: Option<u8>,
     layout: Option<HostLayout>,
@@ -355,6 +358,7 @@ impl<M: Mmio> EcamBackend<M> {
             hidden: [(NO_FUNCTION.bdf, false); MAX_HIDDEN],
             hidden_count: 0,
             guest_buses: None,
+            links: [0; 8],
             shown_bus: None,
             layout: None,
             messages: None,
@@ -717,6 +721,10 @@ impl<M: Mmio> EcamBackend<M> {
 
     /// As [`Self::confine_guest_to_bus`], with every bus behind it: those that firmware
     /// gave to its bridges, and to theirs (module docs, "Bridges").
+    ///
+    /// Behind a PCIe port there is a link to one device, 0. It may answer under
+    /// the other numbers as well, and would be there again, not hidden with the first. So
+    /// those are hidden.
     pub fn confine_guest_below(&mut self, bus: u8) {
         let mut buses = [0; 8];
         buses[usize::from(bus / 32)] |= 1 << (bus % 32);
@@ -726,8 +734,11 @@ impl<M: Mmio> EcamBackend<M> {
                 continue;
             }
             for place in 0..=u8::MAX {
-                if let Some((_, behind)) = self.bridge_at(from, place) {
+                if let Some((bridge, behind)) = self.bridge_at(from, place) {
                     buses[usize::from(behind / 32)] |= 1 << (behind % 32);
+                    if self.is_port(bridge) {
+                        self.links[usize::from(behind / 32)] |= 1 << (behind % 32);
+                    }
                 }
             }
         }
@@ -754,6 +765,30 @@ impl<M: Mmio> EcamBackend<M> {
         (0..=u8::MAX).filter(move |b| buses[usize::from(b / 32)] >> (b % 32) & 1 != 0)
     }
 
+    /// Whether a bridge is a PCIe port with a link behind it: a root port, or a
+    /// switch's downstream port.
+    fn is_port(&mut self, bdf: Bdf) -> bool {
+        const HAS_CAPABILITIES: u32 = 1 << 4;
+        const PCI_EXPRESS: u32 = 0x10;
+        let (w8, w16) = (AccessWidth::W8, AccessWidth::W16);
+        if self.cfg_read(bdf, OFF_STATUS, w16) & HAS_CAPABILITIES == 0 {
+            return false;
+        }
+        let mut at = self.cfg_read(bdf, OFF_CAPABILITIES, w8) as u16 & !3;
+        // As many as there is room for, should the list go round.
+        for _ in 0..48 {
+            if at < 0x40 {
+                break;
+            }
+            if self.cfg_read(bdf, at, w8) == PCI_EXPRESS {
+                let kind = self.cfg_read(bdf, at + 2, w16) >> 4 & 0xF;
+                return kind == 4 || kind == 6;
+            }
+            at = self.cfg_read(bdf, at + 1, w8) as u16 & !3;
+        }
+        false
+    }
+
     /// The bridge to another PCI bus at a place on `bus`, and the number of that bus.
     /// `None` if firmware gave it none.
     fn bridge_at(&mut self, bus: u8, place: u8) -> Option<(Bdf, u8)> {
@@ -764,7 +799,8 @@ impl<M: Mmio> EcamBackend<M> {
         };
         let first = Bdf { function: 0, ..bdf };
         let header = |b: &mut Self, f| b.cfg_read(f, OFF_HEADER_TYPE, AccessWidth::W8);
-        if self.cfg_read(first, OFF_VENDOR, AccessWidth::W16) == 0xFFFF
+        if self.is_beside_link(bdf)
+            || self.cfg_read(first, OFF_VENDOR, AccessWidth::W16) == 0xFFFF
             || (bdf.function != 0 && header(self, first) & 0x80 == 0)
             || self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16) == 0xFFFF
             || header(self, bdf) & 0x7F != 1
@@ -872,10 +908,14 @@ impl<M: Mmio> EcamBackend<M> {
         }
     }
 
+    fn is_beside_link(&self, bdf: Bdf) -> bool {
+        bdf.device != 0 && self.links[usize::from(bdf.bus / 32)] >> (bdf.bus % 32) & 1 != 0
+    }
+
     /// Whether `bdf` is off the guest's bus: hidden by [`Self::hide`] or by
     /// [`Self::confine_guest_to_bus`].
     pub fn is_hidden(&self, bdf: Bdf) -> bool {
-        if self.shown_bus.is_some_and(|b| b != bdf.bus) {
+        if self.shown_bus.is_some_and(|b| b != bdf.bus) || self.is_beside_link(bdf) {
             return true;
         }
         self.guest_buses
@@ -2014,6 +2054,33 @@ mod tests {
         assert!(b.hide(bdf(5, 7, 0)));
         assert_eq!(b.config_read(bdf(5, 7, 0), 0, w16), 0xFFFF);
         assert_eq!(b.intx_levels(), 0);
+    }
+
+    #[test]
+    fn behind_a_pcie_port_there_is_one_device_whatever_number_it_answers_to() {
+        // The port's kind, and whether it has a link to one device.
+        for (kind, link) in [(4u8, true), (6, true), (7, false), (8, false)] {
+            let mut host = Host::default();
+            host.bridge((0, 1, 0), 2);
+            let port = host.config.get_mut(&(0, 1, 0)).unwrap();
+            port[6] = 1 << 4;
+            port[0x34] = 0x40;
+            port[0x40..0x42].copy_from_slice(&[0x05, 0x50]); // something else first
+            port[0x50..0x53].copy_from_slice(&[0x10, 0, kind << 4 | 2]);
+            for device in 0..32 {
+                host.function(2, device, 0, 0x10EC, 1, false);
+            }
+            let (mut b, h) = backend(host);
+            b.confine_guest_below(0);
+            assert_eq!(b.polled_functions(), if link { 1 } else { 32 });
+            assert_eq!(b.is_hidden(bdf(2, 1, 0)), link);
+            assert!(b.hide(bdf(2, 0, 0)));
+            h.borrow_mut().log.clear();
+            b.config_write(bdf(2, 1, 0), OFF_COMMAND, AccessWidth::W16, 0);
+            b.reset();
+            let wrote = h.borrow().log.iter().any(|(write, ..)| *write);
+            assert_eq!(wrote, !link, "the host's device under another number");
+        }
     }
 
     #[test]

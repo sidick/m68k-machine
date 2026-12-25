@@ -1242,7 +1242,8 @@ virtio input devices it reads. `pci::hand_over` now splits the bus:
   (`EcamBackend::confine_guest_below`), as firmware numbered them. In a real PC most
   cards are behind a bridge. The rules below hold on all of them, so a disk behind a root port that
   the host does not use is the guest's now, and firmware's driver lets go of it. The buses
-  of another root bridge stay the host's.
+  of another root bridge stay the host's. Behind a PCIe port only device 0 is shown: there is a link to
+  one device, and some may answer under the other numbers too.
   Without interactive mode nothing is divided, and the guest still sees bus 0 only.
 - **The bridges between them are turned on** (`EcamBackend::open_bridges`): memory, ports
   and bus mastering. Firmware need not have done it for a card it has no driver for, and the guest

@@ -720,7 +720,8 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
                 function,
             };
             let id = host.host_config_read(bdf, 0, AccessWidth::W32);
-            if id & 0xFFFF == 0xFFFF {
+            // Nothing is hidden yet but what is no device of its own.
+            if id & 0xFFFF == 0xFFFF || host.is_hidden(bdf) {
                 if function == 0 {
                     break;
                 }
