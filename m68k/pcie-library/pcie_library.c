@@ -629,6 +629,7 @@ static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
 {
     UWORD cmd, orig_cmd;
     BOOL placed = FALSE, unplaced = FALSE;
+    ULONG first_free = *next_free;
     int i, nbars;
 
     /* Offsets 0x10..0x27 are six BARs only in a type-0 header. A type-1
@@ -781,6 +782,7 @@ static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
         for (i = 0; i < 6; i++)
             unmap_bar(d, (ULONG)i);
         placed = FALSE;
+        *next_free = first_free; /* what it was given is the next one's */
     }
 
     /* Bus mastering stays as it was found, for the driver to turn on with
