@@ -465,7 +465,7 @@ UEFI board takes `pci = prometheus` in `M68K.CFG` (`docs/pci-library.md` §2a); 
 `docs/pcie-library.md` §14.
 
 **Aperture slices (2026-12-13).** `FEATURES` bit 3 `SLICES`: with
-`SLICE_CONTROL` set, the 8 MB aperture becomes 16 slices of 512 KB, each
+`SLICE_CONTROL` set, the 8 MB aperture becomes 128 slices of 64 KB (16 of 512 KB until 2026-12-25), each
 mapping to its own 64-bit PCI address (`SLICE_TABLE` at `0x100`), so a
 guest library keeps every firmware-placed BAR, including 64-bit BARs above
 4 GiB. Off at reset; the card advertises it whatever the backend.

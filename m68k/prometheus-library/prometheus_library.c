@@ -404,14 +404,18 @@ static void keep_ports(struct PrometheusBase *base, struct PciFunction *f,
 static void keep_bars(struct PrometheusBase *base, struct PciFunction *f)
 {
     UBYTE header = (UBYTE)(fn_cfg(base, f, PCICFG_HEADER_TYPE, 1) & 0x7F);
-    /* After a bridge's two BARs, or none, come its routing registers. */
-    int nbars = header == 0 ? 6 : header == 1 ? 2 : 0;
+    int nbars = 6;
     ULONG cmd;
     BOOL unplaced = FALSE;
     int i;
 
-    /* A bridge's are the host's, as is its COMMAND. */
-    if (header == 0 && f->Class != PCI_CLASS_BRIDGE)
+    /* Where a bridge has its routing registers. And it refuses what is written to
+     * it, so its own BARs cannot be sized. */
+    if (header != 0)
+        return;
+
+    /* A host bridge's are the host's, as is its COMMAND. */
+    if (f->Class != PCI_CLASS_BRIDGE)
         keep_ports(base, f, nbars);
 
     cmd = fn_cfg(base, f, PCICFG_COMMAND, 2);

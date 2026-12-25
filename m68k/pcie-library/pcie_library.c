@@ -325,7 +325,7 @@ static void read_policy(struct PcieShared *sh)
     if (sh->features & PCIB_FEAT_SLICES) {
         ULONG n = rd_reg(sh, PCIB_SLICE_COUNT), shift = 0;
 
-        while (shift < 5 && (1UL << shift) < n)
+        while (shift < 31 && (1UL << shift) < n)
             shift++;
         if (n != 0 && n == (1UL << shift) && n <= PCIB_SLICES_MAX) {
             sh->sliced = TRUE;
@@ -608,9 +608,11 @@ static void map_bars_sliced(struct PcieShared *sh)
                             s * PCIB_SLICE_ENTRY_BYTES) = sh->slice_hi[s];
         *(volatile ULONG *)(sh->regs + PCIB_SLICE_TABLE +
                             s * PCIB_SLICE_ENTRY_BYTES + 4) = sh->slice_lo[s];
-        if (sh->slice_end[s])
-            dbg("pcie.library: aperture slice %ld -> PCI $%08lx:%08lx\n",
-                (LONG)s, sh->slice_hi[s], sh->slice_lo[s]);
+        if (sh->slice_end[s] &&
+            (s == 0 || sh->slice_end[s] != sh->slice_end[s - 1]))
+            dbg("pcie.library: aperture slice %ld to %ld -> PCI "
+                "$%08lx:%08lx\n", (LONG)s, (LONG)(sh->slice_end[s] - 1UL),
+                sh->slice_hi[s], sh->slice_lo[s]);
     }
     *(volatile ULONG *)(sh->regs + PCIB_SLICE_CONTROL) = 1;
 }
@@ -641,8 +643,10 @@ static void assign_bars(struct PcieShared *sh, struct PcieDev *d,
 
     cmd = (UWORD)dev_cfg(sh, d, CFG_COMMAND, 2);
     orig_cmd = cmd;
-    if (sh->no_placement) {
-        d->pub.master = cmd; /* a malformed host window: touch nothing */
+    /* A malformed host window: touch nothing. Nor a real host's bridge, which
+     * refuses what is written to it, so that its BARs cannot be sized. */
+    if (sh->no_placement || (sh->preassigned && (d->header & 0x7F) == 1)) {
+        d->pub.master = cmd;
         return;
     }
     dev_cfg_w(sh, d, CFG_COMMAND, 2, (ULONG)(cmd & ~CMD_MEMORY));

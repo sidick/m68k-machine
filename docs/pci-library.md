@@ -177,6 +177,8 @@ simulated bus):
 - **`Prm_RemIntServer`** sets the function's `INTx Disable` when its last server
   goes, and before the server leaves the chain.
 
+- **The version goes with the machine's**: 3.4 or later is needed since the aperture has 128
+  slices (`docs/pcibridge-protocol.md` §5a).
 - **Buses behind bridges** (since 3.4) follow bus 0, as firmware numbered them; the library
   programs no bridge. `PRM_SlotNumber` is the device number on its own bus, so two
   boards can have the same: the API has no tag for the bus.

@@ -71,7 +71,7 @@
 #define PCIB_SLICE_COUNT   0x84  /* R:  number of slices */
 #define PCIB_SLICE_TABLE   0x100 /* RW: SLICE_COUNT x 8 bytes: base_hi, base_lo */
 #define PCIB_SLICE_ENTRY_BYTES 8
-#define PCIB_SLICES_MAX    16    /* the most this library will use */
+#define PCIB_SLICES_MAX    128   /* the most this library will use */
 
 /* Message interrupts, MSI and MSI-X (docs/pcibridge-protocol.md section 8a).
  * A slot is one bit; a function's vector n is the n-th lowest slot it holds. */

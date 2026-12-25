@@ -30,7 +30,7 @@ use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 use machine_core::acpi::{find_ecam, EcamRegion, PhysRead};
 use machine_core::pci::{AccessWidth, Bdf, PciBackend};
 use machine_core::pci_ecam::{
-    find_room, EcamBackend, HostLines, HostPorts, MemWindow, Mmio, PortBar,
+    find_room, BridgeState, EcamBackend, HostLines, HostPorts, MemWindow, Mmio, PortBar,
 };
 use machine_core::pcibridge::{
     features, msg_op, msg_status, reg, status, Personality, APERTURE_BASE_OFFSET,
@@ -834,13 +834,18 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
         .filter(|f| !f.bridge && !host.is_hidden(f.bdf))
         .map(|f| f.bdf)
         .collect();
-    host.open_bridges(|b, behind, was_on| {
+    host.open_bridges(|b, behind, state| {
         print_line(&format!(
             "PCI: {:02x}:{:02x}.{}: bus {behind:02x} is behind it{}",
             b.bus,
             b.device,
             b.function,
-            if was_on { "" } else { ", turned on" }
+            match state {
+                BridgeState::WasOn => "",
+                BridgeState::TurnedOn => ", turned on",
+                BridgeState::PartlyOff =>
+                    ", but firmware gave the bridge itself no address: not all of it is turned on",
+            }
         ));
     });
     for bus in guest_buses {

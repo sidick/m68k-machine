@@ -232,7 +232,8 @@ even though the bridge is not a BCM2711.
    absent. Since 3.2, then the buses behind the bridges found, in the order of the
    bridges, if the host says that firmware placed the BARs: it has then numbered
    the buses too, and the library programs no bridge. On the simulated
-   bus it is bus 0 only. Up to 64 functions, bridges among them. Order is by bus, then ascending (device,
+   bus it is bus 0 only. A bridge's own BARs are left out on such a host, which refuses writes to
+   bridges. Up to 64 functions, bridges among them. Order is by bus, then ascending (device,
    function); `FindBoard`'s "previous" continuation depends on a
    stable order.
 2. Place BARs under the **host's policy**, read once from the bridge
@@ -1205,10 +1206,10 @@ first client that needed all three of these.
 64-bit prefetchable register BAR at `0x80_0000_8000` (ARM) or
 `0xC0_0000_8000` (q35), far from its 32-bit BARs at `0x1000_2000` /
 `0x8101_2000`. One 8 MB bank cannot hold both, and a 32-bit `APERTURE_BASE`
-cannot reach the first at all. The card now offers 16 slices of 512 KB, each
+cannot reach the first at all. The card now offers 128 slices of 64 KB (16 of 512 KB at first), each
 with its own 64-bit base (`docs/pcibridge-protocol.md` §5a). With slices
 the library keeps every firmware BAR: each gets a run of consecutive slices
-starting at its address rounded down to 512 KB (BARs sharing a run reuse
+starting at its address rounded down to 64 KB (BARs sharing a run reuse
 it), and `base_address[]` is the aperture address of its first byte. The
 smallest BARs go first (since 2026-12-25), so that a big card's frame buffer
 does not take the slices another card's registers need. The price: a BAR of
@@ -1245,7 +1246,8 @@ virtio input devices it reads. `pci::hand_over` now splits the bus:
 - **The bridges between them are turned on** (`EcamBackend::open_bridges`): memory, ports
   and bus mastering. Firmware need not have done it for a card it has no driver for, and the guest
   cannot, as it does not write to bridges. A window that nobody set would be at address 0, over
-  the PC's own ports, so it is shut first. OVMF leaves them on; with them turned off by hand
+  the PC's own ports, so it is shut first. A BAR of the bridge's own that is at 0 would answer there
+  as well: that half, memory or ports, then stays off, and the log says so. OVMF leaves them on; with them turned off by hand
   the card behind them was dead without this, and ran with it.
 
 - The PCI function behind each handle the board uses (found through its

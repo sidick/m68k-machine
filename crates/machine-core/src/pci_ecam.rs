@@ -242,6 +242,15 @@ struct PortRange {
     last: u16,
 }
 
+/// What became of a bridge in [`EcamBackend::open_bridges`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BridgeState {
+    WasOn,
+    TurnedOn,
+    /// It has a BAR that firmware gave no address. What is behind it may not be reached.
+    PartlyOff,
+}
+
 /// What became of an I/O BAR in [`EcamBackend::set_ports`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortBar {
@@ -759,8 +768,11 @@ impl<M: Mmio> EcamBackend<M> {
     /// Turn on the bridges between the guest's buses, for memory, ports and bus mastering:
     /// firmware may have done so only for what it uses itself, and the guest cannot
     /// (module docs, "Bridges"). `told` hears of each: its place, the bus behind it, and
-    /// whether it was on already.
-    pub fn open_bridges(&mut self, mut told: impl FnMut(Bdf, u8, bool)) {
+    /// what became of it.
+    ///
+    /// Memory or ports stay off if a BAR of the bridge's own for them is at 0: it would
+    /// answer there.
+    pub fn open_bridges(&mut self, mut told: impl FnMut(Bdf, u8, BridgeState)) {
         const ALL: u32 = COMMAND_PORTS | COMMAND_MEMORY | COMMAND_BUS_MASTER;
         let (w8, w16, w32) = (AccessWidth::W8, AccessWidth::W16, AccessWidth::W32);
         for bus in 0..=u8::MAX {
@@ -796,10 +808,51 @@ impl<M: Mmio> EcamBackend<M> {
                         }
                     }
                 }
-                self.bridge_write(bdf, OFF_COMMAND, w16, command | ALL);
-                told(bdf, behind, command & ALL == ALL);
+                let mut on = ALL;
+                for (kind, bar) in self.bridge_bars_at_0(bdf, command) {
+                    if bar {
+                        on &= !kind;
+                    }
+                }
+                self.bridge_write(bdf, OFF_COMMAND, w16, command | on);
+                let state = if command & ALL == ALL {
+                    BridgeState::WasOn
+                } else if (command | on) & ALL == ALL {
+                    BridgeState::TurnedOn
+                } else {
+                    BridgeState::PartlyOff
+                };
+                told(bdf, behind, state);
             }
         }
+    }
+
+    /// Whether a bridge has a BAR of its own, for memory and for ports, that is at 0. Only
+    /// for what `command` has off: a BAR is looked at by writing to it.
+    fn bridge_bars_at_0(&mut self, bdf: Bdf, command: u32) -> [(u32, bool); 2] {
+        let w32 = AccessWidth::W32;
+        let mut found = [(COMMAND_MEMORY, false), (COMMAND_PORTS, false)];
+        let mut offset = 0x10;
+        while offset < 0x18 {
+            let value = self.cfg_read(bdf, offset, w32);
+            let ports = value & 1 != 0;
+            let wide = value & 0b111 == 0b100 && offset == 0x10;
+            let above = if wide {
+                self.cfg_read(bdf, offset + 4, w32)
+            } else {
+                0
+            };
+            let flags = if ports { 0x3 } else { 0xF };
+            let (kind, at_0) = &mut found[usize::from(ports)];
+            if command & *kind == 0 && value & !flags == 0 && above == 0 {
+                self.bridge_write(bdf, offset, w32, u32::MAX);
+                // One that is not there takes no address.
+                *at_0 |= self.cfg_read(bdf, offset, w32) & !flags != 0;
+                self.bridge_write(bdf, offset, w32, value);
+            }
+            offset += if wide { 8 } else { 4 };
+        }
+        found
     }
 
     /// The board's own write to a bridge, which [`Self::cfg_write`] refuses.
@@ -1267,6 +1320,8 @@ mod tests {
         old: Vec<(u8, u8, u8)>,
         /// Which bits of a register are always 0, for BARs.
         fixed: BTreeMap<((u8, u8, u8), usize), u32>,
+        /// Registers that take no write.
+        absent_bars: Vec<((u8, u8, u8), usize)>,
     }
 
     impl Host {
@@ -1321,6 +1376,9 @@ mod tests {
         fn write(&mut self, addr: u64, width: AccessWidth, value: u32) {
             let mut h = self.0.borrow_mut();
             h.log.push((true, addr, width.bytes()));
+            if h.decode(addr).is_some_and(|at| h.absent_bars.contains(&at)) {
+                return;
+            }
             let fixed = h.decode(addr).and_then(|at| h.fixed.get(&at).copied());
             // An I/O BAR's bit 0 is always 1.
             let value = fixed.map_or(value, |f| value & !f | 1);
@@ -1895,6 +1953,7 @@ mod tests {
             config[0x0B] = 6;
             config[0x0E] |= 1;
             config[0x19] = behind;
+            self.absent_bars.extend([(place, 0x10), (place, 0x14)]);
         }
     }
 
@@ -1962,8 +2021,9 @@ mod tests {
         b.open_bridges(|_, _, _| panic!("no bus is the guest's yet"));
         b.confine_guest_below(0);
         let mut told = Vec::new();
-        b.open_bridges(|f, behind, on| told.push((f.bus, f.device, behind, on)));
-        assert_eq!(told, [(0, 1, 2, false), (2, 0, 5, false)]);
+        b.open_bridges(|f, behind, state| told.push((f.bus, f.device, behind, state)));
+        let turned_on = BridgeState::TurnedOn;
+        assert_eq!(told, [(0, 1, 2, turned_on), (2, 0, 5, turned_on)]);
         let first = h.borrow().config[&(0, 1, 0)];
         assert_eq!(first[4], 7);
         assert_eq!(
@@ -1981,8 +2041,36 @@ mod tests {
         // Those that lead nowhere stay as they are, and one that is on is believed.
         assert_eq!(h.borrow().config[&(0, 3, 0)][4], 0);
         let before = h.borrow().config.clone();
-        b.open_bridges(|_, _, on| assert!(on));
+        b.open_bridges(|_, _, state| assert_eq!(state, BridgeState::WasOn));
         assert_eq!(h.borrow().config, before);
+    }
+
+    #[test]
+    fn a_bridge_with_a_bar_at_0_does_not_answer_there() {
+        // What its BAR0 is, what firmware had on, and what is on after.
+        for (bar, was, now) in [
+            (0u32, 0u8, 5u8),    // memory at 0
+            (1, 0, 6),           // ports at 0
+            (0b100, 0, 5),       // 64-bit memory at 0
+            (0xC000_0000, 0, 7), // memory with an address
+            (0, 2, 7),           // on: firmware's to know
+        ] {
+            let mut host = Host::default();
+            host.bridge((0, 1, 0), 2);
+            host.absent_bars.retain(|(_, at)| *at != 0x10);
+            let c = host.config.get_mut(&(0, 1, 0)).unwrap();
+            c[0x10..0x14].copy_from_slice(&bar.to_le_bytes());
+            c[4] = was;
+            let (mut b, h) = backend(host);
+            b.confine_guest_below(0);
+            let mut state = None;
+            b.open_bridges(|_, _, s| state = Some(s));
+            let c = h.borrow().config[&(0, 1, 0)];
+            assert_eq!(c[4], now, "{bar:#x}");
+            assert_eq!(c[0x10..0x14], bar.to_le_bytes(), "put back");
+            let whole = now == 7;
+            assert_eq!(state == Some(BridgeState::PartlyOff), !whole);
+        }
     }
 
     #[test]
