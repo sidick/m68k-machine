@@ -34,11 +34,14 @@ trap '[ -z "$PID" ] || kill "$PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 cp "$IMAGE" "$TMP/disk.hdf"
 cp vm/M68K.CFG "$TMP/M68K.CFG"
 DEVICE=hostblk.device
+UNIT=0
 if [ "$WHO" = guest ]; then
     DEVICE="$NAME"
     cp "$DRIVER" "$TMP/$NAME"
     printf 'disk = guest\nmodule = \\%s\n' "$NAME" >>"$TMP/M68K.CFG"
     export ESP_FILE="$TMP/$NAME"
+    # ARM's EFI partition is on a virtio disk of its own, which is unit 0 then.
+    [ "$NAME" != virtioblk.device ] || [ "${ARCH:-}" != aarch64 ] || UNIT=1
 fi
 cat >"$TMP/run" <<LINES
 FailAt 21
@@ -47,7 +50,7 @@ Date >SER:
 Echo >SER: "BENCH wait"
 C:Wait 10
 Echo >SER: "BENCH devtest"
-C:devtest >SER: -b $DEVICE 0
+C:devtest >SER: -b $DEVICE $UNIT
 Echo >SER: "BENCH diskspeed"
 C:DiskSpeed >SER: DRIVE DH0: DIR SEEK FAST LONG ${MINTIME:+MINTIME $MINTIME}
 Date >SER:

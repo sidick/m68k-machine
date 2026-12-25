@@ -121,7 +121,7 @@ Nothing here is decided.
 |---|---|---|---|
 | SATA | `hostblk` over UEFI | `sata.device`, this document | slower than `hostblk` for small transfers; the ARM limit above |
 | NVMe | `hostblk` over UEFI | `nvme.device` 1.10 of rondoval's `emu68-driver-stack` boots in QEMU, x86 and ARM | real hardware not tried; it needs fast RAM at its own address (`pcie-library.md` §15) |
-| Virtio disk | `hostblk` over UEFI | `virtioblk.device` boots in QEMU, x86 and ARM | 2 to 3 times slower than `hostblk` in the one comparison so far; virtual machines only |
+| Virtio disk | `hostblk` over UEFI | `virtioblk.device` boots in QEMU, x86 and ARM | file reads 2 to 3 times slower than with `hostblk` (`scripts/bench-q35-disk.sh`, ARM), writes from level to 3 times slower; virtual machines only |
 | Network | already the guest's | `virtionet.device` and others | nothing; could start from here too |
 | Keyboard, mouse | `input` card, from UEFI or virtio-input | a USB stack (Poseidon) with an xHCI driver | large; needed before the host can give up USB |
 | Display | `rtgboard` and the chipset display on UEFI's GOP | `virtiogfx.card` in QEMU | the chipset display of early boot has no card of its own to go to |
