@@ -658,6 +658,22 @@ fn watch_lines(host: &mut EcamHost, as_old: impl Fn(Bdf) -> bool) {
     });
 }
 
+/// Whether the guest sees a function of the mass storage class, after [`hand_over`].
+pub fn guest_has_storage(host: &mut EcamHost) -> bool {
+    let buses: Vec<u8> = host.guest_buses().collect();
+    buses.into_iter().any(|bus| {
+        (0..=255u8).any(|place| {
+            let bdf = Bdf {
+                bus,
+                device: place >> 3,
+                function: place & 7,
+            };
+            // As the guest reads it: all ones where there is nothing for it.
+            host.config_read(bdf, 0x0B, AccessWidth::W8) == 1
+        })
+    })
+}
+
 /// Undo a [`hand_over`] that failed halfway: let firmware's drivers have their devices.
 pub fn take_back() {
     for handle in boot::find_handles::<PciIo>().unwrap_or_default() {

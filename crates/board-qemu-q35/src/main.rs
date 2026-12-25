@@ -730,6 +730,8 @@ fn boot_guest(
         Some("only pci = pcie has the ROM that starts drivers")
     } else if boot_modules.is_empty() {
         Some("no module is there to start")
+    } else if cfg.module_missing {
+        Some("a module could not be read, which may be the disk's")
     } else {
         None
     };
@@ -820,16 +822,26 @@ fn boot_guest(
             if on_all {
                 in_use.extend(displays);
             }
-            if !pci::hand_over(host, &in_use, cfg.old_cards) {
+            let split = pci::hand_over(host, &in_use, cfg.old_cards);
+            let lost = if !split {
                 print_line("PCI: the bus could not be split safely (above) -- guest gets no PCI");
-                ecam = None;
                 if guest_disk {
-                    print_line("disk = guest: NOT done, for that -- the host serves the disk");
                     pci::take_back();
-                    rdb_scan = storage::find_rdb_disk();
-                    for line in &rdb_scan.log {
-                        print_line(line);
-                    }
+                }
+                ecam = None;
+                Some("the guest gets no PCI")
+            } else if !pci::guest_has_storage(host) {
+                Some("the guest got no disk controller (above)")
+            } else {
+                None
+            };
+            if let (true, Some(why)) = (guest_disk, lost) {
+                print_line(&format!(
+                    "disk = guest: NOT done, as {why} -- the host serves the disk"
+                ));
+                rdb_scan = storage::find_rdb_disk();
+                for line in &rdb_scan.log {
+                    print_line(line);
                 }
             }
         }

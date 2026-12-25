@@ -8,7 +8,8 @@
 # DISK=one: a PC with one disk. The EFI partition, with the board, the ROM and the driver on
 # it, and the Amiga's partition are both on that. Needs mtools and qemu-img.
 # WRONG=baddriver has a file that is no driver: then nothing may boot.
-# WRONG=nomodule leaves the driver out: then the host has to serve the disk after all.
+# WRONG=nomodule leaves the driver out, and WRONG=onemissing has another module instead: then
+# the host has to serve the disk after all.
 #
 # Needs what test-q35-sata.sh needs. Run by hand. x86 only: on QEMU's ARM board the driver
 # finds no disk (docs/boot-modules.md).
@@ -49,6 +50,10 @@ xdf_assert_absent "$DISK" Devs sata.device
 
 { cat vm/M68K.CFG; echo "disk = guest"; } >"$TMP/M68K.CFG"
 [ "${WRONG:-}" = nomodule ] || echo 'module = \sata.device' >>"$TMP/M68K.CFG"
+if [ "${WRONG:-}" = onemissing ]; then
+    sed -i.bak 's/sata\.device/sata.devcie/' "$TMP/M68K.CFG"
+    echo 'module = \sata.device' >>"$TMP/M68K.CFG" # stands for one for something else
+fi
 if [ "${WRONG:-}" = baddriver ]; then
     DRIVER="$TMP/sata.device"
     echo "no driver" >"$DRIVER"
@@ -94,7 +99,7 @@ read_log || fail "nothing booted"
 echo "--- the guest"; cat "$TMP/boot.log"; echo "---"
 grep -q "^$STAMP" "$TMP/boot.log" || fail "the file is not this run's"
 grep -q "^again-$STAMP" "$TMP/boot.log" || fail "it did not boot again after the reset"
-if [ "${WRONG:-}" = nomodule ]; then
+if [ "${WRONG:-}" = nomodule ] || [ "${WRONG:-}" = onemissing ]; then
     grep -qa "disk = guest: NOT done" "$LOG" || fail "the board did not say that it serves the disk"
     echo "ALL PASS: no driver, so the host served the disk"
     exit 0

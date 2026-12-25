@@ -64,6 +64,8 @@ pub struct Config {
     /// `module = \SATA.DEVICE`, once for each: 68k drivers on the ESP, name and contents,
     /// that the PCI bridge's ROM starts before DOS (docs/boot-modules.md).
     pub modules: Vec<(String, Vec<u8>)>,
+    /// One that was asked for could not be read.
+    pub module_missing: bool,
 }
 
 impl Config {
@@ -122,9 +124,12 @@ impl Config {
                         ));
                         cfg.modules.push(module);
                     }
-                    Err(why) => print_line(&alloc::format!(
-                        "M68K.CFG: module {path:?} NOT loaded: {why}"
-                    )),
+                    Err(why) => {
+                        print_line(&alloc::format!(
+                            "M68K.CFG: module {path:?} NOT loaded: {why}"
+                        ));
+                        cfg.module_missing = true;
+                    }
                 },
                 ("disk", "read-only" | "readonly" | "ro", _) => {
                     (cfg.disk_writable, cfg.guest_disk) = (false, false);
