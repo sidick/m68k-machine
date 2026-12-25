@@ -575,7 +575,7 @@ pub fn is_a_device(handle: Handle) -> bool {
 
 /// The PCI function `handle`'s device sits behind (a disk's controller, a
 /// GOP's display device), or `None` if it is not on PCI (QEMU's `ramfb`).
-fn pci_function_behind(handle: Handle) -> Option<Bdf> {
+pub fn pci_function_behind(handle: Handle) -> Option<Bdf> {
     let path = device_path(handle)?;
     let mut rest: &DevicePath = &path;
     pci_location(boot::locate_device_path::<PciIo>(&mut rest).ok()?)
@@ -658,20 +658,11 @@ fn watch_lines(host: &mut EcamHost, as_old: impl Fn(Bdf) -> bool) {
     });
 }
 
-/// Whether the guest sees a function of the mass storage class, after [`hand_over`].
-pub fn guest_has_storage(host: &mut EcamHost) -> bool {
-    let buses: Vec<u8> = host.guest_buses().collect();
-    buses.into_iter().any(|bus| {
-        (0..=255u8).any(|place| {
-            let bdf = Bdf {
-                bus,
-                device: place >> 3,
-                function: place & 7,
-            };
-            // As the guest reads it: all ones where there is nothing for it.
-            host.config_read(bdf, 0x0B, AccessWidth::W8) == 1
-        })
-    })
+/// Whether a function is there for the guest, after [`hand_over`].
+pub fn guest_sees(host: &mut EcamHost, bdf: Bdf) -> bool {
+    // As the guest reads it: all ones where there is nothing for it.
+    host.guest_buses().any(|bus| bus == bdf.bus)
+        && host.config_read(bdf, 0, AccessWidth::W16) != 0xFFFF
 }
 
 /// Undo a [`hand_over`] that failed halfway: let firmware's drivers have their devices.

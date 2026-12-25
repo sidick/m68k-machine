@@ -65,12 +65,13 @@ disk = guest
 
 - `module` can be there more than once. `sata.device` is not ours (MPL-2.0) and not in
   this repository: `scripts/build-emu68-sata.sh` builds it.
-- `disk = guest`: the host looks for no Amiga disk and serves none. It also gives away the
+- `disk = guest`: the host serves no disk. It also gives away the
   controller that it started from, as the board, the ROM and the drivers are in memory by then.
   So a PC with one disk works. If the board can tell that no driver will start (no
   Kickstart, no PCI, `pci = prometheus`, no module, or one that could not be read), or that
-  the guest got no disk controller, it serves the disk after all and says so. **When the
-  driver file is damaged, or does not find the disk, nothing boots.**
+  the guest did not get the controller that the Amiga disk is on, it serves the disk after
+  all and says so. **When the driver file is damaged, or is not for that controller, nothing
+  boots:** `sata.device` with a disk on NVMe or USB, say. The log has where the disk is.
 - `module` without `disk = guest` starts drivers for what the host does not use.
 - A disk must have an RDB, or a partition with one: MBR type `0x76`, or GPT type
   `3F82EEBC-87C9-4097-8165-89D6540557C0`. The try-it VM image has the latter.

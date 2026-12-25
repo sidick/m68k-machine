@@ -746,19 +746,22 @@ fn boot_guest(
     // Storage: scan every EFI_BLOCK_IO_PROTOCOL handle for the one
     // positively carrying an Amiga Rigid Disk Block, and report exactly
     // what was checked either way (`storage` module doc comment).
-    let mut rdb_scan = if guest_disk {
-        storage::RdbScan {
-            device: None,
-            handle: None,
-            log: vec![String::from(
-                "storage: the disks are the guest's (disk = guest in M68K.CFG)",
-            )],
-        }
-    } else {
-        storage::find_rdb_disk()
-    };
+    let mut rdb_scan = storage::find_rdb_disk();
     for line in &rdb_scan.log {
         print_line(line);
+    }
+    // Which one it is, for after the hand-over. With none, there is none to serve either.
+    let disk = rdb_scan.handle;
+    if guest_disk {
+        rdb_scan.device = None;
+        rdb_scan.handle = None;
+        print_line(&match disk {
+            Some(h) => format!(
+                "storage: that disk is to be the guest's (disk = guest): on {}",
+                pci::describe_location(h)
+            ),
+            None => String::from("storage: the guest is to look for a disk (disk = guest)"),
+        });
     }
 
     // Interactive: the guest gets only what the host is not using. Every
@@ -822,6 +825,7 @@ fn boot_guest(
             if on_all {
                 in_use.extend(displays);
             }
+            let disk = disk.map(pci::pci_function_behind);
             let split = pci::hand_over(host, &in_use, cfg.old_cards);
             let lost = if !split {
                 print_line("PCI: the bus could not be split safely (above) -- guest gets no PCI");
@@ -830,10 +834,15 @@ fn boot_guest(
                 }
                 ecam = None;
                 Some("the guest gets no PCI")
-            } else if !pci::guest_has_storage(host) {
-                Some("the guest got no disk controller (above)")
             } else {
-                None
+                // Then firmware's driver has it still.
+                match disk {
+                    Some(Some(bdf)) if !pci::guest_sees(host, bdf) => {
+                        Some("the guest did not get its controller (above)")
+                    }
+                    Some(None) => Some("it is not on PCI"),
+                    _ => None,
+                }
             };
             if let (true, Some(why)) = (guest_disk, lost) {
                 print_line(&format!(
