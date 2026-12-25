@@ -1397,9 +1397,10 @@ Amiga's own time.
 - **Setting up.** The inputs must be level-triggered. OVMF leaves the 8259 unused and
   edge-triggered, with an old interrupt still caught in it, so the board sets it up afresh
   (only if every input is masked) and then sets the inputs that functions are on.
-- **A line already up** when the guest gets a card, or after a reboot, is not listened to until it
-  falls or the card's driver makes the card a bus master. An older card cannot be told to be
-  quiet, and another driver's start must not set off interrupts that nobody answers.
+- **Before its driver starts** a card's line is not listened to, and after a reboot not until it
+  starts again. An older card cannot be told to be quiet, and interrupts that nobody answers
+  would hold up the rest. The driver has started once the guest touches the card's memory or
+  turns its bus mastering on.
 - **The log** names each older card and its line, or says that its interrupts are `LOST`,
   and why. The progress lines count the interrupts.
 - **ARM** has no such line yet. `HostLines` asks the board which line a function is on, so
@@ -1424,8 +1425,8 @@ Not proven, or not there:
 - **What the 8259 caught earlier, in an emulated PC.** A real one's inputs follow their lines once
   level-triggered; QEMU's change only when the line does. So under QEMU a line that is up
   when the board sets up is not seen until it rises again. And had firmware used the 8259 itself,
-  which OVMF does not, an input that caught something would look up until its
-  card's first interrupt.
+  which OVMF does not, an input that caught something would look up from its driver's
+  start to the card's first interrupt.
 - **Cards behind a bridge.** The guest has bus 0 only (§14.3). In a real PC a PCI slot is
   behind a bridge; a card passed through to QEMU can be put on bus 0.
 - **The period drivers' library.** They need `prometheus.library`, which has not run on the
