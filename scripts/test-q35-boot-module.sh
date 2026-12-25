@@ -8,6 +8,9 @@
 # NAME=nvme.device: the disk is on NVMe, and the driver is that of rondoval's emu68-driver-stack,
 # release 2.4.2 (nondistribution/emu68-stack/).
 #
+# NAME=virtioblk.device: the disk is a virtio-blk one, DEVICE_OPTIONS=,vectors=0 (for one) goes to
+# QEMU's device. The driver is virtioblk.device (MPL-2.0), built outside this repository.
+#
 # DISK=one: a PC with one disk. The EFI partition, with the board, the ROM and the driver on
 # it, and the Amiga's partition are both on that. Needs mtools and qemu-img.
 # WRONG=baddriver has a file that is no driver: then nothing may boot.
@@ -33,9 +36,10 @@ NAME="${NAME:-sata.device}"
 case "$NAME" in
     sata.device) DRIVER="${DRIVER:-nondistribution/emu68/sata.device}" ;;
     nvme.device) DRIVER="${DRIVER:-nondistribution/emu68-stack/nvme.device}" ;;
-    *) echo "error: NAME must be sata.device or nvme.device" >&2; exit 1 ;;
+    virtioblk.device) DRIVER="${DRIVER:-nondistribution/emu68/virtioblk.device}" ;;
+    *) echo "error: NAME must be sata.device, nvme.device or virtioblk.device" >&2; exit 1 ;;
 esac
-[ "$NAME" = nvme.device ] || [ -f "$DRIVER" ] || ./scripts/build-emu68-sata.sh
+[ "$NAME" != sata.device ] || [ -f "$DRIVER" ] || ./scripts/build-emu68-sata.sh
 [ -f "$DRIVER" ] || { echo "error: $DRIVER not found" >&2; exit 1; }
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-q35-boot-module.XXXXXX")"
@@ -92,6 +96,8 @@ else
     if [ "$NAME" = nvme.device ]; then
         ATTACH=(-drive "if=none,id=nv,format=raw,file=$DISK" -device nvme,drive=nv,serial=1
             -trace "pci_nvme_mmio_start_success" -trace "pci_nvme_mmio_asqaddr" -D "$WRITES")
+    elif [ "$NAME" = virtioblk.device ]; then
+        ATTACH=(-drive "if=none,id=vb,format=raw,file=$DISK" -device "virtio-blk-pci,drive=vb,serial=amiga-disk${DEVICE_OPTIONS:-}")
     else
         export SATA_IMG="$DISK"
     fi
@@ -105,7 +111,7 @@ read_log() {
     [ "$LAYOUT" != one ] || dd if="$TMP/one.img" of="$DISK" bs=512 skip="$AT" count="$SECTORS" 2>/dev/null
     "$XDFTOOL" -r "$DISK" read boot.log "$TMP/boot.log" >/dev/null 2>&1
 }
-fail() { echo "FAIL: $1" >&2; grep -aE "storage:|hostblk|boot.modules|\[sata|\[nvme|module" "$LOG" | tail -30 >&2; exit 1; }
+fail() { echo "FAIL: $1" >&2; grep -aE "storage:|hostblk|boot.modules|\[sata|\[nvme|\[virtioblk|module" "$LOG" | tail -30 >&2; exit 1; }
 for _ in $(seq "${TIMEOUT:-120}"); do
     sleep 1
     kill -0 "$QPID" 2>/dev/null || fail "QEMU ended early"
@@ -116,7 +122,7 @@ kill "$QPID" 2>/dev/null || true
 wait "$QPID" 2>/dev/null || true
 QPID=
 
-grep -aE "boot.modules|\[sata|\[nvme|storage:|hostblk:" "$LOG" | sed 's/GUEST | //' | cut -c1-150 | awk '!s[$0]++'
+grep -aE "boot.modules|\[sata|\[nvme|\[virtioblk|storage:|hostblk:" "$LOG" | sed 's/GUEST | //' | cut -c1-150 | awk '!s[$0]++'
 if [ "${WRONG:-}" = otheraddress ]; then
     read_log && fail "it booted"
     grep -qa "boot.modules: $NAME: .*starting" "$LOG" || fail "$NAME was not tried"
