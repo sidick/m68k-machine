@@ -1,0 +1,115 @@
+# 68k drivers from the board ROM
+
+**Status:** proof of concept, 2026-12-25. Kickstart 3.2 boots from a SATA disk with
+AmigaPorts' unmodified `sata.device`, started from the PCI bridge's board ROM. The host has
+no part in the disk after start-up. x86 UEFI board in QEMU; no real PC yet.
+
+**Why.** The owner's direction (2026-12-25): devices that the host now handles in a special
+way should in time be passed through, with 68k drivers for them from a boot ROM. Options
+stay available, and lean to native Amiga code. So nothing here replaces `hostblk`, which
+stays the default.
+
+## 1. How it works
+
+1. The host shows driver files, as they are, on the `pcibridge` board (section 2).
+2. The board's ROM starts `pcie.library` (`docs/pcie-library.md` section 10), and then
+   `boot.modules` (`m68k/boot-modules/`), from the same ROM.
+3. `boot.modules` loads each file, in the host's order: it reads the hunk format, relocates,
+   finds the `Resident` and calls `InitResident()`. DOS, and so `LoadSeg()`, is not there yet.
+4. A disk driver mounts its partitions with `AddBootNode()`. Strap boots from the best.
+
+The host does not look into the files. Every step that knows about Amiga programs is 68k
+code, and could run from a real card's ROM.
+
+**The board that a driver is on.** Strap boots from a node only through its `ConfigDev`: it
+must have a DiagArea, whose `da_BootPoint` strap calls (`m68k/hostblk-rom/hostblk-diagrom.s`,
+at `BootEntry`, has the evidence). A driver in a ROM finds its `ConfigDev` with
+`GetCurrentBinding()`, or by looking for the board that its own address is in, and here that is
+RAM. So `boot.modules` gives each driver a copy of the bridge's `ConfigDev` with the driver's
+own memory as the board, as the current binding during `InitResident()`. It is not in
+expansion's list of boards. `da_BootPoint` of `pcie-diagrom.s` starts DOS.
+
+**All of them start at priority 30**, that of the board's own `Resident`, one after the
+other. A driver's `rt_Pri` has no effect. What starts later than that in Kickstart is not there
+yet; `timer.device`, `expansion.library` and `FileSystem.resource` are.
+
+**What is refused**, with a line on serial saying why, and its memory freed: a file that
+is damaged or no program, one with overlays or chip RAM hunks, one with no `Resident`,
+one with `RTF_AFTERDOS`, and one with `RTF_AUTOINIT` that exec could not start. The others
+start all the same. One with an init of its own that returns 0 is reported, and keeps its
+memory: it may have declined, or it may have no base to return.
+
+## 2. The store
+
+At `0x100000` in the bridge's window, up to `0x400000`, read-only, big-endian. Only in the
+`pcie` personality with its ROM; reads 0 with nothing to show.
+
+| Offset | Contents |
+|---|---|
+| 0 | `"BMOD"` |
+| 4 | number of files, 16 at most |
+| 8 + 40 × n | offset of file n from the store's start (u32), size (u32), name (32 bytes, ends with 0) |
+
+`crates/machine-core/src/bootmod.rs` makes it, `m68k/boot-modules/boot_modules.h` has the
+guest's half, and a unit test compares the numbers.
+
+## 3. Using it
+
+**UEFI board**, in `M68K.CFG`, with the files on the EFI partition:
+
+```
+interactive = yes
+module = \sata.device
+disk = guest
+```
+
+- `module` can be there more than once. `sata.device` is not ours (MPL-2.0) and not in
+  this repository: `scripts/build-emu68-sata.sh` builds it.
+- `disk = guest`: the host serves no disk. It also gives away the
+  controller that it started from, as the board, the ROM and the drivers are in memory by then.
+  So a PC with one disk works. If the board can tell that no driver will start (no
+  Kickstart, no PCI, `pci = prometheus`, no module, or one that could not be read), or that
+  the guest did not get the controller that the Amiga disk is on, it serves the disk after
+  all and says so. **When the driver file is damaged, or is not for that controller, nothing
+  boots:** `sata.device` with a disk on NVMe or USB, say. The log has where the disk is.
+- `module` without `disk = guest` starts drivers for what the host does not use.
+- A disk must have an RDB, or a partition with one: MBR type `0x76`, or GPT type
+  `3F82EEBC-87C9-4097-8165-89D6540557C0`. The try-it VM image has the latter.
+
+**Hosted runner:** `--pcibridge=pcie --boot-module FILE`. It has no SATA controller.
+
+## 4. Evidence
+
+- `scripts/test-q35-boot-module.sh`: no `hostblk` drive, no `sata.device` on the disk. The
+  startup-sequence writes to the disk, resets the machine, and writes again. `DISK=one` has
+  the EFI partition on the same disk. `WRONG=nomodule` boots nothing, as it must.
+- `kickstart_3_2_2_a1200_board_rom_starts_drivers_before_dos` (hosted, real ROM): two real
+  drivers start, and damaged files are refused.
+- CI has none of this, for want of the Kickstart ROM, but for the store's unit tests.
+
+## 5. Known limits
+
+- **QEMU's ARM board: `sata.device` finds no disk.** It reads a port's signature
+  before it lets the port receive anything, and QEMU sets the signature only then. On x86
+  firmware had started the port before. A scratch build that enables reception first
+  boots on ARM too. The driver also does not wait for the signature, so a disk that is slow
+  to answer may be missed on real hardware, if firmware has not started it.
+- Only the `pcie` personality. `prometheus.library` has no ROM to start it from.
+- A driver that keeps the address of its board's registers from the binding would be
+  misled. PCI drivers have no use for that.
+
+## 6. Where it could go
+
+Nothing here is decided.
+
+| Device | Today | A 68k driver | What stands in the way |
+|---|---|---|---|
+| SATA | `hostblk` over UEFI | `sata.device`, this document | speed not compared yet; the ARM limit above |
+| NVMe | `hostblk` over UEFI | none known to us that is ready | a driver; most newer PCs need it |
+| Network | already the guest's | `virtionet.device` and others | nothing; could start from here too |
+| Keyboard, mouse | `input` card, from UEFI or virtio-input | a USB stack (Poseidon) with an xHCI driver | large; needed before the host can give up USB |
+| Display | `rtgboard` and the chipset display on UEFI's GOP | `virtiogfx.card` in QEMU | the chipset display of early boot has no card of its own to go to |
+
+Finding drivers by themselves (all files in a directory of the EFI partition, or by PCI id)
+would be the next step for the user. A driver that fails leaves no way back but the
+other `M68K.CFG`; a fall-back to `hostblk` cannot be automatic, once the disk is given away.

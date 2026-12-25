@@ -32,7 +32,7 @@ Against the definition of "basically usable", per place the machine runs:
 | Unattended boot to a desktop | Yes: Kickstart 3.2.2 to Workbench (the Phase 3 gate) | Yes: AROS to Wanderer from the try-it image; Kickstart 3.2.2 + AmigaOS 3.2.2 to Workbench through the drop-in | Not tried |
 | RTG | Yes (`rtgboard` + our P96 `.card`) | **No** — the stop-gap chipset renderer only; `rtgboard` is not attached | — |
 | Keyboard and mouse | Yes (native `input` card) | Yes, through our own virtio-input driver into the same `input` card. The firmware-protocol fallback has never delivered a pointer event (EDK2 under QEMU publishes none) and gives press-only keys | — |
-| Storage | Yes (`hostblk`, plus host-side filesystems over `pktport`) | Yes: `hostblk` over UEFI Block I/O; also a real AHCI disk through Emu68's unmodified `sata.device`, on both architectures | — |
+| Storage | Yes (`hostblk`, plus host-side filesystems over `pktport`) | Yes: `hostblk` over UEFI Block I/O; also a real AHCI disk through Emu68's unmodified `sata.device`, on both architectures; on x86 Kickstart can boot from it, with the driver from the board ROM (`docs/boot-modules.md`) | — |
 | Network | **Proof of chain only:** driver, library and device model round-trip one frame; there is no backend to a real network (tap/socket `NetBackend` deferred) | **Not proven.** The guest reaches real PCIe through `pcie.library`, but no NIC has been driven there | — |
 | Hardware virtualisation | n/a | Hypervisor.framework on Apple silicon; **KVM not yet run** | — |
 

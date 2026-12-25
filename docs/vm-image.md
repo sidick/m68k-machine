@@ -27,7 +27,7 @@ One GPT disk, written by `scripts/build-vm-image.py` (pure Python, no root):
 | Partition | Contents |
 |---|---|
 | 1, EFI System (FAT32, 64 MiB) | `EFI/BOOT/BOOTX64.EFI`, `EFI/BOOT/BOOTAA64.EFI`, `M68K.CFG` (`interactive = yes`, `disk = writable`), `README.TXT`, `LICENSES/` |
-| 2, project type GUID | an Amiga RDB disk (512 MiB, one `DOS\3` partition, `SYS`): the AROS system, from `scripts/make-aros-image.py` |
+| 2, Emu68's type GUID for these (`3F82EEBC-…`) | an Amiga RDB disk (512 MiB, one `DOS\3` partition, `SYS`): the AROS system, from `scripts/make-aros-image.py` |
 
 The board finds partition 2 by its `RDSK` signature, not its GPT type.
 

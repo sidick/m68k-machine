@@ -842,7 +842,7 @@ product-7 personality (docs move with code), not here.
    committed like hostblk's), served from `ROM_BASE` (`0x1000`) in the
    window's unused gap — far below the aperture at `0x800000`. It follows
    `m68k/hostblk-rom/hostblk-diagrom.s`'s two addressing regimes:
-   - the **copied** part (`da_Size`, 126 bytes) is only `DiagEntry` and a
+   - the **copied** part (`da_Size`, 158 bytes) is only `DiagEntry` and a
      small `RTF_COLDSTART` Resident, `pcie.rom` (pri 30, before hostblk's
      20, so the libraries exist before anything that opens them); and
    - the **in-place** loader `RtInit` (its `rt_Init`, patched with board
@@ -883,6 +883,9 @@ product-7 personality (docs move with code), not here.
    a `LIBS:` copy does *not* override it — an earlier draft of this
    document claimed it would; it cannot without removing the resident
    copy. Use `pcie-disk` to exercise the disk build.
+   Since 2026-12-25 the ROM has a second blob, `boot.modules`, which starts drivers that
+   the host puts on the board (`docs/boot-modules.md`), and a `da_BootPoint` that starts
+   DOS for them.
 3. ROM safety is a hard constraint on the code: **no writable
    statics**, state in the base/`AllocMem` block. Start-up ordering is the
    *board ROM's* resident (`pcie.rom`, `RTF_COLDSTART`, priority 30 — late

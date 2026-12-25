@@ -49,6 +49,7 @@
 //! | `0x80`..`0x88` | [`reg::SLICE_CONTROL`], [`reg::SLICE_COUNT`] | u32 | RW, R |
 //! | `0x90`..`0xB0` | message interrupts ([`reg::MSG_FUNCTION`] on) | u32, byte | see below |
 //! | `0x100`..`0x500` | [`reg::SLICE_TABLE`] | 128 × two u32 | RW |
+//! | [`bootmod::BASE`]`..+`[`bootmod::BYTES`] | drivers that the ROM starts (`docs/boot-modules.md`) | any | R |
 //! | [`PORT_WINDOW_OFFSET`]`..+`[`PORT_WINDOW_BYTES`] | I/O ports ([`features::PORTS`]) | byte, word, long | RW |
 //! | [`APERTURE_BASE_OFFSET`]`..`[`super::pcibridge::WINDOW_BYTES`] | BAR aperture | byte, word, long | RW |
 //!
@@ -275,6 +276,7 @@
 //! this guest-visible register file, not blocked on it changing shape.
 
 use crate::autoconfig::{BoardSpec, ERTF_DIAGVALID, ERT_ZORROIII};
+use crate::bootmod;
 use crate::msi::{Error, Kind, Messages};
 use crate::pci::{all_ones, AccessWidth, Bdf, HostLayout, PciBackend};
 
@@ -572,6 +574,8 @@ pub mod status {
 pub struct PciBridge<'a> {
     backend: &'a mut dyn PciBackend,
     personality: Personality,
+    /// See [`Self::set_boot_modules`].
+    boot_modules: &'a [u8],
 
     cfg_addr: u32,
     cfg_width: u8,
@@ -618,6 +622,7 @@ impl<'a> PciBridge<'a> {
         Self {
             backend,
             personality,
+            boot_modules: &[],
             cfg_addr: 0,
             cfg_width: 0,
             cfg_data: 0,
@@ -638,6 +643,13 @@ impl<'a> PciBridge<'a> {
             msg_enable: 0,
             messages_seen: 0,
         }
+    }
+
+    /// Show a store of drivers ([`bootmod::build`]), which the board's ROM starts
+    /// before DOS. A personality without the ROM shows none.
+    pub fn set_boot_modules(&mut self, store: &'a [u8]) {
+        assert!(store.len() <= bootmod::BYTES as usize);
+        self.boot_modules = store;
     }
 
     /// The reset line, which goes on to the PCI bus.
@@ -1181,6 +1193,12 @@ impl<'a> PciBridge<'a> {
                 && (ROM_BASE..ROM_BASE + DIAG_ROM.len() as u32).contains(&o) =>
             {
                 DIAG_ROM[(o - ROM_BASE) as usize]
+            }
+            o if self.personality.has_rom()
+                && (bootmod::BASE..bootmod::BASE + bootmod::BYTES).contains(&o) =>
+            {
+                let at = (o - bootmod::BASE) as usize;
+                self.boot_modules.get(at).copied().unwrap_or(0)
             }
             o if (APERTURE_BASE_OFFSET..WINDOW_BYTES).contains(&o) => {
                 self.read_aperture(o - APERTURE_BASE_OFFSET)
@@ -2122,14 +2140,17 @@ mod tests {
 
     /// The library blob inside [`DIAG_ROM`]: the loader's own `cmp.l
     /// #'PCRB'` immediate contains the magic too, so take the 4-aligned
-    /// candidate whose header sizes account for the rest of the ROM exactly.
+    /// candidate that ends where the next blob (`m68k/boot-modules`) starts.
     fn rom_blob() -> &'static [u8] {
         let be = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
         (126..DIAG_ROM.len().saturating_sub(16))
             .filter(|n| n % 4 == 0 && &DIAG_ROM[*n..*n + 4] == b"PCRB")
-            .map(|n| &DIAG_ROM[n..])
-            .find(|b| b.len() == 16 + be(b, 4) as usize + 4 * be(b, 8) as usize)
-            .expect("the library blob (a header whose sizes fill the rest of the ROM)")
+            .find_map(|n| {
+                let size = 16 + be(DIAG_ROM, n + 4) as usize + 4 * be(DIAG_ROM, n + 8) as usize;
+                let next = DIAG_ROM.get(n + size..n + size + 4)?;
+                (next == b"PCRB").then(|| &DIAG_ROM[n..n + size])
+            })
+            .expect("the library blob, with another behind it")
     }
 
     /// A bridge over an empty virtual bus, presenting `personality`.
@@ -2169,6 +2190,10 @@ mod tests {
             // unimplemented gap); the register file below is untouched.
             assert_eq!(dev.read(ROM_BASE + DIAG_ROM.len() as u32), 0);
             assert_eq!(dev.read(ROM_BASE - 1), 0);
+            assert_eq!(dev.read(bootmod::BASE), 0);
+            dev.set_boot_modules(b"BMOD");
+            let shown = [0, 3, 4].map(|i| dev.read(bootmod::BASE + i));
+            assert_eq!(shown, [b'B', b'D', 0]);
         });
         for p in [Personality::Prometheus, Personality::PcieDisk] {
             with_bridge(p, |dev| {

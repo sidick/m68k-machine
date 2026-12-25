@@ -453,6 +453,32 @@ fn load_rom(label: &str, path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// `--boot-module`: the store that the PCI bridge shows (`docs/boot-modules.md`).
+fn load_boot_modules(args: &Args) -> Result<Vec<u8>, String> {
+    use machine_core::bootmod;
+    if args.boot_module.is_empty() {
+        return Ok(Vec::new());
+    }
+    if args.pcibridge != Some(crate::cli::PcibridgeArg::Pcie) {
+        return Err("--boot-module needs --pcibridge=pcie, whose ROM starts it".to_string());
+    }
+    let mut files = Vec::new();
+    for path in &args.boot_module {
+        let data =
+            std::fs::read(path).map_err(|e| format!("--boot-module {}: {e}", path.display()))?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        files.push((name.into_owned(), data));
+    }
+    let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (&**n, &**d)).collect();
+    let size = bootmod::size(&files).ok_or_else(|| {
+        let (most, room) = (bootmod::MAX, bootmod::BYTES >> 20);
+        format!("--boot-module: more than {most} files, or more than {room} MB")
+    })?;
+    let mut store = vec![0; size];
+    bootmod::build(&files, &mut store);
+    Ok(store)
+}
+
 pub fn run(args: &Args, console: &mut Console) -> Report {
     console.diag("m68k Machine hosted runner -- Phase 1 blind boot");
     console.diag(&format!("main ROM: {}", args.rom.display()));
@@ -876,6 +902,10 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     // Scratch the `dtboard` card's tree is generated into (borrowed by the
     // bus for as long as it is alive, like the pcibridge slots below).
     let mut dtboard_blob = vec![0u8; machine_core::fdt::MACHINE_TREE_MAX];
+    let boot_modules = match load_boot_modules(args) {
+        Ok(store) => store,
+        Err(reason) => return setup_error(console, reason),
+    };
     let mut pcibridge_hostbridge = pci::HostBridge::new();
     // ADR 0005 stage 3's NetBackend seam (`docs/virtionet.md`): the
     // harness backend simply replaces `NullNetBackend` whenever
@@ -1072,7 +1102,13 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             "pcibridge: Zorro III PCI shim attached (ADR 0005 stage 1, {personality:?} \
              personality) -- host bridge at 00:00.0, virtio-net stub (1af4:1041) at 00:01.0",
         ));
-        machine_bus.with_pcibridge_personality(&mut pcibridge_vpci, personality.to_personality())
+        let machine_bus = machine_bus
+            .with_pcibridge_personality(&mut pcibridge_vpci, personality.to_personality());
+        if boot_modules.is_empty() {
+            machine_bus
+        } else {
+            machine_bus.with_boot_modules(&boot_modules)
+        }
     } else {
         machine_bus
     };

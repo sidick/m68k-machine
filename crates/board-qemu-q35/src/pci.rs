@@ -575,7 +575,7 @@ pub fn is_a_device(handle: Handle) -> bool {
 
 /// The PCI function `handle`'s device sits behind (a disk's controller, a
 /// GOP's display device), or `None` if it is not on PCI (QEMU's `ramfb`).
-fn pci_function_behind(handle: Handle) -> Option<Bdf> {
+pub fn pci_function_behind(handle: Handle) -> Option<Bdf> {
     let path = device_path(handle)?;
     let mut rest: &DevicePath = &path;
     pci_location(boot::locate_device_path::<PciIo>(&mut rest).ok()?)
@@ -656,6 +656,25 @@ fn watch_lines(host: &mut EcamHost, as_old: impl Fn(Bdf) -> bool) {
             None => format!("PCI: {name}: an older card, and its interrupts are LOST, as {why}"),
         });
     });
+}
+
+/// Whether a function is there for the guest, after [`hand_over`].
+pub fn guest_sees(host: &mut EcamHost, bdf: Bdf) -> bool {
+    // As the guest reads it: all ones where there is nothing for it.
+    host.guest_buses().any(|bus| bus == bdf.bus)
+        && host.config_read(bdf, 0, AccessWidth::W16) != 0xFFFF
+}
+
+/// Let firmware's drivers have their devices again: `only` that function, or all of them
+/// after a [`hand_over`] that failed halfway. Firmware may have stopped some of a
+/// function's drivers before it refused to stop the last.
+pub fn take_back(only: Option<Bdf>) {
+    for handle in boot::find_handles::<PciIo>().unwrap_or_default() {
+        if only.is_none() || pci_location(handle) == only {
+            // One with no driver fails, and is as it was.
+            let _ = boot::connect_controller(handle, &[], None, true);
+        }
+    }
 }
 
 /// Split the bus between the host and the guest for an interactive

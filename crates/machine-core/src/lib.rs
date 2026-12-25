@@ -47,6 +47,7 @@ pub mod acpi;
 pub mod autoconfig;
 pub mod blitter;
 pub mod block;
+pub mod bootmod;
 pub mod chipset;
 pub mod cia;
 pub mod cirrus;
@@ -1005,6 +1006,19 @@ impl<'a> MachineBus<'a> {
         // See `with_fast_ram`'s matching call: a no-op until AUTOCONFIG
         // places the board, but keeps every mutation site consistent.
         self.refresh_windows();
+        self
+    }
+
+    /// Put drivers on the attached `pcibridge` for its ROM to start before DOS
+    /// (`docs/boot-modules.md`): a store that [`bootmod::build`] made.
+    ///
+    /// # Panics
+    ///
+    /// With no `pcibridge`, or one without the ROM: nothing would start them.
+    pub fn with_boot_modules(mut self, store: &'a [u8]) -> Self {
+        let bridge = self.pcibridge.as_mut().expect("no pcibridge");
+        assert!(bridge.personality().has_rom(), "this pcibridge has no ROM");
+        bridge.set_boot_modules(store);
         self
     }
 

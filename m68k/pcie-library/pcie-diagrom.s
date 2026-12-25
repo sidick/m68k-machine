@@ -41,6 +41,7 @@ RTF_COLDSTART   equ     $01
 NT_UNKNOWN      equ     0
 MEMF_PUBLIC     equ     $0001
 
+_LVOFindResident equ    -96
 _LVOInitResident equ    -102
 _LVOAllocMem    equ     -198
 _LVOFreeMem     equ     -210
@@ -79,9 +80,18 @@ DiagEntry:
         moveq   #1,d0
         rts
 
-* Not a boot device: strap never reaches this (no BootNode is added), but
-* the field wants a valid offset.
+* BootEntry -- A6 = ExecBase. Strap calls it to boot from a BootNode of this board's,
+* which a driver that m68k/boot-modules started may have added. DOS takes over from
+* here; if it comes back, strap tries the next one (as in hostblk-diagrom.s).
 BootEntry:
+        lea     DosName(pc),a1
+        jsr     _LVOFindResident(a6)
+        tst.l   d0
+        beq.s   .no_dos
+        move.l  d0,a1
+        moveq   #0,d1
+        jsr     _LVOInitResident(a6)
+.no_dos:
         rts
 
 Romtag:
@@ -103,6 +113,9 @@ RtIdString:
 RtInitField:
         dc.l    RtInit-DiagStart                ; patched: + board base + ROM_BASE
 
+DosName:
+        dc.b    "dos.library",0
+        even
 RomNameString:
         dc.b    "pcie.rom",0
         even
@@ -122,50 +135,9 @@ EndCopy:
 RtInit:
         movem.l d2-d7/a2-a5,-(sp)
         lea     Blob(pc),a3
-        cmp.l   #BLOB_MAGIC,(a3)
-        beq.s   .magic_ok
-        lea     BadMagicMsg(pc),a0
-        bsr.w   Print
-        bra.w   .fail                   ; not a blob we understand: do nothing
-.magic_ok:
-
-        move.l  4(a3),d2                ; image size, bytes (multiple of 4)
-        move.l  d2,d0
-        moveq   #MEMF_PUBLIC,d1
-        jsr     _LVOAllocMem(a6)
+        bsr.w   LoadBlob
         tst.l   d0
-        bne.s   .have_ram
-        lea     NoRamMsg(pc),a0
-        bsr.w   Print
-        bra.w   .fail
-.have_ram:
-        move.l  d0,a4                   ; a4 = the library's load address
-
-        * copy the image: blob+16 -> a4, d2 bytes. dbra counts 16 bits, so
-        * the image must be under 256 KB (build-pcie-rom.sh asserts it).
-        lea     16(a3),a0
-        move.l  a4,a1
-        move.l  d2,d0
-        lsr.l   #2,d0
-        subq.w  #1,d0
-.copy:  move.l  (a0)+,(a1)+
-        dbra    d0,.copy
-
-        * relocate: the table follows the image; each entry is the byte
-        * offset of a longword that holds an image-relative address
-        move.l  8(a3),d4                ; relocation count (< 64K, asserted)
-        move.l  a4,d3                   ; load address
-        lea     16(a3),a5
-        add.l   d2,a5
-        subq.w  #1,d4
-        bmi.s   .relocated              ; none
-.rel:   move.l  (a5)+,d0
-        lea     0(a4,d0.l),a0
-        add.l   d3,(a0)
-        dbra    d4,.rel
-.relocated:
-
-        jsr     _LVOCacheClearU(a6)     ; code was just written as data
+        beq.w   .fail
 
         * Serial evidence that THIS path (the board ROM, not a disk file)
         * ran: the library's own init markers are identical either way.
@@ -194,6 +166,23 @@ RtInit:
         bhs.s   .not_ours
         lea     StartedMsg(pc),a0
         bsr.w   Print
+.library_there:
+        ifd     MODULES
+        * The drivers on this board (docs/boot-modules.md). The program that starts
+        * them is another blob. It is done when it returns.
+        lea     ModulesBlob(pc),a3
+        bsr.w   LoadBlob
+        tst.l   d0
+        beq.s   .no_modules
+        move.l  a4,a1
+        add.l   12(a3),a1
+        moveq   #0,d1
+        jsr     _LVOInitResident(a6)
+        move.l  a4,a1
+        move.l  d2,d0
+        jsr     _LVOFreeMem(a6)
+.no_modules:
+        endc
         move.l  d5,d0
         bra.s   .done
 .not_ours:
@@ -202,8 +191,7 @@ RtInit:
         move.l  a4,a1
         move.l  d2,d0
         jsr     _LVOFreeMem(a6)
-        move.l  d5,d0                   ; the resident library is still the answer
-        bra.s   .done
+        bra.s   .library_there          ; it is still the answer, and as good
 .declined:
         * The library returned NULL (no unclaimed product-7 board, version
         * mismatch, ...): it registered nothing and released what it took,
@@ -214,10 +202,70 @@ RtInit:
         move.l  a4,a1
         move.l  d2,d0
         jsr     _LVOFreeMem(a6)
+        ifd     MODULES
+        lea     NoModulesMsg(pc),a0
+        bsr.w   Print
+        endc
 .fail:
         moveq   #0,d0
 .done:
         movem.l (sp)+,d2-d7/a2-a5
+        rts
+
+*-----------------------------------------------------------------------------
+* LoadBlob -- A3 = blob, A6 = ExecBase. Copies its image to RAM and relocates it.
+* Returns A4 = D0 = the image (D0 = 0: failed, and said so), D2 = its size.
+* Clobbers D1/D3/D4/A0/A1/A5.
+*-----------------------------------------------------------------------------
+LoadBlob:
+        cmp.l   #BLOB_MAGIC,(a3)
+        beq.s   .magic_ok
+        lea     BadMagicMsg(pc),a0
+        bsr.w   Print
+        bra.s   .fail                   ; not a blob we understand: do nothing
+.magic_ok:
+
+        move.l  4(a3),d2                ; image size, bytes (multiple of 4)
+        move.l  d2,d0
+        moveq   #MEMF_PUBLIC,d1
+        jsr     _LVOAllocMem(a6)
+        tst.l   d0
+        bne.s   .have_ram
+        lea     NoRamMsg(pc),a0
+        bsr.w   Print
+        bra.s   .fail
+.have_ram:
+        move.l  d0,a4                   ; a4 = the library's load address
+
+        * copy the image: blob+16 -> a4, d2 bytes. dbra counts 16 bits, so
+        * the image must be under 256 KB (build-pcie-rom.sh asserts it).
+        lea     16(a3),a0
+        move.l  a4,a1
+        move.l  d2,d0
+        lsr.l   #2,d0
+        subq.w  #1,d0
+.copy:  move.l  (a0)+,(a1)+
+        dbra    d0,.copy
+
+        * relocate: the table follows the image; each entry is the byte
+        * offset of a longword that holds an image-relative address
+        move.l  8(a3),d4                ; relocation count (< 64K, asserted)
+        move.l  a4,d3                   ; load address
+        lea     16(a3),a5
+        add.l   d2,a5
+        subq.w  #1,d4
+        bmi.s   .relocated              ; none
+.rel:   move.l  (a5)+,d0
+        lea     0(a4,d0.l),a0
+        add.l   d3,(a0)
+        dbra    d4,.rel
+.relocated:
+
+        jsr     _LVOCacheClearU(a6)     ; code was just written as data
+        move.l  a4,d0
+        rts
+.fail:
+        moveq   #0,d0
         rts
 
 *-----------------------------------------------------------------------------
@@ -243,6 +291,10 @@ SharedMsg:
         dc.b    "pcie.rom: board ROM loader: a pcie.library is already resident; image freed",10,0
 DeclinedMsg:
         dc.b    "pcie.rom: board ROM loader: library declined to start; image freed",10,0
+        ifd     MODULES
+NoModulesMsg:
+        dc.b    "pcie.rom: board ROM loader: so no drivers are started from this board",10,0
+        endc
 BadMagicMsg:
         dc.b    "pcie.rom: board ROM loader: blob magic wrong, not loading",10,0
 NoRamMsg:
@@ -250,3 +302,8 @@ NoRamMsg:
         cnop    0,4
 Blob:
         incbin  "pcie.blob"
+        ifd     MODULES
+        cnop    0,4
+ModulesBlob:
+        incbin  "modules.blob"
+        endc

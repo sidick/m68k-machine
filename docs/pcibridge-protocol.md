@@ -36,7 +36,7 @@ One Zorro III AUTOCONFIG board:
 | `er_Type` | `ERT_ZORROIII` (extended-table code 0 → 16 MB window, same as every other Zorro III board here) |
 | `er_Flags` | `ERFF_ZORRO_III \| ERFF_EXTENDED` |
 | `er_InitDiagVec` | `0` — no DiagArea. Stage 2's `pci.library` is disk-loaded first; whether it ever moves into a board ROM is that increment's decision, not this one's. |
-| Window size | 16 MB: the register file in the first `0x500` bytes (`0x00`–`0x28` the original registers, `0x28`–`0x80` the host-layout registers of §4a, then slices and messages), the board ROM (pcie personality) at `0x1000`, the BAR aperture as the upper 8 MB (`0x800000`–`0xFFFFFF`), and everything between them unimplemented board space (reads `0`, writes discarded) — room for the register file to grow, the same posture `rtgboard`'s register/VRAM split documents. |
+| Window size | 16 MB: the register file in the first `0x500` bytes (`0x00`–`0x28` the original registers, `0x28`–`0x80` the host-layout registers of §4a, then slices and messages), the board ROM (pcie personality) at `0x1000`, drivers for that ROM to start at `0x100000` (`docs/boot-modules.md`), the BAR aperture as the upper 8 MB (`0x800000`–`0xFFFFFF`), and everything between them unimplemented board space (reads `0`, writes discarded) — room for the register file to grow, the same posture `rtgboard`'s register/VRAM split documents. |
 
 ### Personalities
 
