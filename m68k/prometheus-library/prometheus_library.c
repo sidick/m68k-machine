@@ -385,8 +385,9 @@ static void keep_bars(struct PrometheusBase *base, struct PciFunction *f)
             f->BarSize[bar] = size;
         }
         if (why) {
-            /* One that is only too big has an address above 4 GiB. */
-            if (hi == 0 || hi == 0xFFFFFFFFUL)
+            /* Any other address can be right: the host names one window, and
+             * can have more. */
+            if (lo == 0 && hi == 0)
                 unplaced = TRUE;
             KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx "
                     "BAR%ld at PCI $%08lx:%08lx size $%06lx %s -- drivers "
@@ -396,8 +397,7 @@ static void keep_bars(struct PrometheusBase *base, struct PciFunction *f)
     }
 
     /* Decoding goes for all BARs of a function at once. If its firmware left it
-     * off, such a BAR may never have been placed, and would answer at an
-     * address that is another's. */
+     * off, a BAR at address 0 was never placed, and would answer there. */
     if (unplaced && !(cmd & PCI_CMD_MEMORY)) {
         KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx was left "
                 "off by firmware, and stays off: drivers can use none of its "
