@@ -223,6 +223,8 @@ pub struct EcamBackend<M: Mmio> {
     cached_lines: u32,
     calls_until_lines: u32,
     line_interrupts: u32,
+    /// Some function is held ([`IntxFunction::held`]) with its line up.
+    holding: bool,
     windows_truncated: bool,
     functions_truncated: bool,
     refused_bridge_writes: u32,
@@ -262,6 +264,7 @@ impl<M: Mmio> EcamBackend<M> {
             cached_lines: 0,
             calls_until_lines: 0,
             line_interrupts: 0,
+            holding: false,
             windows_truncated: false,
             functions_truncated: false,
             refused_bridge_writes: 0,
@@ -573,6 +576,10 @@ impl<M: Mmio> EcamBackend<M> {
     /// a few calls: doorbell-heavy drivers would otherwise force a full poll
     /// per write.
     fn note_write(&mut self) {
+        // It may have made a held line fall, and the card may soon raise it again.
+        if self.holding {
+            self.calls_until_lines = 0;
+        }
         if self.cached_levels != 0 {
             self.calls_until_refresh = 0;
         } else {
@@ -690,28 +697,32 @@ impl<M: Mmio> EcamBackend<M> {
         };
         let mut up = None;
         let mut levels = 0;
+        let mut holding = false;
         for i in 0..self.function_count {
             let IntxFunction {
                 bdf,
                 line,
                 host_line: Some(host_line),
-                ..
+                held,
             } = self.functions[i]
             else {
                 continue;
             };
             // A driver's write may still be on its way to the card. Reading from the card
             // waits for it, so that the line is not found up after its acknowledgement.
-            if self.cached_lines >> line & 1 != 0 {
+            if held || self.cached_lines >> line & 1 != 0 {
                 self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16);
                 up = None;
             }
             if *up.get_or_insert_with(lines.levels) >> host_line & 1 == 0 {
                 self.functions[i].held = false;
-            } else if !self.functions[i].held {
+            } else if held {
+                holding = true;
+            } else {
                 levels |= 1 << line;
             }
         }
+        self.holding = holding;
         levels
     }
 
@@ -1656,6 +1667,20 @@ mod tests {
         heard(&mut b);
         LINES.set(1 << 11);
         assert_eq!(heard(&mut b), 0b0010, "it fell once, so this is new");
+    }
+
+    #[test]
+    fn a_held_line_that_falls_for_a_moment_is_heard_again() {
+        LINES.set(1 << 11);
+        let (mut b, _) = backend(old_and_new());
+        b.set_lines(LINES_BY_REGISTER, |_| false, |_, _| ());
+        assert_eq!(b.intx_levels(), 0, "held");
+        // The driver acknowledges what was there, without making the card a bus master.
+        LINES.set(0);
+        b.mem_write(0x8000_0000, AccessWidth::W32, 1);
+        assert_eq!(b.intx_levels(), 0);
+        LINES.set(1 << 11);
+        assert!((0..=LINE_REFRESH_CALLS).any(|_| b.intx_levels() == 0b0010));
     }
 
     #[test]
