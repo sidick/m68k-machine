@@ -1,7 +1,7 @@
 //! What every virtio PCI function has: the capabilities, the common registers, split
 //! virtqueues and MSI-X (virtio 1.x sections 2.7 and 4.1). [`Transport`] is embedded by
-//! [`super::VirtioNetStub`], which adds its configuration and what it
-//! does with a buffer.
+//! [`super::VirtioNetStub`] and [`super::VirtioBlk`], which add their configuration and what
+//! they do with a buffer.
 //!
 //! Every guest-controlled ring field is walked with checked arithmetic. What fails validation
 //! sets [`status_bits::DEVICE_NEEDS_RESET`], and the device does nothing more until the driver
@@ -386,7 +386,6 @@ pub(super) struct Transport<const QUEUES: usize> {
     queue_vectors: [u16; QUEUES],
 }
 
-#[allow(dead_code)] // the doorbell and bus mastering: for the disk that comes next
 impl<const QUEUES: usize> Transport<QUEUES> {
     pub(super) fn new(identity: ConfigSpaceIdentity, offered: u64) -> Self {
         let mut bars = [BarKind::None; 6];
@@ -969,7 +968,12 @@ impl<const QUEUES: usize> Transport<QUEUES> {
             self.fail_closed();
             return None;
         };
-        if avail_idx == q.last_avail_idx {
+        let waiting = avail_idx.wrapping_sub(q.last_avail_idx);
+        if waiting == 0 {
+            return None;
+        }
+        if waiting > size {
+            self.fail_closed(); // more buffers than the queue has room for
             return None;
         }
         let head = Self::avail_ring_slot_addr(q.driver_addr, q.last_avail_idx % size)

@@ -83,8 +83,10 @@
 //! comment); nothing in this file changes that.
 
 mod virtio;
+mod virtio_blk;
 
 use virtio::{desc_flags, Transport};
+pub use virtio_blk::VirtioBlk;
 
 /// A PCI bus/device/function address.
 ///
@@ -1158,7 +1160,7 @@ const VNET_MAX_FRAME_TOTAL: usize = VNET_HDR_LEN + VNET_MAX_ETH_PAYLOAD;
 /// BAR0's four capability windows.
 ///
 /// The registers, the virtqueues, MSI-X and what happens on hostile input
-/// are [`Transport`]'s (`pci/virtio.rs`). Here
+/// are [`Transport`]'s (`pci/virtio.rs`), shared with [`VirtioBlk`]. Here
 /// is what makes it a network card: the MAC as its device configuration,
 /// `VIRTIO_NET_F_MAC`, and what it does with a buffer.
 ///

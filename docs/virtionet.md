@@ -30,7 +30,7 @@ its BAR0 registers live rather than answering all-ones.
 
 16 KiB, four capability windows tiling it exactly (module docs on
 `VirtioNetStub`, `crates/machine-core/src/pci.rs`; the registers and queues are in
-`pci/virtio.rs`):
+`pci/virtio.rs`, shared with the disk of `docs/virtio-disk.md`):
 
 | BAR0 offset | Region | Behaviour |
 |---|---|---|

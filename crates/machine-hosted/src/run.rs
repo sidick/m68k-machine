@@ -933,7 +933,43 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     if args.pcibridge_msix {
         pcibridge_netstub = pcibridge_netstub.with_msix();
     }
-    let mut pcibridge_slots = [
+    // `--virtio-disk`: one PCI device each, from 00:02.0 on. More than there are device
+    // numbers would not be reachable.
+    if args.virtio_disk.len() > 30 {
+        return setup_error(console, "--virtio-disk: 30 at most".to_string());
+    }
+    let mut virtio_disk_files = Vec::new();
+    for path in &args.virtio_disk {
+        match FileBlockDevice::open(path, args.virtio_disk_writable) {
+            Ok(file) => virtio_disk_files.push(file),
+            Err(e) => {
+                let what = format!("opening --virtio-disk {}: {e}", path.display());
+                return setup_error(console, what);
+            }
+        }
+    }
+    let mut virtio_disks = Vec::new();
+    for (n, (file, path)) in virtio_disk_files
+        .iter_mut()
+        .zip(&args.virtio_disk)
+        .enumerate()
+    {
+        let read_only = !file.writable();
+        console.diag(&format!(
+            "virtio disk: 00:{:02x}.0 = {} ({} sectors, {})",
+            n + 2,
+            path.display(),
+            file.sector_count(),
+            if read_only { "read-only" } else { "writable" },
+        ));
+        let disk = pci::VirtioBlk::new(file, read_only);
+        virtio_disks.push(if args.pcibridge_msix {
+            disk.with_msix()
+        } else {
+            disk
+        });
+    }
+    let mut pcibridge_slots = vec![
         pci::VirtualSlot {
             bdf: pci::Bdf {
                 bus: 0,
@@ -951,6 +987,16 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             device: &mut pcibridge_netstub,
         },
     ];
+    for (n, device) in virtio_disks.iter_mut().enumerate() {
+        pcibridge_slots.push(pci::VirtualSlot {
+            bdf: pci::Bdf {
+                bus: 0,
+                device: n as u8 + 2,
+                function: 0,
+            },
+            device,
+        });
+    }
     let mut pcibridge_vpci = pci::VirtualPciBus::new(&mut pcibridge_slots);
     if args.pcibridge_msix {
         if args.pcibridge == Some(crate::cli::PcibridgeArg::Prometheus) {
@@ -960,7 +1006,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             );
         }
         pcibridge_vpci = pcibridge_vpci.with_messages();
-        console.diag("pcibridge: the virtual network card has MSI-X");
+        console.diag("pcibridge: the virtual devices have MSI-X");
     }
     if args.pcibridge_layout == crate::cli::PcibridgeLayoutArg::Host {
         pcibridge_vpci = pcibridge_vpci.with_dma_offset(crate::cli::HOST_LAYOUT_DMA_OFFSET);
