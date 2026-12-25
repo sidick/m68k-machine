@@ -3,6 +3,7 @@
 extern crate std;
 use std::{boxed::Box, cell::Cell, vec, vec::Vec};
 
+use machine_core::pace::Pace;
 use machine_core::{MachineBus, CHIP_RAM_SIZE, ROM_BASE, ROM_WINDOW_SIZE};
 
 use crate::paced::{self, Host};
@@ -295,6 +296,108 @@ fn the_beam_moves_between_events() {
     ];
     paced(&code, Simulated::default(), US, 100, 0);
     assert!(NOW.get() < MS, "{} us", NOW.get() / US);
+}
+
+/// A host that cannot keep up, or one that has just been away, shows the guest every
+/// part of the line as well, also if the guest looks at something else each
+/// time. Kickstart waits for the start of a line with interrupts off, and never
+/// got past it.
+#[test]
+fn the_beam_is_everywhere_on_a_slow_host() {
+    #[rustfmt::skip]
+    let others: [&[u16]; 3] = [
+        &[0x4E71, 0x4E71, 0x4E71, 0x4E71],  // NOPs
+        &[0x3239, 0x00DF, 0xF01E, 0x4E71],  // MOVE.W INTREQR,D1
+        &[0x33FC, 0x0000, 0x00DF, 0xF180],  // MOVE.W #0,COLOR00
+    ];
+    for cost in [1, 10, 30, 100] {
+        for (from, to) in [(0x00, 0x30), (0x00, 0x08), (0x40, 0x80), (0xC0, 0xE3)] {
+            for other in others {
+                let mut code = vec![0x343C, 0x000F]; // MOVE.W #15,D2
+                code.extend(other);
+                #[rustfmt::skip]
+                code.extend([
+                    0x1039, 0x00DF, 0xF007,     // MOVE.B VHPOSR+1,D0
+                    0x0400, from,               // SUBI.B #from,D0
+                    0x0C00, to - from,          // CMPI.B #to-from,D0
+                    0x64E8,                     // BCC.S *-22
+                    0x51CA, 0xFFE6,             // DBF D2,*-24
+                    0x4E72, 0x2700,             // STOP #$2700
+                ]);
+                paced(&code, Simulated::default(), cost * US, 4000, 5);
+                let took = NOW.get() / MS;
+                assert!(
+                    took < 3900,
+                    "{cost} us, {from:#x} to {to:#x}, {:#x}: {took} ms",
+                    other[0]
+                );
+            }
+        }
+    }
+}
+
+/// A machine for [`Pace`] alone, with a clock that only moves when told to.
+fn level(test: impl FnOnce(&mut MachineBus, &mut Pace)) {
+    NOW.set(0);
+    COST.set(0);
+    let rom = rom(COUNTER);
+    let mut chip: Box<[u8; CHIP_RAM_SIZE]> = vec![0u8; CHIP_RAM_SIZE]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    test(
+        &mut MachineBus::new(&mut chip, &rom),
+        &mut Pace::new(Simulated::now, HZ),
+    );
+}
+
+/// The CPU was let go for too long, once, and then the guest looks, perhaps to start
+/// a timer. It finds the last clock before the event, not the time of the one
+/// before: a timer would end early by as much.
+#[test]
+fn being_late_once_does_not_turn_the_clock_back() {
+    for late in [74, 140, 300, 1000, 5000] {
+        level(|bus, pace| {
+            NOW.set(late * US);
+            for _ in 0..3 {
+                pace.read(bus);
+                assert_eq!(bus.next_event_deadline_clocks(), 1, "{late} us");
+                pace.ran(bus, 1000, 0);
+                NOW.set(NOW.get() + 74 * US);
+            }
+        });
+    }
+}
+
+/// The same when the host was behind for long before, with a short timer. The guest
+/// stops that, which makes the machine level without an event.
+#[test]
+fn having_been_behind_does_not_turn_the_clock_back() {
+    let mut checked = 0;
+    for events in 101..130 {
+        level(|bus, pace| {
+            for (register, value) in [(0x4, 9), (0x5, 0), (0xE, 0x11)] {
+                bus.write_byte(0x00BF_E001 + (register << 8), value);
+            }
+            NOW.set(1450 * US);
+            for _ in 0..events {
+                pace.ran(bus, 1000, 0);
+            }
+            pace.write(bus, |bus| bus.write_byte(0x00BF_EE01, 0));
+            pace.read(bus);
+            // Level if the line ends where it should: every 908 clocks from the start.
+            let left = bus.next_event_deadline_clocks();
+            let now = (NOW.get() * 14_187_580 / HZ) as u32;
+            if (now + left + 1) % 908 > 2 {
+                return;
+            }
+            NOW.set(NOW.get() + 74 * US);
+            pace.read(bus);
+            assert_eq!(bus.next_event_deadline_clocks(), 1, "{events} {left}");
+            checked += 1;
+        });
+    }
+    assert!(checked > 0);
 }
 
 /// Time CIA-A one-shots of 35 and 5 E-clocks, 49 and 7 µs, from every part of a

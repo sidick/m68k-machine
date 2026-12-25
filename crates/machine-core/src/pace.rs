@@ -30,6 +30,11 @@ const INTERRUPTED_SHARE: u32 = 1000;
 const SMALLEST_BUDGET: u64 = 64;
 const LARGEST_BUDGET: u64 = 100_000;
 
+/// A host is slow, and not just late, once more events than this in a row have been
+/// overdue: 6 ms of raster lines. Until then a timer that is started should lose no
+/// more than the host is late by.
+const LATE_EVENTS: u32 = 100;
+
 /// How far device time may fall behind, in guest clocks: 100 ms. More than
 /// that is dropped, as a burst of old interrupts helps nobody.
 const LARGEST_BACKLOG: u64 = GUEST_HZ / 10;
@@ -52,6 +57,13 @@ pub struct Pace {
     left_over: u64,
     /// Guest clocks that have gone by and that the devices have yet to see.
     owed: u64,
+    /// The part of `owed` that has gone by since the devices last moved.
+    recent: u64,
+    /// How many events in a row have left another one overdue.
+    overdue: u32,
+    /// How much of what is left of a line the last look could take while behind:
+    /// the root of the share, in 1/2^32.
+    reach: u32,
     /// The guest has brought the next event forward.
     sooner: bool,
     /// When the CPU was let go, and for how much.
@@ -76,6 +88,9 @@ impl Pace {
             seen,
             left_over: 0,
             owed: 0,
+            recent: 0,
+            overdue: 0,
+            reach: 0,
             sooner: false,
             started: seen,
             budget: 0,
@@ -101,11 +116,13 @@ impl Pace {
         self.seen = now;
         self.left_over = exact % self.hz;
         self.owed = (self.owed + exact / self.hz).min(LARGEST_BACKLOG);
+        self.recent = (self.recent + exact / self.hz).min(LARGEST_BACKLOG);
         now
     }
 
     fn pay(&mut self, bus: &mut MachineBus, clocks: u64) {
         self.owed -= clocks;
+        self.recent = 0;
         // Never more than the distance to the next event, which is a u32.
         bus.tick(clocks as u32);
     }
@@ -113,6 +130,15 @@ impl Pace {
     /// Before the guest reads where [`tells_time`]: take the devices to the
     /// present, but not to their next event. That is for the run loop to let
     /// happen, between instructions.
+    ///
+    /// If that event is overdue, the present is out of reach, and this goes as near
+    /// to it as it can. But when every event is overdue, that would show the guest
+    /// the last clock before one every time, and a wait for any other part of a
+    /// raster line would never end. So after [`LATE_EVENTS`] of them, time goes by from the last
+    /// event as it does for the host, and no look takes more than a share of what is
+    /// left of the line. The shares are of all sizes, so each part of the line is
+    /// seen sooner or later, however slow the host is and whatever else the guest's
+    /// loop looks at. [`Self::event`] catches up.
     // Out of line: nearly every access is to memory, and pays for what is
     // inlined around it.
     #[cold]
@@ -120,7 +146,22 @@ impl Pace {
     pub fn read(&mut self, bus: &mut MachineBus) {
         self.look();
         let short_of_event = u64::from(bus.next_event_deadline_clocks()) - 1;
-        self.pay(bus, self.owed.min(short_of_event));
+        let clocks = if self.owed <= short_of_event {
+            self.overdue = 0;
+            self.owed
+        } else if self.overdue > LATE_EVENTS {
+            // Pseudo-random, so that no loop keeps in step with it. Squared, as a
+            // loop with several looks needs all of them short to see the start.
+            self.reach = self
+                .reach
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            let share = (u64::from(self.reach) * u64::from(self.reach)) >> 32;
+            self.recent.min((short_of_event * share) >> 32)
+        } else {
+            short_of_event
+        };
+        self.pay(bus, clocks);
     }
 
     /// Do the guest's write where [`tells_time`].
@@ -196,6 +237,11 @@ impl Pace {
             return false;
         }
         self.pay(bus, clocks);
+        self.overdue = if self.owed < u64::from(bus.next_event_deadline_clocks()) {
+            0
+        } else {
+            self.overdue.saturating_add(1)
+        };
         self.share = if bus.pending_irq_level() != 0 {
             INTERRUPTED_SHARE
         } else {
