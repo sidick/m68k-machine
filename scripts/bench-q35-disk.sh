@@ -64,7 +64,8 @@ xdf_verify "$TMP/disk.hdf" S/AmiBake-Startup "$TMP/run" "$TMP" >/dev/null
 LOG="${SERIAL_LOG:-$TMP/serial.log}"
 ATTACH=()
 if [ "$NAME" = virtioblk.device ]; then
-    ATTACH=(-drive "if=none,id=vb,format=raw,file=$TMP/disk.hdf" -device virtio-blk-pci,drive=vb)
+    # A late slot, or QEMU puts it before the EFI partition's disk.
+    ATTACH=(-drive "if=none,id=vb,format=raw,file=$TMP/disk.hdf" -device virtio-blk-pci,drive=vb,addr=10)
 elif [ "$WHO" = host ] && [ "${ARCH:-}" = aarch64 ]; then
     ATTACH=(-drive "if=none,id=nv,format=raw,file=$TMP/disk.hdf" -device nvme,drive=nv,serial=1)
 else
