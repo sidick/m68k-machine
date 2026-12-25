@@ -273,6 +273,39 @@ the guest's own code never moves a byte of payload — not in the sense
 of a single memcpy with no intermediate buffer anywhere in the host's
 call stack.
 
+**A store can take the whole transfer in one call** (since 2026-12-25):
+`BlockDevice::read_sectors`/`write_sectors` get the guest's buffer itself.
+They may decline, as the default does, and then the sectors go one by one.
+So they do when a transfer fails, which is how `COMPLETION_ACTUAL` still
+counts the sectors before the bad one.
+
+### 9a. Speed on the UEFI board
+
+The UEFI board's store does take it whole. A call of firmware's costs about the
+same for one block as for hundreds, and the machine stands still for as long. One
+call for each sector took so long that the pacer gave up time, and the
+Amiga's clock lost 10 to 20 % during disk work. It still goes sector by sector
+if the buffer is not aligned as the media asks, or the transfer is not made of whole
+native blocks.
+
+`scripts/bench-q35-disk.sh`, DiskSpeed through FFS, on an Apple silicon Mac in QEMU with HVF
+(ARM), medians of three runs, set right for lost time. `sata.device` is the guest's own driver
+(`boot-modules.md`); on ARM firmware has the disk on NVMe and the guest on SATA:
+
+| | sector by sector | whole transfers | `sata.device` |
+|---|---|---|---|
+| Files created | 1890/s | 2110/s | 700/s |
+| Read, 512 bytes | 3.2 MB/s | 6.4 MB/s | 1.1 MB/s |
+| Read, 4 KB | 13.5 MB/s | 46 MB/s | 8.9 MB/s |
+| Read, 32 KB | 21 MB/s | 195 MB/s | 39 MB/s |
+| Write, 32 KB | 21 MB/s | 189 MB/s | 41 MB/s |
+| Read, 256 KB | 22 MB/s | over 380 MB/s | 114 MB/s |
+
+DiskSpeed counts bytes in 32 bits, which wrap at about 537 MB/s, so the last row's middle figure is
+not exact. With the PC emulated as well (x86, one run), 32 KB reads went at 18 MB/s and 256 KB
+ones at 56, against about 4 and 8 for `sata.device`; small transfers still lose some time there.
+None of this is a real PC.
+
 ## 10. Write completion is not durability
 
 `FLUSH` is a real doorbell-to-completion round trip, but `BlockDevice`
