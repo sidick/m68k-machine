@@ -1371,6 +1371,7 @@ DevInit(struct VNetBase *base __asm("d0"),
     SysBase = sysbase;
     base->ExecBase = sysbase;
     base->SegList = (APTR)seglist;
+    base->Device.dd_Library.lib_Revision = VNETDEV_REVISION;
 
     KPrintF((CONST_STRPTR)"VNETDEV: DevInit entry\n");
 

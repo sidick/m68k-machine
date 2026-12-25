@@ -804,16 +804,17 @@ static ULONG Prm_SetBoardAttrsTagList(PCIBoard *board __asm("a0"),
  *
  * NULL board: reads return all-ones, writes no-op. */
 
-/* What a read finds of bus mastering before anyone has touched COMMAND. The
- * library of the time turned it on for every card at start-up, and
- * openpci.library takes a card without it for one that cannot do it. On a real
- * host it is not on yet (section 2a), so a read says it is, and writing back
- * what was read turns it on. */
+/* What somebody looking over the bus finds of bus mastering. The library of the
+ * time turned it on for every card at start-up, and openpci.library takes a
+ * card without it for one that cannot do it. On a real host it is not on yet
+ * (section 2a), so it is said to be, until COMMAND is written or a driver
+ * claims the board: a driver that reads, changes and writes back must see what
+ * is there. */
 static ULONG master_as_read(const struct PrometheusBase *base,
                             const struct PciFunction *f, UBYTE offset)
 {
-    return base->HostLayout && !f->CommandTaken && offset == PCICFG_COMMAND
-               ? PCI_CMD_MASTER : 0;
+    return base->HostLayout && !f->CommandTaken && f->Owner == NULL &&
+           offset == PCICFG_COMMAND ? PCI_CMD_MASTER : 0;
 }
 
 static ULONG Prm_ReadConfigLong(PCIBoard *board __asm("a0"),

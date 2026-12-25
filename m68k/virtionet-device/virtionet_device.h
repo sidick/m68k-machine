@@ -148,6 +148,6 @@ struct VNetBase {
 };
 
 #define VNETDEV_VERSION  1
-#define VNETDEV_REVISION 0
+#define VNETDEV_REVISION 2   /* written by DevInit; the Resident has no field for it */
 
 #endif /* VIRTIONET_DEVICE_H */

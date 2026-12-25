@@ -159,12 +159,11 @@ simulated bus):
   **A driver that uses DMA before that, or without a server at all, must
   set COMMAND bit 2 itself.** This was a choice between two risks: a driver whose DMA
   does nothing, or a card that writes over the new boot's memory.
-- **Bus mastering reads as on before it is**, until somebody writes COMMAND or adds a
-  server (§2b). **So reading COMMAND, changing another bit and writing it back really turns
-  mastering on.** A driver should reset its card first, or write bit 2 as 0: until the
-  reset the card may still use the last boot's buffers. The library cannot tell this from a
-  driver that wants mastering on, and leaving it off would give that one DMA that
-  does nothing, without a word.
+- **Bus mastering reads as on before it is**, but only for somebody looking over the bus
+  (§2b): until COMMAND is written, a server is added, or a driver claims the board
+  (`PRM_BoardOwner`). A driver that has claimed its board sees the real bit, so one that turns
+  mastering on if it is off does so, and one that changes another bit does not turn it on by
+  writing back what it read. **A driver should claim its board before it touches COMMAND.**
 - **`Prm_RemIntServer`** sets the function's `INTx Disable` when its last server
   goes, and before the server leaves the chain.
 
@@ -203,9 +202,8 @@ software of the time to call ours. Three things stopped it:
 2. **Bus mastering was not on.** The SDK's library writes 7 to every function's COMMAND at
    start-up (I/O, memory, master). `openpci.library` looks at that bit once, as it scans, and
    takes a card without it for one that cannot do it: "No Bus Master capable". Fixed in
-   3.2: on a real host the bit reads as set until somebody writes COMMAND or adds an interrupt
-   server. It is not really on before that, for the reason in §2a. A driver that
-   sees it set and uses DMA with neither still finds its DMA does nothing.
+   3.2: on a real host the bit reads as set until a driver claims the card (§2a has the
+   rule). It is not really on before that, for the reason there.
 3. **It wants the card's port I/O window.** The SDK's library gives an I/O BAR an address like
    any other, as its bridge has a window for port I/O. Ours gives 0, and the driver
    then reports no card. **Not fixed:** the `pcibridge` card has no port I/O.

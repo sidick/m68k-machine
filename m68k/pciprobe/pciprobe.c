@@ -314,10 +314,22 @@ int main(void)
     check((CONST_STRPTR)"byteorder cfgbyte@3",
           0x10UL, (ULONG)Prm_ReadConfigByte(net, 3));
 
-    /* On, or said to be until COMMAND is written (section 2a): period
-     * software takes a card without it for one that cannot do it. */
+    /* On, or said to be (section 2a): period software takes a card without
+     * it for one that cannot do it. Whoever claims the board sees the truth,
+     * which on a real host is whatever firmware left: reported, not judged. */
     check((CONST_STRPTR)"command reads as bus master",
           0x0004UL, (ULONG)Prm_ReadConfigWord(net, 0x04) & 0x0004UL);
+    {
+        struct TagItem own[2];
+
+        own[0].ti_Tag = PRM_BoardOwner; own[0].ti_Data = (ULONG)&g_intx_state;
+        own[1].ti_Tag = TAG_DONE;       own[1].ti_Data = 0;
+        check((CONST_STRPTR)"claim", 1UL, Prm_SetBoardAttrsTagList(net, own));
+        KPrintF((CONST_STRPTR)"PCIPROBE command, claimed: bus master bit $%04lx\n",
+                (ULONG)Prm_ReadConfigWord(net, 0x04) & 0x0004UL);
+        own[0].ti_Data = 0;
+        Prm_SetBoardAttrsTagList(net, own);
+    }
 
     /* ---- Step 5: BAR0. --------------------------------------------- */
     {

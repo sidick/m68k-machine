@@ -446,9 +446,11 @@ impl<'a> VirtualPciBus<'a> {
 
     /// Act as platform firmware: size every 32-bit memory BAR of every
     /// device and assign it, ascending and size-aligned, inside
-    /// `[window_base, window_base + window_len)`, then enable memory decode
-    /// and bus mastering -- and from then on report that window and "BARs
-    /// preassigned" through [`PciBackend::host_layout`]. Returns `false`
+    /// `[window_base, window_base + window_len)`, then enable memory decode --
+    /// and from then on report that window and "BARs
+    /// preassigned" through [`PciBackend::host_layout`]. Bus mastering is left
+    /// off: real firmware may do either, and off is what shows a driver that
+    /// forgets to turn it on. Returns `false`
     /// (leaving the bus on the legacy contract) if any BAR cannot be placed.
     pub fn firmware_assign(&mut self, window_base: u64, window_len: u64) -> bool {
         let Some(window_end) = window_base.checked_add(window_len) else {
@@ -496,7 +498,7 @@ impl<'a> VirtualPciBus<'a> {
                     slot.device.config_write(
                         off::COMMAND,
                         AccessWidth::W16,
-                        command | (command_bits::MEMORY_ENABLE | command_bits::BUS_MASTER) as u32,
+                        command | u32::from(command_bits::MEMORY_ENABLE),
                     );
                 }
             }
@@ -529,17 +531,9 @@ impl PciBackend for VirtualPciBus<'_> {
             slot.device.reset();
         }
         // Firmware does not run again on a real host, where the BARs stay where it put
-        // them. Without bus mastering, as `EcamBackend` leaves its functions.
+        // them.
         if let Some(layout) = self.layout {
             self.firmware_assign(layout.window_base, layout.window_len);
-            for slot in self.devices.iter_mut() {
-                let command = slot.device.config_read(off::COMMAND, AccessWidth::W16);
-                slot.device.config_write(
-                    off::COMMAND,
-                    AccessWidth::W16,
-                    command & !u32::from(command_bits::BUS_MASTER),
-                );
-            }
         }
     }
 
@@ -4096,7 +4090,7 @@ mod tests {
                 function: 0,
             };
             let command = bus.config_read(bdf, 4, AccessWidth::W16);
-            assert_eq!(command & 6, 6, "memory decode + bus master enabled");
+            assert_eq!(command & 6, 2, "memory decode, no bus master");
             for bar in 0..6u16 {
                 let v = bus.config_read(bdf, 0x10 + 4 * bar, AccessWidth::W32);
                 if v == 0 {

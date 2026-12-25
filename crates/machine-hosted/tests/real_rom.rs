@@ -2058,6 +2058,13 @@ fn run_pciprobe(host: bool) {
         "PCIPROBE byteorder cfgword@2 (device): expected $00001041 got $00001041 PASS",
         "PCIPROBE byteorder cfgbyte@3: expected $00000010 got $00000010 PASS",
         "PCIPROBE command reads as bus master: expected $00000004 got $00000004 PASS",
+        // The host's firmware leaves it off, and the library may not say
+        // otherwise to a driver that has the board.
+        if host {
+            "PCIPROBE command, claimed: bus master bit $0000"
+        } else {
+            "PCIPROBE command, claimed: bus master bit $0004"
+        },
         "PCIPROBE bar0 pci range: PASS",
         "PCIPROBE aperture read (master-abort): expected $FFFFFFFF got $FFFFFFFF PASS",
         "PCIPROBE bar0 device mac: expected 02:6D:36:4B:00:01 got 02:6D:36:4B:00:01 PASS",
