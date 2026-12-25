@@ -928,6 +928,9 @@ pub fn run_check(all_passed: &mut bool) -> Option<EcamHost> {
         backend.refused_absent_writes()
     ));
     report_check("PCI: no config write was refused", refused == 0, all_passed);
+    // Nothing is handed over to the guest that boots next: firmware still drives its
+    // devices, and nobody turns on the bridges.
+    backend.show_only_bus(region.start_bus);
     Some(backend)
 }
 

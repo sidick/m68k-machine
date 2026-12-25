@@ -309,6 +309,8 @@ pub struct EcamBackend<M: Mmio> {
     hidden_count: usize,
     /// One bit for each bus that the guest has. `None`: all.
     guest_buses: Option<[u32; 8]>,
+    /// See [`Self::show_only_bus`].
+    shown_bus: Option<u8>,
     layout: Option<HostLayout>,
     messages: Option<(MessageTarget, fn() -> u32)>,
     ports: Option<HostPorts>,
@@ -353,6 +355,7 @@ impl<M: Mmio> EcamBackend<M> {
             hidden: [(NO_FUNCTION.bdf, false); MAX_HIDDEN],
             hidden_count: 0,
             guest_buses: None,
+            shown_bus: None,
             layout: None,
             messages: None,
             ports: None,
@@ -705,6 +708,13 @@ impl<M: Mmio> EcamBackend<M> {
         self.confine_guest(buses);
     }
 
+    /// Hide every function on any other bus, and no more: for a guest beside which
+    /// firmware still drives its devices. None of them counts as the guest's, so
+    /// [`PciBackend::reset`] and [`Self::set_ports`] leave them all alone.
+    pub fn show_only_bus(&mut self, bus: u8) {
+        self.shown_bus = Some(bus);
+    }
+
     /// As [`Self::confine_guest_to_bus`], with every bus behind it: those that firmware
     /// gave to its bridges, and to theirs (module docs, "Bridges").
     pub fn confine_guest_below(&mut self, bus: u8) {
@@ -865,6 +875,9 @@ impl<M: Mmio> EcamBackend<M> {
     /// Whether `bdf` is off the guest's bus: hidden by [`Self::hide`] or by
     /// [`Self::confine_guest_to_bus`].
     pub fn is_hidden(&self, bdf: Bdf) -> bool {
+        if self.shown_bus.is_some_and(|b| b != bdf.bus) {
+            return true;
+        }
         self.guest_buses
             .is_some_and(|buses| buses[usize::from(bdf.bus / 32)] >> (bdf.bus % 32) & 1 == 0)
             || self.hidden[..self.hidden_count]
@@ -2001,6 +2014,18 @@ mod tests {
         assert!(b.hide(bdf(5, 7, 0)));
         assert_eq!(b.config_read(bdf(5, 7, 0), 0, w16), 0xFFFF);
         assert_eq!(b.intx_levels(), 0);
+    }
+
+    #[test]
+    fn a_guest_beside_firmware_sees_one_bus_and_its_reset_touches_nothing() {
+        let (mut b, h) = backend(host_with_bridges());
+        b.show_only_bus(0);
+        assert_eq!(b.config_read(bdf(0, 2, 0), 0, AccessWidth::W16), 0x10EC);
+        assert_eq!(b.config_read(bdf(2, 1, 0), 0, AccessWidth::W16), 0xFFFF);
+        let before = h.borrow().config.clone();
+        b.config_write(bdf(2, 1, 0), OFF_COMMAND, AccessWidth::W16, 0);
+        b.reset();
+        assert_eq!(h.borrow().config, before);
     }
 
     #[test]

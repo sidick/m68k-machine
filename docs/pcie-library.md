@@ -1215,7 +1215,7 @@ smallest BARs go first (since 2026-12-25), so that a big card's frame buffer
 does not take the slices another card's registers need. The price: a BAR of
 8 MB, the whole aperture, is mapped only if it is the only one. Before, it was
 mapped only if it came first, and then no other card had an address. Serial
-narrates the table: `aperture slice 1 -> PCI $00000080:00000000`. A BAR that
+narrates the table: `aperture slice 1 to 1 -> PCI $00000080:00000000`, a line for each run. A BAR that
 finds no free run, or is larger than the aperture, is unmapped and narrated.
 Without `SLICES` the library falls back to the single bank, exactly as
 before.
@@ -1243,6 +1243,7 @@ virtio input devices it reads. `pci::hand_over` now splits the bus:
   cards are behind a bridge. The rules below hold on all of them, so a disk behind a root port that
   the host does not use is the guest's now, and firmware's driver lets go of it. The buses
   of another root bridge stay the host's.
+  Without interactive mode nothing is divided, and the guest still sees bus 0 only.
 - **The bridges between them are turned on** (`EcamBackend::open_bridges`): memory, ports
   and bus mastering. Firmware need not have done it for a card it has no driver for, and the guest
   cannot, as it does not write to bridges. A window that nobody set would be at address 0, over
