@@ -5,14 +5,20 @@
 # Startup-Sequence then writes a file and resets the machine, and adds to the file when it
 # boots again. The file must be on the disk afterwards.
 #
+# NAME=nvme.device: the disk is on NVMe, and the driver is that of rondoval's emu68-driver-stack,
+# release 2.4.2 (nondistribution/emu68-stack/).
+#
 # DISK=one: a PC with one disk. The EFI partition, with the board, the ROM and the driver on
 # it, and the Amiga's partition are both on that. Needs mtools and qemu-img.
 # WRONG=baddriver has a file that is no driver: then nothing may boot.
 # WRONG=nomodule leaves the driver out, and WRONG=onemissing has another module instead: then
 # the host has to serve the disk after all.
 #
-# Needs what test-q35-sata.sh needs. Run by hand. x86 only: on QEMU's ARM board the driver
-# finds no disk (docs/boot-modules.md).
+# WRONG=otheraddress, for nvme.device: fast RAM is not where the PC has it, so the driver must
+# find no memory to use and leave the disk alone (docs/pcie-library.md section 15). x86 only.
+#
+# Needs what test-q35-sata.sh needs. Run by hand. On ARM (ARCH=aarch64), sata.device finds no
+# disk (docs/boot-modules.md); nvme.device does.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,8 +29,14 @@ xdf_find
 
 ROM="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}"
 [ -f "$ROM" ] || { echo "error: Kickstart ROM $ROM not found" >&2; exit 1; }
-DRIVER=nondistribution/emu68/sata.device
-[ -f "$DRIVER" ] || ./scripts/build-emu68-sata.sh
+NAME="${NAME:-sata.device}"
+case "$NAME" in
+    sata.device) DRIVER="${DRIVER:-nondistribution/emu68/sata.device}" ;;
+    nvme.device) DRIVER="${DRIVER:-nondistribution/emu68-stack/nvme.device}" ;;
+    *) echo "error: NAME must be sata.device or nvme.device" >&2; exit 1 ;;
+esac
+[ "$NAME" = nvme.device ] || [ -f "$DRIVER" ] || ./scripts/build-emu68-sata.sh
+[ -f "$DRIVER" ] || { echo "error: $DRIVER not found" >&2; exit 1; }
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-q35-boot-module.XXXXXX")"
 QPID=
@@ -46,20 +58,23 @@ Else
 EndIf
 LINES
 "$XDFTOOL" "$DISK" delete S/Startup-Sequence + write "$TMP/new" S/Startup-Sequence >/dev/null
-xdf_assert_absent "$DISK" Devs sata.device
+xdf_assert_absent "$DISK" Devs "$NAME"
+cp "$DRIVER" "$TMP/$NAME"
+DRIVER="$TMP/$NAME"
 
 { cat vm/M68K.CFG; echo "disk = guest"; } >"$TMP/M68K.CFG"
-[ "${WRONG:-}" = nomodule ] || echo 'module = \sata.device' >>"$TMP/M68K.CFG"
+[ "${WRONG:-}" = nomodule ] || echo "module = \\$NAME" >>"$TMP/M68K.CFG"
 if [ "${WRONG:-}" = onemissing ]; then
     sed -i.bak 's/sata\.device/sata.devcie/' "$TMP/M68K.CFG"
     echo 'module = \sata.device' >>"$TMP/M68K.CFG" # stands for one for something else
 fi
+[ "${WRONG:-}" != otheraddress ] || echo "fast_ram = board" >>"$TMP/M68K.CFG"
 if [ "${WRONG:-}" = baddriver ]; then
-    DRIVER="$TMP/sata.device"
     echo "no driver" >"$DRIVER"
 fi
 
 LOG="${SERIAL_LOG:-$TMP/serial.log}"
+WRITES="$TMP/nvme.trace"
 export BUILD_PROFILE=release
 AT=0
 if [ "$LAYOUT" = one ]; then
@@ -73,8 +88,15 @@ if [ "$LAYOUT" = one ]; then
     AT="$(python3 -I -c 'import struct,sys; f=open(sys.argv[1],"rb"); f.seek(1024+128+32); print(struct.unpack("<Q",f.read(8))[0])' "$TMP/one.img")"
     ESP_DISK="$TMP/one.img" ./scripts/run-qemu-q35.sh ${QEMU_EXTRA:-} >"$LOG" 2>&1 &
 else
-    ESP_FILE="$DRIVER" SATA_IMG="$DISK" M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" \
-        ./scripts/run-qemu-q35.sh ${QEMU_EXTRA:-} >"$LOG" 2>&1 &
+    ATTACH=()
+    if [ "$NAME" = nvme.device ]; then
+        ATTACH=(-drive "if=none,id=nv,format=raw,file=$DISK" -device nvme,drive=nv,serial=1
+            -trace "pci_nvme_mmio_start_success" -trace "pci_nvme_mmio_asqaddr" -D "$WRITES")
+    else
+        export SATA_IMG="$DISK"
+    fi
+    ESP_FILE="$DRIVER" M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" \
+        ./scripts/run-qemu-q35.sh ${ATTACH[@]+"${ATTACH[@]}"} ${QEMU_EXTRA:-} >"$LOG" 2>&1 &
 fi
 QPID=$!
 # The guest's log, off its disk.
@@ -83,7 +105,7 @@ read_log() {
     [ "$LAYOUT" != one ] || dd if="$TMP/one.img" of="$DISK" bs=512 skip="$AT" count="$SECTORS" 2>/dev/null
     "$XDFTOOL" -r "$DISK" read boot.log "$TMP/boot.log" >/dev/null 2>&1
 }
-fail() { echo "FAIL: $1" >&2; grep -aE "storage:|hostblk|boot.modules|\[sata|module" "$LOG" | tail -30 >&2; exit 1; }
+fail() { echo "FAIL: $1" >&2; grep -aE "storage:|hostblk|boot.modules|\[sata|\[nvme|module" "$LOG" | tail -30 >&2; exit 1; }
 for _ in $(seq "${TIMEOUT:-120}"); do
     sleep 1
     kill -0 "$QPID" 2>/dev/null || fail "QEMU ended early"
@@ -94,7 +116,17 @@ kill "$QPID" 2>/dev/null || true
 wait "$QPID" 2>/dev/null || true
 QPID=
 
-grep -aE "boot.modules|\[sata|storage:|hostblk:" "$LOG" | sed 's/GUEST | //' | cut -c1-150 | awk '!s[$0]++'
+grep -aE "boot.modules|\[sata|\[nvme|storage:|hostblk:" "$LOG" | sed 's/GUEST | //' | cut -c1-150 | awk '!s[$0]++'
+if [ "${WRONG:-}" = otheraddress ]; then
+    read_log && fail "it booted"
+    grep -qa "boot.modules: $NAME: .*starting" "$LOG" || fail "$NAME was not tried"
+    # Firmware has used the controller before, with its own memory. Fast RAM is a board now,
+    # from $40000000 on, which on this PC (512 MB) no memory is.
+    grep -q "admin submission queue address=" "$WRITES" || fail "no trace of the controller"
+    ! grep -q "admin submission queue address=0x4" "$WRITES" || fail "the driver used the controller"
+    echo "ALL PASS: with fast RAM at another address, $NAME left the disk alone"
+    exit 0
+fi
 read_log || fail "nothing booted"
 echo "--- the guest"; cat "$TMP/boot.log"; echo "---"
 grep -q "^$STAMP" "$TMP/boot.log" || fail "the file is not this run's"
@@ -105,5 +137,5 @@ if [ "${WRONG:-}" = nomodule ] || [ "${WRONG:-}" = onemissing ]; then
     exit 0
 fi
 grep -qa "hostblk: no drive attached" "$LOG" || fail "the host served a disk"
-grep -qa "boot.modules: sata.device: started" "$LOG" || fail "sata.device is not from the board ROM"
-echo "ALL PASS: Kickstart booted from a SATA disk, twice, with sata.device from the board ROM"
+grep -qa "boot.modules: $NAME: started" "$LOG" || fail "$NAME is not from the board ROM"
+echo "ALL PASS: Kickstart booted from a disk, twice, with $NAME from the board ROM"

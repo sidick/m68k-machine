@@ -73,11 +73,10 @@ include the Pi- or Emu68-specific nodes those tools look for.
     valid for the life of the resource. `DT_CloseKey` is a no-op.
   * Enumeration order is not part of the contract. Ours is **document order**.
 * The resource is RTF_COLDSTART. Emu68's finds its blob at the end of its own
-  ROM image and also adds `/memory` ranges as system RAM. **Ours does
-  neither:** the blob arrives from the card (§3), and RAM is already
-  AUTOCONFIGured (fast RAM board, chip RAM) — adding it from the tree too
-  would count it twice. The tree *describes* the machine; it does not
-  replace AUTOCONFIG.
+  ROM image and also adds `/memory` ranges as system RAM. **Ours gets the
+  blob from the card (§3), and adds only RAM that the tree marks** as
+  announced by no board (§4a). Chip RAM and a fast RAM board exec has
+  already; adding those would count them twice.
 
 ### 2a. The public structures (also ABI)
 
@@ -152,7 +151,8 @@ Generated, never hand-written addresses. A conservative, honest subset:
                        compatible="m68k-machine,amiga" model="m68k-machine"
   cpus/cpu@0           device_type="cpu" compatible="motorola,mc680<NN>"
   memory@<chip base>   device_type="memory" reg=<base size>      (chip RAM)
-  memory@<fast base>   device_type="memory" reg=<base size>      (when attached)
+  memory@<fast base>   device_type="memory" reg=<base size>      (when attached; order: §4a)
+                       m68k,add-memory                           (no board announces it)
   chosen               (empty; reserved for later)
   pci                  only when a pcibridge is attached:
                        compatible="m68k-machine,pcibridge" device_type="pci"
@@ -172,6 +172,29 @@ plus an interrupt controller library — the out-of-scope item of §1.)
 what the bridge actually published (`host_layout()`, the DMA map), so the tree
 and the `pcibridge` registers cannot disagree — and the test asserts they
 don't.
+
+### 4a. Fast RAM without a board, and which memory comes first
+
+Since 2026-12-25 (revision 2 of the resource). Fast RAM can be at an address of the host's
+choice, with no AUTOCONFIG board (`MachineBus::with_fast_ram_at`; `docs/pcie-library.md` §15 has
+the reason). Its node has the empty property `m68k,add-memory`. For each such node the resource
+calls `AddMemList` with `MEMF_FAST | MEMF_PUBLIC`, after it has registered itself, if the
+range is
+
+* one `reg` of 8 bytes, whole 4 KB pages, from 16 MB on and ending at or below 2 GB,
+* not memory that exec has, and
+* really RAM: the first and the last longword keep what is written.
+
+Anything else is refused with a line on the serial port, and the resource stays. A guest without
+the `dtboard` never learns of such RAM.
+
+**The first memory node is chip RAM, unless a PCI device reaches fast RAM at the guest's own
+address for it; then it is fast RAM.** Drivers of the Emu68 family open the bare `/memory`, which
+finds the first, and take it for memory they can hand to a device without translation.
+
+The card stands before `pcibridge` in the AUTOCONFIG chain. Kickstart starts board ROMs in the order
+of the boards, whatever priority they have, and drivers that the bridge's ROM starts
+look for the resource and for memory.
 
 ## 5. Hostile input
 

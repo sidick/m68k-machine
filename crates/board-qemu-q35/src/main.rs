@@ -380,6 +380,9 @@ fn main() -> Status {
         }
         ecam
     };
+    if let Some(line) = pci::iommu_report() {
+        print_line(&line);
+    }
 
     if cfg.interactive {
         // Firmware arms a five-minute watchdog for a boot application;
@@ -702,7 +705,9 @@ fn boot_guest(
     // `machine-hosted`'s 256 MB default (`tools/amibake/m68k-machine.toml`'s
     // declared machine shape) when boot services can spare it, falling
     // back gracefully otherwise (`fast_ram` module doc comment).
-    let fast_ram = fast_ram::allocate();
+    // At its own address only with a Kickstart: the `dtboard`, which AROS runs do without,
+    // has to tell the guest of it.
+    let fast_ram = fast_ram::allocate(kickstart.is_some() && !cfg.ram_board);
     print_line(&fast_ram.describe());
 
     let files: Vec<(&str, &[u8])> = (cfg.modules.iter())
@@ -867,7 +872,10 @@ fn boot_guest(
         machine_bus = machine_bus.with_ext_rom(ext);
     }
     if let Some(mem) = fast_ram.mem {
-        machine_bus = machine_bus.with_fast_ram(mem);
+        machine_bus = match fast_ram.same_address {
+            Some(base) => machine_bus.with_fast_ram_at(mem, base),
+            None => machine_bus.with_fast_ram(mem),
+        };
     }
     if let Some(device) = rdb_scan.device.as_mut() {
         // Write-protected: this board has no CLI to opt in the way
@@ -890,6 +898,13 @@ fn boot_guest(
     // byte-for-byte what it was. The guest's pcie.library comes out of the
     // card's own board ROM; nothing is installed on the disk for it.
     if kickstart.is_some() {
+        // The machine's own device tree (docs/devicetree-resource.md), generated from the
+        // live map when the guest asks. Before the bridge, as Kickstart starts board ROMs in
+        // the order of the boards, and a driver from the bridge's may look for the resource.
+        // The firmware's tree (ACPI here) describes the host, not the machine
+        // the guest sees, so it is deliberately not passed through.
+        machine_bus = machine_bus.with_dtboard(&mut dt_blob, "68040");
+        print_line("dtboard: device-tree card attached");
         match ecam.as_mut() {
             Some(host) => {
                 use machine_core::pcibridge::Personality;
@@ -912,12 +927,6 @@ fn boot_guest(
             }
             None => print_line("pcibridge: no ECAM bus found -- guest has no PCI"),
         }
-        // The machine's own device tree, generated from the live map after
-        // the bridge is attached so /pci is described (docs/devicetree-resource.md).
-        // The firmware's tree (ACPI here) describes the host, not the machine
-        // the guest sees, so it is deliberately not passed through.
-        machine_bus = machine_bus.with_dtboard(&mut dt_blob, "68040");
-        print_line("dtboard: device-tree card attached");
     }
 
     if cfg.interactive {
@@ -1196,9 +1205,12 @@ fn run_interactive(
 }
 
 /// For the log: how many interrupts the guest's PCI functions have sent by message, or by
-/// the PC's own lines, if any.
+/// the PC's own lines, if any. And whether the guest has lost its fast RAM.
 fn pci_interrupts(bus: &mut Bus) -> alloc::string::String {
     let mut text = alloc::string::String::new();
+    if let Some(board) = bus.0.fast_ram_clash() {
+        text += &format!(", NO FAST RAM: the board at {board:#x} is in its place");
+    }
     if let Some(bridge) = bus.0.pcibridge_mut() {
         for (n, what) in [
             (bridge.messages_seen(), "MSI or MSI-X"),

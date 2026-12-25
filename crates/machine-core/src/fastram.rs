@@ -30,8 +30,13 @@
 //! motherboard fast RAM), and it does so **over Zorro III AUTOCONFIG**,
 //! not a fixed address -- if a fixed range were adoptable by a stock ROM
 //! on this class of machine, it would be the simpler thing for PiStorm to
-//! rely on, and it doesn't. So [`autoconfig_board_spec`] is this module's
-//! only route; there is no fixed-address fallback to reach for later.
+//! rely on, and it doesn't.
+//!
+//! That holds for the ROM alone. The machine has its own code in the guest since then:
+//! `devicetree.resource`, from the `dtboard` card's ROM, can call `AddMemList` as an
+//! accelerator's ROM does. [`crate::MachineBus::with_fast_ram_at`] is that second way, for
+//! a host whose PCI devices should find the RAM where the guest does (`docs/pcie-library.md`
+//! §15). Without a `dtboard` the board is still the only one.
 //!
 //! # Zorro III extended sizing
 //!
@@ -142,6 +147,23 @@ fn extended_size_bytes(code: u8) -> u32 {
         .find(|&&(_, c)| c == code)
         .map(|&(size, _)| size)
         .unwrap_or(MAX_SIZE_BYTES)
+}
+
+/// Where fast RAM may be when it is not a board but memory the guest is told of
+/// ([`crate::MachineBus::with_fast_ram_at`]): above the 24-bit bus, which is the Amiga's own
+/// map, and below 2 GB, where Emu68's drivers stop looking for memory.
+pub const UNBOARDED_RANGE: core::ops::Range<u64> = 0x0100_0000..0x8000_0000;
+
+/// Whether `len` bytes at `base` can be fast RAM without a board. It is whole pages of 64 KB, as
+/// a Zorro III board is: the hosted runner sorts the address space into those.
+pub fn fits_unboarded(base: u64, len: u64) -> bool {
+    len != 0
+        && base >= UNBOARDED_RANGE.start
+        && base.is_multiple_of(0x1_0000)
+        && len.is_multiple_of(0x1_0000)
+        && base
+            .checked_add(len)
+            .is_some_and(|end| end <= UNBOARDED_RANGE.end)
 }
 
 /// The single `BoardSpec` fast RAM registers on the AUTOCONFIG chain: a

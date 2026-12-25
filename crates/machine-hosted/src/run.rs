@@ -1051,6 +1051,20 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     // baseline -- exactly the risk `docs/device-ledger.md`'s fast RAM row
     // and this flag's own doc comment call out.
     let machine_bus = match args.fast_ram_mb {
+        mb if mb > 0 && args.fast_ram_at.is_some() => {
+            let base = args.fast_ram_at.unwrap_or_default();
+            if !machine_core::fastram::fits_unboarded(base.into(), fast_ram.len() as u64) {
+                return setup_error(
+                    console,
+                    format!(
+                        "--fast-ram-at {base:#x}: {mb} MB has to be at a multiple of 64 KB \
+                         from 16 MB on, and end below 2 GB"
+                    ),
+                );
+            }
+            console.diag(&format!("fast-ram: {mb} MB at {base:#010x}, no board"));
+            machine_bus.with_fast_ram_at(fast_ram, base)
+        }
         mb if mb > 0 => {
             console.diag(&format!(
                 "fast-ram: {mb} MB, Zorro III AUTOCONFIG board (ERTF_MEMLIST)"
@@ -1088,33 +1102,9 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     } else {
         machine_bus
     };
-    // Attached *last* among the AUTOCONFIG registrations, deliberately:
-    // every board above this line keeps the exact chain position (and so
-    // the exact base address) it had before `pcibridge` existed --
-    // `pcibridge_coexists_with_the_full_native_chain_without_moving_anyone`
-    // in `machine-core`'s own test suite is written against precisely
-    // this ordering, the same reasoning `--fast-ram` registering after
-    // `--graphics` documents above. This board carries no DiagArea and no
-    // driver (this increment's own scope), so attaching it with no guest
-    // software is inert but harmless.
-    let machine_bus = if let Some(personality) = args.pcibridge {
-        console.diag(&format!(
-            "pcibridge: Zorro III PCI shim attached (ADR 0005 stage 1, {personality:?} \
-             personality) -- host bridge at 00:00.0, virtio-net stub (1af4:1041) at 00:01.0",
-        ));
-        let machine_bus = machine_bus
-            .with_pcibridge_personality(&mut pcibridge_vpci, personality.to_personality());
-        if boot_modules.is_empty() {
-            machine_bus
-        } else {
-            machine_bus.with_boot_modules(&boot_modules)
-        }
-    } else {
-        machine_bus
-    };
-    // After `pcibridge`, for the same chain-position reason: nothing above
-    // may move. The tree it serves is generated when the guest asks, from
-    // the map as it is then.
+    // Before `pcibridge`: Kickstart starts board ROMs in the order of the boards, and a driver
+    // from the bridge's may look for `devicetree.resource`. The tree is generated when the
+    // guest asks, from the map as it is then, so the bridge is in it.
     let machine_bus = if args.dtboard {
         console.diag("dtboard: device-tree card attached (docs/devicetree-resource.md)");
         if let Some(path) = &args.dtboard_blob {
@@ -1146,6 +1136,30 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             machine_bus.with_dtboard_fixed(&mut dtboard_blob, len)
         } else {
             machine_bus.with_dtboard(&mut dtboard_blob, args.cpu.dt_name())
+        }
+    } else {
+        machine_bus
+    };
+    // Attached *last* among the AUTOCONFIG registrations, deliberately:
+    // every board above this line keeps the exact chain position (and so
+    // the exact base address) it had before `pcibridge` existed --
+    // `pcibridge_coexists_with_the_full_native_chain_without_moving_anyone`
+    // in `machine-core`'s own test suite is written against precisely
+    // this ordering, the same reasoning `--fast-ram` registering after
+    // `--graphics` documents above. This board carries no DiagArea and no
+    // driver (this increment's own scope), so attaching it with no guest
+    // software is inert but harmless.
+    let machine_bus = if let Some(personality) = args.pcibridge {
+        console.diag(&format!(
+            "pcibridge: Zorro III PCI shim attached (ADR 0005 stage 1, {personality:?} \
+             personality) -- host bridge at 00:00.0, virtio-net stub (1af4:1041) at 00:01.0",
+        ));
+        let machine_bus = machine_bus
+            .with_pcibridge_personality(&mut pcibridge_vpci, personality.to_personality());
+        if boot_modules.is_empty() {
+            machine_bus
+        } else {
+            machine_bus.with_boot_modules(&boot_modules)
         }
     } else {
         machine_bus
@@ -1525,6 +1539,12 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
                 )),
             }
         }
+    }
+
+    if let Some(board) = bus.0.fast_ram_clash() {
+        console.diag(&format!(
+            "fast-ram: NONE for the guest, as the board at {board:#010x} is in its place"
+        ));
     }
 
     // Introspection runs after the guest has stopped moving (whatever the

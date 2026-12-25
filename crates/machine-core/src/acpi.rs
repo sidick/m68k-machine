@@ -154,6 +154,60 @@ fn root_tables(mem: &dyn PhysRead, rsdp: u64) -> [Option<(u64, usize)>; 2] {
 /// Find the `MCFG` table's segment-0 ECAM allocation via the RSDP at
 /// physical address `rsdp`. `None` for anything absent or malformed.
 pub fn find_ecam(mem: &dyn PhysRead, rsdp: u64) -> Option<EcamRegion> {
+    let (table, length) = find_table(mem, rsdp, b"MCFG")?;
+    parse_mcfg(mem, table, length)
+}
+
+/// An IOMMU that the firmware's tables name: where its registers are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Iommu {
+    /// Intel VT-d, from `DMAR`.
+    Intel(u64),
+    /// AMD-Vi, from `IVRS`.
+    Amd(u64),
+}
+
+impl Iommu {
+    /// The register, and the bit in it, that say whether it translates what devices address:
+    /// VT-d's Global Status (TES), AMD's Control (IommuEn).
+    pub fn enabled_bit(self) -> (u64, u32) {
+        match self {
+            Iommu::Intel(base) => (base + 0x1C, 1 << 31),
+            Iommu::Amd(base) => (base + 0x18, 1 << 0),
+        }
+    }
+}
+
+/// Every IOMMU that `DMAR` or `IVRS` names, given to `found`. AMD's table can name one twice.
+pub fn find_iommus(mem: &dyn PhysRead, rsdp: u64, mut found: impl FnMut(Iommu)) {
+    // Both tables: a fixed part, then structures with their own type and length.
+    for (name, first, amd) in [(b"DMAR", 48u32, false), (b"IVRS", 48, true)] {
+        let Some((table, length)) = find_table(mem, rsdp, name) else {
+            continue;
+        };
+        let mut at = first;
+        let mut s = [0u8; 16];
+        while at.checked_add(16).is_some_and(|end| end <= length)
+            && mem.read(table + u64::from(at), &mut s)
+        {
+            let base = le64(&s, 8).unwrap_or(0);
+            if base != 0 && base.is_multiple_of(0x1000) && base < u64::MAX - 0x1000 {
+                match (amd, s[0], s[1]) {
+                    (false, 0, 0) => found(Iommu::Intel(base)), // DRHD; its type is 16 bits
+                    (true, 0x10 | 0x11 | 0x40, _) => found(Iommu::Amd(base)), // IVHD
+                    _ => {}
+                }
+            }
+            match le16(&s, 2) {
+                Some(len) if len >= 4 => at += u32::from(len),
+                _ => break,
+            }
+        }
+    }
+}
+
+/// The first table called `name` with a good checksum: its address and length.
+fn find_table(mem: &dyn PhysRead, rsdp: u64, name: &[u8; 4]) -> Option<(u64, u32)> {
     for (root, entry_bytes) in root_tables(mem, rsdp).into_iter().flatten() {
         // ACPI: the RSDT is to be ignored when a valid XSDT exists. So the
         // RSDT is a fallback only for an XSDT that is unreadable or fails
@@ -161,7 +215,7 @@ pub fn find_ecam(mem: &dyn PhysRead, rsdp: u64) -> Option<EcamRegion> {
         // MCFG is the answer ("none"), not a reason to trust the older table.
         match read_sdt_header(mem, root) {
             Some((sig, _)) if &sig == b"XSDT" || &sig == b"RSDT" => {
-                return find_in_root(mem, root, entry_bytes);
+                return find_in_root(mem, root, entry_bytes, name);
             }
             _ => continue,
         }
@@ -169,7 +223,12 @@ pub fn find_ecam(mem: &dyn PhysRead, rsdp: u64) -> Option<EcamRegion> {
     None
 }
 
-fn find_in_root(mem: &dyn PhysRead, root: u64, entry_bytes: usize) -> Option<EcamRegion> {
+fn find_in_root(
+    mem: &dyn PhysRead,
+    root: u64,
+    entry_bytes: usize,
+    name: &[u8; 4],
+) -> Option<(u64, u32)> {
     let (sig, length) = read_sdt_header(mem, root)?;
     if &sig != b"XSDT" && &sig != b"RSDT" {
         return None;
@@ -191,10 +250,10 @@ fn find_in_root(mem: &dyn PhysRead, root: u64, entry_bytes: usize) -> Option<Eca
             continue;
         }
         let Some((sig, tlen)) = read_sdt_header(mem, table) else {
-            continue; // one bad table does not hide a good MCFG
+            continue; // one bad table does not hide a good one
         };
-        if &sig == b"MCFG" {
-            return parse_mcfg(mem, table, tlen);
+        if &sig == name {
+            return Some((table, tlen));
         }
     }
     None
@@ -316,6 +375,49 @@ mod tests {
             (TABLE, mcfg(entries)),
             (OTHER, other),
         ])
+    }
+
+    fn iommus(name: &[u8; 4], structures: &[Vec<u8>]) -> Vec<Iommu> {
+        let mut body = vec![0u8; 12];
+        body.extend(structures.concat());
+        let mut mem = world(&[]);
+        mem.0[2].1 = sdt(name, &body);
+        let mut out = Vec::new();
+        find_iommus(&mem, RSDP, |i| out.push(i));
+        out
+    }
+
+    fn structure(kind: u8, len: u16, base: u64) -> Vec<u8> {
+        let mut s = vec![0u8; usize::from(len).max(16)];
+        s[0] = kind;
+        s[2..4].copy_from_slice(&len.to_le_bytes());
+        s[8..16].copy_from_slice(&base.to_le_bytes());
+        s
+    }
+
+    #[test]
+    fn finds_the_iommus_of_both_makers() {
+        let intel = [
+            structure(1, 24, 0x7000_0000), // RMRR: memory, not a unit
+            structure(0, 16, 0xFED9_0000),
+            structure(0, 24, 0xFED9_1000),
+        ];
+        assert_eq!(
+            iommus(b"DMAR", &intel),
+            [Iommu::Intel(0xFED9_0000), Iommu::Intel(0xFED9_1000)]
+        );
+        let amd = [structure(0x10, 24, 0xFEB8_0000)];
+        assert_eq!(iommus(b"IVRS", &amd), [Iommu::Amd(0xFEB8_0000)]);
+        assert_eq!(
+            Iommu::Intel(0xFED9_0000).enabled_bit(),
+            (0xFED9_001C, 1 << 31)
+        );
+        assert_eq!(iommus(b"APIC", &intel), []);
+        // A structure without a length ends the walk; one that says too much ends it too.
+        let bad = [structure(1, 0, 0), structure(0, 16, 0xFED9_0000)];
+        assert_eq!(iommus(b"DMAR", &bad), []);
+        let long = [structure(0, 16, 0xFED9_0000), structure(0, 0xFFFF, 0)];
+        assert_eq!(iommus(b"DMAR", &long), [Iommu::Intel(0xFED9_0000)]);
     }
 
     #[test]

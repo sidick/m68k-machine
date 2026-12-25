@@ -247,6 +247,11 @@ Zorro III extended-size table), and this file's "rule for addresses"
 above for the `hostblk`-facing seam ([`GuestMemory`], implemented on
 `MachineBus` in `lib.rs`) this board's arrival made necessary.
 
+**It need not be a board** (since 2026-12-25): the UEFI board puts it at the address it has in
+the PC, for PCI drivers that do not translate, and `devicetree.resource` tells exec
+(`docs/pcie-library.md` §15; hosted: `--fast-ram-at`). The rule for addresses holds: ask the bus
+where it is. The hosted runner's default is still the Zorro board.
+
 On by default at 256 MB (`machine-hosted --fast-ram-mb N`, `N=0` to
 disable), inside proposal §13's intended 256-384 MB guest footprint.
 This defaulted off originally, on the theory that registering an extra

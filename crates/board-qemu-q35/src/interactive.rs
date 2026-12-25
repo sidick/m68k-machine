@@ -58,6 +58,9 @@ pub struct Config {
     /// the board ROM's `pcie.library`, the default (`pci = pcie`). One bridge takes one
     /// of them (docs/pcie-library.md section 9).
     pub prometheus: bool,
+    /// `fast_ram = board`: fast RAM is a Zorro board where Kickstart puts it, and not at its
+    /// own address in the PC (`docs/pcie-library.md` §15).
+    pub ram_board: bool,
     /// `disk = guest`: the host serves no disk (`hostblk`) and keeps none for itself. The
     /// guest has the controllers, and boots with a driver of its own from `modules`.
     pub guest_disk: bool,
@@ -138,7 +141,9 @@ impl Config {
                 ("interrupts", "best", _) => cfg.old_cards = false,
                 ("pci", "prometheus", _) => cfg.prometheus = true,
                 ("pci", "pcie", _) => cfg.prometheus = false,
-                ("interactive" | "disk" | "interrupts" | "pci", _, _) => print_line(
+                ("fast_ram", "board", _) => cfg.ram_board = true,
+                ("fast_ram", "same" | "same-address", _) => cfg.ram_board = false,
+                ("interactive" | "disk" | "interrupts" | "pci" | "fast_ram", _, _) => print_line(
                     &alloc::format!("M68K.CFG: {k} = {v:?} not understood -- ignored"),
                 ),
                 _ => print_line(&alloc::format!("M68K.CFG: unknown key {k:?} ignored")),
@@ -151,7 +156,7 @@ impl Config {
             cfg.modules.clear();
         }
         print_line(&alloc::format!(
-            "M68K.CFG: interactive {}, disk {}{}{}",
+            "M68K.CFG: interactive {}, disk {}{}{}{}",
             cfg.interactive,
             if cfg.guest_disk {
                 "the guest's own"
@@ -167,6 +172,11 @@ impl Config {
             },
             if cfg.prometheus {
                 ", PCI for prometheus.library"
+            } else {
+                ""
+            },
+            if cfg.ram_board {
+                ", fast RAM as a Zorro board"
             } else {
                 ""
             }

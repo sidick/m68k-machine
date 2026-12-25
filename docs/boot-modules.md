@@ -82,7 +82,12 @@ disk = guest
 
 - `scripts/test-q35-boot-module.sh`: no `hostblk` drive, no `sata.device` on the disk. The
   startup-sequence writes to the disk, resets the machine, and writes again. `DISK=one` has
-  the EFI partition on the same disk. `WRONG=nomodule` boots nothing, as it must.
+  the EFI partition on the same disk. `WRONG=nomodule` has the host serve the disk instead.
+- `NAME=nvme.device` with that script: the same from an NVMe disk, on x86 and ARM, with the
+  unmodified driver (GPL-2.0; only run, never copied, and not in this repository). Use 1.10 or later:
+  its release notes tell of a bug before it that damages files.
+- `scripts/test-q35-blank-disk.sh`: a second SATA disk with nothing on it. AmiPart, run on the
+  Amiga, gives it partitions; FFS and PFS3 ones mount by themselves after a reset and keep files.
 - `kickstart_3_2_2_a1200_board_rom_starts_drivers_before_dos` (hosted, real ROM): two real
   drivers start, and damaged files are refused.
 - CI has none of this, for want of the Kickstart ROM, but for the store's unit tests.
@@ -94,6 +99,9 @@ disk = guest
   firmware had started the port before. A scratch build that enables reception first
   boots on ARM too. The driver also does not wait for the signature, so a disk that is slow
   to answer may be missed on real hardware, if firmware has not started it.
+  Reported with a fix: AmigaPorts/sata.device pull request 2.
+- **`disk = guest` shows the guest every disk it gets a driver for,** the one the PC boots from
+  included. HDToolBox and AmiPart can then overwrite it.
 - Only the `pcie` personality. `prometheus.library` has no ROM to start it from.
 - A driver that keeps the address of its board's registers from the binding would be
   misled. PCI drivers have no use for that.
@@ -104,8 +112,8 @@ Nothing here is decided.
 
 | Device | Today | A 68k driver | What stands in the way |
 |---|---|---|---|
-| SATA | `hostblk` over UEFI | `sata.device`, this document | speed not compared yet; the ARM limit above |
-| NVMe | `hostblk` over UEFI | none known to us that is ready | a driver; most newer PCs need it |
+| SATA | `hostblk` over UEFI | `sata.device`, this document | slower than `hostblk` for small transfers; the ARM limit above |
+| NVMe | `hostblk` over UEFI | `nvme.device` 1.10 of rondoval's `emu68-driver-stack` boots in QEMU, x86 and ARM | real hardware not tried; it needs fast RAM at its own address (`pcie-library.md` §15) |
 | Network | already the guest's | `virtionet.device` and others | nothing; could start from here too |
 | Keyboard, mouse | `input` card, from UEFI or virtio-input | a USB stack (Poseidon) with an xHCI driver | large; needed before the host can give up USB |
 | Display | `rtgboard` and the chipset display on UEFI's GOP | `virtiogfx.card` in QEMU | the chipset display of early boot has no card of its own to go to |

@@ -1466,3 +1466,46 @@ Not proven, or not there:
 - **Port I/O by this library.** The bridge has a port window on x86 since 2026-12-25
   (`docs/pcibridge-protocol.md` §5b), and `prometheus.library` uses it. This library
   still leaves I/O BARs alone, and `legacy_io` is 0: no driver for it has needed them.
+
+## 15. Fast RAM at the address it has in the PC
+
+**Built 2026-12-25.** §7.2 has a guest address and a bus address for the same memory, and calls
+that turn one into the other. AmigaPorts' drivers make those calls. The two of rondoval's
+`emu68-driver-stack`, `nvme.device` and `xhci.device`, do not: on Emu68 the Amiga's address of
+fast RAM is the Raspberry Pi's too, and they give the card the pointer as it is. Here that sent
+an NVMe controller to memory of the host's.
+
+So the UEFI board makes the addresses the same, for a Kickstart:
+
+- **Where.** `fast_ram.rs` looks in firmware's memory map for up to 256 MB (at least 64) between
+  16 MB and 2 GB: above the Amiga's 24-bit map, and below where those drivers stop looking. It
+  prefers what is below 1 GB, as Kickstart places Zorro III boards from there up, and leaves
+  them 128 MB.
+- **How the guest knows.** No board announces the RAM. The device tree marks it, and
+  `devicetree.resource` adds it to exec's memory (`docs/devicetree-resource.md` §4a). That is
+  after the board ROMs before it have run and before any driver of `boot.modules` does. ExecBase
+  is then in chip RAM.
+- **If a board is placed over it,** the RAM is gone from the map before anyone has used it. The
+  guest goes on with chip RAM only, and the progress lines say `NO FAST RAM`.
+- **If there is no such memory** (an ARM machine whose RAM starts at 2 GB), or with `fast_ram =
+  board` in `M68K.CFG`, fast RAM is a Zorro III board as before, and drivers have to translate.
+
+**Drivers that do not translate must not run then.** Those two take their memory from what the
+bare path `/memory` finds in the tree, if exec has it as fast RAM, and copy buffers that are
+elsewhere. So fast RAM is the first memory node only if the bridge's DMA table has it at the
+guest's own address. Otherwise chip RAM is, and they find no memory to use. This works for
+drivers that look there; one that just takes any pointer cannot be stopped.
+
+**Chip RAM** stays at 0 for the guest and elsewhere for the PC. On a PiStorm it is not the Pi's
+memory at all, so drivers for Emu68 copy from it or do not use it.
+
+**An IOMMU** could put any memory at any address for a card, chip RAM too, and would keep
+cards off the host's memory. It would take a driver each for Intel's, AMD's and ARM's, and has
+to share them with firmware. Not built. If the PC's is on already, no DMA of the guest's may work;
+the log warns of that (Intel and AMD).
+
+**Evidence:** `NAME=nvme.device scripts/test-q35-boot-module.sh` (by hand, real Kickstart, QEMU):
+the unmodified `nvme.device` 1.10 boots from an NVMe disk, twice, on x86 and ARM.
+`WRONG=otheraddress` has the RAM as a board, and the controller never gets an address from the
+driver. `kickstart_3_2_2_a1200_is_told_of_fast_ram_without_a_board` (hosted, `--fast-ram-at`).
+Not tried: a real PC, `xhci.device`, and an IOMMU that is on.
