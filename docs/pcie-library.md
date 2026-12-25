@@ -267,6 +267,9 @@ even though the bridge is not a BCM2711.
    here all call `pci_set_master`.) Only a type-0 header is probed for six
    BARs; a type-1 (bridge) header for two, a type-2 header for none —
    the offsets after the BARs are bus-number and window registers.
+   On a real host, a function that was found with decode off and has a BAR
+   at address 0, never placed, keeps decode off, and none of its BARs is
+   mapped: decode is one switch for all of them.
 4. Fill each `struct pci_dev`.
 
 State is built once; there is no hot-plug. A function whose BARs do not
@@ -1205,7 +1208,9 @@ cannot reach the first at all. The card now offers 16 slices of 512 KB, each
 with its own 64-bit base (`docs/pcibridge-protocol.md` §5a). With slices
 the library keeps every firmware BAR: each gets a run of consecutive slices
 starting at its address rounded down to 512 KB (BARs sharing a run reuse
-it), and `base_address[]` is the aperture address of its first byte. Serial
+it), and `base_address[]` is the aperture address of its first byte. The
+smallest BARs go first (since 2026-12-25), so that a big card's frame buffer
+does not take the slices another card's registers need. Serial
 narrates the table: `aperture slice 1 -> PCI $00000080:00000000`. A BAR that
 finds no free run, or is larger than the aperture, is unmapped and narrated.
 Without `SLICES` the library falls back to the single bank, exactly as
