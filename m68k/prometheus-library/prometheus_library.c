@@ -331,7 +331,7 @@ static BOOL slice_bar(struct PrometheusBase *base, struct PciFunction *f,
 /* The I/O BARs of a function, where firmware put them. A driver gets an address for them
  * like for any other: its ports are in the bridge's port window. Memory decoding
  * is not touched. Decoding goes for all I/O BARs of a function at once, so if it was
- * off and one was never placed, all stay off: port 0 is the PC's own. */
+ * off and one is where the PC's own ports are, all stay off. */
 static void keep_ports(struct PrometheusBase *base, struct PciFunction *f,
                        int nbars)
 {
@@ -364,8 +364,7 @@ static void keep_ports(struct PrometheusBase *base, struct PciFunction *f,
         size = ~(mask | 0xFFFF0000UL) + 1UL;
         if (port < PCIB_PORT_LOWEST || port >= PCIB_PORT_BYTES ||
             size > PCIB_PORT_BYTES - port) {
-            if (port == 0)
-                unplaced = TRUE;
+            unplaced = TRUE;
             KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx "
                     "BAR%ld has its I/O ports at $%lx, where the host lets "
                     "nobody -- drivers cannot use it\n", (ULONG)f->Bus,

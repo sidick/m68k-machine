@@ -155,8 +155,8 @@ simulated bus):
   CPU address of the BAR's first port, as with the SDK's library, and `PRM_MemorySizeX`
   their number. Nothing in the attributes says that it is an I/O BAR; bit 0 of the register in config
   space does. Such a BAR stays where firmware put it, and the library turns I/O decoding
-  on. One at port 0 was never placed: if I/O decoding was off as well, the function's I/O BARs
-  all stay off. `Prm_GetPhysicalAddress` and `Prm_GetVirtualAddress` do not know ports, as
+  on. If it was off, and one of the function's I/O BARs is at port 0 or anywhere else below
+  `0x1000`, they all stay off. `Prm_GetPhysicalAddress` and `Prm_GetVirtualAddress` do not know ports, as
   no device can address them.
 - **`Prm_AddIntServer` turns on bus mastering and interrupts**, on any bus. The
   Prometheus API has no call for either, and its drivers know neither COMMAND

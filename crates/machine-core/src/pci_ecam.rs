@@ -186,6 +186,7 @@ const OFF_INT_PIN: u16 = 0x3D;
 const STATUS_INTX: u32 = 1 << 3;
 const COMMAND_INTX_DISABLE: u32 = 1 << 10;
 const COMMAND_BUS_MASTER: u32 = 1 << 2;
+const COMMAND_PORTS: u32 = 1 << 0;
 
 /// The host's own interrupt lines, for functions that cannot tell whether they interrupt
 /// (module docs, "Older cards"). How they are numbered is the board's business.
@@ -214,6 +215,9 @@ pub struct HostPorts {
 /// The ports of one I/O BAR, the last included.
 #[derive(Clone, Copy)]
 struct PortRange {
+    bdf: Bdf,
+    /// Where the BAR is in config space.
+    offset: u16,
     first: u16,
     last: u16,
 }
@@ -319,7 +323,12 @@ impl<M: Mmio> EcamBackend<M> {
             layout: None,
             messages: None,
             ports: None,
-            port_ranges: [PortRange { first: 0, last: 0 }; MAX_PORT_RANGES],
+            port_ranges: [PortRange {
+                bdf: NO_FUNCTION.bdf,
+                offset: 0,
+                first: 0,
+                last: 0,
+            }; MAX_PORT_RANGES],
             port_range_count: 0,
         };
         for w in windows {
@@ -409,7 +418,6 @@ impl<M: Mmio> EcamBackend<M> {
     /// keeps must be hidden ([`Self::hide`]). Without [`Self::confine_guest_to_bus`]
     /// it does nothing.
     pub fn set_ports(&mut self, ports: HostPorts, mut told: impl FnMut(Bdf, u8, PortBar)) {
-        const DECODE_PORTS: u32 = 1;
         let (w16, w32) = (AccessWidth::W16, AccessWidth::W32);
         self.ports = Some(ports);
         self.port_range_count = 0;
@@ -427,22 +435,24 @@ impl<M: Mmio> EcamBackend<M> {
                     bar += if value & 0b111 == 0b100 { 2 } else { 1 };
                     continue;
                 }
-                self.cfg_write(bdf, OFF_COMMAND, w16, command & !DECODE_PORTS);
+                self.cfg_write(bdf, OFF_COMMAND, w16, command & !COMMAND_PORTS);
                 self.cfg_write(bdf, offset, w32, u32::MAX);
                 let probed = self.cfg_read(bdf, offset, w32);
                 self.cfg_write(bdf, offset, w32, value);
                 self.cfg_write(bdf, OFF_COMMAND, w16, command);
-                told(bdf, bar, self.open_ports(value & !3, probed));
+                told(bdf, bar, self.open_ports(bdf, offset, value & !3, probed));
                 bar += 1;
             }
         }
     }
 
-    /// Take up an I/O BAR at `base` that reads `probed` when all its bits are written.
-    fn open_ports(&mut self, base: u32, probed: u32) -> PortBar {
+    /// Take up the I/O BAR in register `offset`, which is at `base` and reads `probed` when all its bits are written.
+    fn open_ports(&mut self, bdf: Bdf, offset: u16, base: u32, probed: u32) -> PortBar {
         // The upper half of the register may be missing. No PC has those ports.
         let size = !(probed & !3 | 0xFFFF_0000) + 1;
         let range = PortRange {
+            bdf,
+            offset,
             first: base as u16,
             last: base.wrapping_add(size).wrapping_sub(1) as u16,
         };
@@ -459,6 +469,24 @@ impl<M: Mmio> EcamBackend<M> {
         *slot = range;
         self.port_range_count += 1;
         PortBar::Open(range.first, range.last)
+    }
+
+    /// Put the I/O BARs back that the guest has moved, as its ports are where they were
+    /// (module docs, "Port I/O").
+    fn restore_port_bars(&mut self) {
+        let (w16, w32) = (AccessWidth::W16, AccessWidth::W32);
+        for i in 0..self.port_range_count {
+            let PortRange {
+                bdf, offset, first, ..
+            } = self.port_ranges[i];
+            if self.cfg_read(bdf, offset, w32) & 0xFFFF == u32::from(first) | 1 {
+                continue;
+            }
+            // Its driver turns them on again.
+            let command = self.cfg_read(bdf, OFF_COMMAND, w16);
+            self.cfg_write(bdf, OFF_COMMAND, w16, command & !COMMAND_PORTS);
+            self.cfg_write(bdf, offset, w32, first.into());
+        }
     }
 
     /// The board's way to the ports, if the guest may reach all that `port` and `width`
@@ -887,13 +915,15 @@ impl<M: Mmio> EcamBackend<M> {
 
 impl<M: Mmio> PciBackend for EcamBackend<M> {
     /// Takes bus mastering and INTx from every function the guest was given, so that none
-    /// writes to memory or interrupts until its driver starts it again. The rest is left
+    /// writes to memory or interrupts until its driver starts it again. I/O BARs go back
+    /// where [`Self::set_ports`] found them. The rest is left
     /// to that driver: a function's own reset would lose the BARs firmware assigned.
     ///
     /// Does nothing without [`Self::confine_guest_to_bus`]: firmware may still drive some
     /// of the functions then, such as the one the guest's own disk is on, and nothing
     /// says which.
     fn reset(&mut self) {
+        self.restore_port_bars();
         for n in 0..=u8::MAX {
             let Some(bdf) = self.guest_function(n) else {
                 continue;
@@ -1894,6 +1924,14 @@ mod tests {
         PORT_LOG.with_borrow(|l| {
             assert_eq!(l[..], [(0x60FF, 1, None), (0xFFFC, 4, Some(0x1234_5678))]);
         });
+
+        // Until the reset, which leaves the others alone.
+        b.reset();
+        assert_eq!(b.config_read(bdf(0, 2, 0), 0x18, w32), 0x6001);
+        assert_eq!(b.config_read(bdf(0, 2, 0), 0x24, w32), 0xFFE1);
+        assert_eq!(b.config_read(bdf(0, 2, 0), OFF_COMMAND, w16) & 7, 2);
+        assert_eq!(b.config_read(bdf(0, 5, 0), OFF_COMMAND, w16) & 7, 3);
+        assert_eq!(b.port_read(0x6000, w8), 0);
     }
 
     #[test]
