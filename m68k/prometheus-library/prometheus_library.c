@@ -72,17 +72,17 @@ struct Library *UtilityBase;
 const char LibName[] = "prometheus.library";
 
 /* Contract question decided, not guessed silently: the task brief gave
- * the id-string CONTENT ("prometheus.library 3.3 (25.12.2026)
+ * the id-string CONTENT ("prometheus.library 3.4 (25.12.2026)
  * m68k-machine\r\n") without the "$VER: " lead-in, but every sibling
  * library/card in this project (rtgboard_card.c's own LibIdString) and
  * the AmigaOS version-string convention itself (the string `version`
  * greps for) carry that prefix. Added it here rather than deviating
  * from every other id string in the tree. */
 static const char LibIdString[] =
-    "$VER: prometheus.library 3.3 (25.12.2026) m68k-machine\r\n";
+    "$VER: prometheus.library 3.4 (25.12.2026) m68k-machine\r\n";
 
 #define LIBVERSION  3
-#define LIBREVISION 3   /* written by LibInit; the Resident has no field for it */
+#define LIBREVISION 4   /* written by LibInit; the Resident has no field for it */
 
 /* ---- PCI config-space layout constants used only during LibInit's own
  * enumeration/BAR-assignment walk (not part of the public API, so not
@@ -94,6 +94,7 @@ static const char LibIdString[] =
 #define PCICFG_SUBCLASS      0x0A /* u8 */
 #define PCICFG_CLASS         0x0B /* u8 */
 #define PCICFG_HEADER_TYPE   0x0E /* u8 */
+#define PCICFG_SECONDARY_BUS 0x19 /* u8, of a bridge */
 #define PCICFG_BAR0          0x10 /* u32, BAR indices 0-5 at +4 each */
 #define PCICFG_INT_PIN       0x3D /* u8 */
 
@@ -662,57 +663,69 @@ static BOOL record_function(struct PrometheusBase *base, UBYTE bus,
     return TRUE;
 }
 
-/* Bus 0 enumeration (docs/pci-library.md section 2 point 2 / docs/
- * pcibridge-protocol.md's own "flat bus only" note): devices 0-31,
- * function 0 always probed, functions 1-7 only when the header-type
- * multifunction bit says so. */
-static void enumerate_bus0(struct PrometheusBase *base)
+/* One bus (docs/pci-library.md section 2 point 2): devices 0-31, function 0
+ * always probed, functions 1-7 only when the header-type multifunction bit says
+ * so. FALSE: the board cap was reached. */
+static BOOL scan_bus(struct PrometheusBase *base, UBYTE bus, ULONG *next_free)
 {
-    ULONG next_free = PCIB_PCI_MEM_BASE;
     UWORD dev;
 
     for (dev = 0; dev < 32; dev++) {
-        ULONG vendev0;
-        UWORD vendor0;
-        UBYTE header_type;
+        UBYTE fn, fns = 1;
 
-        vendev0 = cfg_cycle(base, 0, (UBYTE)dev, 0, PCICFG_VENDOR_DEVICE, 4,
-                            PCIB_OP_READ, 0);
-        vendor0 = (UWORD)(vendev0 & 0xFFFFUL);
+        for (fn = 0; fn < fns; fn++) {
+            ULONG vendev = cfg_cycle(base, bus, (UBYTE)dev, fn,
+                                     PCICFG_VENDOR_DEVICE, 4, PCIB_OP_READ, 0);
 
-        if (vendor0 == 0xFFFF)
-            continue; /* absent -- master-abort contract */
-
-        if (!record_function(base, 0, (UBYTE)dev, 0, &next_free)) {
-            KPrintF((CONST_STRPTR)"prometheus.library: board cap (%ld) "
-                    "reached -- further bus 0 functions are not "
-                    "recorded\n", (LONG)PRM_MAX_BOARDS);
-            return;
-        }
-
-        header_type = (UBYTE)cfg_cycle(base, 0, (UBYTE)dev, 0,
-                                       PCICFG_HEADER_TYPE, 1,
-                                       PCIB_OP_READ, 0);
-        if (!(header_type & PCI_HEADER_MULTIFUNCTION))
-            continue;
-
-        {
-            UBYTE fn;
-            for (fn = 1; fn < 8; fn++) {
-                ULONG vendevN = cfg_cycle(base, 0, (UBYTE)dev, fn,
-                                          PCICFG_VENDOR_DEVICE, 4,
-                                          PCIB_OP_READ, 0);
-                if ((UWORD)(vendevN & 0xFFFFUL) == 0xFFFF)
-                    continue;
-
-                if (!record_function(base, 0, (UBYTE)dev, fn, &next_free)) {
-                    KPrintF((CONST_STRPTR)"prometheus.library: board cap "
-                            "(%ld) reached -- further bus 0 functions "
-                            "are not recorded\n", (LONG)PRM_MAX_BOARDS);
-                    return;
-                }
+            if ((UWORD)(vendev & 0xFFFFUL) == 0xFFFF)
+                continue; /* absent: without function 0, no others */
+            if (!record_function(base, bus, (UBYTE)dev, fn, next_free)) {
+                KPrintF((CONST_STRPTR)"prometheus.library: board cap (%ld) "
+                        "reached -- further functions are not recorded\n",
+                        (LONG)PRM_MAX_BOARDS);
+                return FALSE;
             }
+            if (fn == 0 &&
+                (cfg_cycle(base, bus, (UBYTE)dev, 0, PCICFG_HEADER_TYPE, 1,
+                           PCIB_OP_READ, 0) & PCI_HEADER_MULTIFUNCTION))
+                fns = 8;
         }
+    }
+    return TRUE;
+}
+
+/* The bus behind a bridge, or 0. Only on a host whose firmware has numbered the
+ * buses and placed what is on them: this library programs no bridge. A bus is
+ * always numbered higher than the one its bridge is on, and has one bridge. */
+static UBYTE bus_behind(struct PrometheusBase *base, struct PciFunction *f)
+{
+    UBYTE behind;
+    ULONG i;
+
+    if (!base->HostLayout ||
+        (fn_cfg(base, f, PCICFG_HEADER_TYPE, 1) & 0x7F) != 1)
+        return 0;
+    behind = (UBYTE)fn_cfg(base, f, PCICFG_SECONDARY_BUS, 1);
+    if (behind <= f->Bus)
+        return 0;
+    for (i = 0; i < base->BoardCount; i++) {
+        if (base->Boards[i].Bus == behind)
+            return 0;
+    }
+    return behind;
+}
+
+/* Bus 0, and those behind the bridges found so far, theirs after them. */
+static void enumerate(struct PrometheusBase *base)
+{
+    ULONG i, next_free = PCIB_PCI_MEM_BASE;
+    BOOL room = scan_bus(base, 0, &next_free);
+
+    for (i = 0; room && i < base->BoardCount; i++) {
+        UBYTE behind = bus_behind(base, &base->Boards[i]);
+
+        if (behind)
+            room = scan_bus(base, behind, &next_free);
     }
 }
 
@@ -1324,10 +1337,10 @@ LibInit(struct PrometheusBase *base __asm("d0"),
     base->LibBase.lib_Revision = LIBREVISION;
     base->ApertureCpuBase = (APTR)(base->RegisterBase + PCIB_APERTURE_OFFSET);
 
-    /* Steps 3-4: enumerate bus 0, sizing every function's BARs as it is
+    /* Steps 3-4: enumerate the buses, sizing every function's BARs as it is
      * found, and assigning them if firmware has not. */
     read_host_layout(base);
-    enumerate_bus0(base);
+    enumerate(base);
     map_kept_bars(base);
 
     /* Step 5: open the aperture on them, once: as slices, or as one bank

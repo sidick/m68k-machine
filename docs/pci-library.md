@@ -105,10 +105,9 @@ Zorro III shim (`docs/pcibridge-protocol.md`). At init it:
    along with).
 2. Enumerates bus 0 through config cycles (devices 0–31; functions
    1–7 only where the header-type multifunction bit says so; vendor
-   `0xFFFF` = absent, the all-ones master-abort contract). Flat bus
-   only: no bridge walking — the virtual topology is flat, real
-   Prometheus is a flat 4-slot bus, and stage 3 needs nothing more.
-   Recorded as a limitation, not a surprise.
+   `0xFFFF` = absent, the all-ones master-abort contract). Bus 0
+   only on a simulated bus, which is flat, as the real Prometheus with its 4 slots
+   is. On a real host, since 3.4, also the buses behind bridges (§2a).
 3. **Assigns BARs** (the allocation stage 1 deliberately left to this
    library): each 32-bit memory BAR sized by the standard probe and
    allocated ascending, size-aligned, from the PCI memory region at
@@ -178,7 +177,11 @@ simulated bus):
 - **`Prm_RemIntServer`** sets the function's `INTx Disable` when its last server
   goes, and before the server leaves the chain.
 
-The other limits stay: bus 0 only, no expansion ROMs, no message interrupts.
+- **Buses behind bridges** (since 3.4) follow bus 0, as firmware numbered them; the library
+  programs no bridge. `PRM_SlotNumber` is the device number on its own bus, so two
+  boards can have the same: the API has no tag for the bus.
+
+The other limits stay: no expansion ROMs, no message interrupts.
 
 **How to use it.** `pci = prometheus` in the UEFI board's `M68K.CFG` shows the bus to
 this library in place of `pcie.library` (one of them a boot,
@@ -224,6 +227,8 @@ scripts/test-q35-prismnet.sh`: PrismNet over it gets its address by DHCP, downlo
 right checksum at about 650 KB/s and uploads at about 470 KB/s. Also with `CARDS=old`, where the card's
 interrupts come by the PC's own line. A warm reboot in the middle of a download left the
 next one intact, both ways.
+
+The same with `BEHIND=bridge`: behind a PCI bridge behind a root port, as in a PC.
 
 **Not tried:** a real RTL8139, and a card that has nothing but ports,
 such as the RTL8029. **Not possible:** ARM, which has no port I/O yet.

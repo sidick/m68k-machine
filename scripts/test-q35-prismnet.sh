@@ -15,6 +15,9 @@
 # (docs/pci-library.md section 2a).
 # LIBRARY=openpci: a driver from the time, openpci_8139.device of 2005, with its
 # openpci.library over our prometheus.library, on QEMU's RTL8139 (section 2b there).
+# BEHIND=bridge: the card is where a PC has its PCI slots, behind a PCI bridge that is
+# behind a root port, and the boot disk behind another root port (docs/pcie-library.md
+# section 14.3).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -69,6 +72,12 @@ if [ "$LIBRARY" = openpci ]; then
     NIC=rtl8139,netdev=net,romfile=
 fi
 echo "pci = $PCI" >>"$TMP/M68K.CFG"
+BRIDGES=() BOOT=virtio-blk-pci,drive=boot
+if [ "${BEHIND:-}" = bridge ]; then
+    BRIDGES=(-device pcie-root-port,id=port1,chassis=1 -device pcie-pci-bridge,id=slots,bus=port1
+        -device pcie-root-port,id=port2,chassis=2)
+    NIC="$NIC,bus=slots,addr=3" BOOT="$BOOT,bus=port2"
+fi
 if [ "${CARDS:-}" = old ]; then
     echo "interrupts = lines" >>"$TMP/M68K.CFG"
     KIND="older cards'"
@@ -78,7 +87,7 @@ fi
 M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" BUILD_PROFILE=release \
     ./scripts/run-qemu-q35.sh \
     -drive "file=$TMP/boot.hdf,if=none,id=boot,format=raw" \
-    -device virtio-blk-pci,drive=boot \
+    ${BRIDGES[@]+"${BRIDGES[@]}"} -device "$BOOT" \
     -netdev user,id=net -device "$NIC" \
     ${QEMU_EXTRA:-} >"$LOG" 2>&1 &
 QPID=$!
