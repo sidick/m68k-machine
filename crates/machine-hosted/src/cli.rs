@@ -419,6 +419,13 @@ pub struct Args {
     #[arg(long, default_value_t = 256)]
     pub fast_ram_mb: u32,
 
+    /// With `--dtboard`: put fast RAM at this address (hexadecimal) with no Zorro board,
+    /// for `devicetree.resource` to add to exec's memory. It is what the UEFI board does so
+    /// that the RAM has the same address for PCI cards (`docs/pcie-library.md` §15).
+    #[arg(long, value_name = "ADDRESS", requires = "dtboard", conflicts_with = "dtboard_blob",
+          value_parser = parse_hex32)]
+    pub fast_ram_at: Option<u32>,
+
     /// Attach the native RTG display board (`machine_core::rtgboard`,
     /// ADR 0002) over heap-allocated VRAM, with a **single** advertised
     /// mode: `WIDTHxHEIGHT`, e.g. `640x480`. Without this flag nothing
@@ -624,6 +631,11 @@ impl RtgFormatArg {
             RtgFormatArg::Bgrx8888 => machine_core::rtgboard::format::BGRX_8888,
         }
     }
+}
+
+fn parse_hex32(text: &str) -> Result<u32, String> {
+    let digits = text.strip_prefix("0x").unwrap_or(text);
+    u32::from_str_radix(digits, 16).map_err(|e| format!("not a hexadecimal address: {e}"))
 }
 
 /// Parse `--rtgboard`'s `WIDTHxHEIGHT` value. A parse failure here is a

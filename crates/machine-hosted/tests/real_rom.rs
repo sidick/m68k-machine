@@ -5960,6 +5960,44 @@ fn kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource() {
     );
 }
 
+/// Fast RAM that no board announces (docs/pcie-library.md §15): `devicetree.resource` adds it
+/// to exec's memory, where the tree says, and DOS comes up with it. An address that a board
+/// gets leaves the guest without, and working.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched dtprobe HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_is_told_of_fast_ram_without_a_board() {
+    let rom = kickstart_a1200();
+    let hd = dtprobe_hd_image();
+    if !have_fixtures(&[&rom, &hd]) {
+        return;
+    }
+    for (at, added) in [
+        ("0x10000000", true),
+        ("0x0bb6c000", true), // not on a 64 KB page of the direct map
+        ("0x60000000", true),
+        ("0x40000000", false), // where the first board goes
+    ] {
+        let serial = run_dtprobe(
+            &format!("ram-{at}"),
+            &["--dtboard", "--pcibridge=pcie", "--fast-ram-at", at],
+            &hd,
+        );
+        let marker = format!(
+            "devicetree.resource: added 268435456 bytes of memory at ${}",
+            at[2..].to_uppercase()
+        );
+        assert_eq!(
+            serial.contains(&marker),
+            added,
+            "{at}: {marker:?}:\n{serial}"
+        );
+        assert!(
+            serial.contains("DTPROBE result: ALL PASS"),
+            "{at}: DOS did not come up:\n{serial}"
+        );
+    }
+}
+
 /// `blob` with an `FDT_NOP` before the root's `BEGIN_NODE` and another after
 /// the root's (empty, one-longword) name, header fixed up to match.
 fn with_nops_around_the_root(blob: &[u8]) -> Vec<u8> {
@@ -6013,6 +6051,7 @@ fn dt_good_blob() -> Vec<u8> {
         cpu: "68040",
         memory: [(0, 0x0020_0000), (0x5000_0000, 0x1000_0000)],
         memory_count: 2,
+        unannounced: None,
         pci: None,
     };
     let mut buf = vec![0u8; MACHINE_TREE_MAX];

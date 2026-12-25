@@ -254,6 +254,7 @@ mod tests {
             cpu: "68040",
             memory: [(0, 0x0020_0000), (0x4000_0000, 0x1000_0000)],
             memory_count: 2,
+            unannounced: None,
             pci: None,
         }
     }

@@ -294,6 +294,32 @@ pub fn ecam_region() -> Option<EcamRegion> {
     find_ecam(&UefiPhys, acpi_rsdp()?)
 }
 
+/// What to say of the PC's IOMMUs, if it has any. One that is on puts cards at addresses of
+/// firmware's making, not the memory's, and then no DMA of the guest's drivers can work.
+pub fn iommu_report() -> Option<String> {
+    let (mut all, mut on) = (0, 0);
+    let rsdp = acpi_rsdp()?;
+    machine_core::acpi::find_iommus(&UefiPhys, rsdp, |iommu| {
+        let (register, bit) = iommu.enabled_bit();
+        // SAFETY: an aligned register, in a page that a checksummed firmware table says is
+        // the IOMMU's. The board runs with firmware's identity mapping; reading it has no effect.
+        let value = unsafe { read_volatile(register as *const u32) };
+        all += 1;
+        on += u32::from(value != u32::MAX && value & bit != 0);
+    });
+    (all != 0).then(|| {
+        format!(
+            "PCI: {all} IOMMU unit(s) in the firmware's tables, {on} on{}",
+            if on != 0 {
+                " -- WARNING: PCI cards may not reach the guest's memory; turn VT-d or AMD-Vi \
+                 off in the PC's setup if a driver does not work"
+            } else {
+                ""
+            }
+        )
+    })
+}
+
 // ---- interactive mode: sharing the bus with the guest -------------------
 
 /// `EFI_PCI_IO_PROTOCOL`, only for `GetLocation` and `GetBarAttributes`.

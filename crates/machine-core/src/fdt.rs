@@ -521,15 +521,24 @@ pub struct PciDesc {
     pub dma_count: usize,
 }
 
+/// The property of a memory node that `devicetree.resource` is to add to exec's memory.
+pub const ADD_MEMORY: &str = "m68k,add-memory";
+
 /// The machine, from the live memory map. Never constants: the caller reads
 /// every value from `MachineBus`.
 #[derive(Clone, Copy, Debug)]
 pub struct MachineDesc<'a> {
     /// CPU model number as text, e.g. `"68040"`.
     pub cpu: &'a str,
-    /// RAM regions `(base, len)`: chip RAM, then fast RAM if placed.
+    /// RAM regions `(base, len)`, in the order the tree names them. The first is what
+    /// the bare path `/memory` finds, and some drivers take that for memory a PCI device
+    /// reaches at the same address (`docs/devicetree-resource.md` §4a): only such a
+    /// region may stand before chip RAM.
     pub memory: [(u32, u32); 2],
     pub memory_count: usize,
+    /// The base of the region that no AUTOCONFIG board announces, so that
+    /// `devicetree.resource` has to add it to exec's memory ([`ADD_MEMORY`]).
+    pub unannounced: Option<u32>,
     pub pci: Option<PciDesc>,
 }
 
@@ -594,6 +603,9 @@ pub fn build_machine_tree(desc: &MachineDesc<'_>, buf: &mut [u8]) -> Result<usiz
         w.begin_node(n);
         w.prop_str("device_type", "memory");
         w.prop_cells("reg", &[base, len]);
+        if desc.unannounced == Some(base) {
+            w.prop_flag(ADD_MEMORY);
+        }
         w.end_node();
     }
 
@@ -650,6 +662,7 @@ mod tests {
             cpu: "68040",
             memory: [(0, 0x0020_0000), (0x4000_0000, 0x1000_0000)],
             memory_count: 2,
+            unannounced: None,
             pci: None,
         }
     }
@@ -665,6 +678,22 @@ mod tests {
         v.chunks(4)
             .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
+    }
+
+    #[test]
+    fn only_the_unannounced_region_is_marked_for_exec() {
+        let blob = build(&MachineDesc {
+            memory: [(0x1000_0000, 0x1000_0000), (0, 0x0020_0000)],
+            unannounced: Some(0x1000_0000),
+            ..desc()
+        });
+        let fdt = Fdt::new(&blob).unwrap();
+        assert!(fdt.find_property("/memory@10000000", ADD_MEMORY).is_some());
+        assert!(fdt.find_property("/memory@0", ADD_MEMORY).is_none());
+        assert_eq!(
+            fdt.find_property("/memory", "reg"),
+            fdt.find_property("/memory@10000000", "reg")
+        );
     }
 
     #[test]
@@ -690,7 +719,12 @@ mod tests {
             cells(fdt.find_property("/memory@0", "reg").unwrap()),
             [0, 0x0020_0000]
         );
-        assert!(fdt.find_property("/memory", "reg").is_some());
+        // The bare name finds the first.
+        assert_eq!(
+            fdt.find_property("/memory", "reg"),
+            fdt.find_property("/memory@0", "reg")
+        );
+        assert!(fdt.find_property("/memory@40000000", ADD_MEMORY).is_none());
         assert!(fdt.find_property("/pci", "compatible").is_none());
         assert!(fdt.find_property("/nonesuch", "reg").is_none());
         assert!(fdt.find_property("/cpus", "reg").is_none());

@@ -33,10 +33,18 @@
 //! still works, but `pcie.library` refuses to translate it for DMA. Chip
 //! RAM, also in the DMA table, comes from [`pages`] below 4 GiB too
 //! (`main.rs`).
+//!
+//! **At its own address when it can be.** Drivers written for Emu68 give a PCI card the
+//! guest's address of a buffer as it is. So with a Kickstart, [`allocate`] first looks for
+//! pages that the guest can have at the address they have in the PC (`docs/pcie-library.md`
+//! §15). Which pages is up to firmware's memory map; no address is demanded.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
+use machine_core::fastram::{fits_unboarded, UNBOARDED_RANGE};
 use uefi::boot::{self, AllocateType, MemoryType};
+use uefi::mem::memory_map::MemoryMap;
 
 /// Preferred fast RAM size, matching `machine-hosted --fast-ram-mb`'s
 /// default and `tools/amibake/m68k-machine.toml`'s declared machine
@@ -49,6 +57,13 @@ const PREFERRED_MB: u32 = 256;
 /// fast RAM buys this board nothing devsoak's ~2 MB working set needs.
 const FLOOR_MB: u32 = 1;
 
+/// Below this, more fast RAM elsewhere is better than some at its own address.
+const SAME_ADDRESS_FLOOR_MB: u32 = 64;
+
+/// Where Kickstart starts to place Zorro III boards. RAM below it cannot be in their way.
+/// Only a preference: `MachineBus` looks where the boards really went.
+const BOARDS_FROM: u64 = 0x4000_0000;
+
 /// Outcome of [`allocate`]: the memory (if any), and how it compares to
 /// what was asked for -- both worth reporting, per this module's doc
 /// comment.
@@ -59,6 +74,8 @@ pub struct FastRam {
     /// Whether the whole buffer lies below 4 GiB, so a 32-bit DMA
     /// address can name every byte of it.
     pub below_4g: bool,
+    /// The guest is to have it at the address it has here, for `with_fast_ram_at`.
+    pub same_address: Option<u32>,
 }
 
 impl FastRam {
@@ -73,7 +90,9 @@ impl FastRam {
                     self.requested_mb
                 )
             };
-            let reach = if self.below_4g {
+            let reach = if self.same_address.is_some() {
+                "the guest's address for it too"
+            } else if self.below_4g {
                 "below 4 GiB, so 32-bit DMA reaches it"
             } else {
                 "NOT below 4 GiB, so pcie.library will refuse it for DMA"
@@ -95,13 +114,17 @@ impl FastRam {
 /// `ExitBootServices`, so they live for the run, like every other buffer
 /// it owns). `low` asks for them to end at or below 4 GiB.
 pub fn pages(bytes: usize, low: bool) -> Option<&'static mut [u8]> {
-    let pages = bytes.div_ceil(uefi::boot::PAGE_SIZE);
     // MaxAddress names the highest address the allocation may END at.
     let kind = if low {
         AllocateType::MaxAddress(0xFFFF_FFFF)
     } else {
         AllocateType::AnyPages
     };
+    allocate_zeroed(kind, bytes)
+}
+
+fn allocate_zeroed(kind: AllocateType, bytes: usize) -> Option<&'static mut [u8]> {
+    let pages = bytes.div_ceil(uefi::boot::PAGE_SIZE);
     let ptr = boot::allocate_pages(kind, MemoryType::LOADER_DATA, pages).ok()?;
     let len = pages * uefi::boot::PAGE_SIZE;
     // SAFETY: `allocate_pages` just returned this pointer as the start of a
@@ -118,12 +141,53 @@ pub fn below_4g(mem: &[u8]) -> bool {
     mem.as_ptr() as u64 + mem.len() as u64 <= 1 << 32
 }
 
+/// Free memory of `size` bytes at an address that the guest can use too: as high as possible
+/// below where the boards go, or else as high as possible.
+fn same_address_pages(size: u64) -> Option<(u32, &'static mut [u8])> {
+    const ALIGN: u64 = 1 << 20;
+    let map = boot::memory_map(MemoryType::LOADER_DATA).ok()?;
+    for top in [BOARDS_FROM, UNBOARDED_RANGE.end] {
+        let mut bases: Vec<u64> = map
+            .entries()
+            .filter(|d| d.ty == MemoryType::CONVENTIONAL)
+            .filter_map(|d| {
+                let end = d.phys_start + d.page_count * boot::PAGE_SIZE as u64;
+                let base = end.min(top).checked_sub(size)? & !(ALIGN - 1);
+                (base >= d.phys_start && fits_unboarded(base, size)).then_some(base)
+            })
+            .collect();
+        bases.sort_unstable();
+        for base in bases.into_iter().rev() {
+            let at = AllocateType::Address(base);
+            if let (Some(mem), Ok(base)) = (allocate_zeroed(at, size as usize), base.try_into()) {
+                return Some((base, mem));
+            }
+        }
+    }
+    None
+}
+
 /// Try to allocate [`PREFERRED_MB`] of fast RAM from UEFI boot services,
 /// halving on failure down to [`FLOOR_MB`]: every size below 4 GiB first
 /// (module docs -- smaller DMA-reachable RAM beats larger RAM a driver
 /// cannot use), then every size anywhere. Returns the first that
 /// succeeded, or `None` if even the floor size failed everywhere.
-pub fn allocate() -> FastRam {
+///
+/// With `same_address`, memory that the guest can have at its own address goes before all that.
+pub fn allocate(same_address: bool) -> FastRam {
+    let mut size_mb = PREFERRED_MB;
+    while same_address && size_mb >= SAME_ADDRESS_FLOOR_MB {
+        if let Some((base, mem)) = same_address_pages(u64::from(size_mb) << 20) {
+            return FastRam {
+                below_4g: true,
+                mem: Some(mem),
+                requested_mb: PREFERRED_MB,
+                got_mb: size_mb,
+                same_address: Some(base),
+            };
+        }
+        size_mb /= 2;
+    }
     for low in [true, false] {
         let mut size_mb = PREFERRED_MB;
         loop {
@@ -133,6 +197,7 @@ pub fn allocate() -> FastRam {
                     mem: Some(mem),
                     requested_mb: PREFERRED_MB,
                     got_mb: size_mb,
+                    same_address: None,
                 };
             }
             if size_mb == FLOOR_MB {
@@ -146,5 +211,6 @@ pub fn allocate() -> FastRam {
         requested_mb: PREFERRED_MB,
         got_mb: 0,
         below_4g: false,
+        same_address: None,
     }
 }

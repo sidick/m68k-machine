@@ -479,6 +479,20 @@ pub fn build_page_table(
     // is `Io` in this slice (module docs' "VRAM is deliberately not
     // Ram" section).
     let fast_window = bus.fast_ram_window();
+    // Fast RAM without a board (`MachineBus::with_fast_ram_at`) has no slot. No board is over
+    // it, or it would not be there.
+    if let Some((base, len)) = fast_window {
+        for page in page_of(base)..=page_of(base + (len - 1)) {
+            pages[page] = PageType::Io;
+        }
+        if let Some((_, len)) = fast_ram_mapped.filter(|&(b, l)| b == base && l != 0) {
+            // Only whole pages of it.
+            let first = (base as usize).div_ceil(1 << PAGE_BITS);
+            for page in pages[first..page_of(base + (len - 1)) + 1].iter_mut() {
+                *page = PageType::Ram;
+            }
+        }
+    }
     for i in 0..autoconfig::MAX_BOARDS {
         let Some(cfg) = bus.autoconfig.placement(i) else {
             continue;
@@ -615,6 +629,9 @@ impl DirectMap {
             return Err(format!("mapping ROM into the reservation: {e}"));
         }
 
+        // Fast RAM without a board is there already (`MachineBus::with_fast_ram_at`).
+        dm.remap_fast(bus.fast_ram_window());
+
         // First classification: unconditional, not gated on a
         // fingerprint change (see `sync`'s own doc comment on why the
         // sentinel above doesn't need to be a real non-match).
@@ -718,30 +735,36 @@ impl DirectMap {
             return;
         }
         if fp.fast_window != self.fingerprint.fast_window {
-            if let Some((base, len)) = self.fast_alias.take() {
-                self.unalias(base, len);
-            }
-            if let (Some(fd), Some((base, len))) = (self.fast_fd, fp.fast_window) {
-                // Round the clamped window DOWN to a whole 64 KiB page:
-                // a partial trailing page cannot be mapped `Ram` (the
-                // reservation only maps whole pages), so any remainder
-                // is left `Io` by `rebuild` below and served through
-                // `MachineBus` instead.
-                let mapped_len = len - (len % (1 << PAGE_BITS));
-                if mapped_len > 0 {
-                    if let Err(e) = self.alias(fd, base, mapped_len) {
-                        eprintln!(
-                            "direct map: aliasing fast RAM at {base:#010x} ({mapped_len} bytes) \
-                             failed, leaving those pages Io: {e}"
-                        );
-                    } else {
-                        self.fast_alias = Some((base, mapped_len));
-                    }
-                }
-            }
+            self.remap_fast(fp.fast_window);
         }
         self.rebuild(bus);
         self.fingerprint = fp;
+    }
+
+    /// Map fast RAM where it is now, and take away where it was.
+    fn remap_fast(&mut self, window: Option<(u32, u32)>) {
+        if let Some((base, len)) = self.fast_alias.take() {
+            self.unalias(base, len);
+        }
+        if let (Some(fd), Some((base, len))) = (self.fast_fd, window) {
+            // Round the clamped window DOWN to a whole 64 KiB page:
+            // a partial trailing page cannot be mapped `Ram` (the
+            // reservation only maps whole pages), so any remainder
+            // is left `Io` by `rebuild` and served through
+            // `MachineBus` instead.
+            let mapped_len = len - (len % (1 << PAGE_BITS));
+            // Nor can RAM that starts inside a page.
+            if mapped_len > 0 && base.is_multiple_of(1 << PAGE_BITS) {
+                if let Err(e) = self.alias(fd, base, mapped_len) {
+                    eprintln!(
+                        "direct map: aliasing fast RAM at {base:#010x} ({mapped_len} bytes) \
+                         failed, leaving those pages Io: {e}"
+                    );
+                } else {
+                    self.fast_alias = Some((base, mapped_len));
+                }
+            }
+        }
     }
 
     /// Full page-type-table rebuild from `bus`'s current state --
@@ -1013,6 +1036,25 @@ mod tests {
         assert_eq!(dm.page_type_at(base + 256 * 1024 - 1), PageType::Ram);
         // Beyond the real buffer, within the declared window: Io.
         assert_eq!(dm.page_type_at(base + 256 * 1024), PageType::Io);
+    }
+
+    #[test]
+    fn fast_ram_without_a_board_is_mapped_from_the_start() {
+        let rom = synthetic_rom();
+        let mut chip = ShmRegion::create(CHIP_RAM_SIZE).unwrap();
+        let chip_fd = chip.fd();
+        let mut fast = ShmRegion::create(256 * 1024).unwrap();
+        let fast_fd = fast.fd();
+        // SAFETY: test-only, single-threaded, `fast` outlives `bus`.
+        let fast_slice: &mut [u8] = unsafe { fast.as_mut_slice() };
+        let base = 0x1000_0000u32;
+        let mut bus = new_chip_and_bus(&mut chip, &rom).with_fast_ram_at(fast_slice, base);
+        bus.write_word(base + 2, 0x1234);
+        let dm = DirectMap::new(chip_fd, Some(fast_fd), &rom, &bus).unwrap();
+        assert_eq!(dm.page_type_at(base), PageType::Ram);
+        assert_eq!(dm.page_type_at(base + 256 * 1024 - 1), PageType::Ram);
+        assert_eq!(dm.page_type_at(base + 256 * 1024), PageType::OpenBus);
+        assert!(matches!(dm.read_word(base + 2), ReadOutcome::Ram(0x1234)));
     }
 
     /// Degradation path (a) from the review that found this bug: fast

@@ -14,7 +14,7 @@ that then jumps to the ROM.
 | | After `RESET` |
 |---|---|
 | AUTOCONFIG | every board unconfigured, and offered again from the first |
-| Fast RAM | contents kept, but it has no address until it is configured again |
+| Fast RAM | contents kept. A board has no address until it is configured again; RAM without one (`pcie-library.md` §15) stays where it is |
 | Chip RAM | contents kept; the ROM overlay is mapped over reads of low memory |
 | Custom chips, CIAs, blitter, floppy | registers as after power-on. The beam, the frame count, serial text on its way, and the mouse's counters go on |
 | `hostblk`, MIRAGE | requests not yet carried out are dropped; the disks stay attached |

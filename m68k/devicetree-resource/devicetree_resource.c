@@ -36,14 +36,19 @@
 #define SysBase (*(struct ExecBase **)4UL)
 
 #define DT_VERSION  1
-#define DT_REVISION 1
+#define DT_REVISION 2
 #define DT_PRIORITY 100
 
 static const char name_dt[] = "devicetree.resource";
 static const char id_dt[] =
-    "$VER: devicetree.resource 1.1 (15.12.2026) m68k-machine\r\n";
+    "$VER: devicetree.resource 1.2 (25.12.2026) m68k-machine\r\n";
 static const char exp_name[] = "expansion.library";
 static const char null_str[] = "(null)";
+static const char mem_name[] = "Fast Memory";
+
+/* RAM without a board: above the 24-bit bus and below 2 GB (section 4a). */
+#define MEM_LOWEST  0x01000000UL
+#define MEM_HIGHEST 0x80000000UL
 
 /* ---- diagnostics (RawDoFmt -> RawPutChar; same sink as pcie.library) --- */
 
@@ -425,6 +430,70 @@ static void free_base_parts(struct DtBase *b)
         FreeMem(b->blob, b->blob_size);
 }
 
+/* Whether the longword at p keeps what is written to it. */
+static BOOL is_ram(volatile ULONG *p)
+{
+    ULONG was = *p, ok;
+
+    *p = 0x5AA5C33CUL;
+    ok = *p == 0x5AA5C33CUL;
+    *p = 0xA55A3CC3UL;
+    ok = ok && *p == 0xA55A3CC3UL;
+    *p = was;
+    return (BOOL)ok;
+}
+
+/* Give exec the RAM that the tree marks as announced by no board (section
+ * 4a). Expansion adds a memory board's; nobody else would add this. */
+static void add_memory(struct DtBase *b)
+{
+    struct DtNode *n;
+
+    for (n = L_GetChild(b->root, NULL, b); n; n = L_GetChild(b->root, n, b)) {
+        struct DtProp *reg = L_FindProperty(n, "reg", b);
+        const ULONG *v;
+        struct MemHeader *mh;
+        ULONG base, size;
+        BOOL known = FALSE;
+
+        if (!L_FindProperty(n, "m68k,add-memory", b))
+            continue;
+        if (!reg || L_GetPropLen(reg, b) != 8) {
+            dbg("devicetree.resource: memory NOT added: no reg of 8 bytes\n");
+            continue;
+        }
+        v = (const ULONG *)L_GetPropValue(reg, b);
+        base = v[0];
+        size = v[1];
+        if (base < MEM_LOWEST || base >= MEM_HIGHEST || (base & 0xFFF) ||
+            size < 0x1000 || (size & 0xFFF) || size > MEM_HIGHEST - base) {
+            dbg("devicetree.resource: memory NOT added: %ld bytes at $%08lx "
+                "is out of range\n", (LONG)size, base);
+            continue;
+        }
+        Forbid();
+        for (mh = (struct MemHeader *)SysBase->MemList.lh_Head;
+             mh->mh_Node.ln_Succ; mh = (struct MemHeader *)mh->mh_Node.ln_Succ)
+            if ((ULONG)mh->mh_Lower < base + size && base < (ULONG)mh->mh_Upper)
+                known = TRUE;
+        Permit();
+        if (known) {
+            dbg("devicetree.resource: memory NOT added: exec has some at $%08lx\n",
+                base);
+            continue;
+        }
+        if (!is_ram((volatile ULONG *)base) ||
+            !is_ram((volatile ULONG *)(base + size - 4))) {
+            dbg("devicetree.resource: memory NOT added: no RAM at $%08lx\n", base);
+            continue;
+        }
+        /* As expansion adds a board's. The header goes at its start. */
+        AddMemList(size, MEMF_FAST | MEMF_PUBLIC, 0, (APTR)base, (STRPTR)mem_name);
+        dbg("devicetree.resource: added %ld bytes of memory at $%08lx\n",
+            (LONG)size, base);
+    }
+}
+
 /* CONTRACT with the board-ROM loader (the same one pcie.library keeps):
  * returns a base whose lib_IdString points into this image (started), the
  * base of a resource that was already present (shared), or NULL
@@ -563,6 +632,7 @@ static struct Library *init_resident(APTR seglist REG(a0),
     dbg("devicetree.resource: %ld node(s), %ld propert%s, %ld bytes\n",
         (LONG)nodes, (LONG)props, props == 1 ? "y" : "ies", (LONG)len);
     found->cd_Driver = b;
+    add_memory(b);
 #undef DECLINE
     return &b->lib;
 }

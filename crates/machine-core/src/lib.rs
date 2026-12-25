@@ -248,6 +248,11 @@ pub struct GuestRam<'a> {
     /// AUTOCONFIG chain index fast RAM's single board landed at, once
     /// [`MachineBus::with_fast_ram`] has registered it.
     fast_ram_board: Option<usize>,
+    /// Fast RAM's address when it is not a board ([`MachineBus::with_fast_ram_at`]).
+    fast_ram_at: Option<u32>,
+    /// The base of a board that AUTOCONFIG put over fast RAM at a fixed address, which is
+    /// then not there ([`MachineBus::fast_ram_clash`]).
+    fast_ram_clash: Option<u32>,
     /// Fast RAM's placed `(base, len)` window, cached from
     /// `autoconfig.placement(fast_ram_board)` by
     /// [`MachineBus::refresh_windows`] -- `None` until AUTOCONFIG has
@@ -276,6 +281,8 @@ impl<'a> GuestRam<'a> {
             chip_ram,
             fast_ram: None,
             fast_ram_board: None,
+            fast_ram_at: None,
+            fast_ram_clash: None,
             fast_window: None,
             write_log: None,
         }
@@ -696,11 +703,22 @@ impl<'a> MachineBus<'a> {
     /// than threading a generation counter through `AutoConfig`, keeps
     /// the cache exactly as fresh as the placement it mirrors.
     fn refresh_windows(&mut self) {
-        self.ram.fast_window = self
-            .ram
-            .fast_ram_board
-            .and_then(|idx| self.autoconfig.placement(idx))
-            .map(|p| (p.base, p.size_bytes));
+        self.ram.fast_ram_clash = None;
+        self.ram.fast_window = match (self.ram.fast_ram_at, self.ram.fast_ram.as_deref()) {
+            (Some(base), Some(mem)) => {
+                let len = mem.len() as u32; // `with_fast_ram_at` checked that it fits
+                self.ram.fast_ram_clash = (0..autoconfig::MAX_BOARDS)
+                    .filter_map(|i| self.autoconfig.placement(i))
+                    .find(|p| p.base < base + len && base < p.base.saturating_add(p.size_bytes))
+                    .map(|p| p.base);
+                self.ram.fast_ram_clash.is_none().then_some((base, len))
+            }
+            _ => self
+                .ram
+                .fast_ram_board
+                .and_then(|idx| self.autoconfig.placement(idx))
+                .map(|p| (p.base, p.size_bytes)),
+        };
         self.pcibridge_window = self
             .pcibridge_board
             .and_then(|idx| self.autoconfig.placement(idx))
@@ -843,6 +861,34 @@ impl<'a> MachineBus<'a> {
         self
     }
 
+    /// Attach fast RAM at a fixed address and with no board. The guest finds it only through
+    /// the device tree, which marks it for `devicetree.resource` to add to exec's memory: so
+    /// attach a `dtboard` too. It is for a host whose PCI devices see the RAM at `base`
+    /// themselves (`docs/pcie-library.md` §15).
+    ///
+    /// Kickstart knows nothing of it when it places the boards. If one lands on it, the RAM
+    /// is gone before anything has used it, and [`Self::fast_ram_clash`] says so.
+    ///
+    /// # Panics
+    ///
+    /// If `mem` does not fit there ([`fastram::fits_unboarded`]), or there is fast RAM already.
+    pub fn with_fast_ram_at(mut self, mem: &'a mut [u8], base: u32) -> Self {
+        assert!(
+            fastram::fits_unboarded(base.into(), mem.len() as u64),
+            "no fast RAM fits at {base:#x}"
+        );
+        assert!(self.ram.fast_ram.is_none(), "fast RAM attached twice");
+        self.ram.fast_ram_at = Some(base);
+        self.ram.fast_ram = Some(mem);
+        self.refresh_windows();
+        self
+    }
+
+    /// The base of the board that took the place of [`Self::with_fast_ram_at`]'s RAM, if any.
+    pub fn fast_ram_clash(&self) -> Option<u32> {
+        self.ram.fast_ram_clash
+    }
+
     /// Attach the native input card ([`input`]). Idempotent -- a second
     /// call is a no-op, the same shape [`Self::with_hostblk`] uses for
     /// its own "register the board the first time" check, though this
@@ -950,6 +996,7 @@ impl<'a> MachineBus<'a> {
             cpu: self.dtboard_cpu,
             memory: [(0, 0); 2],
             memory_count: 0,
+            unannounced: self.ram.fast_ram_at.filter(|_| regions[1].len != 0),
             pci: None,
         };
         for r in regions.iter().filter(|r| r.len != 0) {
@@ -957,6 +1004,18 @@ impl<'a> MachineBus<'a> {
             desc.memory_count += 1;
         }
         desc.pci = self.pcibridge.as_mut().map(|b| b.device_tree_desc());
+        // First the RAM that a PCI device reaches at the address the guest has for it, if
+        // that is so. Drivers written for Emu68 take what `/memory` finds for such memory:
+        // any other fast RAM there and they would have a device write over the host's.
+        let same = desc.pci.as_ref().is_some_and(|pci| {
+            let fast = (regions[1].guest_base, regions[1].len);
+            let dma = &pci.dma[..pci.dma_count];
+            dma.iter()
+                .any(|&(guest, len, bus)| (guest, len) == fast && bus == u64::from(guest))
+        });
+        if same && desc.memory_count == 2 {
+            desc.memory.swap(0, 1);
+        }
         desc
     }
 
@@ -3647,6 +3706,90 @@ mod tests {
 
         assert_eq!(bus.ram.fast_ram_board, None);
         assert_eq!(bus.autoconfig.board_at(0x4000_0000), None);
+    }
+
+    #[test]
+    fn fast_ram_without_a_board_is_there_from_the_start_and_after_reset() {
+        let mut ram = boxed_chip_ram();
+        let rom = vec![0u8; ROM_WINDOW_SIZE];
+        let mut fast = vec![0u8; 0x2_0000];
+        let mut bus = new_bus(&mut ram, &rom).with_fast_ram_at(&mut fast, 0x0BB6_C000);
+        assert_eq!(bus.autoconfig.board_at(0x0BB6_C000), None);
+        assert_eq!(bus.fast_ram_window(), Some((0x0BB6_C000, 0x2_0000)));
+        bus.write_long(0x0BB8_BFFC, 0x1234_5678);
+        bus.reset_devices();
+        assert_eq!(bus.read_long(0x0BB8_BFFC), 0x1234_5678);
+        assert_eq!(bus.read_byte(0x0BB8_C000), OPEN_BUS_BYTE);
+        assert_eq!(bus.read_byte(0x0BB6_BFFF), OPEN_BUS_BYTE);
+        let tree = bus.machine_description();
+        assert_eq!(tree.unannounced, Some(0x0BB6_C000));
+        assert_eq!(
+            tree.memory[0].0, CHIP_RAM_BASE,
+            "no PCI says it is the same there"
+        );
+    }
+
+    #[test]
+    fn a_board_placed_over_fast_ram_without_one_takes_it_away() {
+        let mut ram = boxed_chip_ram();
+        let rom = vec![0u8; ROM_WINDOW_SIZE];
+        let mut fast = vec![0u8; 0x2_0000];
+        let mut blob = vec![0u8; fdt::MACHINE_TREE_MAX];
+        let mut bus = new_bus(&mut ram, &rom)
+            .with_fast_ram_at(&mut fast, 0x40FF_0000)
+            .with_dtboard(&mut blob, "68040");
+        assert_eq!(bus.fast_ram_clash(), None);
+        bus.write_byte(
+            autoconfig::AUTOCONFIG_BASE + autoconfig::ec::Z3_BASEADDRESS,
+            0x40,
+        );
+        bus.write_byte(
+            autoconfig::AUTOCONFIG_BASE + autoconfig::ec::Z3_BASEADDRESS + 1,
+            0,
+        );
+        assert_eq!(bus.dtboard_board_base(), Some(0x4000_0000));
+        assert_eq!(bus.fast_ram_clash(), Some(0x4000_0000));
+        assert_eq!(bus.fast_ram_window(), None);
+        assert!(bus.ram_slice(0x40FF_0000, 4).is_none());
+        let tree = bus.machine_description();
+        assert_eq!((tree.memory_count, tree.unannounced), (1, None));
+        bus.reset_devices();
+        assert_eq!(bus.fast_ram_clash(), None);
+    }
+
+    /// A PCI bus that only says where its devices find RAM: so far from the guest's address.
+    struct MapsRamAt(u64);
+
+    impl pci::PciBackend for MapsRamAt {
+        fn config_read(&mut self, _: pci::Bdf, _: u16, _: pci::AccessWidth) -> u32 {
+            u32::MAX
+        }
+        fn config_write(&mut self, _: pci::Bdf, _: u16, _: pci::AccessWidth, _: u32) {}
+        fn mem_read(&mut self, _: u64, _: pci::AccessWidth) -> u32 {
+            u32::MAX
+        }
+        fn mem_write(&mut self, _: u64, _: pci::AccessWidth, _: u32) {}
+        fn reset(&mut self) {}
+        fn dma_mapped(&self) -> bool {
+            true
+        }
+        fn dma_bus_base(&mut self, guest_base: u32, _: u32, _: u64) -> Option<u64> {
+            Some(u64::from(guest_base) + self.0)
+        }
+    }
+
+    #[test]
+    fn the_tree_names_fast_ram_first_only_if_pci_has_it_at_the_same_address() {
+        for (offset, first) in [(0, 0x1000_0000), (0x1000, CHIP_RAM_BASE)] {
+            let mut ram = boxed_chip_ram();
+            let rom = vec![0u8; ROM_WINDOW_SIZE];
+            let mut fast = vec![0u8; 0x2_0000];
+            let mut pci = MapsRamAt(offset);
+            let mut bus = new_bus(&mut ram, &rom)
+                .with_fast_ram_at(&mut fast, 0x1000_0000)
+                .with_pcibridge(&mut pci);
+            assert_eq!(bus.machine_description().memory[0].0, first);
+        }
     }
 
     #[test]
