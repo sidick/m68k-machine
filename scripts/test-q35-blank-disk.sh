@@ -8,6 +8,8 @@
 #   BLC  PFS3, whose file system sata.device has to load from the disk's RDB
 # Each gets files, and after another reset they have to read back right.
 #
+# NAME=virtioblk.device: both disks are virtio-blk ones, each a PCI function of its own.
+#
 # Needs what test-q35-boot-module.sh needs, and AmiPart and pfs3aio in nondistribution/amipart/
 # (https://github.com/ChuckyGang/AmiPart, release 1.0). Run by hand. ARCH=aarch64 needs
 # DRIVER=, a sata.device with https://github.com/AmigaPorts/sata.device/pull/2.
@@ -17,7 +19,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 . scripts/lib/xdf.sh
 xdf_find
 ROM="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}"
-DRIVER="${DRIVER:-nondistribution/emu68/sata.device}"
+NAME="${NAME:-sata.device}"
+DRIVER="${DRIVER:-nondistribution/emu68/$NAME}"
 AMIPART=nondistribution/amipart/AmiPart
 PFS3="${PFS3:-nondistribution/amipart/pfs3aio}"
 IMAGE=nondistribution/m68k-machine.hdf
@@ -33,7 +36,7 @@ rm -f "$BLANK"
 python3 -I -c 'import sys; open(sys.argv[1], "wb").truncate(96 << 20)' "$BLANK"
 
 cat >"$TMP/script" <<'LINES'
-OPEN sata.device 1
+OPEN DRIVERNAME 1
 INIT NEW
 ADDFS TYPE=PFS3 FILE=S:pfs3aio VERSION=0x00130002
 ADDPART NAME=BLA LOW=START HIGH=+30M TYPE=DOS3 VOLNAME=ByAmiPart
@@ -42,6 +45,10 @@ ADDPART NAME=BLC LOW=START HIGH=END TYPE=PFS3 VOLNAME=ByPfs
 WRITE
 CLOSE
 LINES
+UNIT=1
+# ARM's EFI partition is on a virtio disk of its own, which is unit 0 then.
+[ "$NAME" != virtioblk.device ] || [ "${ARCH:-}" != aarch64 ] || UNIT=2
+sed -i.bak "s/DRIVERNAME 1/$NAME $UNIT/" "$TMP/script"
 cp "$IMAGE" "$TMP/boot.hdf"
 "$XDFTOOL" -r "$TMP/boot.hdf" read S/Startup-Sequence "$TMP/old" >/dev/null
 cat - "$TMP/old" >"$TMP/new" <<'LINES'
@@ -77,19 +84,27 @@ C:Reboot
 LINES
 "$XDFTOOL" "$TMP/boot.hdf" delete S/Startup-Sequence + write "$TMP/new" S/Startup-Sequence \
     + write "$TMP/script" S/blank.script + write "$AMIPART" C/AmiPart + write "$PFS3" S/pfs3aio >/dev/null
-cp "$DRIVER" "$TMP/sata.device"
-{ cat vm/M68K.CFG; printf 'disk = guest\nmodule = \\sata.device\n'; } >"$TMP/M68K.CFG"
+cp "$DRIVER" "$TMP/$NAME"
+{ cat vm/M68K.CFG; printf 'disk = guest\nmodule = \\%s\n' "$NAME"; } >"$TMP/M68K.CFG"
 
 LOG="${SERIAL_LOG:-$TMP/serial.log}"
-BUILD_PROFILE=release ESP_FILE="$TMP/sata.device" SATA_IMG="$TMP/boot.hdf" M68K_CFG="$TMP/M68K.CFG" \
+if [ "$NAME" = virtioblk.device ]; then
+    # Slots of their own, in the order of the units.
+    ATTACH=(-drive "if=none,id=boot,format=raw,file=$TMP/boot.hdf" -device virtio-blk-pci,drive=boot,addr=10
+        -device virtio-blk-pci,drive=blank,addr=11)
+else
+    export SATA_IMG="$TMP/boot.hdf"
+    ATTACH=(-device ide-hd,drive=blank,bus=sata1.1)
+fi
+BUILD_PROFILE=release ESP_FILE="$TMP/$NAME" M68K_CFG="$TMP/M68K.CFG" \
     KICKSTART_ROM="$ROM" ./scripts/run-qemu-q35.sh \
-    -drive "if=none,id=blank,format=raw,file=$BLANK" -device ide-hd,drive=blank,bus=sata1.1 \
+    -drive "if=none,id=blank,format=raw,file=$BLANK" "${ATTACH[@]}" \
     ${QEMU_EXTRA:-} >"$LOG" 2>&1 &
 PID=$!
 get() { "$XDFTOOL" -r "$TMP/boot.hdf" read "$1" "$TMP/$1" >/dev/null 2>&1; }
 fail() {
     get blank.log && cat "$TMP/blank.log"
-    grep -a "\[sata" "$LOG" | sed 's/GUEST | //' | awk '!s[$0]++' | tail -20 || true
+    grep -a "\[sata\|\[virtioblk" "$LOG" | sed 's/GUEST | //' | awk '!s[$0]++' | tail -20 || true
     echo "FAIL: $1" >&2
     exit 1
 }

@@ -2,6 +2,7 @@
 # Disk speed on the UEFI board, by who drives the disk (docs/hostblk-protocol.md section 9a):
 #   scripts/bench-q35-disk.sh host    the host, over UEFI: hostblk.device
 #   scripts/bench-q35-disk.sh guest   the guest: sata.device from the board ROM
+# NAME=virtioblk.device: the disk is a virtio-blk one, for either of them.
 # Same image; on x86 the same QEMU controller as well. ARM firmware in QEMU has no SATA
 # driver, so there the host has the disk on NVMe. devtest reads from the device, DiskSpeed goes through the
 # file system. Both time themselves by the guest's clock, which stands still while the host
@@ -15,7 +16,7 @@
 # Needs the diskspeed and devtest images in nondistribution/ (tools/amibake). Run by hand.
 set -euo pipefail
 WHO="${1:-}"
-case "$WHO" in host|guest) ;; *) sed -n '2,5p' "$0" >&2; exit 1 ;; esac
+case "$WHO" in host|guest) ;; *) sed -n '2,6p' "$0" >&2; exit 1 ;; esac
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # shellcheck source=lib/xdf.sh
 . scripts/lib/xdf.sh
@@ -23,7 +24,8 @@ xdf_find
 ROM="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}"
 IMAGE=nondistribution/m68k-machine-diskspeed.hdf
 DEVTEST=nondistribution/m68k-machine-devtest.hdf
-DRIVER="${DRIVER:-nondistribution/emu68/sata.device}"
+NAME="${NAME:-sata.device}"
+DRIVER="${DRIVER:-nondistribution/emu68/$NAME}"
 for f in "$ROM" "$IMAGE" "$DEVTEST" "$DRIVER"; do [ -f "$f" ] || { echo "error: $f not found" >&2; exit 1; }; done
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/bench-q35-disk.XXXXXX")"
@@ -33,10 +35,10 @@ cp "$IMAGE" "$TMP/disk.hdf"
 cp vm/M68K.CFG "$TMP/M68K.CFG"
 DEVICE=hostblk.device
 if [ "$WHO" = guest ]; then
-    DEVICE=sata.device
-    cp "$DRIVER" "$TMP/sata.device"
-    printf 'disk = guest\nmodule = \\sata.device\n' >>"$TMP/M68K.CFG"
-    export ESP_FILE="$TMP/sata.device"
+    DEVICE="$NAME"
+    cp "$DRIVER" "$TMP/$NAME"
+    printf 'disk = guest\nmodule = \\%s\n' "$NAME" >>"$TMP/M68K.CFG"
+    export ESP_FILE="$TMP/$NAME"
 fi
 cat >"$TMP/run" <<LINES
 FailAt 21
@@ -58,7 +60,9 @@ xdf_verify "$TMP/disk.hdf" S/AmiBake-Startup "$TMP/run" "$TMP" >/dev/null
 
 LOG="${SERIAL_LOG:-$TMP/serial.log}"
 ATTACH=()
-if [ "$WHO" = host ] && [ "${ARCH:-}" = aarch64 ]; then
+if [ "$NAME" = virtioblk.device ]; then
+    ATTACH=(-drive "if=none,id=vb,format=raw,file=$TMP/disk.hdf" -device virtio-blk-pci,drive=vb)
+elif [ "$WHO" = host ] && [ "${ARCH:-}" = aarch64 ]; then
     ATTACH=(-drive "if=none,id=nv,format=raw,file=$TMP/disk.hdf" -device nvme,drive=nv,serial=1)
 else
     export SATA_IMG="$TMP/disk.hdf"

@@ -76,21 +76,36 @@ impl PhysRead for UefiPhys {
 /// natural alignment.
 pub struct VolatileMmio;
 
+/// A 68k driver fills a ring in memory and then writes a doorbell, or reads a status
+/// register and then the memory that the device has filled. It counts on that order, which
+/// ARM does not keep between memory and device registers by itself. x86 does.
+#[inline(always)]
+fn memory_barrier() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: only orders memory accesses.
+    unsafe {
+        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
+    }
+}
+
 impl Mmio for VolatileMmio {
     fn read(&mut self, addr: u64, width: AccessWidth) -> u32 {
         // SAFETY: `addr` is inside the firmware-assigned ECAM window or a
         // root-bridge MMIO range and naturally aligned (the backend's
         // contract); memory is identity-mapped under UEFI.
-        unsafe {
+        let value = unsafe {
             match width {
                 AccessWidth::W8 => read_volatile(addr as *const u8) as u32,
                 AccessWidth::W16 => read_volatile(addr as *const u16) as u32,
                 AccessWidth::W32 => read_volatile(addr as *const u32),
             }
-        }
+        };
+        memory_barrier();
+        value
     }
 
     fn write(&mut self, addr: u64, width: AccessWidth, value: u32) {
+        memory_barrier();
         // SAFETY: as for `read`.
         unsafe {
             match width {
