@@ -552,11 +552,9 @@ fn pci_location(handle: Handle) -> Option<Bdf> {
     })
 }
 
-/// The PCI function `handle`'s device sits behind (a disk's controller, a
-/// GOP's display device), or `None` if it is not on PCI (QEMU's `ramfb`).
-fn pci_function_behind(handle: Handle) -> Option<Bdf> {
-    // SAFETY: `GetProtocol`, read-only use of the device path in this scope.
-    let path = unsafe {
+fn device_path(handle: Handle) -> Option<boot::ScopedProtocol<DevicePath>> {
+    // SAFETY: `GetProtocol`, and the callers only read the device path.
+    unsafe {
         boot::open_protocol::<DevicePath>(
             OpenProtocolParams {
                 handle,
@@ -566,7 +564,19 @@ fn pci_function_behind(handle: Handle) -> Option<Bdf> {
             OpenProtocolAttributes::GetProtocol,
         )
     }
-    .ok()?;
+    .ok()
+}
+
+/// Whether there is a device behind `handle`, on PCI or not. What firmware makes up for
+/// itself, such as its console splitter, has no device path.
+pub fn is_a_device(handle: Handle) -> bool {
+    device_path(handle).is_some()
+}
+
+/// The PCI function `handle`'s device sits behind (a disk's controller, a
+/// GOP's display device), or `None` if it is not on PCI (QEMU's `ramfb`).
+fn pci_function_behind(handle: Handle) -> Option<Bdf> {
+    let path = device_path(handle)?;
     let mut rest: &DevicePath = &path;
     pci_location(boot::locate_device_path::<PciIo>(&mut rest).ok()?)
 }

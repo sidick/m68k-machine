@@ -1300,7 +1300,11 @@ to the chipset canvas at first, which left the pointer in the RTG screen's
 top-left corner. Fixed the same day: `docs/input-protocol.md` §16.) Which display the board presents on is firmware's first GOP handle:
 in both runs it was not on PCI (ARM's `ramfb`, or firmware's console
 splitter), or the VGA on q35, so the GPU went to the guest. A firmware that
-listed the GPU first would make the board keep it, and say so in the log.
+listed the GPU first would make the board keep it, and say so in the log. Since 2026-12-25, when
+the first is the console splitter, the host keeps every function with a GOP: the splitter
+shows on all of them, and in a real PC the one with the screen is usually behind a root port,
+which is the guest's now. So a guest's GPU needs another display beside it that firmware
+lists as a device, as ARM's `ramfb` is.
 
 ### 14.4 Real message interrupts on x86
 
