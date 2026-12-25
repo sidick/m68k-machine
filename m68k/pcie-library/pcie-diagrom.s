@@ -166,11 +166,12 @@ RtInit:
         bhs.s   .not_ours
         lea     StartedMsg(pc),a0
         bsr.w   Print
+.library_there:
         ifd     MODULES
         * The drivers on this board (docs/boot-modules.md). The program that starts
         * them is another blob. It is done when it returns.
         lea     ModulesBlob(pc),a3
-        bsr.s   LoadBlob
+        bsr.w   LoadBlob
         tst.l   d0
         beq.s   .no_modules
         move.l  a4,a1
@@ -190,8 +191,7 @@ RtInit:
         move.l  a4,a1
         move.l  d2,d0
         jsr     _LVOFreeMem(a6)
-        move.l  d5,d0                   ; the resident library is still the answer
-        bra.s   .done
+        bra.s   .library_there          ; it is still the answer, and as good
 .declined:
         * The library returned NULL (no unclaimed product-7 board, version
         * mismatch, ...): it registered nothing and released what it took,
@@ -202,6 +202,10 @@ RtInit:
         move.l  a4,a1
         move.l  d2,d0
         jsr     _LVOFreeMem(a6)
+        ifd     MODULES
+        lea     NoModulesMsg(pc),a0
+        bsr.w   Print
+        endc
 .fail:
         moveq   #0,d0
 .done:
@@ -287,6 +291,10 @@ SharedMsg:
         dc.b    "pcie.rom: board ROM loader: a pcie.library is already resident; image freed",10,0
 DeclinedMsg:
         dc.b    "pcie.rom: board ROM loader: library declined to start; image freed",10,0
+        ifd     MODULES
+NoModulesMsg:
+        dc.b    "pcie.rom: board ROM loader: so no drivers are started from this board",10,0
+        endc
 BadMagicMsg:
         dc.b    "pcie.rom: board ROM loader: blob magic wrong, not loading",10,0
 NoRamMsg:
