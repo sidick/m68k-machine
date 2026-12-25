@@ -222,9 +222,10 @@ software of the time to call ours. Three things stopped it:
 **The driver runs, as released.** By hand, in QEMU on x86, with `LIBRARY=openpci
 scripts/test-q35-prismnet.sh`: PrismNet over it gets its address by DHCP, downloads with the
 right checksum at about 650 KB/s and uploads at about 470 KB/s. Also with `CARDS=old`, where the card's
-interrupts come by the PC's own line.
+interrupts come by the PC's own line. A warm reboot in the middle of a download left the
+next one intact, both ways.
 
-**Not tried:** a real RTL8139, a warm reboot under this driver, and a card that has nothing but ports,
+**Not tried:** a real RTL8139, and a card that has nothing but ports,
 such as the RTL8029. **Not possible:** ARM, which has no port I/O yet.
 
 ## 3. The byte order of config space

@@ -324,7 +324,7 @@ the bus between host and guest (`EcamBackend::set_ports`), and:
 - a function the host keeps, a bridge, and anything off the guest's bus give no ports;
 - no BAR below port `0x1000` counts, where a PC's own devices are;
 - a guest that moves such a BAR loses the use of it, and gains no other port. The guest's
-  `RESET` puts it back;
+  `RESET` puts it back, and its decoding;
 - there is room for 32 of them. The guest is not told of one too many, only the log.
 
 It says in the log which BARs those are. **On x86 only**: an ARM host maps I/O space into

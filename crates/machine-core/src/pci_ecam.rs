@@ -216,8 +216,11 @@ pub struct HostPorts {
 #[derive(Clone, Copy)]
 struct PortRange {
     bdf: Bdf,
-    /// Where the BAR is in config space.
+    /// Where the BAR is in config space, and what it read there.
     offset: u16,
+    value: u32,
+    /// The function decoded I/O space.
+    decoded: bool,
     first: u16,
     last: u16,
 }
@@ -326,6 +329,8 @@ impl<M: Mmio> EcamBackend<M> {
             port_ranges: [PortRange {
                 bdf: NO_FUNCTION.bdf,
                 offset: 0,
+                value: 0,
+                decoded: false,
                 first: 0,
                 last: 0,
             }; MAX_PORT_RANGES],
@@ -425,7 +430,7 @@ impl<M: Mmio> EcamBackend<M> {
             let Some(bdf) = self.guest_function(n) else {
                 continue;
             };
-            let command = self.cfg_read(bdf, OFF_COMMAND, w16);
+            let command = self.command(bdf);
             let mut bar = 0;
             while bar < 6 {
                 let offset = 0x10 + 4 * u16::from(bar);
@@ -440,21 +445,30 @@ impl<M: Mmio> EcamBackend<M> {
                 let probed = self.cfg_read(bdf, offset, w32);
                 self.cfg_write(bdf, offset, w32, value);
                 self.cfg_write(bdf, OFF_COMMAND, w16, command);
-                told(bdf, bar, self.open_ports(bdf, offset, value & !3, probed));
+                let bar_was = PortRange {
+                    bdf,
+                    offset,
+                    value,
+                    decoded: command & COMMAND_PORTS != 0,
+                    first: 0,
+                    last: 0,
+                };
+                told(bdf, bar, self.open_ports(bar_was, probed));
                 bar += 1;
             }
         }
     }
 
-    /// Take up the I/O BAR in register `offset`, which is at `base` and reads `probed` when all its bits are written.
-    fn open_ports(&mut self, bdf: Bdf, offset: u16, base: u32, probed: u32) -> PortBar {
+    /// Take up the I/O BAR `bar`, which reads `probed` when all its bits are written. Its
+    /// ports are filled in here.
+    fn open_ports(&mut self, bar: PortRange, probed: u32) -> PortBar {
+        let base = bar.value & !3;
         // The upper half of the register may be missing. No PC has those ports.
         let size = !(probed & !3 | 0xFFFF_0000) + 1;
         let range = PortRange {
-            bdf,
-            offset,
             first: base as u16,
             last: base.wrapping_add(size).wrapping_sub(1) as u16,
+            ..bar
         };
         let placed = base >= u32::from(LOWEST_PORT)
             && base <= u32::from(u16::MAX)
@@ -471,21 +485,36 @@ impl<M: Mmio> EcamBackend<M> {
         PortBar::Open(range.first, range.last)
     }
 
-    /// Put the I/O BARs back that the guest has moved, as its ports are where they were
-    /// (module docs, "Port I/O").
+    /// COMMAND as the guest sees it. To be written back it has to be this, or an older
+    /// function would no longer be silenced ([`Self::set_lines`]).
+    fn command(&mut self, bdf: Bdf) -> u32 {
+        let command = self.cfg_read(bdf, OFF_COMMAND, AccessWidth::W16);
+        if self.is_disabled(bdf) {
+            command | COMMAND_INTX_DISABLE
+        } else {
+            command
+        }
+    }
+
+    /// Put the I/O BARs and their decoding back as [`Self::set_ports`] found them, since
+    /// the ports that the guest reaches are still those (module docs, "Port I/O").
     fn restore_port_bars(&mut self) {
         let (w16, w32) = (AccessWidth::W16, AccessWidth::W32);
+        // Nothing is to answer at an address in between.
         for i in 0..self.port_range_count {
             let PortRange {
-                bdf, offset, first, ..
+                bdf, offset, value, ..
             } = self.port_ranges[i];
-            if self.cfg_read(bdf, offset, w32) & 0xFFFF == u32::from(first) | 1 {
-                continue;
-            }
-            // Its driver turns them on again.
-            let command = self.cfg_read(bdf, OFF_COMMAND, w16);
+            let command = self.command(bdf);
             self.cfg_write(bdf, OFF_COMMAND, w16, command & !COMMAND_PORTS);
-            self.cfg_write(bdf, offset, w32, first.into());
+            self.cfg_write(bdf, offset, w32, value);
+        }
+        for i in 0..self.port_range_count {
+            let PortRange { bdf, decoded, .. } = self.port_ranges[i];
+            if decoded {
+                let command = self.command(bdf);
+                self.cfg_write(bdf, OFF_COMMAND, w16, command | COMMAND_PORTS);
+            }
         }
     }
 
@@ -1929,9 +1958,36 @@ mod tests {
         b.reset();
         assert_eq!(b.config_read(bdf(0, 2, 0), 0x18, w32), 0x6001);
         assert_eq!(b.config_read(bdf(0, 2, 0), 0x24, w32), 0xFFE1);
-        assert_eq!(b.config_read(bdf(0, 2, 0), OFF_COMMAND, w16) & 7, 2);
-        assert_eq!(b.config_read(bdf(0, 5, 0), OFF_COMMAND, w16) & 7, 3);
+        assert_eq!(b.config_read(bdf(0, 2, 0), OFF_COMMAND, w16) & 7, 3);
+        // A guest that is reset while it sizes the one at the end of the space, or has
+        // only changed the upper half, and has turned decoding off.
+        for value in [u32::MAX, 0x1_FFE1] {
+            h.borrow_mut().fixed.insert(((0, 2, 0), 0x24), 0x1F);
+            b.config_write(bdf(0, 2, 0), OFF_COMMAND, w16, 2);
+            b.config_write(bdf(0, 2, 0), 0x24, w32, value);
+            assert_ne!(b.config_read(bdf(0, 2, 0), 0x24, w32), 0xFFE1);
+            b.reset();
+            assert_eq!(b.config_read(bdf(0, 2, 0), 0x24, w32), 0xFFE1);
+            assert_eq!(b.config_read(bdf(0, 2, 0), OFF_COMMAND, w16) & 7, 3);
+        }
         assert_eq!(b.port_read(0x6000, w8), 0);
+    }
+
+    #[test]
+    fn opening_an_older_functions_ports_leaves_it_silenced() {
+        let card = (0, 2, 0);
+        let mut host = old_and_new();
+        host.port_bar(card, 1, 0x6000, 0xFF);
+        LINES.set(1 << 11);
+        let (mut b, _) = backend(host);
+        b.confine_guest_to_bus(0);
+        b.set_lines(LINES_BY_REGISTER, |_| false, |_, _| ());
+        b.set_ports(PORTS, |_, _, _| ());
+        assert!(b.has_ports());
+        let command = b.config_read(bdf(0, 2, 0), OFF_COMMAND, AccessWidth::W16);
+        assert_eq!(command & COMMAND_INTX_DISABLE, COMMAND_INTX_DISABLE);
+        assert_eq!(heard(&mut b), 0);
+        LINES.set(0);
     }
 
     #[test]
