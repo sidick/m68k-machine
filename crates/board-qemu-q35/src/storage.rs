@@ -149,6 +149,21 @@ impl EfiBlockDevice {
     }
 }
 
+impl EfiBlockDevice {
+    /// The native block that `len` bytes at `lba` start at, if firmware can move them with one
+    /// call: whole blocks, inside the media, in memory aligned as the media wants it.
+    fn whole_blocks(&self, lba: u64, address: usize, len: usize) -> Option<u64> {
+        let end = lba.checked_add((len / SECTOR_BYTES) as u64)?;
+        let align = (self.io.media().io_align() as usize).max(1);
+        let whole = len > 0
+            && end <= self.sector_count
+            && (len as u64).is_multiple_of(self.native_block_size.max(SECTOR_BYTES as u64))
+            && lba.is_multiple_of(self.sectors_per_native)
+            && address.is_multiple_of(align);
+        whole.then(|| lba / self.sectors_per_native * self.natives_per_sector)
+    }
+}
+
 impl BlockDevice for EfiBlockDevice {
     fn sector_count(&self) -> u64 {
         self.sector_count
@@ -211,6 +226,17 @@ impl BlockDevice for EfiBlockDevice {
         self.io
             .write_blocks(self.media_id, native_lba, &self.scratch)
             .is_ok()
+    }
+
+    // A call of firmware's costs about the same for one block as for many.
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> bool {
+        self.whole_blocks(lba, buf.as_ptr() as usize, buf.len())
+            .is_some_and(|at| self.io.read_blocks(self.media_id, at, buf).is_ok())
+    }
+
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> bool {
+        self.whole_blocks(lba, buf.as_ptr() as usize, buf.len())
+            .is_some_and(|at| self.io.write_blocks(self.media_id, at, buf).is_ok())
     }
 }
 

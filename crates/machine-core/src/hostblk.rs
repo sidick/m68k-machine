@@ -818,6 +818,16 @@ impl<'a> Hostblk<'a> {
             return (err::BAD_ADDRESS, 0);
         };
 
+        let dev = &mut *self.units[unit].as_mut().unwrap().device;
+        let whole = if is_write {
+            dev.write_sectors(start_lba, buf)
+        } else {
+            dev.read_sectors(start_lba, buf)
+        };
+        if whole {
+            return (err::OK, sector_count * SECTOR_BYTES as u32);
+        }
+
         let mut sector_buf = [0u8; SECTOR_BYTES];
         let mut actual = 0u32;
         for i in 0..sector_count {
@@ -1518,6 +1528,108 @@ mod tests {
         ring_doorbell(&mut hb, 0x100);
         hb.tick(&mut ram);
         assert_eq!(hb.read(reg::COMPLETION_ERROR + 3), err::WRITE_PROTECTED);
+    }
+
+    /// A store that moves whole transfers, unless one touches its bad sector.
+    struct WholeDisk {
+        disk: MemDisk,
+        bad: Option<u64>,
+        whole: usize,
+    }
+
+    impl WholeDisk {
+        fn can(&mut self, lba: u64, len: usize) -> bool {
+            let sectors = lba..lba + (len / SECTOR_BYTES) as u64;
+            let can = !self.bad.is_some_and(|bad| sectors.contains(&bad));
+            self.whole += usize::from(can);
+            can
+        }
+    }
+
+    impl BlockDevice for WholeDisk {
+        fn sector_count(&self) -> u64 {
+            self.disk.sector_count()
+        }
+        fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_BYTES]) -> bool {
+            self.bad != Some(lba) && self.disk.read_sector(lba, buf)
+        }
+        fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_BYTES]) -> bool {
+            self.bad != Some(lba) && self.disk.write_sector(lba, buf)
+        }
+        fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> bool {
+            let can = self.can(lba, buf.len());
+            if !can {
+                buf.fill(0xEE); // as a controller may leave it
+            }
+            for (i, b) in buf.chunks_mut(SECTOR_BYTES).enumerate().filter(|_| can) {
+                b.copy_from_slice(&self.disk.sectors[lba as usize + i]);
+            }
+            can
+        }
+        fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> bool {
+            let can = self.can(lba, buf.len());
+            for (i, b) in buf.chunks(SECTOR_BYTES).enumerate().filter(|_| can) {
+                self.disk.sectors[lba as usize + i].copy_from_slice(b);
+            }
+            can
+        }
+    }
+
+    #[test]
+    fn a_store_that_can_moves_a_transfer_whole_and_a_bad_sector_is_still_found() {
+        const LEN: u32 = 3 * SECTOR_BYTES as u32;
+        for (command, bad) in [
+            (cmd::READ, None),
+            (cmd::WRITE, None),
+            (cmd::READ, Some(3)),
+            (cmd::WRITE, Some(3)),
+        ] {
+            let mut disk = WholeDisk {
+                disk: MemDisk::new(8),
+                bad,
+                whole: 0,
+            };
+            for (i, s) in disk.disk.sectors.iter_mut().enumerate() {
+                s.fill(i as u8 + 1);
+            }
+            let mut ram = ram();
+            ram[0x1000..0x1000 + LEN as usize].fill(0xAA);
+            let mut hb = Hostblk::new();
+            hb.attach_unit(0, &mut disk, false);
+            // Sectors 1 to 3; the bad one is the last.
+            put_descriptor(
+                &mut ram,
+                0x100,
+                command,
+                0,
+                LEN,
+                SECTOR_BYTES as u64,
+                0x1000,
+            );
+            ring_doorbell(&mut hb, 0x100);
+            hb.tick(&mut ram);
+            let (error, sectors) = match bad {
+                None => (err::OK, 3),
+                Some(_) => (err::IO_ERROR, 2),
+            };
+            assert_eq!(hb.read(reg::COMPLETION_ERROR + 3), error);
+            assert_eq!(
+                read_u32(&hb, reg::COMPLETION_ACTUAL),
+                sectors * SECTOR_BYTES as u32
+            );
+            assert_eq!(disk.whole, usize::from(bad.is_none()));
+            for i in 0..sectors as usize {
+                let at = 0x1000 + i * SECTOR_BYTES;
+                let (got, want) = if command == cmd::READ {
+                    (&ram[at..at + SECTOR_BYTES], i as u8 + 2)
+                } else {
+                    (&disk.disk.sectors[1 + i][..], 0xAA)
+                };
+                assert!(got.iter().all(|&b| b == want), "sector {i}");
+            }
+            assert_eq!(disk.disk.sectors[0], [1; SECTOR_BYTES]);
+            assert_eq!(disk.disk.sectors[4], [5; SECTOR_BYTES]);
+        }
     }
 
     #[test]
