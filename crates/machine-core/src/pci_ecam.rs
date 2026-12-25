@@ -409,10 +409,16 @@ impl<M: Mmio> EcamBackend<M> {
             function: n & 7,
         };
         let first = Bdf { function: 0, ..bdf };
-        let given = !self.is_hidden(bdf)
-            && self.cfg_read(first, OFF_VENDOR, AccessWidth::W16) != 0xFFFF
-            && self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16) != 0xFFFF
-            && !self.is_bridge(bdf);
+        if self.is_hidden(bdf) || self.cfg_read(first, OFF_VENDOR, AccessWidth::W16) == 0xFFFF {
+            return None;
+        }
+        // A device with one function may answer as all eight. The others are then that
+        // one, which may be hidden.
+        if bdf.function != 0 && self.cfg_read(first, OFF_HEADER_TYPE, AccessWidth::W8) & 0x80 == 0 {
+            return None;
+        }
+        let given =
+            self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16) != 0xFFFF && !self.is_bridge(bdf);
         given.then_some(bdf)
     }
 
@@ -1971,6 +1977,33 @@ mod tests {
             assert_eq!(b.config_read(bdf(0, 2, 0), OFF_COMMAND, w16) & 7, 3);
         }
         assert_eq!(b.port_read(0x6000, w8), 0);
+    }
+
+    #[test]
+    fn a_device_that_answers_as_every_function_has_its_ports_once_or_not_at_all() {
+        for hidden in [false, true] {
+            let mut host = Host::default();
+            for function in 0..8 {
+                host.function(0, 2, function, 0x10EC, 1, false);
+                host.port_bar((0, 2, function), 0, 0x6000, 0xFF);
+            }
+            let (mut b, h) = backend(host);
+            b.confine_guest_to_bus(0);
+            if hidden {
+                assert!(b.hide(bdf(0, 2, 0)));
+            }
+            h.borrow_mut().log.clear();
+            let mut open = 0;
+            b.set_ports(PORTS, |_, _, _| open += 1);
+            assert_eq!(open, i32::from(!hidden));
+            assert_eq!(
+                b.port_read(0x6000, AccessWidth::W8),
+                if hidden { 0xFF } else { 0 }
+            );
+            b.reset();
+            let wrote = h.borrow().log.iter().any(|(write, ..)| *write);
+            assert_eq!(wrote, !hidden, "nothing the host keeps is written to");
+        }
     }
 
     #[test]

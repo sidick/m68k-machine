@@ -43,7 +43,7 @@ ArmVirtQemu); UEFI console keys as a fallback. The PCI self-check is skipped
 (it reprograms an AHCI controller, which on a user's VM may hold their disk).
 Instead the bus is **shared** (`pci::hand_over`, `docs/pcie-library.md`
 §14.3): the functions behind the board's own disk, ESP and display, and the
-virtio input devices, are hidden from the guest; every other function has
+virtio input devices, and the SMBus controller, are hidden from the guest; every other function has
 firmware's driver disconnected and is the guest's. So a device added to the
 VM, such as `-device virtio-gpu-pci`, reaches Kickstart's `pcie.library`
 drivers. The serial log lists each function and its fate.
