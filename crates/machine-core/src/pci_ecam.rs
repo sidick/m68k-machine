@@ -105,6 +105,8 @@
 //! interrupt. [`EcamBackend::set_lines`] finds them (software can set COMMAND bit 10 of
 //! the newer ones only) and watches the host's own interrupt line instead, whose level
 //! the board has to provide ([`HostLines`]): on a PC the old interrupt controller tells it.
+//! It also keeps COMMAND bit 10 for them, set until a driver clears it, so that the guest
+//! can silence them like the others.
 //! Several functions may share such a line, one of the host's among them, so it can be up
 //! when no guest function wants anything. A shared line always could.
 
@@ -192,19 +194,10 @@ struct IntxFunction {
     line: u8,
     /// The host's line to watch, for a function that cannot tell by itself.
     host_line: Option<u8>,
-    /// Its driver has not started: the guest has neither touched its memory nor turned
-    /// its bus mastering on. Its line is not listened to until then, as nobody would answer,
-    /// and such a function has no `INTx Disable` to silence it by.
-    held: bool,
-    /// Where its memory is, if it is on a line of the host's.
-    memory: [MemWindow; BARS],
+    /// `INTx Disable` for a function on a line of the host's, which has no such bit. The
+    /// board keeps it, so that the guest can silence and hear it like any other.
+    disabled: bool,
 }
-
-const BARS: usize = 6;
-const OFF_BARS: u16 = 0x10;
-const BAR_IO: u32 = 1;
-const BAR_64: u32 = 0b100;
-const BAR_FLAGS: u32 = 0xF;
 
 const NO_FUNCTION: IntxFunction = IntxFunction {
     bdf: Bdf {
@@ -214,8 +207,7 @@ const NO_FUNCTION: IntxFunction = IntxFunction {
     },
     line: 0,
     host_line: None,
-    held: false,
-    memory: [MemWindow { base: 0, len: 0 }; BARS],
+    disabled: false,
 };
 
 /// A real-ECAM [`PciBackend`].
@@ -232,8 +224,6 @@ pub struct EcamBackend<M: Mmio> {
     cached_lines: u32,
     calls_until_lines: u32,
     line_interrupts: u32,
-    /// Some function is held ([`IntxFunction::held`]).
-    holding: bool,
     windows_truncated: bool,
     functions_truncated: bool,
     refused_bridge_writes: u32,
@@ -273,7 +263,6 @@ impl<M: Mmio> EcamBackend<M> {
             cached_lines: 0,
             calls_until_lines: 0,
             line_interrupts: 0,
-            holding: false,
             windows_truncated: false,
             functions_truncated: false,
             refused_bridge_writes: 0,
@@ -340,93 +329,17 @@ impl<M: Mmio> EcamBackend<M> {
             let register = self.cfg_read(bdf, OFF_INT_LINE, AccessWidth::W8) as u8;
             let host_line = (lines.line_of)(bdf, line + 1, register).filter(|l| *l < 32);
             self.functions[i].host_line = host_line;
-            if host_line.is_some() {
-                self.functions[i].memory = self.memory_of(bdf);
-            }
+            // Until its driver has a server for it.
+            self.functions[i].disabled = host_line.is_some();
             told(bdf, host_line);
         }
         self.lines = Some(lines);
-        self.hold_lines();
-    }
-
-    /// Listen to none of the lines until the drivers start: [`IntxFunction::held`].
-    fn hold_lines(&mut self) {
-        for f in &mut self.functions[..self.function_count] {
-            f.held = f.host_line.is_some();
-            self.holding |= f.held;
-        }
-        self.cached_lines = 0;
         self.calls_until_lines = 0;
     }
 
-    /// The drivers of the functions that `started` picks have.
-    fn release_lines(&mut self, started: impl Fn(&IntxFunction) -> bool) {
-        if !self.holding {
-            return;
-        }
-        self.holding = false;
-        for f in &mut self.functions[..self.function_count] {
-            if f.held && started(f) {
-                f.held = false;
-                self.calls_until_lines = 0;
-            }
-            self.holding |= f.held;
-        }
-    }
-
-    /// The guest reaches for memory at `addr`.
-    fn note_access(&mut self, addr: u64) {
-        self.release_lines(|f| {
-            let inside = |w: &MemWindow| addr >= w.base && addr - w.base < w.len;
-            f.memory.iter().any(inside)
-        });
-    }
-
-    /// Where a function's memory BARs are, and how large. It does not decode meanwhile.
-    fn memory_of(&mut self, bdf: Bdf) -> [MemWindow; BARS] {
-        const DECODE: u32 = 0b11;
-        let (w16, w32) = (AccessWidth::W16, AccessWidth::W32);
-        let mut memory = NO_FUNCTION.memory;
-        let command = self.cfg_read(bdf, OFF_COMMAND, w16);
-        self.cfg_write(bdf, OFF_COMMAND, w16, command & !DECODE);
-        let mut n = 0;
-        while n < BARS {
-            let offset = OFF_BARS + 4 * n as u16;
-            let was = self.cfg_read(bdf, offset, w32);
-            self.cfg_write(bdf, offset, w32, !0);
-            let size = self.cfg_read(bdf, offset, w32) & !BAR_FLAGS;
-            self.cfg_write(bdf, offset, w32, was);
-            if was & BAR_IO == 0 && size != 0 {
-                // The lowest bit that takes is the size, in the lower half unless the BAR
-                // is of 4 GiB or more, which is out of any driver's reach.
-                memory[n].len = u64::from(size.isolate_lowest_one());
-            }
-            n += if was & (BAR_IO | BAR_64) == BAR_64 {
-                2
-            } else {
-                1
-            };
-        }
-        self.cfg_write(bdf, OFF_COMMAND, w16, command);
-        self.find_memory(bdf, &mut memory);
-        memory
-    }
-
-    /// Learn anew where BARs of known sizes are.
-    fn find_memory(&mut self, bdf: Bdf, memory: &mut [MemWindow; BARS]) {
-        for (n, bar) in memory.iter_mut().enumerate() {
-            if bar.len == 0 {
-                continue;
-            }
-            let offset = OFF_BARS + 4 * n as u16;
-            let low = self.cfg_read(bdf, offset, AccessWidth::W32);
-            let high = if low & BAR_64 != 0 && n + 1 < BARS {
-                self.cfg_read(bdf, offset + 4, AccessWidth::W32)
-            } else {
-                0
-            };
-            bar.base = u64::from(high) << 32 | u64::from(low & !BAR_FLAGS);
-        }
+    fn is_disabled(&self, bdf: Bdf) -> bool {
+        let functions = &self.functions[..self.function_count];
+        functions.iter().any(|f| f.bdf == bdf && f.disabled)
     }
 
     /// Whether a function is older than PCI 2.3: software cannot set its `INTx Disable`.
@@ -669,6 +582,15 @@ impl<M: Mmio> EcamBackend<M> {
         }
     }
 
+    /// Where `INTx Disable` is in an access to config space, if it is part of it.
+    fn intx_disable_in(offset: u16, width: AccessWidth) -> Option<u32> {
+        match (offset, width) {
+            (OFF_COMMAND, AccessWidth::W16 | AccessWidth::W32) => Some(COMMAND_INTX_DISABLE),
+            (o, AccessWidth::W8) if o == OFF_COMMAND + 1 => Some(COMMAND_INTX_DISABLE >> 8),
+            _ => None,
+        }
+    }
+
     fn cfg_write(&mut self, bdf: Bdf, offset: u16, width: AccessWidth, value: u32) {
         let Some(addr) = self.config_addr(bdf, offset, width) else {
             return;
@@ -679,6 +601,14 @@ impl<M: Mmio> EcamBackend<M> {
             return;
         }
         self.mmio.write(addr, width, value);
+        if let Some(bit) = Self::intx_disable_in(offset, width) {
+            for f in &mut self.functions[..self.function_count] {
+                if f.bdf == bdf && f.host_line.is_some() {
+                    f.disabled = value & bit != 0;
+                    self.calls_until_lines = 0;
+                }
+            }
+        }
         self.note_write();
     }
 
@@ -780,7 +710,7 @@ impl<M: Mmio> EcamBackend<M> {
                 bdf,
                 line,
                 host_line: Some(host_line),
-                held: false,
+                disabled: false,
                 ..
             } = self.functions[i]
             else {
@@ -822,9 +752,7 @@ impl<M: Mmio> EcamBackend<M> {
 
 impl<M: Mmio> PciBackend for EcamBackend<M> {
     /// Takes bus mastering and INTx from every function the guest was given, so that none
-    /// writes to memory or interrupts until its driver starts it again. A function older
-    /// than PCI 2.3 cannot be told not to interrupt: its line is not listened to
-    /// until that driver touches it. The rest is left
+    /// writes to memory or interrupts until its driver starts it again. The rest is left
     /// to that driver: a function's own reset would lose the BARs firmware assigned.
     ///
     /// Does nothing without [`Self::confine_guest_to_bus`]: firmware may still drive some
@@ -853,14 +781,17 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
             self.cfg_write(bdf, OFF_COMMAND, AccessWidth::W16, quiet);
         }
         self.calls_until_refresh = 0;
-        self.hold_lines();
     }
 
     fn config_read(&mut self, bdf: Bdf, offset: u16, width: AccessWidth) -> u32 {
         if self.is_hidden(bdf) {
             return all_ones(width);
         }
-        self.cfg_read(bdf, offset, width)
+        let value = self.cfg_read(bdf, offset, width);
+        match Self::intx_disable_in(offset, width) {
+            Some(bit) if self.is_disabled(bdf) => value | bit,
+            _ => value,
+        }
     }
 
     fn config_write(&mut self, bdf: Bdf, offset: u16, width: AccessWidth, value: u32) {
@@ -868,30 +799,11 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
             self.refused_hidden_writes = self.refused_hidden_writes.saturating_add(1);
             return;
         }
-        // Firmware may have left the bit set, and a write that keeps it starts nothing.
-        let started = self.holding
-            && offset == OFF_COMMAND
-            && value & COMMAND_BUS_MASTER != 0
-            && self.cfg_read(bdf, offset, AccessWidth::W16) & COMMAND_BUS_MASTER == 0;
         self.cfg_write(bdf, offset, width, value);
-        if started {
-            self.release_lines(|f| f.bdf == bdf);
-        }
-        // It may have moved some of its memory.
-        if self.holding && (OFF_BARS..OFF_BARS + 4 * BARS as u16).contains(&offset) {
-            for i in 0..self.function_count {
-                if self.functions[i].bdf == bdf {
-                    let mut memory = self.functions[i].memory;
-                    self.find_memory(bdf, &mut memory);
-                    self.functions[i].memory = memory;
-                }
-            }
-        }
     }
 
     fn mem_read(&mut self, addr: u64, width: AccessWidth) -> u32 {
         if self.mem_allowed(addr, width) {
-            self.note_access(addr);
             self.mmio.read(addr, width)
         } else {
             all_ones(width)
@@ -900,7 +812,6 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
 
     fn mem_write(&mut self, addr: u64, width: AccessWidth, value: u32) {
         if self.mem_allowed(addr, width) {
-            self.note_access(addr);
             self.mmio.write(addr, width, value);
             self.note_write();
         }
@@ -966,17 +877,9 @@ mod tests {
         log: Vec<(bool, u64, u32)>, // (is_write, addr, bytes)
         /// Functions older than PCI 2.3: COMMAND bit 10 stays clear.
         old: Vec<(u8, u8, u8)>,
-        /// Bits of a config register that a write does not change: function, offset, bits.
-        fixed: Vec<((u8, u8, u8), usize, u32)>,
     }
 
     impl Host {
-        fn bar(&mut self, key: (u8, u8, u8), offset: usize, value: u32, fixed: u32) {
-            let c = self.config.get_mut(&key).unwrap();
-            c[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-            self.fixed.push((key, offset, fixed));
-        }
-
         fn function(&mut self, bus: u8, dev: u8, func: u8, vendor: u16, pin: u8, multi: bool) {
             let mut c = [0u8; 4096];
             c[0..2].copy_from_slice(&vendor.to_le_bytes());
@@ -1034,13 +937,8 @@ mod tests {
                     if off + i == 5 && h.old.contains(&key) {
                         b &= !0x04;
                     }
-                    let fixed = h.fixed.iter().find_map(|(k, at, bits)| {
-                        let byte = (off + i).checked_sub(*at)?;
-                        (*k == key && byte < 4).then(|| bits.to_le_bytes()[byte])
-                    });
-                    let fixed = fixed.unwrap_or(0);
                     if let Some(c) = h.config.get_mut(&key) {
-                        c[off + i] = c[off + i] & fixed | b & !fixed;
+                        c[off + i] = b;
                     }
                 } else {
                     h.mem.insert(addr + i as u64, b);
@@ -1748,11 +1646,10 @@ mod tests {
         assert_eq!(b.intx_levels(), 0);
     }
 
-    /// The drivers of `old_and_new`'s functions start.
+    /// The drivers of `old_and_new`'s functions are there to answer.
     fn start(b: &mut EcamBackend<Fake>) {
         for dev in 1..=4 {
-            let master = COMMAND_BUS_MASTER;
-            b.config_write(bdf(0, dev, 0), OFF_COMMAND, AccessWidth::W16, master);
+            b.config_write(bdf(0, dev, 0), OFF_COMMAND, AccessWidth::W16, 0);
         }
     }
 
@@ -1762,80 +1659,52 @@ mod tests {
     }
 
     #[test]
-    fn a_line_is_not_listened_to_before_its_driver_starts() {
-        const MASTER: u32 = COMMAND_BUS_MASTER;
+    fn the_board_keeps_intx_disable_for_an_older_function() {
+        const OFF: u32 = COMMAND_INTX_DISABLE;
+        let (w8, w16, w32) = (AccessWidth::W8, AccessWidth::W16, AccessWidth::W32);
+        let card = bdf(0, 2, 0);
         LINES.set(1 << 11);
         let (mut b, h) = backend(old_and_new());
-        h.borrow_mut().config.get_mut(&(0, 2, 0)).unwrap()[4] = MASTER as u8;
         b.set_lines(LINES_BY_REGISTER, |_| false, |_, _| ());
         b.confine_guest_to_bus(0);
-        assert_eq!(heard(&mut b), 0, "left up by firmware");
-        b.config_write(bdf(0, 2, 0), OFF_COMMAND, AccessWidth::W16, MASTER | 2);
-        assert_eq!(heard(&mut b), 0, "firmware's bus mastering, kept");
-        b.config_write(bdf(0, 2, 0), OFF_COMMAND, AccessWidth::W16, 0);
-        LINES.set(0);
+        // Up since before its driver is there: nobody would answer.
         assert_eq!(heard(&mut b), 0);
-        LINES.set(1 << 11);
-        assert_eq!(heard(&mut b), 0, "that it fell once says nothing");
-        // Nobody's driver is slowed down by looks at it.
-        h.borrow_mut().log.clear();
-        b.mem_write(0x8000_0000, AccessWidth::W32, 1);
-        assert_eq!(h.borrow().log.len(), 1);
+        assert_eq!(b.config_read(card, OFF_COMMAND, w16), OFF);
+        assert_eq!(b.config_read(card, OFF_COMMAND, w32), OFF);
+        assert_eq!(b.config_read(card, OFF_COMMAND + 1, w8), OFF >> 8);
+        assert_eq!(b.config_read(card, OFF_COMMAND, w8), 0);
+        assert_eq!(b.config_read(card, OFF_STATUS, w16), 0);
+        assert_eq!(b.config_read(bdf(0, 1, 0), OFF_COMMAND, w16), 0);
 
-        b.config_write(bdf(0, 3, 0), OFF_COMMAND, AccessWidth::W16, MASTER);
-        assert_eq!(heard(&mut b), 0, "that was another function's");
-        b.config_write(bdf(0, 2, 0), OFF_COMMAND, AccessWidth::W16, MASTER);
-        assert_eq!(b.intx_levels(), 0b0010);
-        // The machine restarts.
+        // Neither the rest of COMMAND nor another function's touches it.
+        b.config_write(card, OFF_COMMAND, w16, OFF | COMMAND_BUS_MASTER);
+        b.config_write(card, OFF_COMMAND, w8, 6);
+        b.config_write(card, OFF_STATUS, w16, 0);
+        b.config_write(bdf(0, 3, 0), OFF_COMMAND, w16, 0);
+        assert_eq!(heard(&mut b), 0);
+
+        for (offset, width, bit) in [
+            (OFF_COMMAND, w16, OFF),
+            (OFF_COMMAND, w32, OFF),
+            (OFF_COMMAND + 1, w8, OFF >> 8),
+        ] {
+            b.config_write(card, offset, width, 0);
+            assert_eq!(b.intx_levels(), 0b0010, "at once");
+            assert_eq!(b.config_read(card, OFF_COMMAND, w16) & OFF, 0);
+            b.config_write(card, offset, width, bit);
+            assert_eq!(b.intx_levels(), 0);
+            assert_eq!(
+                h.borrow().config[&(0, 2, 0)][5],
+                0,
+                "the card has no such bit"
+            );
+        }
+
+        // The machine restarts, with the line still up.
+        b.config_write(card, OFF_COMMAND, w16, 0);
+        assert_eq!(heard(&mut b), 0b0010);
         b.reset();
         assert_eq!(heard(&mut b), 0);
-        b.config_write(bdf(0, 2, 0), OFF_COMMAND, AccessWidth::W16, MASTER);
-        assert_eq!(b.intx_levels(), 0b0010);
-    }
-
-    #[test]
-    fn a_driver_starts_by_touching_its_cards_memory() {
-        let card = bdf(0, 2, 0);
-        let old = || {
-            let mut host = old_and_new();
-            // I/O ports, 4 KiB of memory, and 64 KiB in a 64-bit BAR.
-            let bars = [(0xC001, 0xFF), (0x8000_1000, 0xFFF), (0x8001_0004, 0xFFFF)];
-            for (n, (bar, fixed)) in bars.into_iter().enumerate() {
-                host.bar((0, 2, 0), 0x10 + 4 * n, bar, fixed);
-            }
-            host.bar((0, 2, 0), 0x1C, 0, 0);
-            LINES.set(1 << 11);
-            let (mut b, h) = backend(host);
-            let before = h.borrow().config[&(0, 2, 0)];
-            b.set_lines(LINES_BY_REGISTER, |_| false, |_, _| ());
-            assert_eq!(h.borrow().config[&(0, 2, 0)], before, "left as it was");
-            assert_eq!(b.intx_levels(), 0);
-            b
-        };
-        for (at, its) in [
-            (0x8000_0FFC, false),
-            (0x8000_1000, true),
-            (0x8000_1FFC, true),
-            (0x8000_2000, false),
-            (0x8001_0000, true),
-            (0x8001_FFFC, true),
-            (0x8002_0000, false),
-        ] {
-            let want = if its { 0b0010 } else { 0 };
-            let mut b = old();
-            b.mem_read(at, AccessWidth::W32);
-            assert_eq!(heard(&mut b), want, "reading {at:#x}");
-            let mut b = old();
-            b.mem_write(at, AccessWidth::W32, 1);
-            assert_eq!(heard(&mut b), want, "writing {at:#x}");
-        }
-        // The guest may move it first.
-        let mut b = old();
-        b.config_write(card, 0x14, AccessWidth::W32, 0x8005_0000);
-        b.mem_read(0x8000_1000, AccessWidth::W32);
-        assert_eq!(heard(&mut b), 0);
-        b.mem_read(0x8005_0000, AccessWidth::W32);
-        assert_eq!(heard(&mut b), 0b0010);
     }
 
     #[test]

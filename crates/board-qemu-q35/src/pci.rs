@@ -1435,6 +1435,7 @@ mod e1000e {
 }
 
 const COMMAND_MEMORY_MASTER: u32 = 0x0006;
+const COMMAND_INTX_DISABLE: u32 = 0x0400;
 
 /// A function's register, through the aperture. PCI is little-endian, the guest is not.
 fn rd(bus: &mut MachineBus, register: u32) -> u32 {
@@ -1545,7 +1546,9 @@ fn check_lines(region: EcamRegion, windows: &[MemWindow], all_passed: &mut bool)
 
 fn edu_by_line(host: &mut EcamHost, bdf: Bdf) -> bool {
     let command = host.config_read(bdf, 4, AccessWidth::W16);
-    let on = command | COMMAND_MEMORY_MASTER;
+    // The board keeps this bit for an older card, set until a driver clears it.
+    let silent = command & COMMAND_INTX_DISABLE != 0;
+    let on = (command | COMMAND_MEMORY_MASTER) & !COMMAND_INTX_DISABLE;
     host.config_write(bdf, 4, AccessWidth::W16, on);
     let bar0 = u64::from(host.config_read(bdf, 0x10, AccessWidth::W32) & !0xF);
     let write = |host: &mut EcamHost, register: u32| {
@@ -1566,7 +1569,7 @@ fn edu_by_line(host: &mut EcamHost, bdf: Bdf) -> bool {
             rose && becomes(host, false)
         });
     host.config_write(bdf, 4, AccessWidth::W16, command);
-    passed && host.line_interrupts() == 2
+    silent && passed && host.line_interrupts() == 2
 }
 
 fn check_edu(bus: &mut MachineBus, bdf: (u8, u8, u8), messages: bool, all_passed: &mut bool) {
