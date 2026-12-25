@@ -2065,6 +2065,7 @@ fn run_pciprobe(host: bool) {
         } else {
             "PCIPROBE command, claimed: bus master bit $0004"
         },
+        "PCIPROBE command, given back: reads as bus master: expected $00000004 got $00000004 PASS",
         "PCIPROBE bar0 pci range: PASS",
         "PCIPROBE aperture read (master-abort): expected $FFFFFFFF got $FFFFFFFF PASS",
         "PCIPROBE bar0 device mac: expected 02:6D:36:4B:00:01 got 02:6D:36:4B:00:01 PASS",

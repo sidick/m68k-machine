@@ -163,7 +163,10 @@ simulated bus):
   (§2b): until COMMAND is written, a server is added, or a driver claims the board
   (`PRM_BoardOwner`). A driver that has claimed its board sees the real bit, so one that turns
   mastering on if it is off does so, and one that changes another bit does not turn it on by
-  writing back what it read. **A driver should claim its board before it touches COMMAND.**
+  writing back what it read. Once the board is given back it is as before. **A driver should
+  claim its board before it touches COMMAND:** the library cannot tell one that has not from
+  somebody looking over the bus. The log says once for each card that the bit is only shown
+  as on.
 - **`Prm_RemIntServer`** sets the function's `INTx Disable` when its last server
   goes, and before the server leaves the chain.
 

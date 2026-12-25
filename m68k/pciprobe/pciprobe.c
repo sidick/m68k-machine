@@ -324,11 +324,22 @@ int main(void)
 
         own[0].ti_Tag = PRM_BoardOwner; own[0].ti_Data = (ULONG)&g_intx_state;
         own[1].ti_Tag = TAG_DONE;       own[1].ti_Data = 0;
-        check((CONST_STRPTR)"claim", 1UL, Prm_SetBoardAttrsTagList(net, own));
-        KPrintF((CONST_STRPTR)"PCIPROBE command, claimed: bus master bit $%04lx\n",
-                (ULONG)Prm_ReadConfigWord(net, 0x04) & 0x0004UL);
-        own[0].ti_Data = 0;
-        Prm_SetBoardAttrsTagList(net, own);
+        if (Prm_SetBoardAttrsTagList(net, own) != 1) {
+            g_all_pass = 0;
+            KPrintF((CONST_STRPTR)"PCIPROBE claim: FAIL, somebody has it\n");
+        } else {
+            ULONG cmd = (ULONG)Prm_ReadConfigWord(net, 0x04);
+
+            KPrintF((CONST_STRPTR)"PCIPROBE command, claimed: bus master bit "
+                    "$%04lx\n", cmd & 0x0004UL);
+            /* A write, with nothing changed, and the board given back: the
+             * next to look must find what the first did. */
+            Prm_WriteConfigWord(net, (UWORD)cmd, 0x04);
+            own[0].ti_Data = 0;
+            Prm_SetBoardAttrsTagList(net, own);
+            check((CONST_STRPTR)"command, given back: reads as bus master",
+                  0x0004UL, (ULONG)Prm_ReadConfigWord(net, 0x04) & 0x0004UL);
+        }
     }
 
     /* ---- Step 5: BAR0. --------------------------------------------- */

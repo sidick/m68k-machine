@@ -788,6 +788,10 @@ static ULONG Prm_SetBoardAttrsTagList(PCIBoard *board __asm("a0"),
         Forbid();
         if (f->Owner == NULL || (APTR)tag->ti_Data == NULL) {
             f->Owner = (APTR)tag->ti_Data;
+            /* Nobody's again: the next to look over the bus finds it as the
+             * first did. */
+            if (f->Owner == NULL && f->IntServers == 0)
+                f->CommandTaken = FALSE;
             count++;
         }
         Permit();
@@ -811,10 +815,21 @@ static ULONG Prm_SetBoardAttrsTagList(PCIBoard *board __asm("a0"),
  * claims the board: a driver that reads, changes and writes back must see what
  * is there. */
 static ULONG master_as_read(const struct PrometheusBase *base,
-                            const struct PciFunction *f, UBYTE offset)
+                            struct PciFunction *f, UBYTE offset, ULONG value)
 {
-    return base->HostLayout && !f->CommandTaken && f->Owner == NULL &&
-           offset == PCICFG_COMMAND ? PCI_CMD_MASTER : 0;
+    if (!base->HostLayout || f->CommandTaken || f->Owner != NULL ||
+        offset != PCICFG_COMMAND || (value & PCI_CMD_MASTER))
+        return value;
+
+    /* A driver that never claims its board is told this too, and may end up
+     * with DMA that does nothing: leave a trace. */
+    if (!f->MasterTold) {
+        f->MasterTold = TRUE;
+        KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%ld bus "
+                "mastering is off, shown as on until a driver claims it\n",
+                (ULONG)f->Bus, (ULONG)f->Dev, (LONG)f->Fn);
+    }
+    return value | PCI_CMD_MASTER;
 }
 
 static ULONG Prm_ReadConfigLong(PCIBoard *board __asm("a0"),
@@ -825,7 +840,7 @@ static ULONG Prm_ReadConfigLong(PCIBoard *board __asm("a0"),
     if (!f)
         return 0xFFFFFFFFUL;
     offset &= ~3;
-    return fn_cfg(base, f, offset, 4) | master_as_read(base, f, offset);
+    return master_as_read(base, f, offset, fn_cfg(base, f, offset, 4));
 }
 
 static UWORD Prm_ReadConfigWord(PCIBoard *board __asm("a0"),
@@ -836,8 +851,7 @@ static UWORD Prm_ReadConfigWord(PCIBoard *board __asm("a0"),
     if (!f)
         return 0xFFFF;
     offset &= ~1;
-    return (UWORD)(fn_cfg(base, f, offset, 2) |
-                   master_as_read(base, f, offset));
+    return (UWORD)master_as_read(base, f, offset, fn_cfg(base, f, offset, 2));
 }
 
 static UBYTE Prm_ReadConfigByte(PCIBoard *board __asm("a0"),
@@ -847,8 +861,7 @@ static UBYTE Prm_ReadConfigByte(PCIBoard *board __asm("a0"),
     struct PciFunction *f = (struct PciFunction *)board;
     if (!f)
         return 0xFF;
-    return (UBYTE)(fn_cfg(base, f, offset, 1) |
-                   master_as_read(base, f, offset));
+    return (UBYTE)master_as_read(base, f, offset, fn_cfg(base, f, offset, 1));
 }
 
 static VOID Prm_WriteConfigLong(PCIBoard *board __asm("a0"),
@@ -887,7 +900,7 @@ static VOID Prm_WriteConfigByte(PCIBoard *board __asm("a0"),
     struct PciFunction *f = (struct PciFunction *)board;
     if (!f)
         return;
-    if (offset == PCICFG_COMMAND)
+    if ((offset & ~1) == PCICFG_COMMAND)
         f->CommandTaken = TRUE;
     fn_cfg_w(base, f, offset, 1, (ULONG)data);
 }
