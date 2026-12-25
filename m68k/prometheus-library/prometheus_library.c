@@ -789,7 +789,8 @@ static ULONG Prm_SetBoardAttrsTagList(PCIBoard *board __asm("a0"),
         if (f->Owner == NULL || (APTR)tag->ti_Data == NULL) {
             f->Owner = (APTR)tag->ti_Data;
             /* Nobody's again: the next to look over the bus finds it as the
-             * first did. */
+             * first did. Prm_RemIntServer does this for a driver that gives
+             * up the board first and its server last. */
             if (f->Owner == NULL && f->IntServers == 0)
                 f->CommandTaken = FALSE;
             count++;
@@ -969,6 +970,8 @@ static VOID Prm_RemIntServer(PCIBoard *board __asm("a0"),
 
             fn_cfg_w(base, f, PCICFG_COMMAND, 2, cmd | PCI_CMD_INTX_DISABLE);
             update_intx_enable(base);
+            if (f->Owner == NULL)
+                f->CommandTaken = FALSE;
         }
         Enable();
     }
