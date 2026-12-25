@@ -249,6 +249,11 @@ impl AutoConfig {
         }
     }
 
+    /// Whether every board has been placed or shut up.
+    pub fn is_done(&self) -> bool {
+        self.current_spec().is_none()
+    }
+
     /// The board currently answering in the window, if the chain has not
     /// been exhausted.
     fn current_spec(&self) -> Option<BoardSpec> {

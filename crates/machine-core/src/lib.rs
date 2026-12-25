@@ -884,6 +884,13 @@ impl<'a> MachineBus<'a> {
         self
     }
 
+    /// Whether fast RAM can still leave its place: AUTOCONFIG has boards to place, and one of
+    /// them can land on RAM that has no board. Do not keep [`Self::fast_ram_window_mut`]'s
+    /// answer over guest code while this is so.
+    pub fn fast_ram_may_go(&self) -> bool {
+        self.ram.fast_ram_at.is_some() && !self.autoconfig.is_done()
+    }
+
     /// The base of the board that took the place of [`Self::with_fast_ram_at`]'s RAM, if any.
     pub fn fast_ram_clash(&self) -> Option<u32> {
         self.ram.fast_ram_clash
@@ -3716,6 +3723,7 @@ mod tests {
         let mut bus = new_bus(&mut ram, &rom).with_fast_ram_at(&mut fast, 0x0BB6_C000);
         assert_eq!(bus.autoconfig.board_at(0x0BB6_C000), None);
         assert_eq!(bus.fast_ram_window(), Some((0x0BB6_C000, 0x2_0000)));
+        assert!(!bus.fast_ram_may_go(), "no board is waiting");
         bus.write_long(0x0BB8_BFFC, 0x1234_5678);
         bus.reset_devices();
         assert_eq!(bus.read_long(0x0BB8_BFFC), 0x1234_5678);
@@ -3739,6 +3747,7 @@ mod tests {
             .with_fast_ram_at(&mut fast, 0x40FF_0000)
             .with_dtboard(&mut blob, "68040");
         assert_eq!(bus.fast_ram_clash(), None);
+        assert!(bus.fast_ram_may_go());
         bus.write_byte(
             autoconfig::AUTOCONFIG_BASE + autoconfig::ec::Z3_BASEADDRESS,
             0x40,
@@ -3749,6 +3758,7 @@ mod tests {
         );
         assert_eq!(bus.dtboard_board_base(), Some(0x4000_0000));
         assert_eq!(bus.fast_ram_clash(), Some(0x4000_0000));
+        assert!(!bus.fast_ram_may_go());
         assert_eq!(bus.fast_ram_window(), None);
         assert!(bus.ram_slice(0x40FF_0000, 4).is_none());
         let tree = bus.machine_description();

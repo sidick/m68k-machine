@@ -609,6 +609,10 @@ impl AddressBus for Bus<'_> {
         if self.2 || self.1.is_some() || self.6.is_some() || self.7.is_some() {
             return None;
         }
+        // The window has to hold for the whole batch.
+        if self.0.fast_ram_may_go() {
+            return None;
+        }
         let (base, mem) = self.0.fast_ram_window_mut()?;
         if mem.len() < 4 {
             return None;

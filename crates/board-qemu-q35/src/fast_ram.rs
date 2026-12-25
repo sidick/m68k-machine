@@ -64,6 +64,9 @@ const SAME_ADDRESS_FLOOR_MB: u32 = 64;
 /// Only a preference: `MachineBus` looks where the boards really went.
 const BOARDS_FROM: u64 = 0x4000_0000;
 
+/// What the boards can take from there on: as many as the chain holds, of 16 MB each.
+const BOARDS_ROOM: u64 = (machine_core::autoconfig::MAX_BOARDS as u64) << 24;
+
 /// Outcome of [`allocate`]: the memory (if any), and how it compares to
 /// what was asked for -- both worth reporting, per this module's doc
 /// comment.
@@ -142,18 +145,20 @@ pub fn below_4g(mem: &[u8]) -> bool {
 }
 
 /// Free memory of `size` bytes at an address that the guest can use too: as high as possible
-/// below where the boards go, or else as high as possible.
+/// below where the boards go, or else as high as possible past them.
 fn same_address_pages(size: u64) -> Option<(u32, &'static mut [u8])> {
     const ALIGN: u64 = 1 << 20;
     let map = boot::memory_map(MemoryType::LOADER_DATA).ok()?;
-    for top in [BOARDS_FROM, UNBOARDED_RANGE.end] {
+    let past_boards = BOARDS_FROM + BOARDS_ROOM..UNBOARDED_RANGE.end;
+    for range in [UNBOARDED_RANGE.start..BOARDS_FROM, past_boards] {
         let mut bases: Vec<u64> = map
             .entries()
             .filter(|d| d.ty == MemoryType::CONVENTIONAL)
             .filter_map(|d| {
                 let end = d.phys_start + d.page_count * boot::PAGE_SIZE as u64;
-                let base = end.min(top).checked_sub(size)? & !(ALIGN - 1);
-                (base >= d.phys_start && fits_unboarded(base, size)).then_some(base)
+                let base = end.min(range.end).checked_sub(size)? & !(ALIGN - 1);
+                (base >= d.phys_start.max(range.start) && fits_unboarded(base, size))
+                    .then_some(base)
             })
             .collect();
         bases.sort_unstable();

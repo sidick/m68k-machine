@@ -1479,7 +1479,8 @@ So the UEFI board makes the addresses the same, for a Kickstart:
 
 - **Where.** `fast_ram.rs` looks in firmware's memory map for up to 256 MB (at least 64) between
   16 MB and 2 GB: above the Amiga's 24-bit map, and below where those drivers stop looking. It
-  prefers what is below 1 GB, as Kickstart places Zorro III boards from there up.
+  prefers what is below 1 GB, as Kickstart places Zorro III boards from there up, and leaves
+  them 128 MB.
 - **How the guest knows.** No board announces the RAM. The device tree marks it, and
   `devicetree.resource` adds it to exec's memory (`docs/devicetree-resource.md` §4a). That is
   after the board ROMs before it have run and before any driver of `boot.modules` does. ExecBase
