@@ -83,16 +83,22 @@ mod x86 {
     }
 
     /// Forget what the inputs caught so far. Setting up unmasks them all for a moment.
-    fn set_up() {
+    /// `false` if nothing answers.
+    fn set_up() -> bool {
         // SAFETY: dropped at the end of this function, and nothing here calls firmware. It
         // turns the processor's interrupts off.
         let _off = unsafe { boot::raise_tpl(Tpl::HIGH_LEVEL) };
         for (n, command) in COMMAND.into_iter().enumerate() {
             write(command, SET_UP);
-            for step in [VECTORS[n], CASCADE[n], MODE_8086, 0xFF] {
+            for step in [VECTORS[n], CASCADE[n], MODE_8086] {
                 write(command + 1, step);
             }
         }
+        // Masks of two kinds, as ports with nothing behind them always read the same.
+        [0xA5, 0xFF].into_iter().all(|mask| {
+            COMMAND.iter().for_each(|command| write(command + 1, mask));
+            masked() == u16::from_le_bytes([mask; 2])
+        })
     }
 
     fn line_of(_: Bdf, _: u8, register: u8) -> Option<u8> {
@@ -115,11 +121,8 @@ mod x86 {
         if level_triggered() & NEVER_PCI != 0 {
             return Err("this PC has no 8259 interrupt controller");
         }
-        if masked() == 0xFFFF {
-            set_up();
-            if masked() != 0xFFFF {
-                return Err("its 8259 interrupt controller does not answer");
-            }
+        if masked() == 0xFFFF && !set_up() {
+            return Err("the 8259 interrupt controller does not answer");
         }
         Ok(HostLines { levels, line_of })
     }

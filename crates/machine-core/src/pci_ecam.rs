@@ -192,6 +192,10 @@ struct IntxFunction {
     line: u8,
     /// The host's line to watch, for a function that cannot tell by itself.
     host_line: Option<u8>,
+    /// That line was up before the function's driver started, so it is not listened to
+    /// until it falls or the driver makes the function a bus master. Such a function has
+    /// no `INTx Disable` to silence it by.
+    held: bool,
 }
 
 const NO_FUNCTION: IntxFunction = IntxFunction {
@@ -202,6 +206,7 @@ const NO_FUNCTION: IntxFunction = IntxFunction {
     },
     line: 0,
     host_line: None,
+    held: false,
 };
 
 /// A real-ECAM [`PciBackend`].
@@ -326,6 +331,15 @@ impl<M: Mmio> EcamBackend<M> {
             told(bdf, host_line);
         }
         self.lines = Some(lines);
+        self.hold_lines();
+    }
+
+    /// Until they fall, listen to none of the lines: [`IntxFunction::held`].
+    fn hold_lines(&mut self) {
+        for f in &mut self.functions[..self.function_count] {
+            f.held = f.host_line.is_some();
+        }
+        self.cached_lines = 0;
         self.calls_until_lines = 0;
     }
 
@@ -559,9 +573,6 @@ impl<M: Mmio> EcamBackend<M> {
     /// a few calls: doorbell-heavy drivers would otherwise force a full poll
     /// per write.
     fn note_write(&mut self) {
-        if self.cached_lines != 0 {
-            self.calls_until_lines = 0;
-        }
         if self.cached_levels != 0 {
             self.calls_until_refresh = 0;
         } else {
@@ -633,6 +644,7 @@ impl<M: Mmio> EcamBackend<M> {
                                 bdf,
                                 line: (pin - 1) as u8,
                                 host_line: None,
+                                held: false,
                             };
                             self.function_count += 1;
                         } else {
@@ -654,6 +666,7 @@ impl<M: Mmio> EcamBackend<M> {
                 bdf,
                 line,
                 host_line,
+                ..
             } = self.functions[i];
             if host_line.is_some() {
                 continue;
@@ -675,25 +688,59 @@ impl<M: Mmio> EcamBackend<M> {
         let Some(lines) = self.lines else {
             return 0;
         };
-        let on_lines = || {
-            let functions = &self.functions[..self.function_count];
-            functions
-                .iter()
-                .filter_map(|f| Some((f.line, f.host_line?)))
-        };
-        if on_lines().next().is_none() {
-            return 0; // nothing to look for
+        let mut up = None;
+        let mut levels = 0;
+        for i in 0..self.function_count {
+            let IntxFunction {
+                bdf,
+                line,
+                host_line: Some(host_line),
+                ..
+            } = self.functions[i]
+            else {
+                continue;
+            };
+            // A driver's write may still be on its way to the card. Reading from the card
+            // waits for it, so that the line is not found up after its acknowledgement.
+            if self.cached_lines >> line & 1 != 0 {
+                self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16);
+                up = None;
+            }
+            if *up.get_or_insert_with(lines.levels) >> host_line & 1 == 0 {
+                self.functions[i].held = false;
+            } else if !self.functions[i].held {
+                levels |= 1 << line;
+            }
         }
-        let up = (lines.levels)();
-        on_lines()
-            .filter(|(_, host_line)| up >> host_line & 1 != 0)
-            .fold(0, |levels, (line, _)| levels | 1 << line)
+        levels
+    }
+
+    /// Look at the host's lines if it is time to.
+    fn refresh_lines(&mut self) {
+        if self.calls_until_lines != 0 {
+            self.calls_until_lines -= 1;
+            return;
+        }
+        let levels = self.poll_lines();
+        let rose = levels & !self.cached_lines;
+        self.line_interrupts = self.line_interrupts.saturating_add(rose.count_ones());
+        self.cached_lines = levels;
+        // While one is up, look every time: the line may take a moment to fall. And it may
+        // be a newer function that pulls it, which only its STATUS tells.
+        if rose != 0 {
+            self.calls_until_refresh = 0;
+        } else if levels != 0 {
+            self.calls_until_refresh = self.calls_until_refresh.min(4);
+        }
+        self.calls_until_lines = if levels == 0 { LINE_REFRESH_CALLS } else { 0 };
     }
 }
 
 impl<M: Mmio> PciBackend for EcamBackend<M> {
     /// Takes bus mastering and INTx from every function the guest was given, so that none
-    /// writes to memory or interrupts until its driver starts it again. The rest is left
+    /// writes to memory or interrupts until its driver starts it again. A function older
+    /// than PCI 2.3 cannot be told not to interrupt: its line, if up, is not listened to
+    /// until it falls or that driver makes it a bus master. The rest is left
     /// to that driver: a function's own reset would lose the BARs firmware assigned.
     ///
     /// Does nothing without [`Self::confine_guest_to_bus`]: firmware may still drive some
@@ -722,7 +769,7 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
             self.cfg_write(bdf, OFF_COMMAND, AccessWidth::W16, quiet);
         }
         self.calls_until_refresh = 0;
-        self.calls_until_lines = 0;
+        self.hold_lines();
     }
 
     fn config_read(&mut self, bdf: Bdf, offset: u16, width: AccessWidth) -> u32 {
@@ -738,6 +785,11 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
             return;
         }
         self.cfg_write(bdf, offset, width, value);
+        if offset == OFF_COMMAND && value & COMMAND_BUS_MASTER != 0 {
+            for f in &mut self.functions[..self.function_count] {
+                f.held &= f.bdf != bdf;
+            }
+        }
     }
 
     fn mem_read(&mut self, addr: u64, width: AccessWidth) -> u32 {
@@ -782,20 +834,12 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
     }
 
     fn intx_levels(&mut self) -> u32 {
+        self.refresh_lines();
         if self.calls_until_refresh == 0 {
             self.cached_levels = self.poll_intx();
             self.calls_until_refresh = INTX_REFRESH_CALLS;
         } else {
             self.calls_until_refresh -= 1;
-        }
-        if self.calls_until_lines == 0 {
-            let levels = self.poll_lines();
-            let rose = (levels & !self.cached_lines).count_ones();
-            self.line_interrupts = self.line_interrupts.saturating_add(rose);
-            self.cached_lines = levels;
-            self.calls_until_lines = LINE_REFRESH_CALLS;
-        } else {
-            self.calls_until_lines -= 1;
         }
         self.cached_levels | self.cached_lines
     }
@@ -1554,6 +1598,64 @@ mod tests {
         }
         assert_eq!(b.intx_levels(), 0b0100);
         assert_eq!(b.line_interrupts(), 2);
+    }
+
+    #[test]
+    fn a_newer_function_on_an_older_ones_line_is_heard_at_the_same_time() {
+        LINES.set(0);
+        let (mut b, h) = backend(old_and_new());
+        b.set_lines(LINES_BY_REGISTER, |_| false, |_, _| ());
+        assert_eq!(b.intx_levels(), 0);
+        h.borrow_mut().config.get_mut(&(0, 1, 0)).unwrap()[6] = 0x08;
+        LINES.set(1 << 10);
+        let first =
+            (0..=LINE_REFRESH_CALLS).find_map(|_| Some(b.intx_levels()).filter(|l| *l != 0));
+        assert_eq!(first, Some(0b0101));
+    }
+
+    #[test]
+    fn a_line_that_falls_late_is_seen_to_fall_at_once() {
+        LINES.set(0);
+        let (mut b, h) = backend(old_and_new());
+        b.set_lines(LINES_BY_REGISTER, |_| false, |_, _| ());
+        b.intx_levels();
+        LINES.set(1 << 11);
+        while b.intx_levels() == 0 {}
+        h.borrow_mut().log.clear();
+        b.mem_write(0x8000_0000, AccessWidth::W32, 1);
+        assert_eq!(b.intx_levels(), 0b0010, "not there yet");
+        let card = BASE + (2 << 15);
+        assert!(
+            h.borrow().log.iter().any(|(w, a, _)| !w && *a == card),
+            "a read from the card hurries the write along"
+        );
+        LINES.set(0);
+        assert_eq!(b.intx_levels(), 0);
+    }
+
+    #[test]
+    fn a_line_up_since_before_the_driver_waits_for_it() {
+        const MASTER: u32 = COMMAND_BUS_MASTER;
+        let heard = |b: &mut EcamBackend<Fake>| {
+            (0..=INTX_REFRESH_CALLS).fold(0, |levels, _| levels | b.intx_levels())
+        };
+        LINES.set(1 << 11);
+        let (mut b, _) = backend(old_and_new());
+        b.set_lines(LINES_BY_REGISTER, |_| false, |_, _| ());
+        b.confine_guest_to_bus(0);
+        assert_eq!(heard(&mut b), 0, "left up by firmware");
+        // Its driver starts it.
+        b.config_write(bdf(0, 3, 0), OFF_COMMAND, AccessWidth::W16, MASTER);
+        assert_eq!(heard(&mut b), 0, "that was another function's");
+        b.config_write(bdf(0, 2, 0), OFF_COMMAND, AccessWidth::W16, MASTER);
+        assert_eq!(heard(&mut b), 0b0010);
+        // The machine restarts with the line up.
+        b.reset();
+        assert_eq!(heard(&mut b), 0);
+        LINES.set(0);
+        heard(&mut b);
+        LINES.set(1 << 11);
+        assert_eq!(heard(&mut b), 0b0010, "it fell once, so this is new");
     }
 
     #[test]

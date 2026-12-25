@@ -1392,11 +1392,14 @@ Amiga's own time.
   controllers. Firmware chooses the input and writes it to the function's `Interrupt Line`
   register, and the 8259 tells whether an input is up even while it is masked. So the
   board masks everything, handles nothing and reads the levels, every fifth
-  `intx_levels` call (about 0.3 ms). Only functions that need it are watched this way. The I/O
+  `intx_levels` call (about 0.3 ms), and every call while one is up. Only functions that need it are watched this way. The I/O
   APIC would need ACPI's `_PRT`, which is a program to be interpreted.
 - **Setting up.** The inputs must be level-triggered. OVMF leaves the 8259 unused and
   edge-triggered, with an old interrupt still caught in it, so the board sets it up afresh
   (only if every input is masked) and then sets the inputs that functions are on.
+- **A line already up** when the guest gets a card, or after a reboot, is not listened to until it
+  falls or the card's driver makes the card a bus master. An older card cannot be told to be
+  quiet, and another driver's start must not set off interrupts that nobody answers.
 - **The log** names each older card and its line, or says that its interrupts are `LOST`,
   and why. The progress lines count the interrupts.
 - **ARM** has no such line yet. `HostLines` asks the board which line a function is on, so
@@ -1406,7 +1409,7 @@ Amiga's own time.
 `edu` has to raise and drop its line on the 8259, twice. By hand, `interrupts = lines` in
 `M68K.CFG` takes every card for an old one and offers no messages: `CARDS=old
 scripts/test-q35-virtionet.sh` and `test-q35-prismnet.sh` pass that way, with Emu68's
-unmodified `virtionet.device`. The download runs at 1062 KB/s, with 1278 interrupts. A reboot in the
+unmodified `virtionet.device`. The download runs at about 1000 KB/s, with some 1280 interrupts. A reboot in the
 middle of a download leaves the next one intact.
 
 Not proven, or not there:
@@ -1415,8 +1418,14 @@ Not proven, or not there:
   the 8259, or not say where; the log would then say `LOST`. Under VFIO, QEMU may wait for an
   acknowledgement at the interrupt controller that this board never sends. QEMU's
   `x-no-kvm-intx=on` should avoid that.
-- **A line shared with a function the host keeps.** If that one holds the line up, the guest is
-  interrupted over and over for nothing while one of its drivers listens.
+- **A line shared with a function that nobody drives,** or that the host keeps. If that one holds
+  the line up, the guest is interrupted over and over for nothing while a driver listens
+  to another on it.
+- **What the 8259 caught earlier, in an emulated PC.** A real one's inputs follow their lines once
+  level-triggered; QEMU's change only when the line does. So under QEMU a line that is up
+  when the board sets up is not seen until it rises again. And had firmware used the 8259 itself,
+  which OVMF does not, an input that caught something would look up until its
+  card's first interrupt.
 - **Cards behind a bridge.** The guest has bus 0 only (§14.3). In a real PC a PCI slot is
   behind a bridge; a card passed through to QEMU can be put on bus 0.
 - **The period drivers' library.** They need `prometheus.library`, which has not run on the
