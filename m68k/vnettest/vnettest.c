@@ -7,7 +7,7 @@
  *
  * Exercises only the PUBLIC SANA-II device API a real network stack
  * would use: OpenDevice with buffer-management callbacks,
- * S2_GETSTATIONADDRESS, S2_CONFIGINTERFACE, S2_ONLINE, one CMD_WRITE of a
+ * S2_GETSTATIONADDRESS, S2_CONFIGINTERFACE, S2_ONLINE, one S2_BROADCAST of a
  * deterministic recognisable frame, then one posted CMD_READ, narrated
  * over serial. This cannot prove end-to-end reception yet (this stage's
  * own definition of done, task brief) -- there is no external peer on
@@ -202,17 +202,20 @@ int main(void)
 
     /* ---- step 6: transmit one deterministic recognisable frame --------- */
 
-    for (i = 0; i < 6; i++) dstAddr[i] = 0xFF; /* broadcast */
+    /* By S2_BROADCAST, as a stack sends ARP and DHCP requests: the driver
+     * fills in the destination, so none is given here. (SanaConform and
+     * TCP/IP cover CMD_WRITE.) */
+    for (i = 0; i < 6; i++) dstAddr[i] = 0;
     for (i = 0; i < 6; i++) srcAddr[i] = 0;    /* driver fills its own MAC */
 
-    io->ios2_Req.io_Command = CMD_WRITE;
+    io->ios2_Req.io_Command = S2_BROADCAST;
     io->ios2_Data = (APTR)txPayload;
     io->ios2_DataLength = (ULONG)txPayloadLen;
     for (i = 0; i < 6; i++) io->ios2_DstAddr[i] = dstAddr[i];
     for (i = 0; i < 6; i++) io->ios2_SrcAddr[i] = srcAddr[i];
     io->ios2_PacketType = VNET_TX_ETHERTYPE;
     error = DoIO((struct IORequest *)io);
-    check((CONST_STRPTR)"cmd_write", 0,
+    check((CONST_STRPTR)"s2_broadcast", 0,
           (ULONG)(error | io->ios2_Req.io_Error));
     KPrintF((CONST_STRPTR)"VNETTEST tx frame: dst FF:FF:FF:FF:FF:FF "
             "ethertype $%04lx payload \"%s\" (%ld bytes)\n",
@@ -228,12 +231,33 @@ int main(void)
      * FAIL. */
     {
         UBYTE rxBuffer[1600];
+        static UBYTE otherBuffer[1600];
         BOOL gotReply = FALSE;
         ULONG i2;
+        struct IOSana2Req *other;
+
+        /* A read for another type waits first, as in any TCP/IP stack: the
+         * driver has to look past it. */
+        other = (struct IOSana2Req *)CreateExtIO(port,
+                                                 sizeof(struct IOSana2Req));
+        if (!other) {
+            KPrintF((CONST_STRPTR)"VNETTEST createextio (second): FAIL\n");
+            g_all_pass = 0;
+        } else {
+            other->ios2_Req.io_Device = io->ios2_Req.io_Device;
+            other->ios2_Req.io_Unit = io->ios2_Req.io_Unit;
+            other->ios2_BufferManagement = io->ios2_BufferManagement;
+            other->ios2_Req.io_Command = CMD_READ;
+            other->ios2_PacketType = 0x0806; /* ARP */
+            other->ios2_Data = (APTR)otherBuffer;
+            SendIO((struct IORequest *)other);
+        }
 
         io->ios2_Req.io_Command = CMD_READ;
         io->ios2_Data = (APTR)rxBuffer;
-        io->ios2_DataLength = sizeof(rxBuffer);
+        /* The driver's to fill in, and no limit: a stack leaves the length of
+         * the last frame here. */
+        io->ios2_DataLength = 1;
         /* An explicit type, not 0: SANA-II has no wildcard read type
          * (unmatched frames are what S2_READORPHAN is for). Our own
          * driver happened to treat 0 as "any", which let this tool pass
@@ -264,6 +288,12 @@ int main(void)
                 gotReply = TRUE;
                 break;
             }
+        }
+
+        if (other) {
+            AbortIO((struct IORequest *)other);
+            WaitIO((struct IORequest *)other);
+            DeleteExtIO((struct IORequest *)other);
         }
 
         if (!gotReply) {
@@ -337,7 +367,7 @@ int main(void)
  *   VNETTEST station address: XX:XX:XX:XX:XX:XX
  *   VNETTEST configinterface: expected $... got $... PASS/FAIL
  *   VNETTEST online: expected $... got $... PASS/FAIL
- *   VNETTEST cmd_write: expected $... got $... PASS/FAIL
+ *   VNETTEST s2_broadcast: expected $... got $... PASS/FAIL
  *   VNETTEST tx frame: dst FF:FF:FF:FF:FF:FF ethertype $88B5 payload "..." (N bytes)
  *   VNETTEST cmd_read: observed no frame within the poll window (...)
  *   VNETTEST cmd_read: completed with io_Error N (wire error N)

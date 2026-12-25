@@ -46,7 +46,8 @@ What it is not (yet)
   when opening drawers (an AROS issue, reproduced on other emulators); this
   image's S:Startup-Sequence raises it with `Stack 65536`. If you replace
   the Startup-Sequence, keep that line.
-* Settings: M68K.CFG on the EFI partition (interactive mode, writable disk).
+* Settings: M68K.CFG on the EFI partition (interactive mode, writable disk;
+  `pci = prometheus` shows PCI cards to LIBS:prometheus.library, not pcie.library).
 
 Source, licences
 ----------------

@@ -462,8 +462,8 @@ pub struct Args {
     /// posture every card's first increment took.
     ///
     /// `--pcibridge` alone (or `=prometheus`) presents the card to
-    /// `prometheus.library` (AUTOCONFIG product 6, the default and
-    /// frozen); `--pcibridge=pcie` presents the same card as product 7
+    /// `prometheus.library` (AUTOCONFIG product 6, the
+    /// default); `--pcibridge=pcie` presents the same card as product 7
     /// carrying the pcie.library board ROM, so the library is resident
     /// with no files installed; `--pcibridge=pcie-disk` is product 7
     /// without the ROM, for images that load `LIBS:pcie.library`
@@ -508,9 +508,8 @@ pub struct Args {
     /// way `board-qemu-q35` does under QEMU: firmware has already assigned
     /// every BAR inside a PCI memory window, and devices see RAM at a bus
     /// address that is *not* the guest's (`docs/pcie-library.md` §14). It
-    /// is how the real-Kickstart tests prove `pcie.library` against a
-    /// non-identity host. Only for the pcie personalities: the frozen
-    /// `prometheus.library` does not read the host-layout registers.
+    /// is how the real-Kickstart tests prove `pcie.library` and
+    /// `prometheus.library` against a non-identity host.
     #[arg(
         long,
         value_enum,

@@ -21,9 +21,7 @@
  *
  * Implemented: CMD_READ, CMD_WRITE, CMD_FLUSH, S2_DEVICEQUERY,
  * S2_GETSTATIONADDRESS, S2_CONFIGINTERFACE, S2_ONLINE, S2_OFFLINE,
- * S2_BROADCAST (accepted as a no-op -- broadcast is just an ordinary
- * CMD_WRITE addressed FF:FF:FF:FF:FF:FF, nothing here needs special
- * per-frame handling for it).
+ * S2_BROADCAST (a CMD_WRITE to FF:FF:FF:FF:FF:FF).
  *
  * Scoped down, honestly, not silently:
  *   - ONE opener. A second Open of unit 0 is refused with IOERR_UNITBUSY.
@@ -39,12 +37,8 @@
  *   - S2_ONEVENT: S2ERR_NOT_SUPPORTED (no event tracking at all).
  *   - S2_TRACKTYPE/S2_UNTRACKTYPE/S2_READORPHAN/S2_MULTICAST:
  *     S2ERR_NOT_SUPPORTED.
- *   - CMD_READ matching: one pending-read FIFO, matched against the
- *     incoming frame's ethertype only at the head of the queue (not the
- *     full SANA-II multi-listener fan-out across differently-typed
- *     pending reads) -- see virtionet_device.h's own comment on
- *     struct VNetUnit for the detailed reasoning. Sufficient for
- *     VNetTest's single in-flight read; not a general protocol stack.
+ *   - CMD_READ matching: one FIFO of reads, a frame goes to the first for
+ *     its type. No fan-out: there is one opener.
  *
  * ---- Byte-order handling (two independent regimes, never confused) ----
  *
@@ -120,7 +114,7 @@ struct Library *UtilityBase;
 
 const char DevName[] = "virtionet.device";
 static const char DevIdString[] =
-    "$VER: virtionet.device 1.0 (15.9.2026) m68k-machine\r\n";
+    "$VER: virtionet.device 1.1 (25.12.2026) m68k-machine\r\n";
 
 /* asm entry point (vnet_int.S) taking the address of this C function. */
 void vnet_isr_handler(struct VNetBase *base);
@@ -190,14 +184,31 @@ static ULONG cfg_long(PCIBoard *b, UBYTE p)
 /* ---- capability walk (docs/pcibridge-protocol.md section 2; virtio spec
  * 4.1.4) --------------------------------------------------------------- */
 
-static BOOL find_virtio_caps(struct VNetBase *base, PCIBoard *board,
-                             ULONG apertureCpu)
+/* The CPU address of one of the board's BARs, 0 if it has no such or the
+ * library could not map it. */
+static ULONG bar_cpu_addr(PCIBoard *board, UBYTE bar)
+{
+    ULONG addr = 0;
+    struct TagItem attrs[2];
+
+    if (bar > 5)
+        return 0;
+    attrs[0].ti_Tag = PRM_MemoryAddr0 + bar; attrs[0].ti_Data = (ULONG)&addr;
+    attrs[1].ti_Tag = TAG_DONE;              attrs[1].ti_Data = 0;
+    Prm_GetBoardAttrsTagList(board, attrs);
+    return addr;
+}
+
+/* Which BAR a structure is in is the device's choice: 0 on this machine's
+ * own card, 4 on QEMU's. */
+static BOOL find_virtio_caps(struct VNetBase *base, PCIBoard *board)
 {
     UBYTE cap_ptr = cfg_byte(board, PCICFG_CAP_PTR);
+    UWORD left = 48; /* as many as config space can hold: no endless ring */
     BOOL got_common = FALSE, got_notify = FALSE, got_isr = FALSE,
          got_device = FALSE;
 
-    while (cap_ptr != 0) {
+    while (cap_ptr != 0 && left-- != 0) {
         UBYTE vndr = cfg_byte(board, (UBYTE)(cap_ptr + VIRTIO_PCI_CAP_VNDR_OFF));
         UBYTE next = cfg_byte(board, (UBYTE)(cap_ptr + VIRTIO_PCI_CAP_NEXT_OFF));
 
@@ -209,10 +220,18 @@ static BOOL find_virtio_caps(struct VNetBase *base, PCIBoard *board,
             ULONG off = cfg_long(board,
                     (UBYTE)(cap_ptr + VIRTIO_PCI_CAP_OFFSET_OFF));
 
-            if (bar != 0) {
+            ULONG apertureCpu;
+
+            if (cfgtype < VIRTIO_PCI_CAP_COMMON_CFG ||
+                cfgtype > VIRTIO_PCI_CAP_DEVICE_CFG) {
+                cap_ptr = next; /* PCI_CFG or unknown: not needed here */
+                continue;
+            }
+            apertureCpu = bar_cpu_addr(board, bar);
+            if (apertureCpu == 0) {
                 KPrintF((CONST_STRPTR)"VNETDEV: DevInit: FAIL capability "
-                        "type %ld names BAR%ld, only BAR0 exists on this "
-                        "device\n", (LONG)cfgtype, (LONG)bar);
+                        "type %ld is in BAR%ld, which has no address\n",
+                        (LONG)cfgtype, (LONG)bar);
                 return FALSE;
             }
 
@@ -235,8 +254,6 @@ static BOOL find_virtio_caps(struct VNetBase *base, PCIBoard *board,
                 base->DeviceCfg = (APTR)(apertureCpu + off);
                 got_device = TRUE;
                 break;
-            default:
-                break; /* PCI_CFG or unrecognised -- not needed here */
             }
         }
 
@@ -339,6 +356,12 @@ static BOOL setup_queue(struct VNetBase *base, UWORD qidx, struct VNetQueue *q)
     descPhys  = Prm_GetPhysicalAddress(q->desc);
     availPhys = Prm_GetPhysicalAddress(q->avail);
     usedPhys  = Prm_GetPhysicalAddress(q->used);
+
+    if (!descPhys || !availPhys || !usedPhys) {
+        KPrintF((CONST_STRPTR)"VNETDEV: DevInit: FAIL queue %ld rings have "
+                "no address for the device\n", (LONG)qidx);
+        return FALSE;
+    }
 
     wr_le64(base->CommonCfg + VCFG_QUEUE_DESC,   (ULONG)descPhys, 0);
     wr_le64(base->CommonCfg + VCFG_QUEUE_DRIVER, (ULONG)availPhys, 0);
@@ -466,6 +489,22 @@ static struct IOSana2Req *pending_head(struct VNetUnit *unit)
     return (struct IOSana2Req *)n;
 }
 
+/* The longest-waiting read for frames of this type. Any one of them, not only
+ * the first in the list: a TCP/IP stack has reads waiting for ARP, IPv4 and
+ * more at once. (Type 0 as "any" is this driver's own, docs/virtionet.md.) */
+static struct IOSana2Req *pending_for(struct VNetUnit *unit, ULONG ethertype)
+{
+    struct Node *n;
+
+    for (n = unit->pendingReads.lh_Head; n->ln_Succ != NULL; n = n->ln_Succ) {
+        struct IOSana2Req *io = (struct IOSana2Req *)n;
+
+        if (io->ios2_PacketType == 0 || io->ios2_PacketType == ethertype)
+            return io;
+    }
+    return NULL;
+}
+
 /* Fills a 16-byte SANA-II address array from a 6-byte Ethernet MAC,
  * explicit byte-by-byte (not a counting loop): ~/src/sana2loop's own
  * docs/sana2-notes.md warns that a plain fixed-count array-copy loop
@@ -520,23 +559,15 @@ static void vnet_process_rx_used(struct VNetBase *base)
         if (len > VNET_HDR_SIZE + VNET_ETH_HDR_LEN) {
             UBYTE *frame = buf + VNET_HDR_SIZE;
             ULONG ethertype = ((ULONG)frame[12] << 8) | frame[13];
-            struct IOSana2Req *head = pending_head(unit);
+            struct IOSana2Req *head = pending_for(unit, ethertype);
 
-            if (head != NULL &&
-                (head->ios2_PacketType == 0 ||
-                 head->ios2_PacketType == ethertype)) {
+            if (head != NULL) {
                 ULONG payloadLen = len - VNET_HDR_SIZE - VNET_ETH_HDR_LEN;
-                /* ios2_DataLength is dual-role on this ABI: on entry it
-                 * is the caller's max buffer size, on completion it
-                 * becomes the actual bytes transferred -- capture the
-                 * max BEFORE overwriting it below. */
-                ULONG copyLen = payloadLen;
-                ULONG maxLen = head->ios2_DataLength;
 
+                /* ios2_DataLength is the driver's to fill in. What a stack
+                 * leaves in it is the length of the last frame the request
+                 * carried, not room for this one: that is an MTU, always. */
                 Remove((struct Node *)head);
-
-                if (copyLen > maxLen)
-                    copyLen = maxLen;
 
                 /* ios2_SrcAddr/ios2_DstAddr are inline arrays on the
                  * request itself (SANA-II ABI), never NULL -- zero bytes
@@ -553,9 +584,8 @@ static void vnet_process_rx_used(struct VNetBase *base)
                  * this driver used S2ERR_BAD_ADDRESS here. */
                 if (unit->copyToBuff((APTR)head->ios2_Data,
                                      (APTR)(frame + VNET_ETH_HDR_LEN),
-                                     copyLen)) {
-                    head->ios2_DataLength = copyLen; /* actual, overwriting
-                                                       * the input max */
+                                     payloadLen)) {
+                    head->ios2_DataLength = payloadLen;
                     head->ios2_Req.io_Error = 0;
                 } else {
                     head->ios2_Req.io_Error = S2ERR_NO_RESOURCES;
@@ -1008,6 +1038,15 @@ static void VNetBeginIO(struct IOSana2Req *io __asm("a1"),
     case CMD_WRITE:
         cmd_write(base, unit, io);
         return;
+    case S2_BROADCAST: {
+        /* A CMD_WRITE to everybody: what ARP and DHCP requests go out by. */
+        int i;
+
+        for (i = 0; i < 6; i++)
+            io->ios2_DstAddr[i] = 0xFF;
+        cmd_write(base, unit, io);
+        return;
+    }
 
     case CMD_FLUSH:
         cmd_flush(base, unit, io);
@@ -1026,9 +1065,6 @@ static void VNetBeginIO(struct IOSana2Req *io __asm("a1"),
         break;
     case S2_OFFLINE:
         cmd_offline(base, unit, io);
-        break;
-    case S2_BROADCAST:
-        io->ios2_Req.io_Error = 0;
         break;
 
     case S2_ADDMULTICASTADDRESS:
@@ -1115,6 +1151,18 @@ static APTR find_tag_ptr(struct TagItem *tags, Tag tagval)
     return t ? (APTR)t->ti_Data : NULL;
 }
 
+/* Has the device forget its rings, which it says by reading back 0. */
+static BOOL reset_device(struct VNetBase *base)
+{
+    ULONG i;
+
+    wr_u8(base->CommonCfg + VCFG_DEVICE_STATUS, 0);
+    for (i = 0; i < 100000; i++)
+        if (rd_u8(base->CommonCfg + VCFG_DEVICE_STATUS) == 0)
+            return TRUE;
+    return FALSE;
+}
+
 static BPTR VNetExpungeInternal(struct VNetBase *base)
 {
     BPTR seglist;
@@ -1128,6 +1176,14 @@ static BPTR VNetExpungeInternal(struct VNetBase *base)
         if (base->IntServerAdded)
             Prm_RemIntServer(base->Board, &base->IntServer);
 
+        /* A device still running would go on writing into the buffers. */
+        if (!reset_device(base)) {
+            KPrintF((CONST_STRPTR)"VNETDEV: expunge: the device does not "
+                    "reset -- not leaving\n");
+            if (base->IntServerAdded)
+                Prm_AddIntServer(base->Board, &base->IntServer);
+            return (BPTR)0;
+        }
         free_queue_dma(&base->rxq);
         free_queue_dma(&base->txq);
     }
@@ -1335,34 +1391,15 @@ DevInit(struct VNetBase *base __asm("d0"),
         goto fail_close_libs;
     }
 
-    {
-        ULONG memaddr0 = 0;
-        struct TagItem attrs[2];
-        attrs[0].ti_Tag = PRM_MemoryAddr0; attrs[0].ti_Data = (ULONG)&memaddr0;
-        attrs[1].ti_Tag = TAG_DONE; attrs[1].ti_Data = 0;
-        Prm_GetBoardAttrsTagList(base->Board, attrs);
-        if (memaddr0 == 0) {
-            KPrintF((CONST_STRPTR)"VNETDEV: DevInit: FAIL PRM_MemoryAddr0 "
-                    "is zero (no aperture assigned)\n");
-            goto fail_close_libs;
-        }
-        base->ApertureAddr = (APTR)memaddr0;
-    }
+    KPrintF((CONST_STRPTR)"VNETDEV: DevInit: board $%08lx\n",
+            (ULONG)base->Board);
 
-    KPrintF((CONST_STRPTR)"VNETDEV: DevInit: board $%08lx, aperture "
-            "$%08lx\n", (ULONG)base->Board, (ULONG)base->ApertureAddr);
-
-    if (!find_virtio_caps(base, base->Board, (ULONG)base->ApertureAddr))
+    if (!find_virtio_caps(base, base->Board))
         goto fail_close_libs;
 
     /* ---- virtio 1.x init dance (OASIS virtio 1.x spec section 3.1.1) - */
 
-    wr_u8(base->CommonCfg + VCFG_DEVICE_STATUS, 0); /* reset */
-    for (i = 0; i < 100000; i++) {
-        if (rd_u8(base->CommonCfg + VCFG_DEVICE_STATUS) == 0)
-            break;
-    }
-    if (rd_u8(base->CommonCfg + VCFG_DEVICE_STATUS) != 0) {
+    if (!reset_device(base)) {
         KPrintF((CONST_STRPTR)"VNETDEV: DevInit: FAIL device did not "
                 "reset (status still $%02lx)\n",
                 (ULONG)rd_u8(base->CommonCfg + VCFG_DEVICE_STATUS));

@@ -211,7 +211,7 @@ CFG_STATUS = 0xFF;                 /* write-1-to-clear, ungated */
 Three questions a guest library cannot answer for itself on a *real* bus,
 answered read-only by the host (`docs/pcie-library.md` §14). All of it
 reads `0` on a host that says nothing, and `VERSION` stays `2`, so a library
-that never looks (`prometheus.library`) is unaffected.
+that never looks is unaffected. Both of ours look (`prometheus.library` since 3.1).
 
 - **`HOST_WINDOW`** — `WINDOW_BASE`/`WINDOW_LEN` name the PCI memory window
   BARs must live in. Without it the guest uses its own fixed region
@@ -303,7 +303,7 @@ reachable at once. The CPU address of BAR byte `b` is then aperture base +
 The card advertises `SLICES` whatever the backend: slicing is the card's
 own address decoding, not a statement about the bus behind it, and on a
 backend whose memory space is all 32-bit it is merely a more flexible
-bank. A library that never sets `SLICE_CONTROL` (`prometheus.library`, or
+bank. A library that never sets `SLICE_CONTROL` (`prometheus.library` on a simulated bus, or
 `pcie.library` on a card without the bit) sees exactly §5.
 
 The register file now runs to `0x17F`; everything up to the aperture at

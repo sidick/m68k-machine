@@ -25,7 +25,7 @@
  *   6. The aperture read (expects the master-abort all-ones value just
  *      past this BAR's own claimed range), then a live-device check:
  *      the MAC read back from DEVICE_CFG through the aperture.
- *   7. DMA buffer alloc/physaddr-identity/free.
+ *   7. DMA buffer alloc/translation/free.
  *   8. INTx end to end: Prm_AddIntServer, the one deliberately
  *      out-of-band harness step (FindConfigDev + a raw INTX_TEST poke),
  *      and Prm_RemIntServer.
@@ -88,6 +88,33 @@ struct ExpansionBase *ExpansionBase;
 /* Overall verdict: starts true, any FAIL clears it. Checked once at the
  * very end for the single "PCIPROBE result: ..." line. */
 static LONG g_all_pass = 1;
+
+/* The bridge's own registers, for the harness only (step 8's comment): NULL
+ * without a bridge. What a real host has decided is read from them, to hold
+ * the library's answers against (docs/pci-library.md section 2a). */
+static volatile UBYTE *g_bridge;
+
+static ULONG bridge_reg(ULONG off)
+{
+    return g_bridge ? *(volatile ULONG *)(g_bridge + off) : 0;
+}
+
+/* What a device must call the RAM at 'a', by the bridge's own table. */
+static ULONG expected_bus_addr(ULONG a)
+{
+    ULONG i, n = bridge_reg(PCIB_DMA_COUNT);
+
+    if (!(bridge_reg(PCIB_FEATURES) & PCIB_FEAT_DMA_MAP))
+        return a;
+    for (i = 0; i < n && i < PCIB_DMA_REGIONS_MAX; i++) {
+        ULONG at = PCIB_DMA_TABLE + i * PCIB_DMA_ENTRY_BYTES;
+        ULONG guest = bridge_reg(at);
+
+        if (a >= guest && a - guest < bridge_reg(at + 4))
+            return bridge_reg(at + 12) + (a - guest);
+    }
+    return 0;
+}
 
 /* Shared state between the INT2 server (pciprobe_int.S ->
  * pciprobe_intx_handler(), interrupt context) and main() (task
@@ -196,6 +223,17 @@ int main(void)
     KPrintF((CONST_STRPTR)"PCIPROBE openlibrary: PASS prometheus.library "
             "opened (version %ld)\n", (LONG)PrometheusBase->lib_Version);
 
+    ExpansionBase = (struct ExpansionBase *)
+        OpenLibrary((CONST_STRPTR)"expansion.library", 36);
+    if (ExpansionBase) {
+        struct ConfigDev *cd = FindConfigDev(NULL, PCIBRIDGE_MANUFACTURER,
+                                             PCIBRIDGE_PRODUCT);
+        if (cd)
+            g_bridge = (volatile UBYTE *)cd->cd_BoardAddr;
+        CloseLibrary((struct Library *)ExpansionBase);
+        ExpansionBase = NULL;
+    }
+
     /* ---- Step 2: walk every board. --------------------------------
      * Each TagItem's ti_Data points at a local ULONG that
      * Prm_GetBoardAttrsTagList fills in -- the "GET" tag convention,
@@ -294,6 +332,12 @@ int main(void)
         ULONG pci_addr;
         char cpubuf[9], pcibuf[9], sizebuf[5];
         APTR physaddr, virtaddr;
+        ULONG region = POLICY_REGION_BASE, region_end = POLICY_REGION_END;
+
+        if (bridge_reg(PCIB_FEATURES) & PCIB_FEAT_HOST_WINDOW) {
+            region = bridge_reg(PCIB_WINDOW_BASE);
+            region_end = region + bridge_reg(PCIB_WINDOW_LEN);
+        }
 
         Prm_GetBoardAttrsTagList(net, bar_attrs);
 
@@ -325,17 +369,15 @@ int main(void)
                 (CONST_STRPTR)cpubuf, (CONST_STRPTR)pcibuf,
                 (CONST_STRPTR)sizebuf);
 
-        if (pci_addr >= POLICY_REGION_BASE && pci_addr < POLICY_REGION_END) {
+        if (pci_addr >= region && pci_addr < region_end) {
             KPrintF((CONST_STRPTR)"PCIPROBE bar0 pci range: PASS "
                     "$%08lx in [$%08lx,$%08lx)\n",
-                    pci_addr, (ULONG)POLICY_REGION_BASE,
-                    (ULONG)POLICY_REGION_END);
+                    pci_addr, region, region_end);
         } else {
             g_all_pass = 0;
             KPrintF((CONST_STRPTR)"PCIPROBE bar0 pci range: FAIL "
                     "$%08lx not in [$%08lx,$%08lx)\n",
-                    pci_addr, (ULONG)POLICY_REGION_BASE,
-                    (ULONG)POLICY_REGION_END);
+                    pci_addr, region, region_end);
         }
 
         physaddr = Prm_GetPhysicalAddress((APTR)memaddr0);
@@ -423,13 +465,18 @@ int main(void)
                     "buffer $%08lx (%ld bytes)\n",
                     (ULONG)buf, (LONG)DMA_BUFFER_BYTES);
 
-            /* This machine's DMA identity (docs/pci-library.md
-             * section 4): guest physical address == PCI bus address
-             * for all RAM, so the buffer's own address is expected
-             * back unchanged. */
+            /* On the simulated bus the buffer's own address is expected
+             * back (docs/pci-library.md section 4); on a real host, what
+             * the bridge's table makes of it. */
             physaddr = Prm_GetPhysicalAddress(buf);
-            check((CONST_STRPTR)"dma physaddr identity",
-                  (ULONG)buf, (ULONG)physaddr);
+            if (bridge_reg(PCIB_FEATURES) & PCIB_FEAT_DMA_MAP)
+                check((CONST_STRPTR)"dma physaddr by the host's table",
+                      expected_bus_addr((ULONG)buf), (ULONG)physaddr);
+            else
+                check((CONST_STRPTR)"dma physaddr identity",
+                      (ULONG)buf, (ULONG)physaddr);
+            check((CONST_STRPTR)"dma virtaddr round trip",
+                  (ULONG)buf, (ULONG)Prm_GetVirtualAddress(physaddr));
 
             Prm_FreeDMABuffer(buf, DMA_BUFFER_BYTES);
             KPrintF((CONST_STRPTR)"PCIPROBE dma free: done "
@@ -458,6 +505,10 @@ int main(void)
                     "Prm_AddIntServer returned FALSE\n");
         } else {
             KPrintF((CONST_STRPTR)"PCIPROBE intx addserver: PASS\n");
+            /* COMMAND is the low half of config longword 4: with a server
+             * the card may master the bus and pull its line. */
+            check((CONST_STRPTR)"command: memory, master, no INTx Disable",
+                  0x0006UL, Prm_ReadConfigLong(net, 4) & 0x0406UL);
 
             /* The ONE deliberately out-of-band harness step (docs/
              * pci-library.md section 6 step 4): finding the pcibridge

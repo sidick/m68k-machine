@@ -801,7 +801,7 @@ existing test and image is unchanged; `pcie` carries the board ROM of §10,
 
 | Personality | `er_Product` | Library | Status |
 |---|---:|---|---|
-| Prometheus | 6 | `prometheus.library` v3 | frozen, unchanged |
+| Prometheus | 6 | `prometheus.library` v3 | on real buses too since 3.1 (`docs/pci-library.md` §2a) |
 | pcie | **7** | `pcie.library` | this document |
 
 - Both libraries find the card by product id, so a wrong-library /
@@ -1400,7 +1400,7 @@ Amiga's own time.
 - **`INTx Disable`** of an older card is kept by the board, as the card has none: reads
   of COMMAND show it and the line is not listened to while it is set, which it is until the card's driver
   adds its server, and after a reboot again. So `pcie.library` masks an older card like any
-  other. `prometheus.library` does not know the bit, and will have to clear it.
+  other, and so does `prometheus.library` since 3.1.
 - **The log** names each older card and its line, or says that its interrupts are `LOST`,
   and why. The progress lines count the interrupts.
 - **ARM** has no such line yet. `HostLines` asks the board which line a function is on, so
@@ -1429,6 +1429,6 @@ Not proven, or not there:
   the card's first interrupt.
 - **Cards behind a bridge.** The guest has bus 0 only (§14.3). In a real PC a PCI slot is
   behind a bridge; a card passed through to QEMU can be put on bus 0.
-- **The period drivers' library.** They need `prometheus.library`, which has not run on the
-  real bus, and some need port I/O, which the bridge does not have (`docs/combined-roadmap.md`,
-  Phase 4).
+- **The period drivers.** Their library, `prometheus.library`, runs on the real bus
+  (`docs/pci-library.md` §2a), but none of them has been tried, and some need port I/O,
+  which the bridge does not have (`docs/combined-roadmap.md`, Phase 4).
