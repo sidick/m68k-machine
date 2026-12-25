@@ -1247,11 +1247,15 @@ virtio input devices it reads. `pci::hand_over` now splits the bus:
   handle (UEFI input is interactive mode's fallback, e.g. a USB keyboard
   behind an xHCI); every virtio input device (`1af4:1052`); and, since the guest has port
   I/O, any SMBus controller (class `0c05`), which reaches the PC's memory modules, clocks,
-  voltages and fans. These are
+  voltages and fans. As function 0 of several, where AMD's southbridges have had it, an SMBus controller
+  stays visible, read-only and without its ports, so that the others are not lost.
+  **Its memory registers are not shut off**, if it has any: like those of everything hidden, they are
+  within reach of a guest that knows or guesses their address (`pci_ecam.rs`). The other functions are
   **hidden** with
   `EcamBackend::hide`: its config space reads all-ones to the guest, its
   config writes are dropped and counted, it is not polled for INTx. The
-  host's own config accesses (`host_config_read`) are unaffected.
+  host's own config accesses (`host_config_read`) are unaffected. The only function of a
+  device is hidden under all eight function numbers, since it may answer to them.
 - A device whose function 0 ends up hidden, because it is kept or because
   its firmware driver will not let go, has all its functions hidden (any
   bridge among them aside), with none disconnected: a guest scan that finds function 0 absent never looks at

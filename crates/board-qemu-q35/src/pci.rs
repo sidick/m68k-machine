@@ -630,6 +630,8 @@ fn watch_lines(host: &mut EcamHost, as_old: impl Fn(Bdf) -> bool) {
 ///   input and serial devices) and every virtio input device
 ///   (`virtio_input.rs` drives them): those are hidden from the guest. So is
 ///   the chipset's SMBus controller, which nobody uses, but which can break the PC.
+///   As the first function of several, which AMD's have been, it stays visible, read-only and
+///   without its ports, or the guest would lose the others.
 /// - Bridges are never kept or hidden: they stay visible, read-only as
 ///   always (an ISA serial port's handle leads to q35's LPC bridge).
 /// - A device whose function 0 ends up hidden -- kept, or its firmware
@@ -675,7 +677,8 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
     struct Function {
         bdf: Bdf,
         name: String,
-        bridge: bool,
+        /// A bridge, or an SMBus controller that has to stay visible.
+        read_only: bool,
         kept: bool,
     }
     let mut devices: Vec<Vec<Function>> = Vec::new();
@@ -701,6 +704,7 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
             // The board's own wiring: memory modules, clocks, voltages, fans.
             let smbus = class == 0x0C
                 && host.host_config_read(bdf, 0x0A, AccessWidth::W8) == SUBCLASS_SMBUS;
+            let read_only = bridge || smbus && function == 0 && header & 0x80 != 0;
             functions.push(Function {
                 bdf,
                 name: format!(
@@ -711,8 +715,8 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
                     id & 0xFFFF,
                     id >> 16
                 ),
-                bridge,
-                kept: !bridge && (virtio_input || smbus || wanted.contains(&bdf)),
+                read_only,
+                kept: !read_only && (virtio_input || smbus || wanted.contains(&bdf)),
             });
             if function == 0 && header & 0x80 == 0 {
                 break; // single-function device
@@ -727,8 +731,8 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
     // full.
     let hide = |host: &mut EcamHost, fs: &[Function], why: &str| -> bool {
         for f in fs {
-            if f.bridge {
-                print_line(&format!("PCI: {}: bridge, visible read-only", f.name));
+            if f.read_only {
+                print_line(&format!("PCI: {}: the PC's own, visible read-only", f.name));
             } else if host.hide(f.bdf) {
                 print_line(&format!("PCI: {}: {why} (hidden from the guest)", f.name));
             } else {
@@ -773,8 +777,8 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
             if f.kept {
                 continue; // hidden in pass 2
             }
-            if f.bridge {
-                print_line(&format!("PCI: {}: bridge, visible read-only", f.name));
+            if f.read_only {
+                print_line(&format!("PCI: {}: the PC's own, visible read-only", f.name));
                 continue;
             }
             match disconnect(f.bdf) {
@@ -802,7 +806,7 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
     let guests: Vec<Bdf> = devices
         .iter()
         .flatten()
-        .filter(|f| !f.bridge && !host.is_hidden(f.bdf))
+        .filter(|f| !f.read_only && !host.is_hidden(f.bdf))
         .map(|f| f.bdf)
         .collect();
     lower_bars(host, GUEST_BUS, &guests, &pci_handles);

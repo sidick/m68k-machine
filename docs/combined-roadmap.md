@@ -164,6 +164,7 @@ If bare metal, in order of effort and reuse (original list, annotated):
 - Docs + first public release: README answering "why not WinUAE" (instant boot, no host OS, real-hardware drivers, open stack, no games by design), supported-hardware list, image downloads. The try-it image is the first artefact of this; it is built locally and not yet published anywhere.
 
 ---
+- **An SMBus interface for the Amiga side** (owner's idea, 2026-12-25; unscheduled): temperatures, fans, memory-module details. As a native device of ours, with the host doing the transfers and choosing which are allowed, reads first. Not the PC's own controller, which the board keeps from the guest since it can also rewrite memory modules and set voltages (`pcie-library.md` §14.3).
 
 ## What to do next
 

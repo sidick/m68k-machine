@@ -321,11 +321,12 @@ into config space. The root bridge's range, which is the measure for memory (§5
 the guest at some of those. So the UEFI board sizes the I/O BARs once, after it has divided
 the bus between host and guest (`EcamBackend::set_ports`), and:
 
-- a function the host keeps (the SMBus controller among them), a bridge, and anything off the guest's bus give no ports;
+- a function the host keeps, an SMBus controller, a bridge, and anything off the guest's bus give no ports;
 - no BAR below port `0x1000` counts, where a PC's own devices are;
 - a guest that moves such a BAR loses the use of it, and gains no other port. The guest's
   `RESET` puts it back, and its decoding;
-- there is room for 32 of them. The guest is not told of one too many, only the log.
+- there is room for 64 of them. The guest is not told of one too many, only the log, and
+  its function has no I/O decoding after a `RESET`.
 
 It says in the log which BARs those are. **On x86 only**: an ARM host maps I/O space into
 memory, at an address that its firmware names. The backend asks the board for two functions,

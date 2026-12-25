@@ -60,7 +60,8 @@
 //! [`EcamBackend::refused_absent_writes`]): a guest that can rewrite the
 //! host bridge or the LPC/ISA bridge can move the ECAM window, change memory
 //! decode or poke the chipset, all of which walk round the aperture
-//! allow-list above. Presence (vendor ID), base class and header type are
+//! allow-list above. So are those to an SMBus controller (class `0c05`), which reaches the
+//! PC's memory modules, clocks, voltages and fans. Presence (vendor ID), base class and header type are
 //! read live on every write and the rule fails closed. This also covers PCI-PCI bridges and root ports: programming
 //! those is firmware's job here (the guest library is flat-bus and never
 //! walks bridges), and a topology that needs the guest to do it would need
@@ -179,6 +180,7 @@ pub const LINE_REFRESH_CALLS: u32 = 4;
 const OFF_VENDOR: u16 = 0x00;
 const OFF_COMMAND: u16 = 0x04;
 const OFF_STATUS: u16 = 0x06;
+const OFF_SUBCLASS: u16 = 0x0A;
 const OFF_BASE_CLASS: u16 = 0x0B;
 const OFF_HEADER_TYPE: u16 = 0x0E;
 const OFF_INT_LINE: u16 = 0x3C;
@@ -202,7 +204,7 @@ pub struct HostLines {
 /// The first port that a card may have. Those below are the PC's own devices.
 pub const LOWEST_PORT: u16 = 0x1000;
 /// Capacity of the table of the guest's I/O BARs.
-pub const MAX_PORT_RANGES: usize = 32;
+pub const MAX_PORT_RANGES: usize = 64;
 
 /// How the board reaches PCI I/O space (module docs, "Port I/O"). It is only asked for
 /// aligned accesses to ports of the guest's functions.
@@ -221,6 +223,8 @@ struct PortRange {
     value: u32,
     /// The function decoded I/O space.
     decoded: bool,
+    /// The guest may use its ports.
+    open: bool,
     first: u16,
     last: u16,
 }
@@ -278,7 +282,8 @@ pub struct EcamBackend<M: Mmio> {
     refused_bridge_writes: u32,
     refused_absent_writes: u32,
     refused_hidden_writes: u32,
-    hidden: [Bdf; MAX_HIDDEN],
+    /// With whether it is its device's only function, which may answer as all eight.
+    hidden: [(Bdf, bool); MAX_HIDDEN],
     hidden_count: usize,
     guest_bus: Option<u8>,
     layout: Option<HostLayout>,
@@ -286,6 +291,8 @@ pub struct EcamBackend<M: Mmio> {
     ports: Option<HostPorts>,
     port_ranges: [PortRange; MAX_PORT_RANGES],
     port_range_count: usize,
+    /// By device, the functions with an I/O BAR that the table had no room for.
+    port_bars_lost: [u8; 32],
 }
 
 fn all_ones(width: AccessWidth) -> u32 {
@@ -320,7 +327,7 @@ impl<M: Mmio> EcamBackend<M> {
             refused_bridge_writes: 0,
             refused_absent_writes: 0,
             refused_hidden_writes: 0,
-            hidden: [NO_FUNCTION.bdf; MAX_HIDDEN],
+            hidden: [(NO_FUNCTION.bdf, false); MAX_HIDDEN],
             hidden_count: 0,
             guest_bus: None,
             layout: None,
@@ -331,10 +338,12 @@ impl<M: Mmio> EcamBackend<M> {
                 offset: 0,
                 value: 0,
                 decoded: false,
+                open: false,
                 first: 0,
                 last: 0,
             }; MAX_PORT_RANGES],
             port_range_count: 0,
+            port_bars_lost: [0; 32],
         };
         for w in windows {
             if w.len == 0 || w.base.checked_add(w.len).is_none() {
@@ -385,7 +394,7 @@ impl<M: Mmio> EcamBackend<M> {
         for i in 0..self.function_count {
             let IntxFunction { bdf, line, .. } = self.functions[i];
             // Bridges are not the guest's, nor for anyone here to write to.
-            if self.is_bridge(bdf) || !(as_old(bdf) || self.is_old(bdf)) {
+            if self.is_the_hosts(bdf) || !(as_old(bdf) || self.is_old(bdf)) {
                 continue;
             }
             let register = self.cfg_read(bdf, OFF_INT_LINE, AccessWidth::W8) as u8;
@@ -418,7 +427,7 @@ impl<M: Mmio> EcamBackend<M> {
             return None;
         }
         let given =
-            self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16) != 0xFFFF && !self.is_bridge(bdf);
+            self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16) != 0xFFFF && !self.is_the_hosts(bdf);
         given.then_some(bdf)
     }
 
@@ -432,6 +441,7 @@ impl<M: Mmio> EcamBackend<M> {
         let (w16, w32) = (AccessWidth::W16, AccessWidth::W32);
         self.ports = Some(ports);
         self.port_range_count = 0;
+        self.port_bars_lost = [0; 32];
         for n in 0..=u8::MAX {
             let Some(bdf) = self.guest_function(n) else {
                 continue;
@@ -456,6 +466,7 @@ impl<M: Mmio> EcamBackend<M> {
                     offset,
                     value,
                     decoded: command & COMMAND_PORTS != 0,
+                    open: false,
                     first: 0,
                     last: 0,
                 };
@@ -471,24 +482,31 @@ impl<M: Mmio> EcamBackend<M> {
         let base = bar.value & !3;
         // The upper half of the register may be missing. No PC has those ports.
         let size = !(probed & !3 | 0xFFFF_0000) + 1;
+        let open = base >= u32::from(LOWEST_PORT)
+            && base <= u32::from(u16::MAX)
+            && size <= 0x8000
+            && base & (size - 1) == 0;
         let range = PortRange {
+            open,
             first: base as u16,
             last: base.wrapping_add(size).wrapping_sub(1) as u16,
             ..bar
         };
-        let placed = base >= u32::from(LOWEST_PORT)
-            && base <= u32::from(u16::MAX)
-            && size <= 0x8000
-            && base & (size - 1) == 0;
-        if !placed {
-            return PortBar::Misplaced(base);
+        // One that is not open is kept as well, for the reset to put back.
+        match self.port_ranges.get_mut(self.port_range_count) {
+            Some(slot) => {
+                *slot = range;
+                self.port_range_count += 1;
+            }
+            None => self.port_bars_lost[usize::from(bar.bdf.device)] |= 1 << bar.bdf.function,
         }
-        let Some(slot) = self.port_ranges.get_mut(self.port_range_count) else {
-            return PortBar::NoRoom;
-        };
-        *slot = range;
-        self.port_range_count += 1;
-        PortBar::Open(range.first, range.last)
+        if !open {
+            PortBar::Misplaced(base)
+        } else if self.port_bars_lost[usize::from(bar.bdf.device)] >> bar.bdf.function & 1 != 0 {
+            PortBar::NoRoom
+        } else {
+            PortBar::Open(range.first, range.last)
+        }
     }
 
     /// COMMAND as the guest sees it. To be written back it has to be this, or an older
@@ -503,25 +521,39 @@ impl<M: Mmio> EcamBackend<M> {
     }
 
     /// Put the I/O BARs and their decoding back as [`Self::set_ports`] found them, since
-    /// the ports that the guest reaches are still those (module docs, "Port I/O").
+    /// the ports that the guest reaches are still those (module docs, "Port I/O"). A
+    /// function with a BAR that is not in the table is left without decoding.
     fn restore_port_bars(&mut self) {
-        let (w16, w32) = (AccessWidth::W16, AccessWidth::W32);
+        for n in 0..=u8::MAX {
+            if self.port_bars_lost[usize::from(n >> 3)] >> (n & 7) & 1 != 0 {
+                if let Some(bdf) = self.guest_function(n) {
+                    self.decode_ports(bdf, false);
+                }
+            }
+        }
         // Nothing is to answer at an address in between.
+        for i in 0..self.port_range_count {
+            self.decode_ports(self.port_ranges[i].bdf, false);
+        }
         for i in 0..self.port_range_count {
             let PortRange {
                 bdf, offset, value, ..
             } = self.port_ranges[i];
-            let command = self.command(bdf);
-            self.cfg_write(bdf, OFF_COMMAND, w16, command & !COMMAND_PORTS);
-            self.cfg_write(bdf, offset, w32, value);
+            self.cfg_write(bdf, offset, AccessWidth::W32, value);
         }
         for i in 0..self.port_range_count {
             let PortRange { bdf, decoded, .. } = self.port_ranges[i];
-            if decoded {
-                let command = self.command(bdf);
-                self.cfg_write(bdf, OFF_COMMAND, w16, command | COMMAND_PORTS);
+            let lost = self.port_bars_lost[usize::from(bdf.device)] >> bdf.function & 1 != 0;
+            if decoded && !lost {
+                self.decode_ports(bdf, true);
             }
         }
+    }
+
+    fn decode_ports(&mut self, bdf: Bdf, on: bool) {
+        let command = self.command(bdf) & !COMMAND_PORTS;
+        let bit = if on { COMMAND_PORTS } else { 0 };
+        self.cfg_write(bdf, OFF_COMMAND, AccessWidth::W16, command | bit);
     }
 
     /// The board's way to the ports, if the guest may reach all that `port` and `width`
@@ -531,7 +563,7 @@ impl<M: Mmio> EcamBackend<M> {
         let allowed = port & (width.bytes() as u16 - 1) == 0
             && self.port_ranges[..self.port_range_count]
                 .iter()
-                .any(|r| r.first <= port && last <= r.last);
+                .any(|r| r.open && r.first <= port && last <= r.last);
         self.ports.filter(|_| allowed)
     }
 
@@ -592,7 +624,8 @@ impl<M: Mmio> EcamBackend<M> {
     /// Take `bdf` off the guest's bus (module docs, "Functions the host
     /// keeps"). Returns `false`, hiding nothing, if the list is full -- the
     /// board must then not hand the guest the bus, since a function it is
-    /// using would stay visible.
+    /// using would stay visible. The only function of a device is hidden under all eight
+    /// numbers, as it may answer to them.
     pub fn hide(&mut self, bdf: Bdf) -> bool {
         if self.is_hidden(bdf) {
             return true;
@@ -600,7 +633,9 @@ impl<M: Mmio> EcamBackend<M> {
         if self.hidden_count == MAX_HIDDEN {
             return false;
         }
-        self.hidden[self.hidden_count] = bdf;
+        let alone =
+            bdf.function == 0 && self.cfg_read(bdf, OFF_HEADER_TYPE, AccessWidth::W8) & 0x80 == 0;
+        self.hidden[self.hidden_count] = (bdf, alone);
         self.hidden_count += 1;
         // Stop polling it: its line is the host's business now.
         let mut kept = 0;
@@ -635,7 +670,9 @@ impl<M: Mmio> EcamBackend<M> {
     /// [`Self::confine_guest_to_bus`].
     pub fn is_hidden(&self, bdf: Bdf) -> bool {
         self.guest_bus.is_some_and(|b| b != bdf.bus)
-            || self.hidden[..self.hidden_count].contains(&bdf)
+            || self.hidden[..self.hidden_count]
+                .iter()
+                .any(|&(h, alone)| h == bdf || alone && (h.bus, h.device) == (bdf.bus, bdf.device))
     }
 
     /// Guest config writes dropped because the function is hidden.
@@ -724,6 +761,13 @@ impl<M: Mmio> EcamBackend<M> {
         class == 0x06 || layout == 1 || layout == 2
     }
 
+    /// A bridge, or the chipset's SMBus controller: the PC's own, whatever the guest has.
+    fn is_the_hosts(&mut self, bdf: Bdf) -> bool {
+        self.is_bridge(bdf)
+            || self.cfg_read(bdf, OFF_BASE_CLASS, AccessWidth::W8) == 0x0C
+                && self.cfg_read(bdf, OFF_SUBCLASS, AccessWidth::W8) == 0x05
+    }
+
     /// Whether a config *write* to `bdf` must be refused.
     ///
     /// Refused: a function that does not answer (vendor `0xFFFF`: absent,
@@ -750,7 +794,7 @@ impl<M: Mmio> EcamBackend<M> {
             self.refused_absent_writes = self.refused_absent_writes.saturating_add(1);
             return true;
         }
-        if self.is_bridge(bdf) {
+        if self.is_the_hosts(bdf) {
             self.refused_bridge_writes = self.refused_bridge_writes.saturating_add(1);
             return true;
         }
@@ -1005,7 +1049,9 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
     }
 
     fn has_ports(&self) -> bool {
-        self.port_range_count != 0
+        self.port_ranges[..self.port_range_count]
+            .iter()
+            .any(|r| r.open)
     }
 
     fn port_read(&mut self, port: u16, width: AccessWidth) -> u32 {
@@ -1965,6 +2011,11 @@ mod tests {
         assert_eq!(b.config_read(bdf(0, 2, 0), 0x18, w32), 0x6001);
         assert_eq!(b.config_read(bdf(0, 2, 0), 0x24, w32), 0xFFE1);
         assert_eq!(b.config_read(bdf(0, 2, 0), OFF_COMMAND, w16) & 7, 3);
+        // One that has put a misplaced BAR where the good one is, and turned it on.
+        b.config_write(bdf(0, 5, 0), 0x10, w32, 0x6000);
+        b.config_write(bdf(0, 5, 0), OFF_COMMAND, w16, 7);
+        b.reset();
+        assert_eq!(b.config_read(bdf(0, 5, 0), 0x10, w32), 1);
         // A guest that is reset while it sizes the one at the end of the space, or has
         // only changed the upper half, and has turned decoding off.
         for value in [u32::MAX, 0x1_FFE1] {
@@ -1980,6 +2031,34 @@ mod tests {
     }
 
     #[test]
+    fn the_smbus_is_not_the_guests_though_its_siblings_are() {
+        let w16 = AccessWidth::W16;
+        let mut host = Host::default();
+        for function in [0, 1] {
+            host.function(0, 0x14, function, 0x1002, 1, true);
+            let base = 0x6000 + 0x100 * u32::from(function);
+            host.port_bar((0, 0x14, function), 0, base, 0xFF);
+        }
+        host.config.get_mut(&(0, 0x14, 0)).unwrap()[0x0A..0x0C].copy_from_slice(&[5, 0x0C]);
+        let (mut b, h) = backend(host);
+        b.confine_guest_to_bus(0);
+        let before = h.borrow().config[&(0, 0x14, 0)];
+        b.set_lines(
+            LINES_BY_REGISTER,
+            |_| true,
+            |f, _| assert_eq!(f.function, 1),
+        );
+        let mut open = Vec::new();
+        b.set_ports(PORTS, |f, _, _| open.push(f.function));
+        assert_eq!(open, [1]);
+        assert_eq!(b.port_read(0x6000, AccessWidth::W8), 0xFF);
+        assert_eq!(b.config_read(bdf(0, 0x14, 0), OFF_VENDOR, w16), 0x1002);
+        b.config_write(bdf(0, 0x14, 0), 0x90, w16, 0x1234);
+        b.reset();
+        assert_eq!(h.borrow().config[&(0, 0x14, 0)], before);
+    }
+
+    #[test]
     fn a_device_that_answers_as_every_function_has_its_ports_once_or_not_at_all() {
         for hidden in [false, true] {
             let mut host = Host::default();
@@ -1991,6 +2070,13 @@ mod tests {
             b.confine_guest_to_bus(0);
             if hidden {
                 assert!(b.hide(bdf(0, 2, 0)));
+            }
+            if hidden {
+                let alias = bdf(0, 2, 1);
+                assert_eq!(b.config_read(alias, 0, AccessWidth::W32), u32::MAX);
+                h.borrow_mut().log.clear();
+                b.config_write(alias, OFF_COMMAND, AccessWidth::W16, 0);
+                assert_eq!(b.refused_hidden_writes(), 1);
             }
             h.borrow_mut().log.clear();
             let mut open = 0;
@@ -2026,22 +2112,28 @@ mod tests {
     #[test]
     fn more_port_bars_than_fit_are_refused_and_said() {
         let mut host = Host::default();
-        for n in 0..8u8 {
+        for n in 0..16u8 {
             host.function(0, n, 0, 0x10EC, 0, false);
+            host.config.get_mut(&(0, n, 0)).unwrap()[4] = 1;
             for bar in 0..6 {
                 let at = 0x1000 + 0x100 * (u32::from(n) * 6 + bar);
                 host.port_bar((0, n, 0), bar as usize, at, 0xFF);
             }
         }
-        let (mut b, _) = backend(host);
+        let (mut b, h) = backend(host);
         b.set_ports(PORTS, |_, _, _| panic!("no function is the guest's yet"));
         b.confine_guest_to_bus(0);
         let mut refused = 0;
         b.set_ports(PORTS, |_, _, what| {
             refused += usize::from(what == PortBar::NoRoom)
         });
-        assert_eq!(refused, 48 - MAX_PORT_RANGES);
-        assert_eq!(b.port_read(0x1000 + 0x100 * 40, AccessWidth::W8), 0xFF);
+        assert_eq!(refused, 96 - MAX_PORT_RANGES);
+        assert_eq!(b.port_read(0x1000 + 0x100 * 70, AccessWidth::W8), 0xFF);
+        // What cannot be put back does not answer after a reset, all or part of it.
+        b.reset();
+        let decodes = |n: u8| h.borrow().config[&(0, n, 0)][4] & 1 != 0;
+        assert!((0..10).all(decodes));
+        assert!(!(10..16).any(decodes));
     }
 
     /// What the guest hears until every look there is has been taken.
