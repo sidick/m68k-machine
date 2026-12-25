@@ -1025,7 +1025,7 @@ from Rust with no 68k guest.
   controller:** each function with an interrupt pin is polled for config
   STATUS bit 3 (masked by COMMAND bit 10) and ORed onto INTA–D, cached and
   refreshed every 32 `intx_levels` calls because config reads on a real bus
-  are slow.
+  are slow. Cards from before PCI 2.3 have neither bit: §14.7.
 - `board-qemu-q35/src/pci.rs` is the only `unsafe` (physical-memory reads
   and volatile MMIO) and the self-check. It attaches `pcibridge`
   (`Personality::PcieDisk`), places it with the AUTOCONFIG base writes,
@@ -1377,3 +1377,48 @@ every 8 full segments, or at once when the sender sets PSH
 (its `docs/PERFORMANCE.md`). QEMU's user network rarely does (4 of 4168 data segments in the capture), so
 while it sent fewer than 8 segments at a time it waited for PrismNet's 250 ms timer. 1.0.24
 acknowledges as well when the sender has paused for 20 ms (its release notes).
+
+### 14.7 Cards older than PCI 2.3, on x86
+
+**Built 2026-12-25** (`board-qemu-q35/src/pic.rs`, `EcamBackend::set_lines`). The bits that
+§14 polls for INTx came with PCI 2.3. An older card pulls its line and says nothing
+in config space, so its interrupts were lost without a word. That is most cards from the
+Amiga's own time.
+
+- **Finding them.** Software can set `INTx Disable` (COMMAND bit 10) on the newer functions
+  only. The board tries it on each function the guest gets, once firmware's driver has let
+  go of it, and puts COMMAND back.
+- **Seeing the line.** A PC also brings its PCI lines to the old pair of 8259 interrupt
+  controllers. Firmware chooses the input and writes it to the function's `Interrupt Line`
+  register, and the 8259 tells whether an input is up even while it is masked. So the
+  board masks everything, handles nothing and reads the levels, every fifth
+  `intx_levels` call (about 0.3 ms). Only functions that need it are watched this way. The I/O
+  APIC would need ACPI's `_PRT`, which is a program to be interpreted.
+- **Setting up.** The inputs must be level-triggered. OVMF leaves the 8259 unused and
+  edge-triggered, with an old interrupt still caught in it, so the board sets it up afresh
+  (only if every input is masked) and then sets the inputs that functions are on.
+- **The log** names each older card and its line, or says that its interrupts are `LOST`,
+  and why. The progress lines count the interrupts.
+- **ARM** has no such line yet. `HostLines` asks the board which line a function is on, so
+  the interrupt controller's pending bits can take the same place.
+
+**Proven in QEMU only, with newer cards taken for old ones**, as QEMU has none so old. In CI,
+`edu` has to raise and drop its line on the 8259, twice. By hand, `interrupts = lines` in
+`M68K.CFG` takes every card for an old one and offers no messages: `CARDS=old
+scripts/test-q35-virtionet.sh` and `test-q35-prismnet.sh` pass that way, with Emu68's
+unmodified `virtionet.device`. The download runs at 1062 KB/s, with 1278 interrupts. A reboot in the
+middle of a download leaves the next one intact.
+
+Not proven, or not there:
+
+- **A real old card, a real PC, KVM or VFIO.** Firmware on a newer PC may not route its lines to
+  the 8259, or not say where; the log would then say `LOST`. Under VFIO, QEMU may wait for an
+  acknowledgement at the interrupt controller that this board never sends. QEMU's
+  `x-no-kvm-intx=on` should avoid that.
+- **A line shared with a function the host keeps.** If that one holds the line up, the guest is
+  interrupted over and over for nothing while one of its drivers listens.
+- **Cards behind a bridge.** The guest has bus 0 only (§14.3). In a real PC a PCI slot is
+  behind a bridge; a card passed through to QEMU can be put on bus 0.
+- **The period drivers' library.** They need `prometheus.library`, which has not run on the
+  real bus, and some need port I/O, which the bridge does not have (`docs/combined-roadmap.md`,
+  Phase 4).

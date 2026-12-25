@@ -29,7 +29,7 @@ use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 
 use machine_core::acpi::{find_ecam, EcamRegion, PhysRead};
 use machine_core::pci::{AccessWidth, Bdf, PciBackend};
-use machine_core::pci_ecam::{find_room, EcamBackend, MemWindow, Mmio};
+use machine_core::pci_ecam::{find_room, EcamBackend, HostLines, MemWindow, Mmio};
 use machine_core::pcibridge::{
     features, msg_op, msg_status, reg, status, Personality, APERTURE_BASE_OFFSET,
 };
@@ -499,8 +499,9 @@ fn offer_messages(host: &mut EcamHost) -> bool {
 
 /// The real ECAM bus for an interactive session: the same backend the
 /// self-check builds, without the self-check (which reprograms an AHCI
-/// controller that may carry the user's disk).
-pub fn guest_bus() -> Option<EcamHost> {
+/// controller that may carry the user's disk). `old_cards` are to have no message
+/// interrupts.
+pub fn guest_bus(old_cards: bool) -> Option<EcamHost> {
     let region = ecam_region()?;
     let windows = root_bridge_windows();
     let mut host = EcamBackend::new(VolatileMmio, region, &windows);
@@ -508,8 +509,40 @@ pub fn guest_bus() -> Option<EcamHost> {
         print_line("PCI: the bus does not fit the backend's tables -- guest gets no PCI");
         return None;
     }
-    offer_messages(&mut host);
+    if !old_cards {
+        offer_messages(&mut host);
+    }
     Some(host)
+}
+
+/// Watch the PC's own interrupt lines for the guest's functions older than PCI 2.3, and
+/// for those that `as_old` picks.
+fn watch_lines(host: &mut EcamHost, as_old: impl Fn(Bdf) -> bool) {
+    // Without lines there may still be functions that need them, and the log has to say so.
+    let (lines, why) = match super::pic::lines() {
+        Ok(lines) => (lines, "firmware names no usable line"),
+        Err(why) => {
+            let none = HostLines {
+                levels: || 0,
+                line_of: |_, _, _| None,
+            };
+            (none, why)
+        }
+    };
+    host.set_lines(lines, as_old, |b, line| {
+        let name = format!("{:02x}:{:02x}.{}", b.bus, b.device, b.function);
+        print_line(&match line {
+            Some(line) => format!(
+                "PCI: {name}: an older card, its interrupts come by line {line}{}",
+                if (lines.levels)() >> line & 1 != 0 {
+                    " (up already)"
+                } else {
+                    ""
+                }
+            ),
+            None => format!("PCI: {name}: an older card, and its interrupts are LOST, as {why}"),
+        });
+    });
 }
 
 /// Split the bus between the host and the guest for an interactive
@@ -537,7 +570,9 @@ pub fn guest_bus() -> Option<EcamHost> {
 /// bus. Everything the host keeps is hidden before any driver is
 /// disconnected, and a full list met later, at a refusing driver, stops
 /// before any further disconnect.
-pub fn hand_over(host: &mut EcamHost, in_use: &[Handle]) -> bool {
+///
+/// `old_cards` takes all of the guest's functions for older than PCI 2.3.
+pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> bool {
     const GUEST_BUS: u8 = 0;
     host.confine_guest_to_bus(GUEST_BUS);
     let wanted: Vec<Bdf> = in_use
@@ -693,6 +728,7 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle]) -> bool {
         .map(|f| f.bdf)
         .collect();
     lower_bars(host, GUEST_BUS, &guests, &pci_handles);
+    watch_lines(host, |_| old_cards);
     true
 }
 
@@ -754,6 +790,9 @@ pub fn run_check(all_passed: &mut bool) -> Option<EcamHost> {
     );
 
     check_through_bridge(&mut backend, region, &windows, all_passed);
+    if cfg!(target_arch = "x86_64") {
+        check_lines(region, &windows, all_passed);
+    }
 
     // After the whole check (the bus, and its borrow of the backend, is
     // gone): nothing the check did may have been refused. A refusal means
@@ -1468,6 +1507,66 @@ fn open_function(bus: &mut MachineBus, bdf: (u8, u8, u8)) -> u32 {
     let bar0 = cfg(bus, bdf, 0x10, 4, None).unwrap_or(0) & !0xF;
     put32(bus, BRIDGE_BASE + reg::APERTURE_BASE, bar0);
     command
+}
+
+/// An older card's way to interrupt: edu, taken for one, has to be seen on the PC's own
+/// line. On a bus of its own, as firmware still drives other functions here, and
+/// [`EcamBackend::set_lines`] writes to those that are not hidden.
+fn check_lines(region: EcamRegion, windows: &[MemWindow], all_passed: &mut bool) {
+    let mut host = EcamBackend::new(VolatileMmio, region, windows);
+    host.confine_guest_to_bus(region.start_bus);
+    let mut edu = None;
+    let mut hidden = true;
+    for n in 0..=u8::MAX {
+        let bdf = Bdf {
+            bus: region.start_bus,
+            device: n >> 3,
+            function: n & 7,
+        };
+        match host.host_config_read(bdf, 0, AccessWidth::W32) {
+            edu::ID => edu = Some(bdf),
+            id if id & 0xFFFF != 0xFFFF => hidden &= host.hide(bdf),
+            _ => {}
+        }
+    }
+    let passed = match edu {
+        Some(bdf) if hidden => {
+            watch_lines(&mut host, |b| b == bdf);
+            edu_by_line(&mut host, bdf)
+        }
+        _ => false,
+    };
+    report_check(
+        "PCI: edu, taken for an older card, interrupts by the PC's own line, and stops when acknowledged",
+        passed,
+        all_passed,
+    );
+}
+
+fn edu_by_line(host: &mut EcamHost, bdf: Bdf) -> bool {
+    let command = host.config_read(bdf, 4, AccessWidth::W16);
+    let on = command | COMMAND_MEMORY_MASTER;
+    host.config_write(bdf, 4, AccessWidth::W16, on);
+    let bar0 = u64::from(host.config_read(bdf, 0x10, AccessWidth::W32) & !0xF);
+    let write = |host: &mut EcamHost, register: u32| {
+        host.mem_write(bar0 + u64::from(register), AccessWidth::W32, 1);
+    };
+    let becomes = |host: &mut EcamHost, up: bool| {
+        (0..1000).any(|_| {
+            boot::stall(core::time::Duration::from_micros(10));
+            (host.intx_levels() != 0) == up
+        })
+    };
+    // Twice, as a line that is not set to tell its level would stay up after the first.
+    let passed = becomes(host, false)
+        && (0..2).all(|_| {
+            write(host, edu::RAISE);
+            let rose = becomes(host, true);
+            write(host, edu::ACKNOWLEDGE);
+            rose && becomes(host, false)
+        });
+    host.config_write(bdf, 4, AccessWidth::W16, command);
+    passed && host.line_interrupts() == 2
 }
 
 fn check_edu(bus: &mut MachineBus, bdf: (u8, u8, u8), messages: bool, all_passed: &mut bool) {

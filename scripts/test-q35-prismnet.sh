@@ -8,6 +8,9 @@
 # Needs what test-q35-virtionet.sh needs, plus a PrismNet release unpacked in
 # nondistribution/prismnet/PrismNet ($PRISMNET), from
 # https://github.com/lainejones/PrismNet/releases. Run by hand.
+#
+# CARDS=old: take every card for one from before PCI 2.3. It then interrupts by the
+# PC's own lines, not by message (docs/pcie-library.md section 14.7). x86 only.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,7 +55,13 @@ done
 grep -q "^ready" "$TMP/peer.log" || { echo "FAIL: net-http-peer.py did not start (ports $HTTP_PORT and $SINK_PORT)" >&2; exit 1; }
 
 LOG="${SERIAL_LOG:-$TMP/serial.log}"
-M68K_CFG=vm/M68K.CFG KICKSTART_ROM="$ROM" BUILD_PROFILE=release \
+cp vm/M68K.CFG "$TMP/M68K.CFG"
+KIND="MSI or MSI-X"
+if [ "${CARDS:-}" = old ]; then
+    echo "interrupts = lines" >>"$TMP/M68K.CFG"
+    KIND="older cards'"
+fi
+M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" BUILD_PROFILE=release \
     ./scripts/run-qemu-q35.sh \
     -drive "file=$TMP/boot.hdf,if=none,id=boot,format=raw" \
     -device virtio-blk-pci,drive=boot \
@@ -78,8 +87,8 @@ grep -q "^3 packets transmitted, 3 packets received" "$TMP/net.log" || fail "not
 grep -qi "$SUM" "$TMP/net.log" || fail "the downloaded file's checksum is not $SUM"
 grep -q "^sink $((UPLOAD_KB * 1024))\$" "$TMP/peer.log" || fail "the upload did not arrive whole"
 if [ "${ARCH:-x86_64}" = x86_64 ]; then
-    COUNT="$(grep -aoE '[0-9]+ MSI or MSI-X interrupt' "$LOG" | tail -1 || true)"
-    [ -n "$COUNT" ] || fail "the card did not interrupt by MSI-X"
+    COUNT="$(grep -aoE "[0-9]+ $KIND interrupt" "$LOG" | tail -1 || true)"
+    [ -n "$COUNT" ] || fail "the card sent no interrupts of the expected kind ($KIND)"
     echo "$COUNT(s) from the card"
 fi
 echo "ALL PASS: PrismNet over Emu68's virtionet.device, on QEMU's virtio-net"

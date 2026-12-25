@@ -269,6 +269,12 @@ pub trait PciBackend {
     fn take_messages(&mut self) -> u32 {
         0
     }
+
+    /// How often one of the host's own interrupt lines went up for a function older than
+    /// PCI 2.3 ([`crate::pci_ecam::HostLines`]). For the log.
+    fn line_interrupts(&self) -> u32 {
+        0
+    }
 }
 
 /// A host's PCI memory-space layout, as [`PciBackend::host_layout`] reports

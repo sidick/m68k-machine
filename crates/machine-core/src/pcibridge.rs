@@ -992,6 +992,11 @@ impl<'a> PciBridge<'a> {
         self.messages_seen
     }
 
+    /// [`PciBackend::line_interrupts`].
+    pub fn line_interrupts(&self) -> u32 {
+        self.backend.line_interrupts()
+    }
+
     /// Guest writes dropped as they would change how a function sends its
     /// messages ([`crate::msi`]).
     pub fn refused_message_writes(&self) -> u32 {

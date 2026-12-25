@@ -100,6 +100,13 @@
 //! re-entered on a stale "asserted" until the counter ran out. Functions or
 //! windows beyond the table capacities are counted, not silently dropped
 //! ([`EcamBackend::functions_truncated`], [`EcamBackend::windows_truncated`]).
+//!
+//! **Older cards** have neither bit, so nothing in config space tells that they
+//! interrupt. [`EcamBackend::set_lines`] finds them (software can set COMMAND bit 10 of
+//! the newer ones only) and watches the host's own interrupt line instead, whose level
+//! the board has to provide ([`HostLines`]): on a PC the old interrupt controller tells it.
+//! Several functions may share such a line, one of the host's among them, so it can be up
+//! when no guest function wants anything. A shared line always could.
 
 use crate::acpi::EcamRegion;
 use crate::msi::MessageTarget;
@@ -152,21 +159,39 @@ pub const MAX_HIDDEN: usize = 16;
 /// `intx_levels` calls between hardware refreshes (see the module docs).
 pub const INTX_REFRESH_CALLS: u32 = 32;
 
+/// `intx_levels` calls between looks at the host's interrupt lines: more often than config
+/// space is read, as one look tells the level of them all.
+pub const LINE_REFRESH_CALLS: u32 = 4;
+
 const OFF_VENDOR: u16 = 0x00;
 const OFF_COMMAND: u16 = 0x04;
 const OFF_STATUS: u16 = 0x06;
 const OFF_BASE_CLASS: u16 = 0x0B;
 const OFF_HEADER_TYPE: u16 = 0x0E;
+const OFF_INT_LINE: u16 = 0x3C;
 const OFF_INT_PIN: u16 = 0x3D;
 const STATUS_INTX: u32 = 1 << 3;
 const COMMAND_INTX_DISABLE: u32 = 1 << 10;
 const COMMAND_BUS_MASTER: u32 = 1 << 2;
+
+/// The host's own interrupt lines, for functions that cannot tell whether they interrupt
+/// (module docs, "Older cards"). How they are numbered is the board's business.
+#[derive(Clone, Copy)]
+pub struct HostLines {
+    /// Which lines are up now, one bit each.
+    pub levels: fn() -> u32,
+    /// Which line, below 32, a function's interrupt comes in on, from where it sits, its
+    /// pin (1 is INTA) and its `Interrupt Line` register. Called once for each function.
+    pub line_of: fn(Bdf, u8, u8) -> Option<u8>,
+}
 
 #[derive(Clone, Copy)]
 struct IntxFunction {
     bdf: Bdf,
     /// INTA = 0 .. INTD = 3 (config `Interrupt Pin` minus one).
     line: u8,
+    /// The host's line to watch, for a function that cannot tell by itself.
+    host_line: Option<u8>,
 }
 
 const NO_FUNCTION: IntxFunction = IntxFunction {
@@ -176,6 +201,7 @@ const NO_FUNCTION: IntxFunction = IntxFunction {
         function: 0,
     },
     line: 0,
+    host_line: None,
 };
 
 /// A real-ECAM [`PciBackend`].
@@ -188,6 +214,10 @@ pub struct EcamBackend<M: Mmio> {
     function_count: usize,
     cached_levels: u32,
     calls_until_refresh: u32,
+    lines: Option<HostLines>,
+    cached_lines: u32,
+    calls_until_lines: u32,
+    line_interrupts: u32,
     windows_truncated: bool,
     functions_truncated: bool,
     refused_bridge_writes: u32,
@@ -223,6 +253,10 @@ impl<M: Mmio> EcamBackend<M> {
             function_count: 0,
             cached_levels: 0,
             calls_until_refresh: 0,
+            lines: None,
+            cached_lines: 0,
+            calls_until_lines: 0,
+            line_interrupts: 0,
             windows_truncated: false,
             functions_truncated: false,
             refused_bridge_writes: 0,
@@ -266,6 +300,46 @@ impl<M: Mmio> EcamBackend<M> {
     /// slots' have come since it was last called ([`PciBackend::take_messages`]).
     pub fn set_messages(&mut self, target: MessageTarget, take: fn() -> u32) {
         self.messages = Some((target, take));
+    }
+
+    /// Watch `lines` for the guest's functions that are older than PCI 2.3, and for those
+    /// that `as_old` picks. `told` hears of each, and which line it is on: with none, its
+    /// interrupts cannot be seen.
+    ///
+    /// To find them this writes to the guest's functions, so firmware must have let go of
+    /// them, and what the host keeps must be hidden ([`Self::hide`]).
+    pub fn set_lines(
+        &mut self,
+        lines: HostLines,
+        as_old: impl Fn(Bdf) -> bool,
+        mut told: impl FnMut(Bdf, Option<u8>),
+    ) {
+        for i in 0..self.function_count {
+            let IntxFunction { bdf, line, .. } = self.functions[i];
+            // Bridges are not the guest's, nor for anyone here to write to.
+            if self.is_bridge(bdf) || !(as_old(bdf) || self.is_old(bdf)) {
+                continue;
+            }
+            let register = self.cfg_read(bdf, OFF_INT_LINE, AccessWidth::W8) as u8;
+            let host_line = (lines.line_of)(bdf, line + 1, register).filter(|l| *l < 32);
+            self.functions[i].host_line = host_line;
+            told(bdf, host_line);
+        }
+        self.lines = Some(lines);
+        self.calls_until_lines = 0;
+    }
+
+    /// Whether a function is older than PCI 2.3: software cannot set its `INTx Disable`.
+    fn is_old(&mut self, bdf: Bdf) -> bool {
+        let command = self.cfg_read(bdf, OFF_COMMAND, AccessWidth::W16);
+        if command == 0xFFFF {
+            return false; // gone
+        }
+        let other = command ^ COMMAND_INTX_DISABLE;
+        self.cfg_write(bdf, OFF_COMMAND, AccessWidth::W16, other);
+        let took = self.cfg_read(bdf, OFF_COMMAND, AccessWidth::W16) == other;
+        self.cfg_write(bdf, OFF_COMMAND, AccessWidth::W16, command);
+        !took
     }
 
     /// Functions found with an interrupt pin (what INTx polling covers).
@@ -485,6 +559,9 @@ impl<M: Mmio> EcamBackend<M> {
     /// a few calls: doorbell-heavy drivers would otherwise force a full poll
     /// per write.
     fn note_write(&mut self) {
+        if self.cached_lines != 0 {
+            self.calls_until_lines = 0;
+        }
         if self.cached_levels != 0 {
             self.calls_until_refresh = 0;
         } else {
@@ -555,6 +632,7 @@ impl<M: Mmio> EcamBackend<M> {
                             self.functions[self.function_count] = IntxFunction {
                                 bdf,
                                 line: (pin - 1) as u8,
+                                host_line: None,
                             };
                             self.function_count += 1;
                         } else {
@@ -572,7 +650,14 @@ impl<M: Mmio> EcamBackend<M> {
     fn poll_intx(&mut self) -> u32 {
         let mut levels = 0u32;
         for i in 0..self.function_count {
-            let IntxFunction { bdf, line } = self.functions[i];
+            let IntxFunction {
+                bdf,
+                line,
+                host_line,
+            } = self.functions[i];
+            if host_line.is_some() {
+                continue;
+            }
             let status = self.cfg_read(bdf, OFF_STATUS, AccessWidth::W16);
             let command = self.cfg_read(bdf, OFF_COMMAND, AccessWidth::W16);
             // An absent function reads all-ones: do not mistake that for
@@ -583,6 +668,26 @@ impl<M: Mmio> EcamBackend<M> {
             }
         }
         levels
+    }
+
+    /// As [`Self::poll_intx`], for the functions on the host's lines.
+    fn poll_lines(&mut self) -> u32 {
+        let Some(lines) = self.lines else {
+            return 0;
+        };
+        let on_lines = || {
+            let functions = &self.functions[..self.function_count];
+            functions
+                .iter()
+                .filter_map(|f| Some((f.line, f.host_line?)))
+        };
+        if on_lines().next().is_none() {
+            return 0; // nothing to look for
+        }
+        let up = (lines.levels)();
+        on_lines()
+            .filter(|(_, host_line)| up >> host_line & 1 != 0)
+            .fold(0, |levels, (line, _)| levels | 1 << line)
     }
 }
 
@@ -617,6 +722,7 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
             self.cfg_write(bdf, OFF_COMMAND, AccessWidth::W16, quiet);
         }
         self.calls_until_refresh = 0;
+        self.calls_until_lines = 0;
     }
 
     fn config_read(&mut self, bdf: Bdf, offset: u16, width: AccessWidth) -> u32 {
@@ -682,7 +788,20 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
         } else {
             self.calls_until_refresh -= 1;
         }
-        self.cached_levels
+        if self.calls_until_lines == 0 {
+            let levels = self.poll_lines();
+            let rose = (levels & !self.cached_lines).count_ones();
+            self.line_interrupts = self.line_interrupts.saturating_add(rose);
+            self.cached_lines = levels;
+            self.calls_until_lines = LINE_REFRESH_CALLS;
+        } else {
+            self.calls_until_lines -= 1;
+        }
+        self.cached_levels | self.cached_lines
+    }
+
+    fn line_interrupts(&self) -> u32 {
+        self.line_interrupts
     }
 }
 
@@ -702,6 +821,8 @@ mod tests {
         config: BTreeMap<(u8, u8, u8), [u8; 4096]>,
         mem: BTreeMap<u64, u8>,
         log: Vec<(bool, u64, u32)>, // (is_write, addr, bytes)
+        /// Functions older than PCI 2.3: COMMAND bit 10 stays clear.
+        old: Vec<(u8, u8, u8)>,
     }
 
     impl Host {
@@ -757,8 +878,11 @@ mod tests {
             let mut h = self.0.borrow_mut();
             h.log.push((true, addr, width.bytes()));
             for i in 0..width.bytes() as usize {
-                let b = (value >> (8 * i)) as u8;
+                let mut b = (value >> (8 * i)) as u8;
                 if let Some((key, off)) = h.decode(addr) {
+                    if off + i == 5 && h.old.contains(&key) {
+                        b &= !0x04;
+                    }
                     if let Some(c) = h.config.get_mut(&key) {
                         c[off + i] = b;
                     }
@@ -1368,6 +1492,108 @@ mod tests {
         let host = std::rc::Rc::new(std::cell::RefCell::new(Host::default()));
         let mut none = EcamBackend::new(Fake(host), region(), &[]);
         assert_eq!(none.host_layout(), None);
+    }
+
+    std::thread_local! {
+        static LINES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    const LINES_BY_REGISTER: HostLines = HostLines {
+        levels: || LINES.get(),
+        line_of: |_, _, register| (register != 0xFF).then_some(register),
+    };
+
+    /// A newer function on INTA, then older ones: INTB on line 11, INTC on line 10, and
+    /// INTD on no line that firmware knows of.
+    fn old_and_new() -> Host {
+        let mut host = Host::default();
+        for (dev, pin, line) in [(1, 1, 10), (2, 2, 11), (3, 3, 10), (4, 4, 0xFF)] {
+            host.function(0, dev, 0, 0x8086, pin, false);
+            host.config.get_mut(&(0, dev, 0)).unwrap()[0x3C] = line;
+            if dev != 1 {
+                host.old.push((0, dev, 0));
+            }
+        }
+        host
+    }
+
+    #[test]
+    fn older_functions_interrupt_by_the_hosts_lines() {
+        LINES.set(0);
+        let (mut b, h) = backend(old_and_new());
+        h.borrow_mut().config.get_mut(&(0, 1, 0)).unwrap()[4] = 0x06;
+        let mut told = Vec::new();
+        b.set_lines(
+            LINES_BY_REGISTER,
+            |_| false,
+            |f, l| told.push((f.device, l)),
+        );
+        assert_eq!(told, [(2, Some(11)), (3, Some(10)), (4, None)]);
+        assert_eq!(
+            h.borrow().config[&(0, 1, 0)][4..6],
+            [0x06, 0],
+            "COMMAND is as it was"
+        );
+        assert_eq!(b.intx_levels(), 0);
+
+        // Line 11 is the second function's alone.
+        LINES.set(1 << 11);
+        let seen = (0..=LINE_REFRESH_CALLS).find(|_| b.intx_levels() == 0b0010);
+        assert!(seen.is_some(), "seen within a few calls");
+        assert_eq!(b.line_interrupts(), 1);
+
+        // The driver acknowledges, by a write: seen at once.
+        LINES.set(0);
+        b.mem_write(0x8000_0000, AccessWidth::W32, 1);
+        assert_eq!(b.intx_levels(), 0);
+
+        // Line 10 goes to the older function on it. The newer one tells for itself.
+        LINES.set(1 << 10);
+        for _ in 0..=INTX_REFRESH_CALLS {
+            b.intx_levels();
+        }
+        assert_eq!(b.intx_levels(), 0b0100);
+        assert_eq!(b.line_interrupts(), 2);
+    }
+
+    #[test]
+    fn a_newer_function_can_be_taken_for_an_older_one() {
+        LINES.set(0);
+        let (mut b, h) = backend(old_and_new());
+        b.set_lines(LINES_BY_REGISTER, |f| f.device == 1, |_, _| ());
+        // Its own word no longer counts.
+        h.borrow_mut().config.get_mut(&(0, 1, 0)).unwrap()[6] = 0x08;
+        for _ in 0..=INTX_REFRESH_CALLS {
+            assert_eq!(b.intx_levels(), 0);
+        }
+        LINES.set(1 << 10);
+        for _ in 0..=LINE_REFRESH_CALLS {
+            b.intx_levels();
+        }
+        assert_eq!(b.intx_levels(), 0b0101);
+    }
+
+    #[test]
+    fn looking_for_older_functions_touches_neither_bridges_nor_the_hosts() {
+        LINES.set(!0);
+        let mut host = old_and_new();
+        host.config.get_mut(&(0, 3, 0)).unwrap()[0x0B] = 0x06; // a bridge
+        let (mut b, h) = backend(host);
+        assert!(b.hide(bdf(0, 2, 0)));
+        assert!(b.hide(bdf(0, 4, 0)));
+        h.borrow_mut().log.clear();
+        b.set_lines(LINES_BY_REGISTER, |_| false, |f, _| panic!("{f:?}"));
+        let ours = BASE + (1 << 15)..BASE + (2 << 15);
+        assert!(h
+            .borrow()
+            .log
+            .iter()
+            .all(|(w, a, _)| !w || ours.contains(a)));
+        assert_eq!(b.refused_bridge_writes(), 0);
+        // Nobody to watch a line for, so all of them up means nothing.
+        for _ in 0..=INTX_REFRESH_CALLS {
+            assert_eq!(b.intx_levels(), 0);
+        }
     }
 
     #[test]

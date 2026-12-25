@@ -482,6 +482,11 @@ board on x86, as real interrupts from real functions (`irq.rs`,
 `pcie.library` 3.1 uses it; `prometheus.library` never does.
 See `docs/pcibridge-protocol.md` §8a and `docs/pcie-library.md` §8.5.
 
+**Cards older than PCI 2.3 (2026-12-25).** No register changed. On x86 the UEFI
+board also reports the lines of functions that cannot tell in config space
+that they interrupt (`pic.rs`, `docs/pcie-library.md` §14.7). Proven in QEMU with
+newer cards taken for old ones; not on ARM yet.
+
 **Second personality (2026-12-09, host half of `docs/pcie-library.md`
 step 2).** The same card can present as AUTOCONFIG product `7`
 (`--pcibridge=pcie`) for the planned `pcie.library`; product `6`
