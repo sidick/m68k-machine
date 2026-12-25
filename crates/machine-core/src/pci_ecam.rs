@@ -60,8 +60,7 @@
 //! [`EcamBackend::refused_absent_writes`]): a guest that can rewrite the
 //! host bridge or the LPC/ISA bridge can move the ECAM window, change memory
 //! decode or poke the chipset, all of which walk round the aperture
-//! allow-list above. So are those to an SMBus controller (class `0c05`), which reaches the
-//! PC's memory modules, clocks, voltages and fans. Presence (vendor ID), base class and header type are
+//! allow-list above. Presence (vendor ID), base class and header type are
 //! read live on every write and the rule fails closed. This also covers PCI-PCI bridges and root ports: programming
 //! those is firmware's job here (the guest library is flat-bus and never
 //! walks bridges), and a topology that needs the guest to do it would need
@@ -180,7 +179,6 @@ pub const LINE_REFRESH_CALLS: u32 = 4;
 const OFF_VENDOR: u16 = 0x00;
 const OFF_COMMAND: u16 = 0x04;
 const OFF_STATUS: u16 = 0x06;
-const OFF_SUBCLASS: u16 = 0x0A;
 const OFF_BASE_CLASS: u16 = 0x0B;
 const OFF_HEADER_TYPE: u16 = 0x0E;
 const OFF_INT_LINE: u16 = 0x3C;
@@ -394,7 +392,7 @@ impl<M: Mmio> EcamBackend<M> {
         for i in 0..self.function_count {
             let IntxFunction { bdf, line, .. } = self.functions[i];
             // Bridges are not the guest's, nor for anyone here to write to.
-            if self.is_the_hosts(bdf) || !(as_old(bdf) || self.is_old(bdf)) {
+            if self.is_bridge(bdf) || !(as_old(bdf) || self.is_old(bdf)) {
                 continue;
             }
             let register = self.cfg_read(bdf, OFF_INT_LINE, AccessWidth::W8) as u8;
@@ -427,7 +425,7 @@ impl<M: Mmio> EcamBackend<M> {
             return None;
         }
         let given =
-            self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16) != 0xFFFF && !self.is_the_hosts(bdf);
+            self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16) != 0xFFFF && !self.is_bridge(bdf);
         given.then_some(bdf)
     }
 
@@ -761,13 +759,6 @@ impl<M: Mmio> EcamBackend<M> {
         class == 0x06 || layout == 1 || layout == 2
     }
 
-    /// A bridge, or the chipset's SMBus controller: the PC's own, whatever the guest has.
-    fn is_the_hosts(&mut self, bdf: Bdf) -> bool {
-        self.is_bridge(bdf)
-            || self.cfg_read(bdf, OFF_BASE_CLASS, AccessWidth::W8) == 0x0C
-                && self.cfg_read(bdf, OFF_SUBCLASS, AccessWidth::W8) == 0x05
-    }
-
     /// Whether a config *write* to `bdf` must be refused.
     ///
     /// Refused: a function that does not answer (vendor `0xFFFF`: absent,
@@ -794,7 +785,7 @@ impl<M: Mmio> EcamBackend<M> {
             self.refused_absent_writes = self.refused_absent_writes.saturating_add(1);
             return true;
         }
-        if self.is_the_hosts(bdf) {
+        if self.is_bridge(bdf) {
             self.refused_bridge_writes = self.refused_bridge_writes.saturating_add(1);
             return true;
         }
@@ -2028,34 +2019,6 @@ mod tests {
             assert_eq!(b.config_read(bdf(0, 2, 0), OFF_COMMAND, w16) & 7, 3);
         }
         assert_eq!(b.port_read(0x6000, w8), 0);
-    }
-
-    #[test]
-    fn the_smbus_is_not_the_guests_though_its_siblings_are() {
-        let w16 = AccessWidth::W16;
-        let mut host = Host::default();
-        for function in [0, 1] {
-            host.function(0, 0x14, function, 0x1002, 1, true);
-            let base = 0x6000 + 0x100 * u32::from(function);
-            host.port_bar((0, 0x14, function), 0, base, 0xFF);
-        }
-        host.config.get_mut(&(0, 0x14, 0)).unwrap()[0x0A..0x0C].copy_from_slice(&[5, 0x0C]);
-        let (mut b, h) = backend(host);
-        b.confine_guest_to_bus(0);
-        let before = h.borrow().config[&(0, 0x14, 0)];
-        b.set_lines(
-            LINES_BY_REGISTER,
-            |_| true,
-            |f, _| assert_eq!(f.function, 1),
-        );
-        let mut open = Vec::new();
-        b.set_ports(PORTS, |f, _, _| open.push(f.function));
-        assert_eq!(open, [1]);
-        assert_eq!(b.port_read(0x6000, AccessWidth::W8), 0xFF);
-        assert_eq!(b.config_read(bdf(0, 0x14, 0), OFF_VENDOR, w16), 0x1002);
-        b.config_write(bdf(0, 0x14, 0), 0x90, w16, 0x1234);
-        b.reset();
-        assert_eq!(h.borrow().config[&(0, 0x14, 0)], before);
     }
 
     #[test]

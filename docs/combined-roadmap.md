@@ -162,9 +162,9 @@ If bare metal, in order of effort and reuse (original list, annotated):
 - PCI GPU stage 2 (m68k modesetting on Radeon/Voodoo), now under the x86sume-shared rule; USB HID via xHCI on ARM bare metal; further boards by demand.
 - Recorded deferrals from Phase 3: a tap/socket `NetBackend` for the hosted runner (without it the hosted runner has no real network), SANA-II multicast.
 - Docs + first public release: README answering "why not WinUAE" (instant boot, no host OS, real-hardware drivers, open stack, no games by design), supported-hardware list, image downloads. The try-it image is the first artefact of this; it is built locally and not yet published anywhere.
+- **An SMBus interface for the Amiga side** (owner's idea, 2026-12-25; unscheduled): temperatures, fans, memory-module details. The PC's own controller is the guest's, with its ports, on the x86 UEFI board (`pcibridge-protocol.md` §5b), so a 68k driver can use it as it is.
 
 ---
-- **An SMBus interface for the Amiga side** (owner's idea, 2026-12-25; unscheduled): temperatures, fans, memory-module details. As a native device of ours, with the host doing the transfers and choosing which are allowed, reads first. Not the PC's own controller, which the board keeps from the guest since it can also rewrite memory modules and set voltages (`pcie-library.md` §14.3).
 
 ## What to do next
 

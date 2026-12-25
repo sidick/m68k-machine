@@ -1245,12 +1245,7 @@ virtio input devices it reads. `pci::hand_over` now splits the bus:
   device path and `EFI_PCI_IO_PROTOCOL.GetLocation`): the disk, the ESP,
   the GOP it presents on, and every console-input, pointer and serial
   handle (UEFI input is interactive mode's fallback, e.g. a USB keyboard
-  behind an xHCI); every virtio input device (`1af4:1052`); and, since the guest has port
-  I/O, any SMBus controller (class `0c05`), which reaches the PC's memory modules, clocks,
-  voltages and fans. As function 0 of several, where AMD's southbridges have had it, an SMBus controller
-  stays visible, read-only and without its ports, so that the others are not lost.
-  **Its memory registers are not shut off**, if it has any: like those of everything hidden, they are
-  within reach of a guest that knows or guesses their address (`pci_ecam.rs`). The other functions are
+  behind an xHCI); and every virtio input device (`1af4:1052`). These are
   **hidden** with
   `EcamBackend::hide`: its config space reads all-ones to the guest, its
   config writes are dropped and counted, it is not polled for INTx. The
@@ -1261,10 +1256,13 @@ virtio input devices it reads. `pci::hand_over` now splits the bus:
   bridge among them aside), with none disconnected: a guest scan that finds function 0 absent never looks at
   functions 1–7. Function 0 is disconnected first so that this can be
   decided before the siblings are touched.
+- **What the host keeps is what it uses, and no more** (owner's direction, 2026-12-25): the guest
+  is this machine's operating system, so it is not kept from hardware for the PC's
+  safety. The SMBus controller is the guest's, for one.
 - Bridges are never kept or hidden. They stay visible and read-only, as
   always: an ISA serial port's or PS/2 keyboard's handle leads to q35's LPC
   bridge at `00:1f.0`, and keeping it whole would take the AHCI controller
-  beside it away from the guest.
+  and SMBus beside it away from the guest.
 - Every other function is the guest's, and **firmware's driver is
   disconnected from it first** (`DisconnectController`): QEMU's trace shows
   `VirtioGpuDxe` resetting the GPU (`set_scanout res 0`, `res_unref`)
