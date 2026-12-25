@@ -1210,7 +1210,9 @@ the library keeps every firmware BAR: each gets a run of consecutive slices
 starting at its address rounded down to 512 KB (BARs sharing a run reuse
 it), and `base_address[]` is the aperture address of its first byte. The
 smallest BARs go first (since 2026-12-25), so that a big card's frame buffer
-does not take the slices another card's registers need. Serial
+does not take the slices another card's registers need. The price: a BAR of
+8 MB, the whole aperture, is mapped only if it is the only one. Before, it was
+mapped only if it came first, and then no other card had an address. Serial
 narrates the table: `aperture slice 1 -> PCI $00000080:00000000`. A BAR that
 finds no free run, or is larger than the aperture, is unmapped and narrated.
 Without `SLICES` the library falls back to the single bank, exactly as
