@@ -325,7 +325,8 @@ static BOOL slice_bar(struct PrometheusBase *base, struct PciFunction *f,
 }
 
 /* A real host's firmware has placed the BARs: learn their sizes, leave them
- * where they are, and find each a place in the aperture. Bus mastering stays
+ * where they are. map_kept_bars gives them their places in the aperture, once
+ * all are known, and turns memory decoding on for those. Bus mastering stays
  * as it was found, unlike in assign_bars: after a warm reboot it is off, and
  * a card can still have the last boot's buffers until its driver resets it.
  * Prm_AddIntServer turns it on (docs/pci-library.md section 2a). */
@@ -335,7 +336,6 @@ static void keep_bars(struct PrometheusBase *base, struct PciFunction *f)
     /* After a bridge's two BARs, or none, come its routing registers. */
     int nbars = header == 0 ? 6 : header == 1 ? 2 : 0;
     ULONG cmd = fn_cfg(base, f, PCICFG_COMMAND, 2);
-    BOOL kept = FALSE;
     int i;
 
     fn_cfg_w(base, f, PCICFG_COMMAND, 2, cmd & ~(ULONG)PCI_CMD_MEMORY);
@@ -382,26 +382,56 @@ static void keep_bars(struct PrometheusBase *base, struct PciFunction *f)
             f->BarPci[bar] = lo;
             f->BarHi[bar] = hi;
             f->BarSize[bar] = size;
-            if (!slice_bar(base, f, bar)) {
-                f->BarSize[bar] = 0;
-                why = "finds no room in the aperture";
-            }
         }
-        if (why) {
+        if (why)
             KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx "
                     "BAR%ld at PCI $%08lx:%08lx size $%06lx %s -- drivers "
                     "cannot use it\n", (ULONG)f->Bus, (ULONG)f->Dev,
                     (ULONG)f->Fn, (LONG)bar, hi, lo, size, (CONST_STRPTR)why);
-            continue;
-        }
-        kept = TRUE;
-        KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx BAR%ld "
-                "kept at PCI $%08lx:%08lx size $%06lx, CPU $%08lx\n",
-                (ULONG)f->Bus, (ULONG)f->Dev, (ULONG)f->Fn, (LONG)bar, hi,
-                lo, size, f->BarCpu[bar]);
     }
 
-    fn_cfg_w(base, f, PCICFG_COMMAND, 2, cmd | (kept ? PCI_CMD_MEMORY : 0));
+    fn_cfg_w(base, f, PCICFG_COMMAND, 2, cmd);
+}
+
+/* The smallest BAR first: the aperture is 8 MB, and one graphics card's frame
+ * buffer must not leave the registers of every other card without a place. */
+static void map_kept_bars(struct PrometheusBase *base)
+{
+    for (;;) {
+        struct PciFunction *f = NULL;
+        ULONG i, cmd;
+        int bar = 0, b;
+
+        for (i = 0; i < base->BoardCount; i++) {
+            struct PciFunction *c = &base->Boards[i];
+
+            for (b = 0; b < 6; b++)
+                if (c->BarSize[b] && !c->BarCpu[b] &&
+                    (!f || c->BarSize[b] < f->BarSize[bar])) {
+                    f = c;
+                    bar = b;
+                }
+        }
+        if (!f)
+            return;
+
+        if (!slice_bar(base, f, bar)) {
+            KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx "
+                    "BAR%ld at PCI $%08lx:%08lx size $%06lx finds no room in "
+                    "the aperture -- drivers cannot use it\n", (ULONG)f->Bus,
+                    (ULONG)f->Dev, (ULONG)f->Fn, (LONG)bar, f->BarHi[bar],
+                    f->BarPci[bar], f->BarSize[bar]);
+            f->BarSize[bar] = 0;
+            continue;
+        }
+        cmd = fn_cfg(base, f, PCICFG_COMMAND, 2);
+        fn_cfg_w(base, f, PCICFG_COMMAND, 2, cmd | PCI_CMD_MEMORY);
+        KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx BAR%ld "
+                "kept at PCI $%08lx:%08lx size $%06lx, CPU $%08lx\n",
+                (ULONG)f->Bus, (ULONG)f->Dev, (ULONG)f->Fn, (LONG)bar,
+                f->BarHi[bar], f->BarPci[bar], f->BarSize[bar],
+                f->BarCpu[bar]);
+    }
 }
 
 /* Sizes and assigns every 32-bit memory BAR of one function, ascending
@@ -950,6 +980,14 @@ static ULONG bus_to_ram(const struct PrometheusBase *base, ULONG a)
     return 0;
 }
 
+/* One block lies in one region, but that can cross 4 GiB on the bus. */
+static BOOL reachable(const struct PrometheusBase *base, APTR mem, ULONG size)
+{
+    return !base->DmaMapped ||
+           (ram_to_bus(base, (ULONG)mem) != 0 &&
+            ram_to_bus(base, (ULONG)mem + size - 1UL) != 0);
+}
+
 static APTR Prm_AllocDMABuffer(ULONG size __asm("d0"),
                                struct PrometheusBase *base __asm("a6"))
 {
@@ -960,14 +998,18 @@ static APTR Prm_AllocDMABuffer(ULONG size __asm("d0"),
 
     size = (size + 3UL) & ~3UL;
     mem = AllocMem(size, MEMF_PUBLIC);
-    /* One block lies in one region, but that can cross 4 GiB on the bus. */
-    if (mem && base->DmaMapped &&
-        (ram_to_bus(base, (ULONG)mem) == 0 ||
-         ram_to_bus(base, (ULONG)mem + size - 1UL) == 0)) {
-        KPrintF((CONST_STRPTR)"prometheus.library: no device can reach the "
-                "RAM at $%08lx -- DMA buffer refused\n", (ULONG)mem);
+    if (mem && !reachable(base, mem, size)) {
+        /* Exec gives fast RAM first. A host that has it above 4 GiB can still
+         * have chip RAM below. */
         FreeMem(mem, size);
-        return NULL;
+        mem = AllocMem(size, MEMF_PUBLIC | MEMF_CHIP);
+        if (mem && !reachable(base, mem, size)) {
+            FreeMem(mem, size);
+            mem = NULL;
+        }
+        if (!mem)
+            KPrintF((CONST_STRPTR)"prometheus.library: no free RAM that a "
+                    "device can reach -- DMA buffer refused\n");
     }
     return mem;
 }
@@ -1174,6 +1216,7 @@ LibInit(struct PrometheusBase *base __asm("d0"),
      * found, and assigning them if firmware has not. */
     read_host_layout(base);
     enumerate_bus0(base);
+    map_kept_bars(base);
 
     /* Step 5: open the aperture on them, once: as slices, or as one bank
      * over the region the library assigned from. A library before this one

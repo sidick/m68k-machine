@@ -136,14 +136,16 @@ simulated bus):
 - **BARs stay where firmware put them** (`BARS_PREASSIGNED`). The library sizes each one
   and gives it a place in the aperture, which it turns into slices
   (`docs/pcibridge-protocol.md` §5a), so 64-bit BARs are reached too, also
-  above 4 GiB. A BAR that is outside the host's window, or finds no room, has
+  above 4 GiB. The smallest BARs get their places first, so that a frame buffer does not
+  keep other cards' registers out. A BAR that is outside the host's window, or finds no room, has
   address and size 0 for a driver, and the log says why. On a real host
   that does not say all this, the library touches no BAR and none can be used.
 - **RAM has another address for a device** (`DMA_MAP`). `Prm_GetPhysicalAddress` and
   `Prm_GetVirtualAddress` go by the host's table. They return NULL for an
   address that is not in it, or is above 4 GiB on the bus: never a wrong one, which a
   device would write to. A buffer has to lie in one RAM region, as one `AllocMem`
-  block does.
+  block does. `Prm_AllocDMABuffer` takes chip RAM if the RAM it gets first is out of
+  the devices' reach, and gives NULL if that is too.
 - **`Prm_AddIntServer` turns on bus mastering and interrupts**, on any bus. The
   Prometheus API has no call for either, and its drivers know neither COMMAND
   bit. The host turns both off when the guest is reset

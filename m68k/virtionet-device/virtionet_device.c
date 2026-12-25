@@ -441,7 +441,6 @@ static BOOL post_rx_buffers(struct VNetBase *base)
         vq_push_avail(q, i);
     }
 
-    vnet_notify(q, VNET_QUEUE_RX);
     KPrintF((CONST_STRPTR)"VNETDEV: DevInit: posted %ld rx buffer(s) of "
             "%ld bytes each\n", (LONG)q->qsize, (LONG)VNET_RXBUF_SIZE);
     return TRUE;
@@ -1512,6 +1511,9 @@ DevInit(struct VNetBase *base __asm("d0"),
     wr_u8(base->CommonCfg + VCFG_DEVICE_STATUS,
           VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER |
           VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK);
+    /* Of the buffers posted above. Not sooner: before DRIVER_OK the device
+     * must not be notified. */
+    vnet_notify(&base->rxq, VNET_QUEUE_RX);
 
     base->HasRings = TRUE;
     base->Ready = TRUE;
