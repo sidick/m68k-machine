@@ -1915,7 +1915,7 @@ impl<'a> MachineBus<'a> {
     /// Whether `address` falls inside `pcibridge`'s configured AUTOCONFIG
     /// window, and if so, the board-relative offset -- the input to
     /// [`pcibridge::PciBridge::read`]/[`pcibridge::PciBridge::write`], and
-    /// what [`Self::pcibridge_aperture_sized`] narrows further into an
+    /// what [`Self::pcibridge_sized`] narrows further into an
     /// aperture offset. `None` whenever no card is attached
     /// ([`Self::pcibridge_window`] is `None` until [`Self::with_pcibridge`]
     /// has run *and* AUTOCONFIG has placed the board) or the address
@@ -1924,7 +1924,7 @@ impl<'a> MachineBus<'a> {
     /// Subtract-and-compare against the cached window rather than a
     /// `board_at` scan -- this is the one `*_target` helper called from
     /// outside `read_byte`/`write_byte`'s own single-scan device match
-    /// ([`Self::pcibridge_aperture_sized`], reached from `read_word`/
+    /// ([`Self::pcibridge_sized`], reached from `read_word`/
     /// `read_long`/`write_word`/`write_long` before those fall back to
     /// byte decomposition), so it still needs to answer in isolation
     /// without a `board_at` result already in hand -- `docs/
@@ -1938,24 +1938,22 @@ impl<'a> MachineBus<'a> {
         Some(address - base)
     }
 
-    /// The BAR-aperture-relative offset a naturally-aligned `width`
-    /// access at `address` reaches, if `pcibridge` is attached and the
-    /// access lies entirely within its aperture (`docs/
-    /// pcibridge-protocol.md` §5's landed sized-aperture prerequisite --
-    /// virtio's modern spec requires natural-width field access). `None`
-    /// in every other case -- misaligned, inside the register file
-    /// instead of the aperture, or no card attached -- and the caller
-    /// falls through to the ordinary byte-decomposition path in every
+    /// The board-relative offset of a naturally-aligned `width` access at `address`
+    /// that `pcibridge` is to take whole: one to its BAR aperture or its port window
+    /// (`docs/pcibridge-protocol.md` §5 and §5b; virtio's modern spec requires
+    /// natural-width field access, and so do most cards' ports). `None`
+    /// in every other case -- misaligned, inside the register file, or no card attached
+    /// -- and the caller falls through to the ordinary byte-decomposition path in every
     /// one of those, an intentional behavior-preserving fallback (module
     /// docs' "everything else... stays byte-granular"), not merely a
     /// convenience.
-    fn pcibridge_aperture_sized(&self, address: u32, width: pci::AccessWidth) -> Option<u32> {
+    fn pcibridge_sized(&self, address: u32, width: pci::AccessWidth) -> Option<u32> {
         if !address.is_multiple_of(width.bytes()) {
             return None;
         }
         let offset = self.pcibridge_target(address)?;
-        (offset >= pcibridge::APERTURE_BASE_OFFSET)
-            .then(|| offset - pcibridge::APERTURE_BASE_OFFSET)
+        let card = self.pcibridge.as_ref()?;
+        card.takes_sized(offset).then_some(offset)
     }
 
     /// Decode a CIA access. CIA-A occupies odd addresses, CIA-B even
@@ -2104,7 +2102,7 @@ impl<'a> MachineBus<'a> {
         {
             return self.read_custom_word(address);
         }
-        // The fast path, before `pcibridge_aperture_sized` (moved after
+        // The fast path, before `pcibridge_sized` (moved after
         // it, `docs/bus-fast-path-plan.md` §3.3 -- that check used to run
         // first here and was, unconditionally, a full `board_at` scan on
         // every word access, the single largest bus item in the full
@@ -2125,9 +2123,9 @@ impl<'a> MachineBus<'a> {
         // pcibridge-protocol.md` §5). Only the aperture range takes this
         // path; the register file stays byte-granular through the
         // ordinary fallback below, unchanged.
-        if let Some(k) = self.pcibridge_aperture_sized(address, pci::AccessWidth::W16) {
+        if let Some(k) = self.pcibridge_sized(address, pci::AccessWidth::W16) {
             if let Some(dev) = &mut self.pcibridge {
-                return dev.read_aperture_sized(k, pci::AccessWidth::W16) as u16;
+                return dev.read_sized(k, pci::AccessWidth::W16) as u16;
             }
         }
         let hi = self.read_byte(address) as u16;
@@ -2138,7 +2136,7 @@ impl<'a> MachineBus<'a> {
     /// Read one big-endian 32-bit longword, composed from four byte reads.
     pub fn read_long(&mut self, address: u32) -> u32 {
         // Fast path first -- see `read_word`'s matching comment on why
-        // trying it ahead of `pcibridge_aperture_sized` is safe.
+        // trying it ahead of `pcibridge_sized` is safe.
         if let Some((region, off)) = self.fast_region(address) {
             if let Some(bytes) = region.get(off..off + 4) {
                 return u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
@@ -2146,9 +2144,9 @@ impl<'a> MachineBus<'a> {
         }
         // Same sized-aperture path as `read_word`, one width-4 backend
         // access instead of four width-1s.
-        if let Some(k) = self.pcibridge_aperture_sized(address, pci::AccessWidth::W32) {
+        if let Some(k) = self.pcibridge_sized(address, pci::AccessWidth::W32) {
             if let Some(dev) = &mut self.pcibridge {
-                return dev.read_aperture_sized(k, pci::AccessWidth::W32);
+                return dev.read_sized(k, pci::AccessWidth::W32);
             }
         }
         let hi = self.read_word(address) as u32;
@@ -2346,9 +2344,9 @@ impl<'a> MachineBus<'a> {
         }
         // `pcibridge`'s BAR aperture, before the byte-decomposition
         // fallback -- see `read_word`'s matching arm for why.
-        if let Some(k) = self.pcibridge_aperture_sized(address, pci::AccessWidth::W16) {
+        if let Some(k) = self.pcibridge_sized(address, pci::AccessWidth::W16) {
             if let Some(dev) = &mut self.pcibridge {
-                dev.write_aperture_sized(k, pci::AccessWidth::W16, value as u32);
+                dev.write_sized(k, pci::AccessWidth::W16, value as u32);
                 // A sized aperture write cannot change INTx state today --
                 // no device behind any BAR has real function logic yet
                 // (`crate::pci::VirtioNetStub`'s own module docs), so
@@ -2384,9 +2382,9 @@ impl<'a> MachineBus<'a> {
         }
         // Same sized-aperture path as `write_word`, one width-4 backend
         // access instead of decomposing further.
-        if let Some(k) = self.pcibridge_aperture_sized(address, pci::AccessWidth::W32) {
+        if let Some(k) = self.pcibridge_sized(address, pci::AccessWidth::W32) {
             if let Some(dev) = &mut self.pcibridge {
-                dev.write_aperture_sized(k, pci::AccessWidth::W32, value);
+                dev.write_sized(k, pci::AccessWidth::W32, value);
                 // See `write_word`'s matching arm: future-proofing only,
                 // nothing behind a BAR can change INTx state yet.
                 if dev.irq_pending() {

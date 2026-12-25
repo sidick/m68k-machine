@@ -51,14 +51,15 @@ struct PciFunction {
 
     /* Where each memory BAR is (docs/pci-library.md section 2): its PCI
      * bus address (BarHi:BarPci), its size, and the CPU address a driver
-     * uses. BarSize and BarCpu are 0 for one that cannot be used: an I/O
-     * BAR, an unimplemented one, one there was no room for. BarHi is only
-     * ever nonzero for a 64-bit BAR a real host's firmware put above
-     * 4 GiB. */
+     * uses. BarSize and BarCpu are 0 for one that cannot be used: an
+     * unimplemented one, one there was no room for, an I/O BAR on a host without
+     * port I/O. BarHi is only ever nonzero for a 64-bit BAR a real host's firmware
+     * put above 4 GiB. For an I/O BAR, BarIo is set and BarPci is a port. */
     ULONG BarPci[6];
     ULONG BarHi[6];
     ULONG BarSize[6];
     ULONG BarCpu[6];
+    BOOL BarIo[6];
 
     /* Somebody has written COMMAND, or added a server, since the board was
      * last nobody's: it reads as it is. Until then, or a driver claims the
@@ -94,6 +95,7 @@ struct PrometheusBase {
 
     struct ConfigDev *Card;     /* ours until expunge: release_card */
     UBYTE *RegisterBase;        /* pcibridge board's cd_BoardAddr */
+    APTR PortCpuBase;           /* where port 0 is; NULL: no port I/O */
     APTR ApertureCpuBase;       /* RegisterBase + PCIB_APERTURE_OFFSET */
 
     struct PciFunction *Boards; /* AllocMem'd once, PRM_MAX_BOARDS entries */

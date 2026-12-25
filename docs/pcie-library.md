@@ -1249,12 +1249,16 @@ virtio input devices it reads. `pci::hand_over` now splits the bus:
   **hidden** with
   `EcamBackend::hide`: its config space reads all-ones to the guest, its
   config writes are dropped and counted, it is not polled for INTx. The
-  host's own config accesses (`host_config_read`) are unaffected.
+  host's own config accesses (`host_config_read`) are unaffected. The only function of a
+  device is hidden under all eight function numbers, since it may answer to them.
 - A device whose function 0 ends up hidden, because it is kept or because
   its firmware driver will not let go, has all its functions hidden (any
   bridge among them aside), with none disconnected: a guest scan that finds function 0 absent never looks at
   functions 1–7. Function 0 is disconnected first so that this can be
   decided before the siblings are touched.
+- **What the host keeps is what it uses, and no more** (owner's direction, 2026-12-25): the guest
+  is this machine's operating system, so it is not kept from hardware for the PC's
+  safety. The SMBus controller is the guest's, for one.
 - Bridges are never kept or hidden. They stay visible and read-only, as
   always: an ISA serial port's or PS/2 keyboard's handle leads to q35's LPC
   bridge at `00:1f.0`, and keeping it whole would take the AHCI controller
@@ -1436,5 +1440,7 @@ Not proven, or not there:
 - **Cards behind a bridge.** The guest has bus 0 only (§14.3). In a real PC a PCI slot is
   behind a bridge; a card passed through to QEMU can be put on bus 0.
 - **The period drivers.** Their library, `prometheus.library`, runs on the real bus
-  (`docs/pci-library.md` §2a). The one tried, for the RTL8139, needs port I/O, which the
-  bridge does not have (§2b there; `docs/combined-roadmap.md`, Phase 4).
+  (`docs/pci-library.md` §2a). One has been tried and runs in QEMU, for the RTL8139 (§2b there).
+- **Port I/O by this library.** The bridge has a port window on x86 since 2026-12-25
+  (`docs/pcibridge-protocol.md` §5b), and `prometheus.library` uses it. This library
+  still leaves I/O BARs alone, and `legacy_io` is 0: no driver for it has needed them.

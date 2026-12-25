@@ -177,7 +177,7 @@ Anything not listed reads `0` and discards writes.
 | `0x1C` | `INTX_STATUS` | u32 | R | live `INTA`–`INTD` line levels (bits 0–3) ORed with `INTX_TEST`'s own bits, recomputed on every read — never stored, never latched (§8). Writes discarded |
 | `0x20` | `INTX_ENABLE` | u32 | RW | mask of which `INTX_STATUS` bits assert `INT2`; only bits 0–3 are writable, the rest always read `0` and discard writes (§8) |
 | `0x24` | `INTX_TEST` | u32 | RW | diagnostic line assertion ORed straight into `INTX_STATUS`, so the `INTx`-to-`INT2` routing is provable before any device has real function logic; only bits 0–3 are writable (§8) |
-| `0x28` | `FEATURES` | u32 | R | what the host has decided about PCI memory and DMA — bit 0 `HOST_WINDOW`, bit 1 `BARS_PREASSIGNED`, bit 2 `DMA_MAP` (§4a); bit 3 `SLICES`, which this card always sets (§5a); bit 4 `MESSAGES` (§8a). **Reads `0` on a card or host that does not implement it**, which is the legacy contract |
+| `0x28` | `FEATURES` | u32 | R | what the host has decided about PCI memory and DMA — bit 0 `HOST_WINDOW`, bit 1 `BARS_PREASSIGNED`, bit 2 `DMA_MAP` (§4a); bit 3 `SLICES`, which this card always sets (§5a); bit 4 `MESSAGES` (§8a), bit 5 `PORTS` (§5b). **Reads `0` on a card or host that does not implement it**, which is the legacy contract |
 | `0x2C` | `WINDOW_BASE` | u32 | R | base of the PCI memory window the guest may use (valid with `HOST_WINDOW`) |
 | `0x30` | `WINDOW_LEN` | u32 | R | its length, clipped so `base + len <= 2^32` |
 | `0x34` | `DMA_COUNT` | u32 | R | number of valid `DMA_TABLE` entries (`0` unless `DMA_MAP`) |
@@ -193,6 +193,7 @@ Anything not listed reads `0` and discards writes.
 | `0xA8` | `MSG_ENABLE` | u32 | RW | which `MSG_PENDING` bits assert `INT2` |
 | `0xAC` | `MSG_TEST` | u32 | W | diagnostic: a 1 acts like a message for that slot, if a function holds it. Reads `0` |
 | `0x100`–`0x17F` | `SLICE_TABLE` | 16 × 8 B | RW | per slice: `base_hi`, `base_lo` (u32 each, big-endian lanes), the 64-bit PCI address the slice starts at. Byte-writable; takes effect on the next aperture access |
+| `0x400000`–`0x40FFFF` | port window | — | RW (byte, word, long) | PCI I/O space, with `PORTS` (§5b) |
 | `0x800000`–`0xFFFFFF` | BAR aperture | — | RW (byte, word, long — §5) | 8 MB banked window into PCI memory space (§5) |
 
 Driver-side (stage 2) config-cycle shape:
@@ -305,6 +306,32 @@ own address decoding, not a statement about the bus behind it, and on a
 backend whose memory space is all 32-bit it is merely a more flexible
 bank. A library that never sets `SLICE_CONTROL` (`prometheus.library` on a simulated bus, or
 `pcie.library` on a card without the bit) sees exactly §5.
+
+## 5b. The port window
+
+With `FEATURES` bit 5 `PORTS`, byte `k` of the 64 KB at `0x400000` is port `k` of PCI I/O
+space. It is not banked. Widths and byte order are the aperture's (§5): an aligned word or
+long is one access of that width, and the driver swaps. Without the bit it reads `0` and
+discards writes, as before.
+
+**The guest reaches only the ports of its own functions' I/O BARs.** Any other port reads
+all-ones and discards writes, and nothing reaches the hardware. On a PC the rest of that space
+is the host's: interrupt controllers, power management, the reset port, a second way
+into config space. The root bridge's range, which is the measure for memory (§5), would let
+the guest at some of those. So the UEFI board sizes the I/O BARs once, after it has divided
+the bus between host and guest (`EcamBackend::set_ports`), and:
+
+- a function the host keeps, a bridge, and anything off the guest's bus give no ports;
+- no BAR below port `0x1000` counts, where a PC's own devices are;
+- a guest that moves such a BAR loses the use of it, and gains no other port. The guest's
+  `RESET` puts it back, and its decoding;
+- there is room for 64 of them. The guest is not told of one too many, only the log, and
+  its function has no I/O decoding after a `RESET`.
+
+It says in the log which BARs those are. **On x86 only**: an ARM host maps I/O space into
+memory, at an address that its firmware names. The backend asks the board for two functions,
+a read and a write (`HostPorts`), so that is what ARM would add. The hosted runner's simulated bus
+has no ports.
 
 The register file now runs to `0x17F`; everything up to the aperture at
 `0x800000` that is not listed in §4 still reads `0` and discards writes.

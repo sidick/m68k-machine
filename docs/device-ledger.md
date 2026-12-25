@@ -483,6 +483,13 @@ board on x86, as real interrupts from real functions (`irq.rs`,
 `pcie.library` 3.1 uses it; `prometheus.library` never does.
 See `docs/pcibridge-protocol.md` §8a and `docs/pcie-library.md` §8.5.
 
+**Port I/O (2026-12-25).** `FEATURES` bit 5 `PORTS`: PCI I/O space in 64 KB at
+`0x400000`, for the ports of the guest's own functions' I/O BARs and no others. The UEFI
+board has it on x86, not on ARM yet; the hosted virtual bus has none. `prometheus.library`
+3.3 uses it, `pcie.library` does not. With it a driver from the Prometheus' own time runs
+as released, `openpci_8139.device` of 2005 (`docs/pci-library.md` §2b). New shared drivers
+still do no port I/O (the rule above): ARM does not have it. See `docs/pcibridge-protocol.md` §5b.
+
 **Cards older than PCI 2.3 (2026-12-25).** No register changed. On x86 the UEFI
 board also reports the lines of functions that cannot tell in config space
 that they interrupt (`pic.rs`, `docs/pcie-library.md` §14.7). Proven in QEMU with

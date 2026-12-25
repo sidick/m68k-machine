@@ -72,17 +72,17 @@ struct Library *UtilityBase;
 const char LibName[] = "prometheus.library";
 
 /* Contract question decided, not guessed silently: the task brief gave
- * the id-string CONTENT ("prometheus.library 3.2 (25.12.2026)
+ * the id-string CONTENT ("prometheus.library 3.3 (25.12.2026)
  * m68k-machine\r\n") without the "$VER: " lead-in, but every sibling
  * library/card in this project (rtgboard_card.c's own LibIdString) and
  * the AmigaOS version-string convention itself (the string `version`
  * greps for) carry that prefix. Added it here rather than deviating
  * from every other id string in the tree. */
 static const char LibIdString[] =
-    "$VER: prometheus.library 3.2 (25.12.2026) m68k-machine\r\n";
+    "$VER: prometheus.library 3.3 (25.12.2026) m68k-machine\r\n";
 
 #define LIBVERSION  3
-#define LIBREVISION 2   /* written by LibInit; the Resident has no field for it */
+#define LIBREVISION 3   /* written by LibInit; the Resident has no field for it */
 
 /* ---- PCI config-space layout constants used only during LibInit's own
  * enumeration/BAR-assignment walk (not part of the public API, so not
@@ -103,6 +103,7 @@ static const char LibIdString[] =
 #define PCI_CMD_INTX_DISABLE 0x0400U /* PCI 2.3 */
 
 #define PCI_HEADER_MULTIFUNCTION 0x80U
+#define PCI_CLASS_BRIDGE 0x06U
 
 #define PCI_BAR_IO_SPACE     0x1U  /* bit 0 */
 #define PCI_BAR_TYPE_SHIFT   1
@@ -206,6 +207,9 @@ static void read_host_layout(struct PrometheusBase *base)
 {
     ULONG features = rd_reg(base, PCIB_FEATURES);
     ULONG i, n;
+
+    if (features & PCIB_FEAT_PORTS)
+        base->PortCpuBase = (APTR)(base->RegisterBase + PCIB_PORT_OFFSET);
 
     if (features & (PCIB_FEAT_HOST_WINDOW | PCIB_FEAT_DMA_MAP)) {
         ULONG start = rd_reg(base, PCIB_WINDOW_BASE);
@@ -324,6 +328,72 @@ static BOOL slice_bar(struct PrometheusBase *base, struct PciFunction *f,
     return FALSE;
 }
 
+/* The I/O BARs of a function, where firmware put them. A driver gets an address for them
+ * like for any other: its ports are in the bridge's port window. Memory decoding
+ * is not touched. Decoding goes for all I/O BARs of a function at once, so if it was
+ * off and one is where the PC's own ports are, all stay off. */
+static void keep_ports(struct PrometheusBase *base, struct PciFunction *f,
+                       int nbars)
+{
+    ULONG cmd = fn_cfg(base, f, PCICFG_COMMAND, 2);
+    BOOL some = FALSE, unplaced = FALSE;
+    int i;
+
+    if (!base->PortCpuBase)
+        return;
+
+    fn_cfg_w(base, f, PCICFG_COMMAND, 2, cmd & ~(ULONG)PCI_CMD_IO);
+    for (i = 0; i < nbars; i++) {
+        UWORD off = (UWORD)(PCICFG_BAR0 + i * 4);
+        ULONG lo = fn_cfg(base, f, off, 4), port = lo & ~3UL, mask, size;
+
+        if (!(lo & PCI_BAR_IO_SPACE)) {
+            /* A 64-bit BAR's upper half can look like one. */
+            if (((lo >> PCI_BAR_TYPE_SHIFT) & PCI_BAR_TYPE_MASK) ==
+                PCI_BAR_TYPE_64BIT)
+                i++;
+            continue;
+        }
+        fn_cfg_w(base, f, off, 4, 0xFFFFFFFFUL);
+        mask = fn_cfg(base, f, off, 4) & ~3UL;
+        fn_cfg_w(base, f, off, 4, lo);
+        if (mask == 0)
+            continue; /* unimplemented */
+
+        /* The upper half of the register may be missing. */
+        size = ~(mask | 0xFFFF0000UL) + 1UL;
+        if (port < PCIB_PORT_LOWEST || port >= PCIB_PORT_BYTES ||
+            size > PCIB_PORT_BYTES - port) {
+            unplaced = TRUE;
+            KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx "
+                    "BAR%ld has its I/O ports at $%lx, where the host lets "
+                    "nobody -- drivers cannot use it\n", (ULONG)f->Bus,
+                    (ULONG)f->Dev, (ULONG)f->Fn, (LONG)i, port);
+            continue;
+        }
+        some = TRUE;
+        f->BarIo[i] = TRUE;
+        f->BarPci[i] = port;
+        f->BarSize[i] = size;
+        f->BarCpu[i] = (ULONG)base->PortCpuBase + port;
+    }
+
+    if (unplaced && !(cmd & PCI_CMD_IO)) {
+        for (i = 0; i < nbars; i++)
+            if (f->BarIo[i])
+                f->BarSize[i] = f->BarCpu[i] = 0;
+        some = FALSE;
+    }
+    fn_cfg_w(base, f, PCICFG_COMMAND, 2, some ? cmd | PCI_CMD_IO : cmd);
+
+    for (i = 0; i < nbars; i++)
+        if (f->BarIo[i] && f->BarSize[i])
+            KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx "
+                    "BAR%ld: I/O ports $%04lx size $%lx, CPU $%08lx\n",
+                    (ULONG)f->Bus, (ULONG)f->Dev, (ULONG)f->Fn, (LONG)i,
+                    f->BarPci[i], f->BarSize[i], f->BarCpu[i]);
+}
+
 /* A real host's firmware has placed the BARs: learn their sizes, leave them
  * where they are. map_kept_bars gives them their places in the aperture, once
  * all are known, and turns memory decoding on for those. Bus mastering stays
@@ -335,10 +405,15 @@ static void keep_bars(struct PrometheusBase *base, struct PciFunction *f)
     UBYTE header = (UBYTE)(fn_cfg(base, f, PCICFG_HEADER_TYPE, 1) & 0x7F);
     /* After a bridge's two BARs, or none, come its routing registers. */
     int nbars = header == 0 ? 6 : header == 1 ? 2 : 0;
-    ULONG cmd = fn_cfg(base, f, PCICFG_COMMAND, 2);
+    ULONG cmd;
     BOOL unplaced = FALSE;
     int i;
 
+    /* A bridge's are the host's, as is its COMMAND. */
+    if (header == 0 && f->Class != PCI_CLASS_BRIDGE)
+        keep_ports(base, f, nbars);
+
+    cmd = fn_cfg(base, f, PCICFG_COMMAND, 2);
     fn_cfg_w(base, f, PCICFG_COMMAND, 2, cmd & ~(ULONG)PCI_CMD_MEMORY);
 
     for (i = 0; i < nbars; i++) {
@@ -350,7 +425,7 @@ static void keep_bars(struct PrometheusBase *base, struct PciFunction *f)
 
         lo = fn_cfg(base, f, off, 4);
         if (lo & PCI_BAR_IO_SPACE)
-            continue;
+            continue; /* keep_ports' */
         is64 = ((lo >> PCI_BAR_TYPE_SHIFT) & PCI_BAR_TYPE_MASK) ==
                PCI_BAR_TYPE_64BIT;
         if (is64 && i + 1 >= nbars)
@@ -403,7 +478,8 @@ static void keep_bars(struct PrometheusBase *base, struct PciFunction *f)
                 "off by firmware, and stays off: drivers can use none of its "
                 "BARs\n", (ULONG)f->Bus, (ULONG)f->Dev, (ULONG)f->Fn);
         for (i = 0; i < 6; i++)
-            f->BarSize[i] = 0;
+            if (!f->BarIo[i])
+                f->BarSize[i] = 0;
     }
     fn_cfg_w(base, f, PCICFG_COMMAND, 2, cmd);
 }
@@ -478,8 +554,8 @@ static void assign_bars(struct PrometheusBase *base, struct PciFunction *f,
                          PCIB_OP_READ, 0);
 
         if (orig & PCI_BAR_IO_SPACE) {
-            /* I/O BAR: never assigned (no I/O aperture on this
-             * machine, docs/pci-library.md section 2). */
+            /* I/O BAR: never assigned, as no simulated bus has port I/O
+             * (docs/pci-library.md section 2). */
             continue;
         }
 
@@ -1115,7 +1191,8 @@ static APTR Prm_GetVirtualAddress(APTR addr __asm("d0"),
             const struct PciFunction *f = &base->Boards[i];
 
             for (b = 0; b < 6; b++)
-                if (f->BarSize[b] && f->BarHi[b] == 0 && a >= f->BarPci[b] &&
+                if (f->BarSize[b] && !f->BarIo[b] && f->BarHi[b] == 0 &&
+                    a >= f->BarPci[b] &&
                     a - f->BarPci[b] < f->BarSize[b])
                     return (APTR)(f->BarCpu[b] + (a - f->BarPci[b]));
         }

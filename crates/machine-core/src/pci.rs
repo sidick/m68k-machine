@@ -190,6 +190,23 @@ pub trait PciBackend {
     /// [`Self::mem_read`].
     fn mem_write(&mut self, addr: u64, width: AccessWidth, value: u32);
 
+    /// Whether the guest can reach any port of PCI I/O space here. `false` (the
+    /// default) is a bus without port I/O.
+    fn has_ports(&self) -> bool {
+        false
+    }
+
+    /// Read from PCI I/O space, same contract as [`Self::mem_read`].
+    fn port_read(&mut self, port: u16, width: AccessWidth) -> u32 {
+        let _ = port;
+        all_ones(width)
+    }
+
+    /// Write to PCI I/O space, same contract as [`Self::mem_write`].
+    fn port_write(&mut self, port: u16, width: AccessWidth, value: u32) {
+        let _ = (port, width, value);
+    }
+
     /// The bus's reset line. When it returns, no function the guest had writes to memory
     /// or interrupts, whatever it was doing.
     fn reset(&mut self);
