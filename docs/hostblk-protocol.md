@@ -304,7 +304,7 @@ native blocks.
 | Read, 256 KB | 22 MB/s | over 380 MB/s | 114 MB/s |
 
 DiskSpeed counts bytes in 32 bits, which wrap at about 537 MB/s, so the last row's middle figure is
-not exact. With the PC emulated as well (x86, one run), 32 KB reads went at 18 MB/s and 256 KB
+not exact. Runs on a busier computer read 32 KB blocks at 110 to 120 MB/s. With the PC emulated as well (x86, one run), 32 KB reads went at 18 MB/s and 256 KB
 ones at 56, against about 4 and 8 for `sata.device`; small transfers still lose some time there.
 None of this is a real PC.
 
