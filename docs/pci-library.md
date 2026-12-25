@@ -59,8 +59,8 @@ What the SDK pins down, and this stage treats as normative:
   `PRM_FunctionNumber` `0x6EDA0007`, the `PRM_MemoryAddrX`/
   `PRM_MemorySizeX` last-nybble guarantee, `PRM_BoardOwner`'s
   lock semantics).
-- **The byte-order presentation** (§3) — the autodoc documents it with
-  worked examples, so it is not inferred from any implementation.
+- **The byte-order presentation** (§3): here the autodoc is wrong about the
+  SDK's own library, and the library counts.
 
 **Licensing firewall, recorded per the project's standing rule:**
 
@@ -71,6 +71,9 @@ What the SDK pins down, and this stage treats as normative:
   into this repository; the library's own headers are written fresh
   against the specification (the amirfb/P96 precedent, except that
   P96's SDK was BSD-2 and copyable — this one is reference-only).
+- The SDK's `prometheus.library` 3.0 binary (2752 bytes) was disassembled on
+  2026-12-25 to learn what it does where the autodoc and period drivers disagree.
+  The facts are in §2b and §3; no code was taken.
 - `jeperk/OpenPCI`'s own code (openpci.library sources) is
   **LGPL-2.1**: read as an oracle for how the wrapper calls
   prometheus.library, never copied or translated.
@@ -156,6 +159,14 @@ simulated bus):
   **A driver that uses DMA before that, or without a server at all, must
   set COMMAND bit 2 itself.** This was a choice between two risks: a driver whose DMA
   does nothing, or a card that writes over the new boot's memory.
+- **Bus mastering reads as on before it is**, but only for somebody looking over the bus
+  (§2b): until COMMAND is written, a server is added, or a driver claims the board
+  (`PRM_BoardOwner`). A driver that has claimed its board sees the real bit, so one that turns
+  mastering on if it is off does so, and one that changes another bit does not turn it on by
+  writing back what it read. Once the board is given back it is as before. **A driver should
+  claim its board before it touches COMMAND:** the library cannot tell one that has not from
+  somebody looking over the bus. The log says once for each card that the bit is only shown
+  as on.
 - **`Prm_RemIntServer`** sets the function's `INTx Disable` when its last server
   goes, and before the server leaves the chain.
 
@@ -182,53 +193,67 @@ this library in place of `pcie.library` (one of them a boot,
   (`docs/pcie-library.md` §14.6). A warm reboot in the middle of a download left the
   next one intact, on x86, on ARM and with `CARDS=old`.
 
-**Not proven:** any driver from the Prometheus' own time, and any real card.
+**Not proven:** any real card. A driver from the time gets as far as §2b says.
 
-## 3. The byte-order contract — the part that must not be tidied
+## 2b. What a period driver found (2026-12-25)
 
-The SDK autodoc defines the presentation with a worked example
-(vendor `$5678`, device `$1234` — i.e. config longword 0 is the value
-`$12345678`):
+`openpci_8139.device` 1.2 (2005) with its `openpci.library` 2.1, both by Benjamin Vernoux,
+on QEMU's RTL8139. `openpci.library` runs on `prometheus.library`, so this was the first
+software of the time to call ours. Three things stopped it:
+
+1. **Config words and bytes were in the wrong place** (§3). Fixed in 3.2.
+2. **Bus mastering was not on.** The SDK's library writes 7 to every function's COMMAND at
+   start-up (I/O, memory, master). `openpci.library` looks at that bit once, as it scans, and
+   takes a card without it for one that cannot do it: "No Bus Master capable". Fixed in
+   3.2: on a real host the bit reads as set until a driver claims the card (§2a has the
+   rule). It is not really on before that, for the reason there.
+3. **It wants the card's port I/O window.** The SDK's library gives an I/O BAR an address like
+   any other, as its bridge has a window for port I/O. Ours gives 0, and the driver
+   then reports no card. **Not fixed:** the `pcibridge` card has no port I/O.
+
+With a trial library that gave the card's memory BAR in the place of its I/O BAR
+(an RTL8139 has the same registers in both), the unmodified driver worked: PrismNet got its
+address by DHCP, downloaded with the right checksum at about 660 KB/s, and uploaded. So
+port I/O is all this driver still needs.
+
+## 3. The byte order of config space
+
+Offsets are PCI's own, and values are the CPU's:
 
 ```
+vendor $5678, device $1234, so config longword 0 is $12345678
+
 Prm_ReadConfigLong(board, 0) == $12345678
-Prm_ReadConfigWord(board, 0) == $1234     /* the DEVICE id */
-Prm_ReadConfigWord(board, 2) == $5678     /* the VENDOR id */
-Prm_ReadConfigByte(board, 0) == $12
-Prm_ReadConfigByte(board, 1) == $34
-Prm_ReadConfigByte(board, 2) == $56
-Prm_ReadConfigByte(board, 3) == $78
+Prm_ReadConfigWord(board, 0) == $5678     /* the VENDOR id */
+Prm_ReadConfigWord(board, 2) == $1234     /* the DEVICE id */
+Prm_ReadConfigByte(board, 0) == $78
+Prm_ReadConfigByte(board, 3) == $12
 ```
 
-That is: **each aligned config longword is presented as a big-endian
-image of its decoded value.** `Prm_ReadConfigWord(0)` returns the
-*device* ID even though PCI puts the vendor ID at offset 0 — the
-era's warts-and-all contract, and period drivers depend on it. Over
-the value-carrying `pcibridge` shim this reduces to an offset swap
-within the longword:
+Writes likewise: the word at 4 is COMMAND. This is what `pcibridge`'s `CFG_DATA` carries, and
+what `pcie.library` gives.
 
-```
-Prm_ReadConfigLong(b, o)  = cfg_read(width 4, o & ~3)
-Prm_ReadConfigWord(b, o)  = cfg_read(width 2, (o & ~1) ^ 2)
-Prm_ReadConfigByte(b, o)  = cfg_read(width 1, o ^ 3)
-```
+**The SDK's autodoc says otherwise.** Its worked example has the device id in word 0, a
+big-endian picture of each longword. The library was built to that until 3.2, and called it a
+contract not to be tidied. But the SDK's own library 3.0 reads a word at the plain offset and
+swaps its two bytes, and reads a byte at the plain offset. `openpci.library` relies on
+it: it reads COMMAND at 4.
 
-writes symmetric. On the machine's virtio-net stub (`1af4:1041`) the
-falsifiable consequences the probe tool asserts are:
+**Library 3.2 needs `virtionet.device` 1.2 or later.** Driver 1.1 and older read config bytes by
+the old order, so with library 3.2 they do not find their card's registers. Driver 1.2 reads
+longs only, and runs with older libraries too.
+
+On the machine's virtio-net stub (`1af4:1041`) the probe tool asserts:
 
 ```
 Prm_ReadConfigLong(net, 0) == $10411AF4
-Prm_ReadConfigWord(net, 0) == $1041   /* device — would be $1AF4 if tidied */
-Prm_ReadConfigWord(net, 2) == $1AF4   /* vendor */
-Prm_ReadConfigByte(net, 3) == $F4
+Prm_ReadConfigWord(net, 0) == $1AF4   /* vendor — $1041 by the autodoc */
+Prm_ReadConfigWord(net, 2) == $1041   /* device */
+Prm_ReadConfigByte(net, 3) == $10
 ```
 
-Any wrong-endian or "corrected" implementation fails at least one of
-these with a different concrete value, which is the property stage 2's
-bar demands.
-
 **Recorded assumption for the Phase 4 rig:** sub-width offsets are
-aligned down (`o & ~1` for words) before the swap. The autodoc only
+aligned down (`o & ~1` for words). The autodoc only
 shows aligned examples; what real bridge hardware does with a
 misaligned word offset is unverified. Flagged for the hardware
 conformance rig rather than guessed silently.
@@ -383,7 +408,8 @@ of complaint.
   boots the patched HDF with `--pcibridge`; the serial log carries the
   library's init chain (`PCIB_VERSION 2 confirmed`, both topology
   functions found, `00:01.0 BAR0 -> PCI $20000000 size $004000`), all
-  seven byte-order assertions passing with the §3 concrete values, the
+  seven byte-order assertions passing (since 3.2 with §3's values, before with the
+  autodoc's), the
   BAR range/translation cross-checks, the aperture master-abort
   all-ones read, DMA identity, `observed INTA via INT2 (count 1)`, and
   `PCIPROBE result: ALL PASS` with no ` FAIL` line anywhere. The test

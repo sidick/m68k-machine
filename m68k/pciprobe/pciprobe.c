@@ -296,29 +296,51 @@ int main(void)
     KPrintF((CONST_STRPTR)"PCIPROBE find virtio-net: PASS board $%08lx\n",
             (ULONG)net);
 
-    /* ---- Step 4: the byte-order assertions (docs/pci-library.md
-     * section 3). Each aligned config longword is presented as a
-     * big-endian image of its DECODED value -- so
-     * Prm_ReadConfigWord(net, 0) reads back the DEVICE id (it would
-     * read the vendor id if this presentation were "tidied" to match
-     * real PCI's little-endian byte order, and a wrong-endian
-     * implementation fails these with a different concrete value
-     * again -- that is the whole point of asserting them here rather
-     * than trusting the accessor). */
+    /* ---- Step 4: the byte-order assertions (docs/pci-library.md section
+     * 3): PCI's own offsets, as in the SDK's library, and not the swapped ones
+     * of its autodoc, by which word 0 would be the device id. */
     check((CONST_STRPTR)"byteorder cfglong@0",
           0x10411AF4UL, Prm_ReadConfigLong(net, 0));
-    check((CONST_STRPTR)"byteorder cfgword@0 (device)",
-          0x1041UL, (ULONG)Prm_ReadConfigWord(net, 0));
-    check((CONST_STRPTR)"byteorder cfgword@2 (vendor)",
-          0x1AF4UL, (ULONG)Prm_ReadConfigWord(net, 2));
+    check((CONST_STRPTR)"byteorder cfgword@0 (vendor)",
+          0x1AF4UL, (ULONG)Prm_ReadConfigWord(net, 0));
+    check((CONST_STRPTR)"byteorder cfgword@2 (device)",
+          0x1041UL, (ULONG)Prm_ReadConfigWord(net, 2));
     check((CONST_STRPTR)"byteorder cfgbyte@0",
-          0x10UL, (ULONG)Prm_ReadConfigByte(net, 0));
+          0xF4UL, (ULONG)Prm_ReadConfigByte(net, 0));
     check((CONST_STRPTR)"byteorder cfgbyte@1",
-          0x41UL, (ULONG)Prm_ReadConfigByte(net, 1));
+          0x1AUL, (ULONG)Prm_ReadConfigByte(net, 1));
     check((CONST_STRPTR)"byteorder cfgbyte@2",
-          0x1AUL, (ULONG)Prm_ReadConfigByte(net, 2));
+          0x41UL, (ULONG)Prm_ReadConfigByte(net, 2));
     check((CONST_STRPTR)"byteorder cfgbyte@3",
-          0xF4UL, (ULONG)Prm_ReadConfigByte(net, 3));
+          0x10UL, (ULONG)Prm_ReadConfigByte(net, 3));
+
+    /* On, or said to be (section 2a): period software takes a card without
+     * it for one that cannot do it. Whoever claims the board sees the truth,
+     * which on a real host is whatever firmware left: reported, not judged. */
+    check((CONST_STRPTR)"command reads as bus master",
+          0x0004UL, (ULONG)Prm_ReadConfigWord(net, 0x04) & 0x0004UL);
+    {
+        struct TagItem own[2];
+
+        own[0].ti_Tag = PRM_BoardOwner; own[0].ti_Data = (ULONG)&g_intx_state;
+        own[1].ti_Tag = TAG_DONE;       own[1].ti_Data = 0;
+        if (Prm_SetBoardAttrsTagList(net, own) != 1) {
+            g_all_pass = 0;
+            KPrintF((CONST_STRPTR)"PCIPROBE claim: FAIL, somebody has it\n");
+        } else {
+            ULONG cmd = (ULONG)Prm_ReadConfigWord(net, 0x04);
+
+            KPrintF((CONST_STRPTR)"PCIPROBE command, claimed: bus master bit "
+                    "$%04lx\n", cmd & 0x0004UL);
+            /* A write, with nothing changed, and the board given back: the
+             * next to look must find what the first did. */
+            Prm_WriteConfigWord(net, (UWORD)cmd, 0x04);
+            own[0].ti_Data = 0;
+            Prm_SetBoardAttrsTagList(net, own);
+            check((CONST_STRPTR)"command, given back: reads as bus master",
+                  0x0004UL, (ULONG)Prm_ReadConfigWord(net, 0x04) & 0x0004UL);
+        }
+    }
 
     /* ---- Step 5: BAR0. --------------------------------------------- */
     {
