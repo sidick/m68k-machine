@@ -336,6 +336,7 @@ static void keep_bars(struct PrometheusBase *base, struct PciFunction *f)
     /* After a bridge's two BARs, or none, come its routing registers. */
     int nbars = header == 0 ? 6 : header == 1 ? 2 : 0;
     ULONG cmd = fn_cfg(base, f, PCICFG_COMMAND, 2);
+    BOOL refused = FALSE;
     int i;
 
     fn_cfg_w(base, f, PCICFG_COMMAND, 2, cmd & ~(ULONG)PCI_CMD_MEMORY);
@@ -383,13 +384,25 @@ static void keep_bars(struct PrometheusBase *base, struct PciFunction *f)
             f->BarHi[bar] = hi;
             f->BarSize[bar] = size;
         }
-        if (why)
+        if (why) {
+            refused = TRUE;
             KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx "
                     "BAR%ld at PCI $%08lx:%08lx size $%06lx %s -- drivers "
                     "cannot use it\n", (ULONG)f->Bus, (ULONG)f->Dev,
                     (ULONG)f->Fn, (LONG)bar, hi, lo, size, (CONST_STRPTR)why);
+        }
     }
 
+    /* Decoding goes for all BARs of a function at once. If its firmware left it
+     * off, a refused BAR may never have been placed, and would answer at an
+     * address that is another's. */
+    if (refused && !(cmd & PCI_CMD_MEMORY)) {
+        KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx was left "
+                "off by firmware, and stays off: drivers can use none of its "
+                "BARs\n", (ULONG)f->Bus, (ULONG)f->Dev, (ULONG)f->Fn);
+        for (i = 0; i < 6; i++)
+            f->BarSize[i] = 0;
+    }
     fn_cfg_w(base, f, PCICFG_COMMAND, 2, cmd);
 }
 

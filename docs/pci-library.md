@@ -138,7 +138,8 @@ simulated bus):
   (`docs/pcibridge-protocol.md` §5a), so 64-bit BARs are reached too, also
   above 4 GiB. The smallest BARs get their places first, so that a frame buffer does not
   keep other cards' registers out. A BAR that is outside the host's window, or finds no room, has
-  address and size 0 for a driver, and the log says why. On a real host
+  address and size 0 for a driver, and the log says why. So have all BARs of a card
+  with a refused one, if firmware left its memory decoding off. On a real host
   that does not say all this, the library touches no BAR and none can be used.
 - **RAM has another address for a device** (`DMA_MAP`). `Prm_GetPhysicalAddress` and
   `Prm_GetVirtualAddress` go by the host's table. They return NULL for an
