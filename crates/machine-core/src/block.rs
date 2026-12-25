@@ -34,13 +34,14 @@ pub trait BlockDevice {
 
     /// Read consecutive sectors, as many as `buf` holds, in one go. `false`: not done, for any
     /// reason, and the caller is to read them one by one, which finds out which one is bad.
+    /// `buf` may hold anything then.
     /// For a store where each call costs much, such as UEFI's.
     fn read_sectors(&mut self, _lba: u64, _buf: &mut [u8]) -> bool {
         false
     }
 
-    /// Write consecutive sectors, as [`BlockDevice::read_sectors`] reads them. Some may have
-    /// been written when it returns `false`; writing them again does no harm.
+    /// Write consecutive sectors, as [`BlockDevice::read_sectors`] reads them. Any of them may
+    /// have been written when it returns `false`, those after a bad one too.
     fn write_sectors(&mut self, _lba: u64, _buf: &[u8]) -> bool {
         false
     }

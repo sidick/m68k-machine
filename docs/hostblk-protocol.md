@@ -277,7 +277,9 @@ call stack.
 `BlockDevice::read_sectors`/`write_sectors` get the guest's buffer itself.
 They may decline, as the default does, and then the sectors go one by one.
 So they do when a transfer fails, which is how `COMPLETION_ACTUAL` still
-counts the sectors before the bad one.
+counts the sectors before the bad one. **What lies past `COMPLETION_ACTUAL` after an `IO_ERROR`
+is undefined**, as with any controller that does DMA: a read may have changed the rest of the
+buffer, and a write some of the later sectors.
 
 ### 9a. Speed on the UEFI board
 

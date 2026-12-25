@@ -1558,6 +1558,9 @@ mod tests {
         }
         fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> bool {
             let can = self.can(lba, buf.len());
+            if !can {
+                buf.fill(0xEE); // as a controller may leave it
+            }
             for (i, b) in buf.chunks_mut(SECTOR_BYTES).enumerate().filter(|_| can) {
                 b.copy_from_slice(&self.disk.sectors[lba as usize + i]);
             }
