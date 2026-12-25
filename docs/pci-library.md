@@ -137,8 +137,8 @@ simulated bus):
   and gives it a place in the aperture, which it turns into slices
   (`docs/pcibridge-protocol.md` §5a), so 64-bit BARs are reached too, also
   above 4 GiB. A BAR that is outside the host's window, or finds no room, has
-  address and size 0 for a driver, and the log says why. With `HOST_WINDOW` alone
-  the library places BARs as in §2, but in that window.
+  address and size 0 for a driver, and the log says why. On a real host
+  that does not say all this, the library touches no BAR and none can be used.
 - **RAM has another address for a device** (`DMA_MAP`). `Prm_GetPhysicalAddress` and
   `Prm_GetVirtualAddress` go by the host's table. They return NULL for an
   address that is not in it, or is above 4 GiB on the bus: never a wrong one, which a
@@ -169,6 +169,9 @@ this library in place of `pcie.library` (one of them a boot,
   host's (`--pcibridge-layout=host`), with `PCIProbe`
   (`…_prometheus_library_follows_a_host_layout`) and with our `virtionet.device`
   (`…_virtionet_device_runs_on_a_host_layout`).
+- Hosted: driver and library leave at a memory flush and come back
+  (`…_virtionet_device_survives_a_memory_flush`). Until 3.1 the library kept its claim
+  on the board when it left, and could not be opened again before a reboot.
 - By hand, in QEMU (`LIBRARY=prometheus`): `scripts/test-q35-virtionet.sh` on x86 and ARM, and
   `scripts/test-q35-prismnet.sh`, a TCP/IP stack over our `virtionet.device` on QEMU's
   virtio-net card, on x86. Both also with `CARDS=old`. PrismNet's downloads ran at about

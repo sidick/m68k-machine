@@ -194,6 +194,15 @@ fn virtionet_hd_image() -> String {
     fixture("M68K_TEST_VIRTIONET_HDF", "m68k-machine-virtionet.hdf")
 }
 
+/// The same image, but `VNetTest` runs twice with `Avail FLUSH` between them:
+/// `RELOAD=1 scripts/patch-virtionet-hdf.sh`.
+fn virtionet_reload_hd_image() -> String {
+    fixture(
+        "M68K_TEST_VIRTIONET_RELOAD_HDF",
+        "m68k-machine-virtionet-reload.hdf",
+    )
+}
+
 /// The `virtionet.device`/`SanaConform` patched HDF (`docs/virtionet.md`
 /// §9's SANA-II conformance gate) -- the same `amibake` base as
 /// `hd_image()`, patched by `scripts/patch-sanaconform-hdf.sh`: installs
@@ -2463,6 +2472,61 @@ fn kickstart_3_2_2_a1200_virtionet_first_packet_round_trip() {
 #[ignore = "requires a user-supplied Kickstart ROM and the patched virtionet HDF on disk; run with --ignored"]
 fn kickstart_3_2_2_a1200_virtionet_device_runs_on_a_host_layout() {
     run_virtionet(true);
+}
+
+/// A memory flush sends the driver and `prometheus.library` away, and both must come
+/// back: the driver stops its card before it gives up the buffers, and the library
+/// gives back its board, without which it would not find one again.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched virtionet HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_virtionet_device_survives_a_memory_flush() {
+    let rom = kickstart_a1200();
+    let hd = virtionet_reload_hd_image();
+    if !have_fixtures(&[&rom, &hd]) {
+        return;
+    }
+    let log = std::env::temp_dir().join(format!(
+        "machine-hosted-kickstart-virtionet-reload-{}.serial.log",
+        std::process::id()
+    ));
+    let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
+        "--rom",
+        &rom,
+        "--hostblk",
+        &hd,
+        "--pcibridge",
+        "--pcibridge-layout=host",
+        "--max-frames",
+        "3000",
+        "--max-instructions",
+        "2000000000",
+        "--serial-log",
+        log.to_str().unwrap(),
+        "--inspect",
+    ])
+    .unwrap();
+    eprintln!("exit: {status:?}\n{stdout}");
+    let serial = std::fs::read_to_string(&log).unwrap_or_else(|e| panic!("read {log:?}: {e}"));
+    for marker in [
+        "prometheus.library: LibInit complete",
+        "VNETTEST opendevice: PASS",
+        "VNETTEST s2_broadcast: expected $00000000 got $00000000 PASS",
+        "VNETTEST result: ALL PASS",
+    ] {
+        assert_eq!(
+            serial.matches(marker).count(),
+            2,
+            "{marker:?} must come once before the flush and once after:\n{serial}"
+        );
+    }
+    assert!(!serial.contains(" FAIL"), "{serial}");
+    assert!(
+        stdout.contains("pcibridge net harness: 2 frame(s) transmitted by the guest"),
+        "{stdout}"
+    );
+    let _ = std::fs::remove_file(&log);
 }
 
 /// Step 6 of issue #18, the real compatibility proof: Emu68's own,

@@ -1186,11 +1186,13 @@ static BPTR VNetExpungeInternal(struct VNetBase *base)
     }
 
     if (base->HasRings) {
-        base->Ready = FALSE; /* whatever comes of it, no more opens */
         if (base->IntServerAdded) {
             Prm_RemIntServer(base->Board, &base->IntServer);
             base->IntServerAdded = FALSE;
         }
+        /* Whatever comes of it, no more opens. Not before the server is gone:
+         * it would no longer answer the card, whose line would stay up. */
+        base->Ready = FALSE;
 
         /* A device still running would go on writing into the buffers: stay,
          * with them, and try again at the next expunge. */

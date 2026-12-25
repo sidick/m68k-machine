@@ -20,6 +20,7 @@
 #include <exec/types.h>
 #include <exec/libraries.h>
 #include <exec/execbase.h>
+#include <libraries/configvars.h>
 
 #include "pcibridge_card.h"
 
@@ -85,19 +86,19 @@ struct PrometheusBase {
     struct ExecBase *ExecBase;
     APTR SegList;               /* APTR, not BPTR -- see LibInit's comment */
 
+    struct ConfigDev *Card;     /* ours until expunge: release_card */
     UBYTE *RegisterBase;        /* pcibridge board's cd_BoardAddr */
     APTR ApertureCpuBase;       /* RegisterBase + PCIB_APERTURE_OFFSET */
 
     struct PciFunction *Boards; /* AllocMem'd once, PRM_MAX_BOARDS entries */
     ULONG BoardCount;           /* functions actually recorded, <= PRM_MAX_BOARDS */
 
-    /* The PCI memory BARs live in: the library's own 8 MB, or on a real
-     * host the window that host names (section 2a). */
-    ULONG WindowBase;
+    /* On a real host the BARs are its firmware's, within the window it names
+     * (section 2a). Otherwise the library places them in its own 8 MB. */
+    BOOL  HostLayout;
+    BOOL  NoPlacement;          /* a real host that does not say: none usable */
+    ULONG WindowBase;           /* HostLayout only, both */
     ULONG WindowLast;           /* its last byte, so it may end at 4 GiB */
-    BOOL  RealHost;             /* it told of its window or its DMA map */
-    BOOL  HostLayout;           /* the host placed the BARs: keep them */
-    BOOL  NoPlacement;          /* its window makes no sense: touch nothing */
 
     /* The aperture's slices, on such a host only (docs/pcibridge-
      * protocol.md section 5a). SliceCount 0: one bank. SliceEnd is one past
