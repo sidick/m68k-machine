@@ -2723,6 +2723,29 @@ fn kickstart_3_2_2_a1200_emu68_virtionet_device_runs_on_the_board_rom_library() 
     );
 }
 
+/// A program file whose init is a `bsr.l` into its second hunk, where 1 is returned. So it
+/// starts only if `HUNK_RELRELOC32` is applied. It has an advisory hunk as well.
+fn far_module() -> Vec<u8> {
+    let mut code = vec![0x4A, 0xFC];
+    // rt_MatchTag, rt_EndSkip; flags, version, type, priority; name, id, init
+    for long in [0u32, 34, 0x0101_0000, 0, 0, 26] {
+        code.extend(long.to_be_bytes());
+    }
+    code.extend([0x61, 0xFF, 0, 0, 0, 0, 0x4E, 0x75, 0, 0]);
+    let mut file = Vec::new();
+    let mut longs = |v: &[u32]| file.extend(v.iter().flat_map(|l| l.to_be_bytes()));
+    longs(&[0x3F3, 0, 2, 0, 1, 9, 1, 0x3E9, 9]);
+    longs(&Vec::from_iter(
+        code.chunks(4)
+            .map(|c| u32::from_be_bytes(c.try_into().unwrap())),
+    ));
+    longs(&[0x3EC, 5, 0, 2, 6, 14, 18, 22, 0]);
+    longs(&[0x3FD, 0x0001_0001, 0x001C_0000]); // one, against hunk 1, at 28; the end
+    longs(&[0x2000_1234, 1, 0xFFFF_FFFF, 0x3F2]);
+    longs(&[0x3E9, 1, 0x7001_4E75, 0x3F2]); // moveq #1,d0; rts
+    file
+}
+
 /// `docs/boot-modules.md`: the board ROM starts drivers that the host shows it, before
 /// DOS. Two real ones start, with no file of theirs on the disk, and what is damaged is
 /// refused and does not keep the others from starting.
@@ -2747,6 +2770,9 @@ fn kickstart_3_2_2_a1200_board_rom_starts_drivers_before_dos() {
     wild[table + 12..table + 16].fill(0x7F);
     std::fs::write(path("wild.device"), wild).unwrap();
 
+    std::fs::write(path("far.device"), far_module()).unwrap();
+
+    let far = path("far.device");
     let (cut, text, wild, log) = (
         path("cut.device"),
         path("text.device"),
@@ -2754,7 +2780,7 @@ fn kickstart_3_2_2_a1200_board_rom_starts_drivers_before_dos() {
         path("serial.log"),
     );
     let mut args = vec!["--rom", &rom, "--hostblk", &hd, "--pcibridge=pcie"];
-    for module in [&cut, &sata, &text, &wild, &net] {
+    for module in [&cut, &sata, &text, &wild, &far, &net] {
         args.extend(["--boot-module", module]);
     }
     args.extend(["--max-frames", "900", "--serial-log", &log]);
@@ -2769,6 +2795,7 @@ fn kickstart_3_2_2_a1200_board_rom_starts_drivers_before_dos() {
         "boot.modules: sata.device: started",
         "boot.modules: text.device: NOT started: not a program file",
         "boot.modules: wild.device: NOT started: a relocation is wrong",
+        "boot.modules: far.device: started",
         "boot.modules: virtionet.device: started",
     ] {
         let at = serial[from..].find(marker);

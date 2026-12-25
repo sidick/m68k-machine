@@ -110,7 +110,9 @@ impl Config {
             };
             match (k, v.as_str(), flag) {
                 ("interactive", _, Some(f)) => cfg.interactive = f,
-                ("disk", "writable" | "rw", _) => cfg.disk_writable = true,
+                ("disk", "writable" | "rw", _) => {
+                    (cfg.disk_writable, cfg.guest_disk) = (true, false);
+                }
                 ("disk", "guest", _) => cfg.guest_disk = true,
                 ("module", path, _) => match read_module(&mut fs, path) {
                     Ok(module) => {
@@ -124,7 +126,9 @@ impl Config {
                         "M68K.CFG: module {path:?} NOT loaded: {why}"
                     )),
                 },
-                ("disk", "read-only" | "readonly" | "ro", _) => cfg.disk_writable = false,
+                ("disk", "read-only" | "readonly" | "ro", _) => {
+                    (cfg.disk_writable, cfg.guest_disk) = (false, false);
+                }
                 ("interrupts", "lines", _) => cfg.old_cards = true,
                 ("interrupts", "best", _) => cfg.old_cards = false,
                 ("pci", "prometheus", _) => cfg.prometheus = true,

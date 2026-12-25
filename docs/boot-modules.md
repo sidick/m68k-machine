@@ -35,7 +35,9 @@ yet; `timer.device`, `expansion.library` and `FileSystem.resource` are.
 
 **What is refused**, with a line on serial saying why, and its memory freed: a file that
 is damaged or no program, one with overlays or chip RAM hunks, one with no `Resident`,
-one with `RTF_AFTERDOS`, and one whose init returns 0. The others start all the same.
+one with `RTF_AFTERDOS`, and one with `RTF_AUTOINIT` that exec could not start. The others
+start all the same. One with an init of its own that returns 0 is reported, and keeps its
+memory: it may have declined, or it may have no base to return.
 
 ## 2. The store
 
@@ -65,7 +67,9 @@ disk = guest
   this repository: `scripts/build-emu68-sata.sh` builds it.
 - `disk = guest`: the host looks for no Amiga disk and serves none. It also gives away the
   controller that it started from, as the board, the ROM and the drivers are in memory by then.
-  So a PC with one disk works. **With a driver missing or failing, nothing boots.**
+  So a PC with one disk works. If the board can tell that no driver will start (no
+  Kickstart, no PCI, `pci = prometheus`, no module that could be read), it serves the disk
+  after all and says so. **When a driver starts but does not find the disk, nothing boots.**
 - `module` without `disk = guest` starts drivers for what the host does not use.
 - A disk must have an RDB, or a partition with one: MBR type `0x76`, or GPT type
   `3F82EEBC-87C9-4097-8165-89D6540557C0`. The try-it VM image has the latter.

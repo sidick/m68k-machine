@@ -84,8 +84,10 @@ struct Image {
     ULONG start[MAX_HUNKS + 1]; /* of each, and the end of the last */
 };
 
-/* Apply one table: groups of count, target hunk, offsets; a count of 0 ends it. */
-static BOOL relocate(struct File *f, const struct Image *im, ULONG hunk, ULONG width)
+/* Apply one table: groups of count, target hunk, offsets; a count of 0 ends it.
+ * `relative`: the longword is to be the distance from itself. */
+static BOOL relocate(struct File *f, const struct Image *im, ULONG hunk, ULONG width,
+                     BOOL relative)
 {
     ULONG begin = f->at, size = im->start[hunk + 1] - im->start[hunk];
 
@@ -98,11 +100,12 @@ static BOOL relocate(struct File *f, const struct Image *im, ULONG hunk, ULONG w
         if (f->bad || target >= im->hunks)
             return FALSE;
         while (count--) {
-            ULONG at = get(f, width);
+            ULONG at = get(f, width), *where;
 
             if (f->bad || (at & 1) || size < 4 || at > size - 4)
                 return FALSE;
-            *(ULONG *)(im->mem + im->start[hunk] + at) += (ULONG)im->mem + im->start[target];
+            where = (ULONG *)(im->mem + im->start[hunk] + at);
+            *where += (ULONG)im->mem + im->start[target] - (relative ? (ULONG)where : 0);
         }
     }
     if ((f->at - begin) & 2)
@@ -170,12 +173,13 @@ static const char *load(struct File *f, struct Image *im)
             }
             break;
         case HUNK_RELOC32:
-            if (!filled || !relocate(f, im, hunk, 4))
+            if (!filled || !relocate(f, im, hunk, 4, FALSE))
                 return "a relocation is wrong";
             break;
         case HUNK_RELOC32SHORT:
         case HUNK_DREL32: /* the same, as V37's linkers wrote it */
-            if (!filled || !relocate(f, im, hunk, 2))
+        case HUNK_RELRELOC32: /* documented as 32 bits wide; LoadSeg() reads 16 */
+            if (!filled || !relocate(f, im, hunk, 2, type == HUNK_RELRELOC32))
                 return "a relocation is wrong";
             break;
         case HUNK_SYMBOL:
@@ -193,7 +197,9 @@ static const char *load(struct File *f, struct Image *im)
             filled = FALSE;
             break;
         default:
-            return "it has a hunk of an unknown type";
+            if (!(type & HUNKF_ADVISORY))
+                return "it has a hunk of an unknown type";
+            skip_longs(f, get(f, 4)); /* which says that this is all right */
         }
     }
     return NULL;
@@ -253,6 +259,12 @@ static void start(struct Library *ExpansionBase, const struct ConfigDev *board,
         if (base) {
             say("boot.modules: %s: started\n", name);
             return; /* it stays, and so does its board */
+        }
+        /* An init of its own that returns 0 may still have left something behind that
+         * is in use, such as an interrupt server. With RTF_AUTOINIT exec has made nothing. */
+        if (!(resident->rt_Flags & RTF_AUTOINIT)) {
+            say("boot.modules: %s: its init returned 0, so it may not have started\n", name);
+            return;
         }
         wrong = "it declined to start";
     }

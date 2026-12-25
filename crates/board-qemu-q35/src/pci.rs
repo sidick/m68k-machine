@@ -658,6 +658,14 @@ fn watch_lines(host: &mut EcamHost, as_old: impl Fn(Bdf) -> bool) {
     });
 }
 
+/// Undo a [`hand_over`] that failed halfway: let firmware's drivers have their devices.
+pub fn take_back() {
+    for handle in boot::find_handles::<PciIo>().unwrap_or_default() {
+        // One with no driver fails, and is as it was.
+        let _ = boot::connect_controller(handle, &[], None, true);
+    }
+}
+
 /// Split the bus between the host and the guest for an interactive
 /// session (`docs/pcie-library.md` §14.3).
 ///

@@ -705,24 +705,6 @@ fn boot_guest(
     let fast_ram = fast_ram::allocate();
     print_line(&fast_ram.describe());
 
-    // Storage: scan every EFI_BLOCK_IO_PROTOCOL handle for the one
-    // positively carrying an Amiga Rigid Disk Block, and report exactly
-    // what was checked either way (`storage` module doc comment).
-    let mut rdb_scan = if cfg.guest_disk {
-        storage::RdbScan {
-            device: None,
-            handle: None,
-            log: vec![String::from(
-                "storage: the disks are the guest's (disk = guest in M68K.CFG)",
-            )],
-        }
-    } else {
-        storage::find_rdb_disk()
-    };
-    for line in &rdb_scan.log {
-        print_line(line);
-    }
-
     let files: Vec<(&str, &[u8])> = (cfg.modules.iter())
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
@@ -739,37 +721,44 @@ fn boot_guest(
         }
     };
 
-    // The tree the dtboard card generates into (Kickstart boots only, like
-    // the pcibridge it describes).
-    let mut dt_blob = vec![0u8; machine_core::fdt::MACHINE_TREE_MAX];
-
-    let mut machine_bus = MachineBus::new(chip_ram, main_rom);
-    if let Some(ext) = ext_rom {
-        machine_bus = machine_bus.with_ext_rom(ext);
-    }
-    if let Some(mem) = fast_ram.mem {
-        machine_bus = machine_bus.with_fast_ram(mem);
-    }
-    if let Some(device) = rdb_scan.device.as_mut() {
-        // Write-protected: this board has no CLI to opt in the way
-        // `machine-hosted --hostblk-writable` does, and the disk here
-        // was found by scanning rather than named by the operator, so
-        // the safer default carries over unchanged (`docs/storage.md`'s
-        // `--hostblk` read-only-by-default reasoning).
-        machine_bus = machine_bus.with_hostblk(0, device, !cfg.disk_writable);
-        print_line(if cfg.disk_writable {
-            "hostblk: unit 0 attached (writable, per M68K.CFG)"
-        } else {
-            "hostblk: unit 0 attached (read-only)"
-        });
+    // Without a driver of its own that will start, the guest would have no disk at all.
+    let cannot = if kickstart.is_none() {
+        Some("only a Kickstart boot has the PCI bridge")
+    } else if ecam.is_none() {
+        Some("there is no PCI bus to give")
+    } else if cfg.prometheus {
+        Some("only pci = pcie has the ROM that starts drivers")
+    } else if boot_modules.is_empty() {
+        Some("no module is there to start")
     } else {
-        print_line("hostblk: no drive attached");
+        None
+    };
+    let mut guest_disk = cfg.guest_disk;
+    if let (true, Some(why)) = (guest_disk, cannot) {
+        print_line(&format!(
+            "disk = guest: NOT done, as {why} -- the host serves the disk"
+        ));
+        guest_disk = false;
     }
 
-    // The pcibridge, in its ROM-carrying pcie personality, on the real ECAM
-    // bus -- only for a Kickstart boot, so the AROS run CI asserts is
-    // byte-for-byte what it was. The guest's pcie.library comes out of the
-    // card's own board ROM; nothing is installed on the disk for it.
+    // Storage: scan every EFI_BLOCK_IO_PROTOCOL handle for the one
+    // positively carrying an Amiga Rigid Disk Block, and report exactly
+    // what was checked either way (`storage` module doc comment).
+    let mut rdb_scan = if guest_disk {
+        storage::RdbScan {
+            device: None,
+            handle: None,
+            log: vec![String::from(
+                "storage: the disks are the guest's (disk = guest in M68K.CFG)",
+            )],
+        }
+    } else {
+        storage::find_rdb_disk()
+    };
+    for line in &rdb_scan.log {
+        print_line(line);
+    }
+
     // Interactive: the guest gets only what the host is not using. Every
     // GOP handle is logged with the PCI function behind it, since which
     // display the board presents on decides what the guest may have.
@@ -791,7 +780,7 @@ fn boot_guest(
             } {
                 // The ESP's disk. All that the board wanted from it is in memory by now, and
                 // a PC with one disk has the Amiga's partitions on the same.
-                if !cfg.guest_disk {
+                if !guest_disk {
                     in_use.extend(image.device());
                 }
             }
@@ -834,9 +823,49 @@ fn boot_guest(
             if !pci::hand_over(host, &in_use, cfg.old_cards) {
                 print_line("PCI: the bus could not be split safely (above) -- guest gets no PCI");
                 ecam = None;
+                if guest_disk {
+                    print_line("disk = guest: NOT done, for that -- the host serves the disk");
+                    pci::take_back();
+                    rdb_scan = storage::find_rdb_disk();
+                    for line in &rdb_scan.log {
+                        print_line(line);
+                    }
+                }
             }
         }
     }
+
+    // The tree the dtboard card generates into (Kickstart boots only, like
+    // the pcibridge it describes).
+    let mut dt_blob = vec![0u8; machine_core::fdt::MACHINE_TREE_MAX];
+
+    let mut machine_bus = MachineBus::new(chip_ram, main_rom);
+    if let Some(ext) = ext_rom {
+        machine_bus = machine_bus.with_ext_rom(ext);
+    }
+    if let Some(mem) = fast_ram.mem {
+        machine_bus = machine_bus.with_fast_ram(mem);
+    }
+    if let Some(device) = rdb_scan.device.as_mut() {
+        // Write-protected: this board has no CLI to opt in the way
+        // `machine-hosted --hostblk-writable` does, and the disk here
+        // was found by scanning rather than named by the operator, so
+        // the safer default carries over unchanged (`docs/storage.md`'s
+        // `--hostblk` read-only-by-default reasoning).
+        machine_bus = machine_bus.with_hostblk(0, device, !cfg.disk_writable);
+        print_line(if cfg.disk_writable {
+            "hostblk: unit 0 attached (writable, per M68K.CFG)"
+        } else {
+            "hostblk: unit 0 attached (read-only)"
+        });
+    } else {
+        print_line("hostblk: no drive attached");
+    }
+
+    // The pcibridge, in its ROM-carrying pcie personality, on the real ECAM
+    // bus -- only for a Kickstart boot, so the AROS run CI asserts is
+    // byte-for-byte what it was. The guest's pcie.library comes out of the
+    // card's own board ROM; nothing is installed on the disk for it.
     if kickstart.is_some() {
         match ecam.as_mut() {
             Some(host) => {
