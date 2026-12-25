@@ -22,15 +22,10 @@
  * exchange and leaves headroom for a handful of pipelined reads/writes. */
 #define VNET_QUEUE_CAP 8
 
-/* Ethernet frame + virtio-net header sizing (task brief): "each rx
- * buffer must hold a full frame + header (1526+12, round up)". 1526
- * covers a full untagged Ethernet frame with generous slack (14-byte
- * header + 1500 MTU + a little margin, this project's own choice, not a
- * spec-mandated figure); rounded up to a 4-byte multiple purely so the
- * DMA buffer size itself is longword-friendly (Prm_AllocDMABuffer's own
- * granularity, docs/pci-library.md section 4) -- there is no other
- * significance to landing on a 4-byte boundary here. */
-#define VNET_FRAME_MAX 1526UL
+/* The longest Ethernet frame: a 14-byte header and 1500 bytes, no VLAN tag, no
+ * checksum. A buffer has room for that behind a virtio-net header, rounded up
+ * to a longword. */
+#define VNET_FRAME_MAX 1514UL
 #define VNET_RXBUF_SIZE (((VNET_FRAME_MAX + VNET_HDR_SIZE) + 3UL) & ~3UL)
 
 #define VNET_ETH_HDR_LEN 14 /* dst(6) + src(6) + ethertype(2) */
@@ -79,15 +74,8 @@ struct VNetQueue {
  * honestly in the source header comment -- see virtionet_device.c's
  * file-top comment for the full list; this is the structural half):
  *   - ONE opener (unit->opencnt > 1 is refused, narrated).
- *   - ONE pending CMD_READ at a time is matched by simple FIFO head-of-
- *     queue ethertype match (ios2_PacketType, or 0 = accept anything) --
- *     not the full SANA-II multi-listener fan-out semantics (multiple
- *     opens/multiple pending reads of different types all seeing a
- *     matching packet). A second pending CMD_READ is still queued and
- *     will be serviced in turn, but a non-matching head-of-queue read
- *     causes the packet to be dropped rather than tried against the next
- *     queued read -- adequate for VNetTest's single in-flight read, not
- *     a general protocol stack's needs.
+ *   - CMD_READs wait in one FIFO; a frame goes to the first for its type
+ *     (ios2_PacketType, or 0 = accept anything), and to no second one.
  *   - No multicast (S2_ADD/DELMULTICASTADDRESS[ES] -> S2ERR_NOT_SUPPORTED).
  *   - S2_GETGLOBALSTATS: minimal -- struct Sana2DeviceStats via
  *     ios2_StatData (the real ABI's field), the handful of counters
@@ -133,9 +121,8 @@ struct VNetBase {
     APTR SegList;
 
     PCIBoard *Board;
-    APTR ApertureAddr;      /* PRM_MemoryAddr0 -- CPU-usable BAR0 base */
 
-    /* capability-walk results (aperture addresses, ApertureAddr + offset) */
+    /* capability-walk results (CPU addresses in the aperture) */
     APTR CommonCfg;
     APTR NotifyBase;
     ULONG NotifyOffMultiplier;
@@ -157,6 +144,7 @@ struct VNetBase {
     struct VNetUnit Unit0;
 
     BOOL Ready; /* DevInit completed the whole dance successfully */
+    BOOL HasRings; /* the device may be using the rings and buffers */
 };
 
 #define VNETDEV_VERSION  1

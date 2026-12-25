@@ -11,6 +11,8 @@
 #
 # CARDS=old: take every card for one from before PCI 2.3. It then interrupts by the
 # PC's own lines, not by message (docs/pcie-library.md section 14.7). x86 only.
+# LIBRARY=prometheus: over prometheus.library and our own virtionet.device instead
+# (docs/pci-library.md section 2a).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -57,9 +59,13 @@ grep -q "^ready" "$TMP/peer.log" || { echo "FAIL: net-http-peer.py did not start
 LOG="${SERIAL_LOG:-$TMP/serial.log}"
 cp vm/M68K.CFG "$TMP/M68K.CFG"
 KIND="MSI or MSI-X"
+export LIBRARY="${LIBRARY:-pcie}" # patch-prismnet-hdf.sh checked it, or its default
+echo "pci = $LIBRARY" >>"$TMP/M68K.CFG"
 if [ "${CARDS:-}" = old ]; then
     echo "interrupts = lines" >>"$TMP/M68K.CFG"
     KIND="older cards'"
+elif [ "$LIBRARY" = prometheus ]; then
+    KIND= # INTx, polled: the board has no count of those
 fi
 M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" BUILD_PROFILE=release \
     ./scripts/run-qemu-q35.sh \
@@ -86,9 +92,12 @@ echo "--- the guest"; cat "$TMP/net.log"; echo "--- this side"; cat "$TMP/peer.l
 grep -q "^3 packets transmitted, 3 packets received" "$TMP/net.log" || fail "not every ping was answered"
 grep -qi "$SUM" "$TMP/net.log" || fail "the downloaded file's checksum is not $SUM"
 grep -q "^sink $((UPLOAD_KB * 1024))\$" "$TMP/peer.log" || fail "the upload did not arrive whole"
-if [ "${ARCH:-x86_64}" = x86_64 ]; then
+if [ "$LIBRARY" = prometheus ]; then
+    grep -qa "prometheus.library: a real host" "$LOG" || fail "prometheus.library did not see a real host"
+fi
+if [ "${ARCH:-x86_64}" = x86_64 ] && [ -n "$KIND" ]; then
     COUNT="$(grep -aoE "[0-9]+ $KIND interrupt" "$LOG" | tail -1 || true)"
     [ -n "$COUNT" ] || fail "the card sent no interrupts of the expected kind ($KIND)"
     echo "$COUNT(s) from the card"
 fi
-echo "ALL PASS: PrismNet over Emu68's virtionet.device, on QEMU's virtio-net"
+echo "ALL PASS: PrismNet over virtionet.device and $LIBRARY.library, on QEMU's virtio-net"

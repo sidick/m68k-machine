@@ -10,6 +10,10 @@ the compatibility the library exists for. "pci.library" remains the
 project-internal name for the deliverable as a whole (library plus its
 host-side INTx half plus the probe tool).
 
+**On a real bus since 2026-12-25** (version 3.1, §2a): the UEFI board's PCI
+bus, where firmware has placed the BARs and a device's address for RAM is not
+the guest's.
+
 **Context:** `docs/adr-0005-networking-virtio-behind-pci-library.md`
 (the decision and staging); `docs/pcibridge-protocol.md` (the stage-1
 shim this library programs — its register contract, and the stage-2
@@ -122,6 +126,64 @@ Zorro III shim (`docs/pcibridge-protocol.md`). At init it:
    asked from the ConfigDev, never assumed), which is what a driver
    pokes — exactly the role the real Prometheus window plays.
 
+## 2a. On a real bus
+
+**Built 2026-12-25** (library 3.1). On a bus the host only simulates, the library
+does as §2 says. On a real one those choices are not its own, so it reads what
+the host has decided from the bridge (`docs/pcibridge-protocol.md` §4a, all 0 on a
+simulated bus):
+
+- **BARs stay where firmware put them** (`BARS_PREASSIGNED`). The library sizes each one
+  and gives it a place in the aperture, which it turns into slices
+  (`docs/pcibridge-protocol.md` §5a), so 64-bit BARs are reached too, also
+  above 4 GiB. The smallest BARs get their places first, so that a frame buffer does not
+  keep other cards' registers out. A BAR that is outside the host's window, or finds no room, has
+  address and size 0 for a driver, and the log says why. So have all BARs of a card
+  with one that was never placed (address 0), if firmware left its memory decoding off. On a real host
+  that does not say all this, the library touches no BAR and none can be used.
+- **RAM has another address for a device** (`DMA_MAP`). `Prm_GetPhysicalAddress` and
+  `Prm_GetVirtualAddress` go by the host's table. They return NULL for an
+  address that is not in it, or is above 4 GiB on the bus: never a wrong one, which a
+  device would write to. A buffer has to lie in one RAM region, as one `AllocMem`
+  block does. `Prm_AllocDMABuffer` takes chip RAM if the RAM it gets first is out of
+  the devices' reach, and gives NULL if that is too.
+- **`Prm_AddIntServer` turns on bus mastering and interrupts**, on any bus. The
+  Prometheus API has no call for either, and its drivers know neither COMMAND
+  bit. The host turns both off when the guest is reset
+  (`docs/warm-reset.md`), as the card may still have the last boot's buffers. So on a
+  real bus the library does not turn mastering on at start-up, as it does on a
+  simulated one: a driver has reset its card by the time it adds its server.
+  **A driver that uses DMA before that, or without a server at all, must
+  set COMMAND bit 2 itself.** This was a choice between two risks: a driver whose DMA
+  does nothing, or a card that writes over the new boot's memory.
+- **`Prm_RemIntServer`** sets the function's `INTx Disable` when its last server
+  goes, and before the server leaves the chain.
+
+The other limits stay: bus 0 only, no port I/O (cards such as the RTL8029 have
+nothing else), no expansion ROMs, no message interrupts.
+
+**How to use it.** `pci = prometheus` in the UEFI board's `M68K.CFG` shows the bus to
+this library in place of `pcie.library` (one of them a boot,
+`docs/pcie-library.md` §9); it is then `LIBS:prometheus.library`, from the disk.
+
+**Proven:**
+
+- Hosted, on every run of the real-ROM tests: the virtual bus made to look like a real
+  host's (`--pcibridge-layout=host`), with `PCIProbe`
+  (`…_prometheus_library_follows_a_host_layout`) and with our `virtionet.device`
+  (`…_virtionet_device_runs_on_a_host_layout`).
+- Hosted: driver and library leave at a memory flush and come back
+  (`…_virtionet_device_survives_a_memory_flush`). Until 3.1 the library kept its claim
+  on the board when it left, and could not be opened again before a reboot.
+- By hand, in QEMU (`LIBRARY=prometheus`): `scripts/test-q35-virtionet.sh` on x86 and ARM, and
+  `scripts/test-q35-prismnet.sh`, a TCP/IP stack over our `virtionet.device` on QEMU's
+  virtio-net card, on x86. Both also with `CARDS=old`. PrismNet's downloads ran at about
+  1400 KB/s on an emulated x86, against 974 KB/s with Emu68's driver and MSI-X
+  (`docs/pcie-library.md` §14.6). A warm reboot in the middle of a download left the
+  next one intact, on x86, on ARM and with `CARDS=old`.
+
+**Not proven:** any driver from the Prometheus' own time, and any real card.
+
 ## 3. The byte-order contract — the part that must not be tidied
 
 The SDK autodoc defines the presentation with a worked example
@@ -186,7 +248,7 @@ the only place the library swaps for you.
   alignment: this machine bus-masters into ordinary memory, while
   period bounce-buffer drivers — which allocate here and then
   translate — keep working unmodified.
-- `Prm_GetPhysicalAddress(addr)`: on this machine **guest physical
+- `Prm_GetPhysicalAddress(addr)`: on a simulated bus (a real one: §2a) **guest physical
   address = PCI bus address** for all RAM, so RAM addresses translate
   identically; an address inside the CPU-visible aperture window
   translates to its PCI address (`APERTURE_BASE + k`).
@@ -217,8 +279,9 @@ line until all requests negate, drivers poll their device).
 `Prm_AddIntServer(board, intr)` adds the driver's `struct Interrupt`
 to the `INTB_PORTS` server chain (the autodoc's own contract — with
 current hardware everything lands on PORTS) and unmasks the board's
-routed line in `INTX_ENABLE`, reference-counted per line so removing
-one server does not deafen another. Servers follow the shared-chain
+routed line in `INTX_ENABLE`, which is worked out anew from the functions
+that have servers each time, so removing one server does not deafen another. It
+also turns on the function's bus mastering and clears its `INTx Disable` (§2a). Servers follow the shared-chain
 discipline `m68k/hostblk-rom` established (Z-flag set on exit unless
 exclusively claimed).
 
@@ -241,6 +304,8 @@ narrating `PCIPROBE`-prefixed markers over serial (`KPrintF`):
 2. Finds the virtio-net stub by `PRM_Vendor $1AF4, PRM_Device $1041`
    and asserts every §3 byte-order consequence, printing PASS/FAIL
    with the concrete values.
+   What it expects of BARs and DMA it takes from the bridge's own registers, so it
+   runs on a real host's layout too (§2a).
 3. Reads `PRM_MemoryAddr0`/`PRM_MemorySize0`, asserts a real assigned
    BAR (non-zero, 16 KiB, PCI address below the Zorro III window,
    printed for cross-checking against host introspection). **Amended
@@ -336,7 +401,7 @@ of complaint.
 - The stage-2 card protocol is VERSION `2`: INTx registers at
   `$1C`–`$27`, sized aperture accesses delivered at natural width with
   byte lanes preserved (the §5-of-stage-1 prerequisite, landed here).
-- BAR policy: 32-bit memory BARs inside `$20000000`–`$207FFFFF`,
+- BAR policy on a simulated bus (a real one: §2a): 32-bit memory BARs inside `$20000000`–`$207FFFFF`,
   aperture permanently banked there; `PRM_MemoryAddrX` values are
   CPU-usable directly. DMA: bus address = guest physical address;
   `Prm_AllocDMABuffer`/`Prm_GetPhysicalAddress` are the sanctioned

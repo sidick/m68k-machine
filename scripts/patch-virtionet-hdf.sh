@@ -19,6 +19,9 @@
 # the final byte-compare.
 #
 # Usage: patch-virtionet-hdf.sh [src.hdf] [out.hdf]
+#   RELOAD=1: run VNetTest twice, with `Avail FLUSH` between them, which has
+#   the driver and the library leave and come back. out.hdf is then
+#   m68k-machine-virtionet-reload.hdf by default.
 #   src.hdf defaults to $REPO_ROOT/nondistribution/m68k-machine.hdf,
 #   overridable via $M68K_TEST_HDF.
 #   out.hdf defaults to
@@ -40,7 +43,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # (patch-pciprobe-hdf.sh records why: an env var silently overriding a
 # typed path would be this platform's favourite failure mode).
 SRC="${1:-${M68K_TEST_HDF:-$REPO_ROOT/nondistribution/m68k-machine.hdf}}"
-OUT="${2:-$REPO_ROOT/nondistribution/m68k-machine-virtionet.hdf}"
+OUT="${2:-$REPO_ROOT/nondistribution/m68k-machine-virtionet${RELOAD:+-reload}.hdf}"
 
 LIB_SRC="$REPO_ROOT/m68k/prometheus-library/prometheus.library"
 DEV_SRC="$REPO_ROOT/m68k/virtionet-device/virtionet.device"
@@ -140,6 +143,10 @@ STARTUP_NEW="$TMP/Startup-Sequence.new"
 "$XDFTOOL" -r "$OUT" read S/Startup-Sequence "$STARTUP_ORIG" >/dev/null
 
 printf 'C:VNetTest\n' > "$STARTUP_NEW"
+if [ -n "${RELOAD:-}" ]; then
+    printf 'C:Avail FLUSH\nC:VNetTest\n' >> "$STARTUP_NEW"
+fi
+ADDED="$(wc -l < "$STARTUP_NEW" | tr -d ' ')"
 cat "$STARTUP_ORIG" >> "$STARTUP_NEW"
 
 # Devs/ already exists on every real OS image this project produces (a
@@ -226,7 +233,7 @@ if [ "$(head -1 "$READBACK_STARTUP")" != "C:VNetTest" ]; then
 fi
 # The original content must survive INTACT below our line -- a truncated
 # startup-sequence would boot to a broken system that still greps green.
-if ! cmp -s "$STARTUP_ORIG" <(tail -n +2 "$READBACK_STARTUP"); then
+if ! cmp -s "$STARTUP_ORIG" <(tail -n +$((ADDED + 1)) "$READBACK_STARTUP"); then
     echo "error: original Startup-Sequence content not intact below the prepended line" >&2
     exit 1
 fi

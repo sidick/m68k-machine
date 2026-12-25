@@ -459,8 +459,9 @@ full.
 read-only in the register gap `0x28`–`0x80`, what a real host has decided that
 a guest library cannot know: the PCI memory window, whether firmware already
 assigned the BARs, and a per-RAM-region DMA table (bus address of each RAM
-region). All zero on a host that says nothing, so `VERSION` stays 2 and
-`prometheus.library` is unaffected; see `docs/pcibridge-protocol.md` §4a and
+region). All zero on a host that says nothing, so `VERSION` stays 2.
+`pcie.library` follows it, and `prometheus.library` since 3.1 (2026-12-25), which on the
+UEFI board takes `pci = prometheus` in `M68K.CFG` (`docs/pci-library.md` §2a); see `docs/pcibridge-protocol.md` §4a and
 `docs/pcie-library.md` §14.
 
 **Aperture slices (2026-12-13).** `FEATURES` bit 3 `SLICES`: with
@@ -468,7 +469,7 @@ region). All zero on a host that says nothing, so `VERSION` stays 2 and
 mapping to its own 64-bit PCI address (`SLICE_TABLE` at `0x100`), so a
 guest library keeps every firmware-placed BAR, including 64-bit BARs above
 4 GiB. Off at reset; the card advertises it whatever the backend.
-`pcie.library` uses it; `prometheus.library` never sets it. See
+`pcie.library` uses it, and `prometheus.library` on a real host. See
 `docs/pcibridge-protocol.md` §5a. In interactive mode the UEFI board hides
 the functions it uses from the guest (`EcamBackend::hide`,
 `docs/pcie-library.md` §14.3).
@@ -490,7 +491,7 @@ newer cards taken for old ones; not on ARM yet.
 **Second personality (2026-12-09, host half of `docs/pcie-library.md`
 step 2).** The same card can present as AUTOCONFIG product `7`
 (`--pcibridge=pcie`) for the planned `pcie.library`; product `6`
-(`prometheus.library`) stays the default and is unchanged. One
+(`prometheus.library`) stays the hosted runner's default. One
 personality per machine. PCIe extended config space (`0x100..0x1000`) now
 reads as present-but-empty. The guest library itself is not built yet
 (`pcie.library`: issue #18). Step 3 landed the same day:
@@ -578,6 +579,8 @@ through INT2 (the positive evidence `docs/pci-library.md` §6 said was
 missing until this stage), and a completed `CMD_READ` carrying the
 harness's reply. The stage-2 probe test was re-proven too, amended for a
 BAR0 that now has a live device behind it (`docs/pci-library.md` §6).
+Since 2026-12-25 the driver also runs on QEMU's own virtio-net card on the UEFI board,
+with a TCP/IP stack on top (`docs/virtionet.md` §7).
 Delivery is post-generation HDF patching (`scripts/patch-virtionet-hdf.
 sh`), the same pattern as stage 2. See `docs/virtionet.md` for the BAR0
 map, the driver's own scope-downs, and the full verification list.

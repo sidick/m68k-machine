@@ -14,6 +14,10 @@
 #
 # CARDS=old: take every card for one from before PCI 2.3. It then interrupts by the
 # PC's own lines, not by message (docs/pcie-library.md section 14.7). x86 only.
+#
+# LIBRARY=prometheus: the same with prometheus.library, from the disk, and our own
+# virtionet.device, which is written to it (docs/pci-library.md section 2a). That library
+# knows no messages.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,7 +31,12 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-q35-virtionet.XXXXXX")"
 PEER=
 trap '[ -z "$PEER" ] || kill "$PEER" 2>/dev/null || true; pkill -f "qemu-system-.*$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
-./scripts/patch-emu68-virtionet-hdf.sh --rom nondistribution/m68k-machine.hdf "$TMP/boot.hdf" >/dev/null
+LIBRARY="${LIBRARY:-pcie}"
+case "$LIBRARY" in
+    pcie) DRIVER="Emu68's" ; ./scripts/patch-emu68-virtionet-hdf.sh --rom nondistribution/m68k-machine.hdf "$TMP/boot.hdf" >/dev/null ;;
+    prometheus) DRIVER="our" ; ./scripts/patch-virtionet-hdf.sh nondistribution/m68k-machine.hdf "$TMP/boot.hdf" >/dev/null ;;
+    *) echo "error: LIBRARY is pcie or prometheus" >&2; exit 1 ;;
+esac
 
 GUEST_PORT="${GUEST_PORT:-27151}" PEER_PORT="${PEER_PORT:-27152}"
 python3 -I scripts/net-reply-peer.py "$PEER_PORT" "$GUEST_PORT" "$TMP/peer.log" &
@@ -36,9 +45,12 @@ PEER=$!
 LOG="${SERIAL_LOG:-$TMP/serial.log}"
 cp vm/M68K.CFG "$TMP/M68K.CFG"
 KIND="MSI or MSI-X"
+echo "pci = $LIBRARY" >>"$TMP/M68K.CFG"
 if [ "${CARDS:-}" = old ]; then
     echo "interrupts = lines" >>"$TMP/M68K.CFG"
     KIND="older cards'"
+elif [ "$LIBRARY" = prometheus ]; then
+    KIND= # INTx, polled: the board has no count of those
 fi
 M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" BUILD_PROFILE=release \
     ./scripts/run-qemu-q35.sh \
@@ -57,22 +69,26 @@ wait_for() {
     done
     return 1
 }
-if wait_for "VNETTEST result" 600 && [ "${ARCH:-x86_64}" = x86_64 ]; then
+if wait_for "VNETTEST result" 600 && [ "${ARCH:-x86_64}" = x86_64 ] && [ -n "$KIND" ]; then
     # The next progress line counts the interrupts.
     wait_for "$KIND interrupt(s)" 20 || true
 fi
 kill "$QPID" 2>/dev/null || true
 pkill -f "qemu-system-.*$TMP" 2>/dev/null || true
 
-awk '!s[$0]++' "$LOG" | grep -aE "VNETTEST|IRQ SELFTEST|no MSI|older card|takes MSI|1af4:1041" | sed 's/GUEST | //' | cut -c1-150 || true
+awk '!s[$0]++' "$LOG" | grep -aE "VNETTEST|VNETDEV|prometheus.library|IRQ SELFTEST|no MSI|older card|takes MSI|1af4:1041" | sed 's/GUEST | //' | cut -c1-150 || true
 fail() { echo "FAIL: $1" >&2; exit 1; }
 grep -qa "VNETTEST result" "$LOG" || { tail -5 "$LOG" >&2; fail "VNetTest gave no result; the end of the log is above"; }
 grep -qa "VNETTEST result: ALL PASS" "$LOG" || fail "VNetTest did not report ALL PASS"
 grep -qa "M68KVNET-RX-REPLY-0001" "$LOG" || fail "the peer's answer did not reach the guest"
 grep -q "^frame ffffffffffff.*88b5" "$TMP/peer.log" || fail "the guest's frame did not reach the peer"
-if [ "${ARCH:-x86_64}" = x86_64 ]; then
+if [ "$LIBRARY" = prometheus ]; then
+    grep -qa "prometheus.library: a real host" "$LOG" || fail "prometheus.library did not see a real host"
+    grep -qa "isr: first queue interrupt observed" "$LOG" || fail "the driver's interrupt server was never called"
+fi
+if [ "${ARCH:-x86_64}" = x86_64 ] && [ -n "$KIND" ]; then
     COUNT="$(grep -aoE "[0-9]+ $KIND interrupt" "$LOG" | tail -1 || true)"
     [ -n "$COUNT" ] || fail "the card sent no interrupts of the expected kind ($KIND)"
     echo "$COUNT(s) from the card"
 fi
-echo "ALL PASS: Emu68's virtionet.device + pcie.library, on QEMU's virtio-net"
+echo "ALL PASS: $DRIVER virtionet.device + $LIBRARY.library, on QEMU's virtio-net"

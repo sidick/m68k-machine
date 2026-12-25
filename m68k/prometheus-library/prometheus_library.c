@@ -72,19 +72,17 @@ struct Library *UtilityBase;
 const char LibName[] = "prometheus.library";
 
 /* Contract question decided, not guessed silently: the task brief gave
- * the id-string CONTENT ("prometheus.library 3.0 (15.9.2026)
+ * the id-string CONTENT ("prometheus.library 3.1 (25.12.2026)
  * m68k-machine\r\n") without the "$VER: " lead-in, but every sibling
  * library/card in this project (rtgboard_card.c's own LibIdString) and
  * the AmigaOS version-string convention itself (the string `version`
  * greps for) carry that prefix. Added it here rather than deviating
  * from every other id string in the tree. */
 static const char LibIdString[] =
-    "$VER: prometheus.library 3.0 (15.9.2026) m68k-machine\r\n";
+    "$VER: prometheus.library 3.1 (25.12.2026) m68k-machine\r\n";
 
 #define LIBVERSION  3
-#define LIBREVISION 0   /* never written explicitly: exec zeroes the
-                          * library base before LibInit runs, and REVISION
-                          * 0 is exactly that untouched lib_Revision. */
+#define LIBREVISION 1   /* written by LibInit; the Resident has no field for it */
 
 /* ---- PCI config-space layout constants used only during LibInit's own
  * enumeration/BAR-assignment walk (not part of the public API, so not
@@ -102,6 +100,7 @@ static const char LibIdString[] =
 #define PCI_CMD_IO      0x0001U
 #define PCI_CMD_MEMORY  0x0002U
 #define PCI_CMD_MASTER  0x0004U
+#define PCI_CMD_INTX_DISABLE 0x0400U /* PCI 2.3 */
 
 #define PCI_HEADER_MULTIFUNCTION 0x80U
 
@@ -177,9 +176,277 @@ static ULONG cfg_cycle(struct PrometheusBase *base,
 
 /* ---- LibInit's enumeration + BAR assignment helpers ------------------ */
 
-static ULONG board_cpu_addr(struct PrometheusBase *base, ULONG pci)
+static ULONG rd_reg(struct PrometheusBase *base, ULONG off)
 {
-    return (ULONG)base->ApertureCpuBase + (pci - PCIB_PCI_MEM_BASE);
+    return *(volatile ULONG *)(base->RegisterBase + off);
+}
+
+static void wr_reg(struct PrometheusBase *base, ULONG off, ULONG v)
+{
+    *(volatile ULONG *)(base->RegisterBase + off) = v;
+}
+
+static ULONG fn_cfg(struct PrometheusBase *base, const struct PciFunction *f,
+                    UWORD offset, UBYTE width)
+{
+    return cfg_cycle(base, f->Bus, f->Dev, f->Fn, offset, width,
+                     PCIB_OP_READ, 0);
+}
+
+static void fn_cfg_w(struct PrometheusBase *base, const struct PciFunction *f,
+                     UWORD offset, UBYTE width, ULONG v)
+{
+    cfg_cycle(base, f->Bus, f->Dev, f->Fn, offset, width, PCIB_OP_WRITE, v);
+}
+
+/* What the host has decided about BARs and DMA (docs/pci-library.md section
+ * 2a). Every register reads 0 on a bus the host only simulates, and then the
+ * library does as it always has. */
+static void read_host_layout(struct PrometheusBase *base)
+{
+    ULONG features = rd_reg(base, PCIB_FEATURES);
+    ULONG i, n;
+
+    if (features & (PCIB_FEAT_HOST_WINDOW | PCIB_FEAT_DMA_MAP)) {
+        ULONG start = rd_reg(base, PCIB_WINDOW_BASE);
+        ULONG len = rd_reg(base, PCIB_WINDOW_LEN);
+        ULONG last = start + (len - 1UL);
+
+        /* A real host. Its firmware places BARs; the library would not know
+         * what else is at the addresses it chose. */
+        if ((features & PCIB_FEAT_HOST_WINDOW) &&
+            (features & PCIB_FEAT_BARS_PREASSIGNED) && len != 0 &&
+            last >= start) {
+            base->WindowBase = start;
+            base->WindowLast = last;
+            base->HostLayout = TRUE;
+        } else {
+            KPrintF((CONST_STRPTR)"prometheus.library: a real host that does "
+                    "not say where its BARs are (features $%lx, window "
+                    "$%08lx+$%08lx) -- none is touched, none can be used\n",
+                    features, start, len);
+            base->NoPlacement = TRUE;
+        }
+    }
+
+    if (base->HostLayout) {
+        n = (features & PCIB_FEAT_SLICES) ? rd_reg(base, PCIB_SLICE_COUNT) : 0;
+        if (n != 0 && n <= PCIB_SLICES_MAX && (n & (n - 1UL)) == 0) {
+            base->SliceCount = n;
+            base->SliceBytes = PCIB_APERTURE_BYTES / n;
+        } else {
+            KPrintF((CONST_STRPTR)"prometheus.library: the host placed the "
+                    "BARs, but the bridge has no aperture slices to reach "
+                    "them by (%ld) -- none can be used\n", (LONG)n);
+        }
+    }
+
+    base->DmaMapped = (features & PCIB_FEAT_DMA_MAP) != 0;
+    if (base->DmaMapped) {
+        n = rd_reg(base, PCIB_DMA_COUNT);
+        if (n > PCIB_DMA_REGIONS_MAX)
+            n = PCIB_DMA_REGIONS_MAX;
+        for (i = 0; i < n; i++) {
+            ULONG at = PCIB_DMA_TABLE + i * PCIB_DMA_ENTRY_BYTES;
+            struct DmaRegion *r = &base->Dma[base->DmaCount];
+
+            r->Guest = rd_reg(base, at);
+            r->Len = rd_reg(base, at + 4);
+            r->BusHi = rd_reg(base, at + 8);
+            r->BusLo = rd_reg(base, at + 12);
+            if (r->Len == 0)
+                continue;
+            base->DmaCount++;
+            KPrintF((CONST_STRPTR)"prometheus.library: RAM $%08lx+$%08lx is "
+                    "at bus $%08lx:%08lx\n", r->Guest, r->Len, r->BusHi,
+                    r->BusLo);
+        }
+        if (base->DmaCount == 0)
+            KPrintF((CONST_STRPTR)"prometheus.library: the host maps DMA but "
+                    "names no RAM -- no address will translate\n");
+    }
+
+    if (base->HostLayout)
+        KPrintF((CONST_STRPTR)"prometheus.library: a real host: BARs stay "
+                "where it put them, window $%08lx-$%08lx, %ld aperture "
+                "slices\n", base->WindowBase, base->WindowLast,
+                (LONG)base->SliceCount);
+}
+
+/* Gives a BAR an address in the sliced aperture: in a run of slices that
+ * already covers it, or in a new one. FALSE if there is no room. */
+static BOOL slice_bar(struct PrometheusBase *base, struct PciFunction *f,
+                      int bar)
+{
+    ULONG lo = f->BarPci[bar], hi = f->BarHi[bar], len = f->BarSize[bar];
+    ULONG sb = base->SliceBytes;
+    ULONG start, need, s, m;
+
+    if (base->SliceCount == 0 || len > PCIB_APERTURE_BYTES)
+        return FALSE;
+
+    for (s = 0; s < base->SliceCount; s++) {
+        ULONG room, into;
+
+        if (!base->SliceEnd[s] || base->SliceHi[s] != hi ||
+            lo < base->SliceLo[s])
+            continue;
+        room = (base->SliceEnd[s] - s) * sb;
+        into = lo - base->SliceLo[s];
+        if (len <= room && into <= room - len) {
+            f->BarCpu[bar] = (ULONG)base->ApertureCpuBase + s * sb + into;
+            return TRUE;
+        }
+    }
+
+    start = lo & ~(sb - 1UL);
+    need = ((lo - start) + len + (sb - 1UL)) / sb;
+    for (s = 0; s + need <= base->SliceCount; s++) {
+        for (m = 0; m < need && !base->SliceEnd[s + m]; m++)
+            ;
+        if (m < need)
+            continue;
+        for (m = 0; m < need; m++) {
+            ULONG at = start + m * sb;
+
+            base->SliceLo[s + m] = at;
+            base->SliceHi[s + m] = hi + (at < start ? 1UL : 0UL);
+            base->SliceEnd[s + m] = s + need;
+            wr_reg(base, PCIB_SLICE_TABLE + (s + m) * PCIB_SLICE_ENTRY_BYTES,
+                   base->SliceHi[s + m]);
+            wr_reg(base,
+                   PCIB_SLICE_TABLE + (s + m) * PCIB_SLICE_ENTRY_BYTES + 4,
+                   at);
+        }
+        f->BarCpu[bar] = (ULONG)base->ApertureCpuBase + s * sb + (lo - start);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* A real host's firmware has placed the BARs: learn their sizes, leave them
+ * where they are. map_kept_bars gives them their places in the aperture, once
+ * all are known, and turns memory decoding on for those. Bus mastering stays
+ * as it was found, unlike in assign_bars: after a warm reboot it is off, and
+ * a card can still have the last boot's buffers until its driver resets it.
+ * Prm_AddIntServer turns it on (docs/pci-library.md section 2a). */
+static void keep_bars(struct PrometheusBase *base, struct PciFunction *f)
+{
+    UBYTE header = (UBYTE)(fn_cfg(base, f, PCICFG_HEADER_TYPE, 1) & 0x7F);
+    /* After a bridge's two BARs, or none, come its routing registers. */
+    int nbars = header == 0 ? 6 : header == 1 ? 2 : 0;
+    ULONG cmd = fn_cfg(base, f, PCICFG_COMMAND, 2);
+    BOOL unplaced = FALSE;
+    int i;
+
+    fn_cfg_w(base, f, PCICFG_COMMAND, 2, cmd & ~(ULONG)PCI_CMD_MEMORY);
+
+    for (i = 0; i < nbars; i++) {
+        UWORD off = (UWORD)(PCICFG_BAR0 + i * 4);
+        ULONG lo, hi = 0, mask, himask = 0xFFFFFFFFUL, size;
+        BOOL is64;
+        int bar = i;
+        const char *why = NULL;
+
+        lo = fn_cfg(base, f, off, 4);
+        if (lo & PCI_BAR_IO_SPACE)
+            continue;
+        is64 = ((lo >> PCI_BAR_TYPE_SHIFT) & PCI_BAR_TYPE_MASK) ==
+               PCI_BAR_TYPE_64BIT;
+        if (is64 && i + 1 >= nbars)
+            break; /* 64 bits, and no register for the upper half */
+
+        fn_cfg_w(base, f, off, 4, 0xFFFFFFFFUL);
+        mask = fn_cfg(base, f, off, 4) & ~0xFUL;
+        fn_cfg_w(base, f, off, 4, lo);
+        if (is64) {
+            hi = fn_cfg(base, f, (UWORD)(off + 4), 4);
+            fn_cfg_w(base, f, (UWORD)(off + 4), 4, 0xFFFFFFFFUL);
+            himask = fn_cfg(base, f, (UWORD)(off + 4), 4);
+            fn_cfg_w(base, f, (UWORD)(off + 4), 4, hi);
+            i++;
+        }
+        if (mask == 0 && (!is64 || himask == 0))
+            continue; /* unimplemented */
+
+        lo &= ~0xFUL;
+        size = ~mask + 1UL;
+        if (mask == 0 || himask != 0xFFFFFFFFUL) {
+            why = "is 4 GiB or bigger";
+        } else if (hi == 0 && (lo < base->WindowBase ||
+                               lo > base->WindowLast ||
+                               size - 1UL > base->WindowLast - lo)) {
+            why = "is not in the host's window";
+        } else if (hi == 0xFFFFFFFFUL && size - 1UL > ~lo) {
+            why = "runs past the end of PCI memory";
+        } else {
+            f->BarPci[bar] = lo;
+            f->BarHi[bar] = hi;
+            f->BarSize[bar] = size;
+        }
+        if (why) {
+            /* Any other address can be right: the host names one window, and
+             * can have more. */
+            if (lo == 0 && hi == 0)
+                unplaced = TRUE;
+            KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx "
+                    "BAR%ld at PCI $%08lx:%08lx size $%06lx %s -- drivers "
+                    "cannot use it\n", (ULONG)f->Bus, (ULONG)f->Dev,
+                    (ULONG)f->Fn, (LONG)bar, hi, lo, size, (CONST_STRPTR)why);
+        }
+    }
+
+    /* Decoding goes for all BARs of a function at once. If its firmware left it
+     * off, a BAR at address 0 was never placed, and would answer there. */
+    if (unplaced && !(cmd & PCI_CMD_MEMORY)) {
+        KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx was left "
+                "off by firmware, and stays off: drivers can use none of its "
+                "BARs\n", (ULONG)f->Bus, (ULONG)f->Dev, (ULONG)f->Fn);
+        for (i = 0; i < 6; i++)
+            f->BarSize[i] = 0;
+    }
+    fn_cfg_w(base, f, PCICFG_COMMAND, 2, cmd);
+}
+
+/* The smallest BAR first: the aperture is 8 MB, and one graphics card's frame
+ * buffer must not leave the registers of every other card without a place. */
+static void map_kept_bars(struct PrometheusBase *base)
+{
+    for (;;) {
+        struct PciFunction *f = NULL;
+        ULONG i, cmd;
+        int bar = 0, b;
+
+        for (i = 0; i < base->BoardCount; i++) {
+            struct PciFunction *c = &base->Boards[i];
+
+            for (b = 0; b < 6; b++)
+                if (c->BarSize[b] && !c->BarCpu[b] &&
+                    (!f || c->BarSize[b] < f->BarSize[bar])) {
+                    f = c;
+                    bar = b;
+                }
+        }
+        if (!f)
+            return;
+
+        if (!slice_bar(base, f, bar)) {
+            KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx "
+                    "BAR%ld at PCI $%08lx:%08lx size $%06lx finds no room in "
+                    "the aperture -- drivers cannot use it\n", (ULONG)f->Bus,
+                    (ULONG)f->Dev, (ULONG)f->Fn, (LONG)bar, f->BarHi[bar],
+                    f->BarPci[bar], f->BarSize[bar]);
+            f->BarSize[bar] = 0;
+            continue;
+        }
+        cmd = fn_cfg(base, f, PCICFG_COMMAND, 2);
+        fn_cfg_w(base, f, PCICFG_COMMAND, 2, cmd | PCI_CMD_MEMORY);
+        KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx BAR%ld "
+                "kept at PCI $%08lx:%08lx size $%06lx, CPU $%08lx\n",
+                (ULONG)f->Bus, (ULONG)f->Dev, (ULONG)f->Fn, (LONG)bar,
+                f->BarHi[bar], f->BarPci[bar], f->BarSize[bar],
+                f->BarCpu[bar]);
+    }
 }
 
 /* Sizes and assigns every 32-bit memory BAR of one function, ascending
@@ -240,11 +507,9 @@ static void assign_bars(struct PrometheusBase *base, struct PciFunction *f,
 
         aligned = (*next_free + (size - 1UL)) & ~(size - 1UL);
 
-        if (aligned + size > PCIB_PCI_MEM_BASE + PCIB_PCI_MEM_BYTES ||
-            aligned + size < aligned /* defensive: cannot actually wrap
-                                       * given 32-bit PCIB_PCI_MEM_BYTES,
-                                       * but never trust unchecked
-                                       * arithmetic on this platform */) {
+        if (aligned < *next_free ||
+            aligned > PCIB_PCI_MEM_BASE + PCIB_PCI_MEM_BYTES - 1UL ||
+            size > PCIB_PCI_MEM_BASE + PCIB_PCI_MEM_BYTES - aligned) {
             KPrintF((CONST_STRPTR)"prometheus.library: %02lx:%02lx.%lx "
                     "BAR%ld (size $%06lx) would exceed the PCI memory "
                     "region -- left unassigned, never truncated\n",
@@ -255,6 +520,8 @@ static void assign_bars(struct PrometheusBase *base, struct PciFunction *f,
 
         f->BarPci[i] = aligned;
         f->BarSize[i] = size;
+        f->BarCpu[i] = (ULONG)base->ApertureCpuBase +
+                       (aligned - PCIB_PCI_MEM_BASE);
         *next_free = aligned + size;
 
         cfg_cycle(base, f->Bus, f->Dev, f->Fn, off, 4, PCIB_OP_WRITE, aligned);
@@ -311,7 +578,10 @@ static BOOL record_function(struct PrometheusBase *base, UBYTE bus,
             (ULONG)f->Vendor, (ULONG)f->Device,
             (ULONG)bus, (ULONG)dev, (ULONG)fn);
 
-    assign_bars(base, f, next_free);
+    if (base->HostLayout)
+        keep_bars(base, f);
+    else if (!base->NoPlacement)
+        assign_bars(base, f, next_free);
 
     return TRUE;
 }
@@ -444,6 +714,8 @@ static ULONG Prm_GetBoardAttrsTagList(PCIBoard *board __asm("a0"),
     struct TagItem *tag;
     ULONG count = 0;
 
+    (void)base;
+
     if (!f || !taglist)
         return 0;
 
@@ -465,7 +737,7 @@ static ULONG Prm_GetBoardAttrsTagList(PCIBoard *board __asm("a0"),
         case PRM_MemoryAddr0: case PRM_MemoryAddr1: case PRM_MemoryAddr2:
         case PRM_MemoryAddr3: case PRM_MemoryAddr4: case PRM_MemoryAddr5: {
             ULONG idx = tag->ti_Tag - PRM_MemoryAddr0;
-            value = f->BarPci[idx] ? board_cpu_addr(base, f->BarPci[idx]) : 0;
+            value = f->BarCpu[idx];
             break;
         }
         case PRM_MemorySize0: case PRM_MemorySize1: case PRM_MemorySize2:
@@ -619,34 +891,45 @@ static VOID Prm_WriteConfigByte(PCIBoard *board __asm("a0"),
 
 /* ---- public API: interrupts (docs/pci-library.md section 5) ---------- */
 
+/* A line is let through while any function on it has a server. Worked out
+ * afresh each time, so one driver's leaving cannot deafen another. Caller
+ * holds Disable(). */
+static void update_intx_enable(struct PrometheusBase *base)
+{
+    ULONG enable = 0, i;
+
+    for (i = 0; i < base->BoardCount; i++) {
+        const struct PciFunction *f = &base->Boards[i];
+
+        if (f->IntServers != 0 && f->IntPin >= 1 && f->IntPin <= 4)
+            enable |= 1UL << (f->IntPin - 1);
+    }
+    wr_reg(base, PCIB_INTX_ENABLE, enable);
+}
+
 static BOOL Prm_AddIntServer(PCIBoard *board __asm("a0"),
                              struct Interrupt *intr __asm("a1"),
                              struct PrometheusBase *base __asm("a6"))
 {
     struct PciFunction *f = (struct PciFunction *)board;
-    UBYTE pin;
+    ULONG cmd;
 
     if (!f || !intr)
         return FALSE;
 
     AddIntServer(INTB_PORTS, intr);
 
-    pin = f->IntPin;
-    if (pin >= 1 && pin <= 4) {
-        UBYTE line = (UBYTE)(pin - 1);
-
-        Disable();
-        base->IntxRefCount[line]++;
-        {
-            UBYTE *regs = base->RegisterBase;
-            ULONG enable = *(volatile ULONG *)(regs + PCIB_INTX_ENABLE);
-            enable |= (1UL << line);
-            *(volatile ULONG *)(regs + PCIB_INTX_ENABLE) = enable;
-        }
-        Enable();
-    }
-    /* pin 0: added to the chain, no enable bit touched (docs/pci-
-     * library.md section 5). */
+    /* The API has no call to turn on bus mastering or interrupts, and a
+     * driver written to it knows neither bit. The host turns both off when
+     * the guest is reset (docs/warm-reset.md), so this is where they come
+     * on. Pin 0: on the chain, but no line to let through. */
+    Disable();
+    f->IntServers++;
+    cmd = fn_cfg(base, f, PCICFG_COMMAND, 2);
+    fn_cfg_w(base, f, PCICFG_COMMAND, 2,
+             (cmd | PCI_CMD_MASTER) & ~(ULONG)PCI_CMD_INTX_DISABLE);
+    update_intx_enable(base);
+    Enable();
 
     return TRUE;
 }
@@ -656,47 +939,94 @@ static VOID Prm_RemIntServer(PCIBoard *board __asm("a0"),
                              struct PrometheusBase *base __asm("a6"))
 {
     struct PciFunction *f = (struct PciFunction *)board;
-    UBYTE pin;
 
     if (!intr)
         return;
 
-    RemIntServer(INTB_PORTS, intr);
-
-    if (!f)
-        return;
-
-    pin = f->IntPin;
-    if (pin >= 1 && pin <= 4) {
-        UBYTE line = (UBYTE)(pin - 1);
-
+    /* The line first: with its server gone, one still up would interrupt
+     * for ever, even past INTX_ENABLE if another function is on it. */
+    if (f) {
         Disable();
-        if (base->IntxRefCount[line] > 0) {
-            base->IntxRefCount[line]--;
-            if (base->IntxRefCount[line] == 0) {
-                UBYTE *regs = base->RegisterBase;
-                ULONG enable = *(volatile ULONG *)(regs + PCIB_INTX_ENABLE);
-                enable &= ~(1UL << line);
-                *(volatile ULONG *)(regs + PCIB_INTX_ENABLE) = enable;
-            }
+        if (f->IntServers > 0 && --f->IntServers == 0) {
+            ULONG cmd = fn_cfg(base, f, PCICFG_COMMAND, 2);
+
+            fn_cfg_w(base, f, PCICFG_COMMAND, 2, cmd | PCI_CMD_INTX_DISABLE);
+            update_intx_enable(base);
         }
         Enable();
     }
+
+    RemIntServer(INTB_PORTS, intr);
 }
 
 /* ---- public API: DMA buffers and address translation (docs/pci-
  * library.md section 4) ------------------------------------------------ */
 
+/* RAM as a device sees it: 0 if no device can be told. The host's table is
+ * the last word. An address it does not have, or that needs more than the 32
+ * bits this API has, fails: a wrong one would have the device write into
+ * the host's memory. */
+static ULONG ram_to_bus(const struct PrometheusBase *base, ULONG a)
+{
+    ULONG i;
+
+    for (i = 0; i < base->DmaCount; i++) {
+        const struct DmaRegion *r = &base->Dma[i];
+
+        if (a >= r->Guest && a - r->Guest < r->Len) {
+            ULONG bus = r->BusLo + (a - r->Guest);
+
+            return r->BusHi != 0 || bus < r->BusLo ? 0 : bus;
+        }
+    }
+    return 0;
+}
+
+static ULONG bus_to_ram(const struct PrometheusBase *base, ULONG a)
+{
+    ULONG i;
+
+    for (i = 0; i < base->DmaCount; i++) {
+        const struct DmaRegion *r = &base->Dma[i];
+
+        if (r->BusHi == 0 && a >= r->BusLo && a - r->BusLo < r->Len)
+            return r->Guest + (a - r->BusLo);
+    }
+    return 0;
+}
+
+/* One block lies in one region, but that can cross 4 GiB on the bus. */
+static BOOL reachable(const struct PrometheusBase *base, APTR mem, ULONG size)
+{
+    return !base->DmaMapped ||
+           (ram_to_bus(base, (ULONG)mem) != 0 &&
+            ram_to_bus(base, (ULONG)mem + size - 1UL) != 0);
+}
+
 static APTR Prm_AllocDMABuffer(ULONG size __asm("d0"),
                                struct PrometheusBase *base __asm("a6"))
 {
-    (void)base;
+    APTR mem;
 
-    if (size == 0)
+    if (size == 0 || size > ~3UL)
         return NULL;
 
     size = (size + 3UL) & ~3UL;
-    return AllocMem(size, MEMF_PUBLIC);
+    mem = AllocMem(size, MEMF_PUBLIC);
+    if (mem && !reachable(base, mem, size)) {
+        /* Exec gives fast RAM first. A host that has it above 4 GiB can still
+         * have chip RAM below. */
+        FreeMem(mem, size);
+        mem = AllocMem(size, MEMF_PUBLIC | MEMF_CHIP);
+        if (mem && !reachable(base, mem, size)) {
+            FreeMem(mem, size);
+            mem = NULL;
+        }
+        if (!mem)
+            KPrintF((CONST_STRPTR)"prometheus.library: no free RAM that a "
+                    "device can reach -- DMA buffer refused\n");
+    }
+    return mem;
 }
 
 static VOID Prm_FreeDMABuffer(APTR buffer __asm("a0"), ULONG size __asm("d0"),
@@ -716,31 +1046,62 @@ static APTR Prm_GetPhysicalAddress(APTR addr __asm("d0"),
 {
     ULONG a = (ULONG)addr;
     ULONG cpu_base = (ULONG)base->ApertureCpuBase;
+    ULONG i;
+    int b;
 
     if (!addr)
         return NULL;
 
-    if (a >= cpu_base && a < cpu_base + PCIB_APERTURE_BYTES)
-        return (APTR)(PCIB_PCI_MEM_BASE + (a - cpu_base));
+    if (a >= cpu_base && a - cpu_base < PCIB_APERTURE_BYTES) {
+        if (base->NoPlacement)
+            return NULL;
+        if (!base->HostLayout)
+            return (APTR)(PCIB_PCI_MEM_BASE + (a - cpu_base));
+        for (i = 0; i < base->BoardCount; i++) {
+            const struct PciFunction *f = &base->Boards[i];
 
-    /* Identity: guest physical address == PCI bus address for RAM on
-     * this machine (docs/pci-library.md section 4). */
-    return addr;
+            for (b = 0; b < 6; b++)
+                if (f->BarSize[b] && a >= f->BarCpu[b] &&
+                    a - f->BarCpu[b] < f->BarSize[b])
+                    /* above 4 GiB: more than this call can say */
+                    return f->BarHi[b]
+                               ? NULL
+                               : (APTR)(f->BarPci[b] + (a - f->BarCpu[b]));
+        }
+        return NULL;
+    }
+
+    /* On the simulated bus a device calls RAM what the CPU calls it. */
+    return base->DmaMapped ? (APTR)ram_to_bus(base, a) : addr;
 }
 
 static APTR Prm_GetVirtualAddress(APTR addr __asm("d0"),
                                   struct PrometheusBase *base __asm("a6"))
 {
     ULONG a = (ULONG)addr;
-    ULONG cpu_base = (ULONG)base->ApertureCpuBase;
+    ULONG i;
+    int b;
 
     if (!addr)
         return NULL;
 
-    if (a >= PCIB_PCI_MEM_BASE && a < PCIB_PCI_MEM_BASE + PCIB_PCI_MEM_BYTES)
-        return (APTR)(cpu_base + (a - PCIB_PCI_MEM_BASE));
+    if (!base->HostLayout) {
+        if (!base->NoPlacement && a >= PCIB_PCI_MEM_BASE &&
+            a - PCIB_PCI_MEM_BASE < PCIB_PCI_MEM_BYTES)
+            return (APTR)((ULONG)base->ApertureCpuBase +
+                          (a - PCIB_PCI_MEM_BASE));
+    } else {
+        for (i = 0; i < base->BoardCount; i++) {
+            const struct PciFunction *f = &base->Boards[i];
 
-    return addr;
+            for (b = 0; b < 6; b++)
+                if (f->BarSize[b] && f->BarHi[b] == 0 && a >= f->BarPci[b] &&
+                    a - f->BarPci[b] < f->BarSize[b])
+                    return (APTR)(f->BarCpu[b] + (a - f->BarPci[b]));
+        }
+    }
+
+    return base->DmaMapped ? (APTR)bus_to_ram(base, a) : addr;
 }
 
 /* ---- standard AUTOINIT disk-library boilerplate -----------------------
@@ -753,6 +1114,15 @@ static APTR Prm_GetVirtualAddress(APTR addr __asm("d0"),
  * allocated -- "library absent from a machine without --pcibridge is
  * correct").
  */
+
+/* Gives the card back, or the library could not be loaded again after a flush:
+ * LibInit looks for one that nobody has claimed. */
+static void release_card(struct PrometheusBase *base)
+{
+    if (base->Card)
+        base->Card->cd_Flags |= CDF_CONFIGME;
+    base->Card = NULL;
+}
 
 static struct PrometheusBase *
 LibInit(struct PrometheusBase *base __asm("d0"),
@@ -800,6 +1170,7 @@ LibInit(struct PrometheusBase *base __asm("d0"),
         return NULL;
     }
 
+    base->Card = cd;
     base->RegisterBase = (UBYTE *)cd->cd_BoardAddr;
 
     CloseLibrary((struct Library *)ExpansionBase);
@@ -816,6 +1187,7 @@ LibInit(struct PrometheusBase *base __asm("d0"),
     if (!UtilityBase) {
         KPrintF((CONST_STRPTR)"prometheus.library: LibInit: "
                 "utility.library open failed\n");
+        release_card(base);
         return NULL;
     }
 
@@ -829,6 +1201,7 @@ LibInit(struct PrometheusBase *base __asm("d0"),
                 (LONG)version, (LONG)PCIBRIDGE_PROTOCOL_VERSION);
         CloseLibrary(UtilityBase);
         UtilityBase = NULL;
+        release_card(base);
         return NULL;
     }
     KPrintF((CONST_STRPTR)"prometheus.library: LibInit: board at 0x%lx, "
@@ -846,19 +1219,28 @@ LibInit(struct PrometheusBase *base __asm("d0"),
                 (LONG)PRM_MAX_BOARDS);
         CloseLibrary(UtilityBase);
         UtilityBase = NULL;
+        release_card(base);
         return NULL;
     }
     base->BoardCount = 0;
 
-    /* Steps 3-4: enumerate bus 0, sizing and assigning every function's
-     * BARs as it is found. */
-    enumerate_bus0(base);
-
-    /* Step 5: bank the whole allocated PCI memory region behind the
-     * aperture, once. */
-    *(volatile ULONG *)(base->RegisterBase + PCIB_APERTURE_BASE) =
-        PCIB_PCI_MEM_BASE;
+    base->LibBase.lib_Revision = LIBREVISION;
     base->ApertureCpuBase = (APTR)(base->RegisterBase + PCIB_APERTURE_OFFSET);
+
+    /* Steps 3-4: enumerate bus 0, sizing every function's BARs as it is
+     * found, and assigning them if firmware has not. */
+    read_host_layout(base);
+    enumerate_bus0(base);
+    map_kept_bars(base);
+
+    /* Step 5: open the aperture on them, once: as slices, or as one bank
+     * over the region the library assigned from. A library before this one
+     * may have left the slices on. */
+    if (base->SliceCount == 0)
+        wr_reg(base, PCIB_APERTURE_BASE, PCIB_PCI_MEM_BASE);
+    if (rd_reg(base, PCIB_FEATURES) & PCIB_FEAT_SLICES)
+        *(volatile UBYTE *)(base->RegisterBase + PCIB_SLICE_CONTROL + 3) =
+            base->SliceCount != 0;
 
     KPrintF((CONST_STRPTR)"prometheus.library: LibInit: %ld function(s) "
             "recorded, aperture CPU base 0x%lx\n",
@@ -886,6 +1268,8 @@ LibExpungeInternal(struct PrometheusBase *base)
         base->LibBase.lib_Flags |= LIBF_DELEXP;
         return (BPTR)0;
     }
+
+    release_card(base);
 
     if (base->Boards)
         FreeMem(base->Boards,

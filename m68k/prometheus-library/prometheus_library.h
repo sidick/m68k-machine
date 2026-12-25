@@ -20,6 +20,9 @@
 #include <exec/types.h>
 #include <exec/libraries.h>
 #include <exec/execbase.h>
+#include <libraries/configvars.h>
+
+#include "pcibridge_card.h"
 
 /* Fixed cap on recorded PCI functions (docs/pci-library.md section 2 /
  * this increment's brief): allocated once, up front, in LibInit. Bus 0
@@ -46,19 +49,31 @@ struct PciFunction {
     UBYTE Class;
     UBYTE SubClass;
 
-    /* BAR assignment (docs/pci-library.md section 2): PCI bus address
-     * and byte size for each of the six possible 32-bit memory BARs.
-     * 0 in BarPci means "unassigned" -- I/O BARs, 64-bit BARs, ROM
-     * BARs and BARs that would not fit are all recorded this way, and
-     * PCIB_PCI_MEM_BASE is never 0, so this is an unambiguous
-     * sentinel. BarSize is likewise 0 whenever BarPci is 0, matching
-     * Prm_GetBoardAttrsTagList's "0 if unassigned" contract exactly. */
+    /* Where each memory BAR is (docs/pci-library.md section 2): its PCI
+     * bus address (BarHi:BarPci), its size, and the CPU address a driver
+     * uses. BarSize and BarCpu are 0 for one that cannot be used: an I/O
+     * BAR, an unimplemented one, one there was no room for. BarHi is only
+     * ever nonzero for a 64-bit BAR a real host's firmware put above
+     * 4 GiB. */
     ULONG BarPci[6];
+    ULONG BarHi[6];
     ULONG BarSize[6];
+    ULONG BarCpu[6];
+
+    /* Interrupt servers added for this function (section 5). */
+    UWORD IntServers;
 
     /* PRM_BoardOwner (V2 tag): NULL until some driver claims the
      * board via Prm_SetBoardAttrsTagList. */
     APTR Owner;
+};
+
+/* One stretch of guest RAM, and the bus address its first byte has. */
+struct DmaRegion {
+    ULONG Guest;
+    ULONG Len;
+    ULONG BusHi;
+    ULONG BusLo;
 };
 
 /* The library base -- this library's analogue of rtgboard_card.h's
@@ -71,17 +86,34 @@ struct PrometheusBase {
     struct ExecBase *ExecBase;
     APTR SegList;               /* APTR, not BPTR -- see LibInit's comment */
 
+    struct ConfigDev *Card;     /* ours until expunge: release_card */
     UBYTE *RegisterBase;        /* pcibridge board's cd_BoardAddr */
     APTR ApertureCpuBase;       /* RegisterBase + PCIB_APERTURE_OFFSET */
 
     struct PciFunction *Boards; /* AllocMem'd once, PRM_MAX_BOARDS entries */
     ULONG BoardCount;           /* functions actually recorded, <= PRM_MAX_BOARDS */
 
-    /* Per-INTx-line (A-D, index 0-3) reference count (docs/pci-
-     * library.md section 5): incremented/decremented under Disable()
-     * alongside the PCIB_INTX_ENABLE bit it gates, so removing one
-     * server's interest in a shared line never deafens another. */
-    ULONG IntxRefCount[4];
+    /* On a real host the BARs are its firmware's, within the window it names
+     * (section 2a). Otherwise the library places them in its own 8 MB. */
+    BOOL  HostLayout;
+    BOOL  NoPlacement;          /* a real host that does not say: none usable */
+    ULONG WindowBase;           /* HostLayout only, both */
+    ULONG WindowLast;           /* its last byte, so it may end at 4 GiB */
+
+    /* The aperture's slices, on such a host only (docs/pcibridge-
+     * protocol.md section 5a). SliceCount 0: one bank. SliceEnd is one past
+     * the last slice of the run a slice is in, 0 for a free one. */
+    ULONG SliceCount;
+    ULONG SliceBytes;
+    ULONG SliceHi[PCIB_SLICES_MAX];
+    ULONG SliceLo[PCIB_SLICES_MAX];
+    ULONG SliceEnd[PCIB_SLICES_MAX];
+
+    /* What a device calls the machine's RAM (section 4). Without DmaMapped,
+     * what the CPU calls it. */
+    BOOL  DmaMapped;
+    ULONG DmaCount;
+    struct DmaRegion Dma[PCIB_DMA_REGIONS_MAX];
 };
 
 #endif /* PROMETHEUS_LIBRARY_H */

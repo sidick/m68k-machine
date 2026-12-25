@@ -53,6 +53,10 @@ pub struct Config {
     /// interrupts by a line only the PC itself sees (`pic.rs`). For testing that, as
     /// QEMU has no card so old.
     pub old_cards: bool,
+    /// `pci = prometheus`: show the PCI bus to `LIBS:prometheus.library`, and not to
+    /// the board ROM's `pcie.library`, the default (`pci = pcie`). One bridge takes one
+    /// of them (docs/pcie-library.md section 9).
+    pub prometheus: bool,
 }
 
 impl Config {
@@ -103,14 +107,16 @@ impl Config {
                 ("disk", "read-only" | "readonly" | "ro", _) => cfg.disk_writable = false,
                 ("interrupts", "lines", _) => cfg.old_cards = true,
                 ("interrupts", "best", _) => cfg.old_cards = false,
-                ("interactive" | "disk" | "interrupts", _, _) => print_line(&alloc::format!(
-                    "M68K.CFG: {k} = {v:?} not understood -- ignored"
-                )),
+                ("pci", "prometheus", _) => cfg.prometheus = true,
+                ("pci", "pcie", _) => cfg.prometheus = false,
+                ("interactive" | "disk" | "interrupts" | "pci", _, _) => print_line(
+                    &alloc::format!("M68K.CFG: {k} = {v:?} not understood -- ignored"),
+                ),
                 _ => print_line(&alloc::format!("M68K.CFG: unknown key {k:?} ignored")),
             }
         }
         print_line(&alloc::format!(
-            "M68K.CFG: interactive {}, disk {}{}",
+            "M68K.CFG: interactive {}, disk {}{}{}",
             cfg.interactive,
             if cfg.disk_writable {
                 "writable"
@@ -119,6 +125,11 @@ impl Config {
             },
             if cfg.old_cards {
                 ", every PCI card taken for an old one"
+            } else {
+                ""
+            },
+            if cfg.prometheus {
+                ", PCI for prometheus.library"
             } else {
                 ""
             }

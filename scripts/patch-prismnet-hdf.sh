@@ -2,7 +2,8 @@
 # Patches an already-built amibake HDF with PrismNet, a TCP/IP stack for classic
 # Amigas (https://github.com/lainejones/PrismNet), on Emu68's virtionet.device, with
 # DHCP (docs/pcie-library.md section 14.6). pcie.library comes from the pcibridge
-# board ROM, so none is installed.
+# board ROM, so none is installed. LIBRARY=prometheus: on our own virtionet.device
+# instead, with prometheus.library, which is installed (docs/pci-library.md section 2a).
 #
 # PrismNet is GPL-3.0-only: its released binaries are run as they are, never copied
 # from, and stay in nondistribution/. This installs what its own installer would for
@@ -26,7 +27,11 @@ PRISM="$1"
 OUT="${2:-$REPO_ROOT/nondistribution/m68k-machine-prismnet.hdf}"
 LINES="${3:-/dev/null}"
 SRC="${M68K_TEST_HDF:-$REPO_ROOT/nondistribution/m68k-machine.hdf}"
-DEV="$REPO_ROOT/nondistribution/emu68/virtionet.device"
+case "${LIBRARY:-pcie}" in
+    pcie) DEV="$REPO_ROOT/nondistribution/emu68/virtionet.device" ;;
+    prometheus) DEV="$REPO_ROOT/m68k/virtionet-device/virtionet.device" ;;
+    *) echo "error: LIBRARY is pcie or prometheus" >&2; exit 1 ;;
+esac
 [ -f "$SRC" ] || { echo "error: source image not found: $SRC" >&2; exit 1; }
 [ -f "$DEV" ] || { echo "error: $DEV not found; run scripts/build-emu68-virtionet.sh" >&2; exit 1; }
 [ -f "$PRISM/C/PrismNet" ] || { echo "error: no C/PrismNet in $PRISM" >&2; exit 1; }
@@ -46,6 +51,11 @@ FILES=()
 ARGS=(makedir Devs/Networks + makedir "$E" + makedir "$E/interfaces" + delete S/User-Startup)
 put() { ARGS+=(+ write "$1" "$2"); FILES+=("$1" "$2"); }
 put "$DEV" Devs/Networks/virtionet.device
+ABSENT=(pcie.library bcmpcie.library prometheus.library)
+if [ "${LIBRARY:-pcie}" = prometheus ]; then
+    put "$REPO_ROOT/m68k/prometheus-library/prometheus.library" Libs/prometheus.library
+    ABSENT=(pcie.library bcmpcie.library)
+fi
 put "$PRISM/Libs/bsdsocket.library" Libs/bsdsocket.library
 put "$PRISM/Libs/usergroup.library" Libs/usergroup.library
 for f in PrismNet NetCtl S2Devs ping traceroute nslookup wget ftp; do put "$PRISM/C/$f" "C/$f"; done
@@ -61,5 +71,5 @@ put "$TMP/user.new" S/User-Startup
 "$XDFTOOL" "$OUT" "${ARGS[@]}"
 
 for ((i = 0; i < ${#FILES[@]}; i += 2)); do xdf_verify "$OUT" "${FILES[i + 1]}" "${FILES[i]}" "$TMP"; done
-xdf_assert_absent "$OUT" Libs pcie.library bcmpcie.library prometheus.library
+xdf_assert_absent "$OUT" Libs "${ABSENT[@]}"
 echo "==> wrote $OUT"

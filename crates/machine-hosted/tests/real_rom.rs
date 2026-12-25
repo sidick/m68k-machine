@@ -194,6 +194,15 @@ fn virtionet_hd_image() -> String {
     fixture("M68K_TEST_VIRTIONET_HDF", "m68k-machine-virtionet.hdf")
 }
 
+/// The same image, but `VNetTest` runs twice with `Avail FLUSH` between them:
+/// `RELOAD=1 scripts/patch-virtionet-hdf.sh`.
+fn virtionet_reload_hd_image() -> String {
+    fixture(
+        "M68K_TEST_VIRTIONET_RELOAD_HDF",
+        "m68k-machine-virtionet-reload.hdf",
+    )
+}
+
 /// The `virtionet.device`/`SanaConform` patched HDF (`docs/virtionet.md`
 /// §9's SANA-II conformance gate) -- the same `amibake` base as
 /// `hd_image()`, patched by `scripts/patch-sanaconform-hdf.sh`: installs
@@ -1990,9 +1999,7 @@ fn scripted_pointer_and_double_click_work_on_the_rtgboard_rtg_screen() {
 /// Measured on this exact fixture (2026-09-15, first run): the probe
 /// completes well within 3000 frames, guest and host both report BAR0 at
 /// `$20000000`, and the INT2 server observes exactly count 1.
-#[test]
-#[ignore = "requires a user-supplied Kickstart ROM and the patched pciprobe HDF on disk; run with --ignored"]
-fn kickstart_3_2_2_a1200_pciprobe_proves_the_prometheus_library_api() {
+fn run_pciprobe(host: bool) {
     let rom = kickstart_a1200();
     let hd = pciprobe_hd_image();
     if !have_fixtures(&[&rom, &hd]) {
@@ -2000,7 +2007,7 @@ fn kickstart_3_2_2_a1200_pciprobe_proves_the_prometheus_library_api() {
     }
 
     let serial_log_path = std::env::temp_dir().join(format!(
-        "machine-hosted-kickstart-pciprobe-{}.serial.log",
+        "machine-hosted-kickstart-pciprobe-{}-{host}.serial.log",
         std::process::id()
     ));
 
@@ -2012,6 +2019,11 @@ fn kickstart_3_2_2_a1200_pciprobe_proves_the_prometheus_library_api() {
         "--hostblk",
         &hd,
         "--pcibridge",
+        if host {
+            "--pcibridge-layout=host"
+        } else {
+            "--pcibridge-layout=legacy"
+        },
         "--max-frames",
         "3000",
         "--max-instructions",
@@ -2034,7 +2046,11 @@ fn kickstart_3_2_2_a1200_pciprobe_proves_the_prometheus_library_api() {
         "prometheus.library: LibInit: board at ",
         "PCIB_VERSION 2 confirmed",
         "prometheus.library: found 1AF4:1041 at 00:01.0",
-        "prometheus.library: 00:01.0 BAR0 -> PCI $20000000 size $004000",
+        if host {
+            "prometheus.library: 00:01.0 BAR0 kept at PCI $00000000:80000000 size $004000"
+        } else {
+            "prometheus.library: 00:01.0 BAR0 -> PCI $20000000 size $004000"
+        },
         "prometheus.library: LibInit complete",
         "PCIPROBE openlibrary: PASS",
         "PCIPROBE byteorder cfglong@0: expected $10411AF4 got $10411AF4 PASS",
@@ -2044,7 +2060,13 @@ fn kickstart_3_2_2_a1200_pciprobe_proves_the_prometheus_library_api() {
         "PCIPROBE bar0 pci range: PASS",
         "PCIPROBE aperture read (master-abort): expected $FFFFFFFF got $FFFFFFFF PASS",
         "PCIPROBE bar0 device mac: expected 02:6D:36:4B:00:01 got 02:6D:36:4B:00:01 PASS",
-        "PCIPROBE dma physaddr identity:",
+        if host {
+            "PCIPROBE dma physaddr by the host's table:"
+        } else {
+            "PCIPROBE dma physaddr identity:"
+        },
+        "PCIPROBE dma virtaddr round trip:",
+        "PCIPROBE command: memory, master, no INTx Disable: expected $00000006 got $00000006 PASS",
         "PCIPROBE intx: observed INTA via INT2 (count 1)",
         "PCIPROBE result: ALL PASS",
     ] {
@@ -2089,13 +2111,32 @@ fn kickstart_3_2_2_a1200_pciprobe_proves_the_prometheus_library_api() {
         guest_pci, host_pci,
         "guest-reported and host-introspected BAR0 PCI addresses must agree"
     );
+    let region = if host {
+        0x8000_0000..0x8100_0000 // cli.rs, HOST_LAYOUT_WINDOW_BASE and _LEN
+    } else {
+        0x2000_0000..0x2080_0000
+    };
     assert!(
-        (0x2000_0000..0x2080_0000).contains(&guest_pci),
-        "BAR0 must sit inside the policy region below the Zorro III \
-         window (docs/pci-library.md §2), got {guest_pci:#010x}"
+        region.contains(&guest_pci),
+        "BAR0 must sit inside the region its placer has (docs/pci-library.md §2, §2a), \
+         got {guest_pci:#010x}"
     );
 
     let _ = std::fs::remove_file(&serial_log_path);
+}
+
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched pciprobe HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_pciprobe_proves_the_prometheus_library_api() {
+    run_pciprobe(false);
+}
+
+/// The same library and probe on a bus like a real host's: firmware's BARs stay, and a
+/// device's address for RAM is not the guest's (docs/pci-library.md §2a).
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched pciprobe HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_prometheus_library_follows_a_host_layout() {
+    run_pciprobe(true);
 }
 
 /// `docs/pcie-library.md` §11: real Kickstart 3.2.2 boots a pcie-
@@ -2332,9 +2373,7 @@ fn kickstart_3_2_2_a1200_pcie_board_rom_makes_the_library_resident_with_no_files
 /// Measured on this exact fixture (2026-09-15, first run): the whole
 /// chain -- DevInit, one transmit, the ISR marker, and the completed
 /// `CMD_READ` -- lands well within 3000 frames.
-#[test]
-#[ignore = "requires a user-supplied Kickstart ROM and the patched virtionet HDF on disk; run with --ignored"]
-fn kickstart_3_2_2_a1200_virtionet_first_packet_round_trip() {
+fn run_virtionet(host: bool) {
     let rom = kickstart_a1200();
     let hd = virtionet_hd_image();
     if !have_fixtures(&[&rom, &hd]) {
@@ -2342,7 +2381,7 @@ fn kickstart_3_2_2_a1200_virtionet_first_packet_round_trip() {
     }
 
     let serial_log_path = std::env::temp_dir().join(format!(
-        "machine-hosted-kickstart-virtionet-{}.serial.log",
+        "machine-hosted-kickstart-virtionet-{}-{host}.serial.log",
         std::process::id()
     ));
 
@@ -2354,6 +2393,11 @@ fn kickstart_3_2_2_a1200_virtionet_first_packet_round_trip() {
         "--hostblk",
         &hd,
         "--pcibridge",
+        if host {
+            "--pcibridge-layout=host"
+        } else {
+            "--pcibridge-layout=legacy"
+        },
         "--max-frames",
         "3000",
         "--max-instructions",
@@ -2414,6 +2458,75 @@ fn kickstart_3_2_2_a1200_virtionet_first_packet_round_trip() {
     );
 
     let _ = std::fs::remove_file(&serial_log_path);
+}
+
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched virtionet HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_virtionet_first_packet_round_trip() {
+    run_virtionet(false);
+}
+
+/// Our driver on such a bus: the frame only gets through if every ring and buffer
+/// address was translated.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched virtionet HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_virtionet_device_runs_on_a_host_layout() {
+    run_virtionet(true);
+}
+
+/// A memory flush sends the driver and `prometheus.library` away, and both must come
+/// back: the driver stops its card before it gives up the buffers, and the library
+/// gives back its board, without which it would not find one again.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the patched virtionet HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_virtionet_device_survives_a_memory_flush() {
+    let rom = kickstart_a1200();
+    let hd = virtionet_reload_hd_image();
+    if !have_fixtures(&[&rom, &hd]) {
+        return;
+    }
+    let log = std::env::temp_dir().join(format!(
+        "machine-hosted-kickstart-virtionet-reload-{}.serial.log",
+        std::process::id()
+    ));
+    let (status, stdout) = run(&[
+        "--cpu-speed",
+        "cycle",
+        "--rom",
+        &rom,
+        "--hostblk",
+        &hd,
+        "--pcibridge",
+        "--pcibridge-layout=host",
+        "--max-frames",
+        "3000",
+        "--max-instructions",
+        "2000000000",
+        "--serial-log",
+        log.to_str().unwrap(),
+        "--inspect",
+    ])
+    .unwrap();
+    eprintln!("exit: {status:?}\n{stdout}");
+    let serial = std::fs::read_to_string(&log).unwrap_or_else(|e| panic!("read {log:?}: {e}"));
+    for marker in [
+        "prometheus.library: LibInit complete",
+        "VNETTEST opendevice: PASS",
+        "VNETTEST s2_broadcast: expected $00000000 got $00000000 PASS",
+        "VNETTEST result: ALL PASS",
+    ] {
+        assert_eq!(
+            serial.matches(marker).count(),
+            2,
+            "{marker:?} must come once before the flush and once after:\n{serial}"
+        );
+    }
+    assert!(!serial.contains(" FAIL"), "{serial}");
+    assert!(
+        stdout.contains("pcibridge net harness: 2 frame(s) transmitted by the guest"),
+        "{stdout}"
+    );
+    let _ = std::fs::remove_file(&log);
 }
 
 /// Step 6 of issue #18, the real compatibility proof: Emu68's own,
@@ -2485,7 +2598,7 @@ fn run_emu68_virtionet(
         "VNETTEST opendevice: PASS virtionet.device unit 0 opened",
         "VNETTEST station address: 02:6D:36:4B:00:01",
         "VNETTEST online: expected $00000000 got $00000000 PASS",
-        "VNETTEST cmd_write: expected $00000000 got $00000000 PASS",
+        "VNETTEST s2_broadcast: expected $00000000 got $00000000 PASS",
         "VNETTEST tx frame: dst FF:FF:FF:FF:FF:FF ethertype $88B5 payload \"M68KVNET-TX-0001\" (16 bytes)",
         "VNETTEST cmd_read: PASS received frame ethertype $88B5 payload \"M68KVNET-RX-REPLY-0001\" (22 bytes)",
         "VNETTEST result: ALL PASS",
@@ -2771,13 +2884,11 @@ fn kickstart_3_2_2_a1200_sanaconform_gates_virtionet_device() {
         // ONLINE (opt-in): now configured, S2_ONLINE succeeds.
         "S2_ONLINE: OK",
         // S2_DEVICEQUERY: the driver's actual reported values --
-        // computed from virtionet_device.h's VNET_FRAME_MAX (1526) minus
-        // VNET_ETH_HDR_LEN (14) = 1512 (docs/virtionet.md records this
-        // is the driver's own honest MTU claim, not the conventional
-        // 1500), BPS is this driver's placeholder link-speed constant
+        // computed from virtionet_device.h's VNET_FRAME_MAX (1514) minus
+        // VNET_ETH_HDR_LEN (14) = 1500, BPS is this driver's placeholder link-speed constant
         // (1000000000, virtio-net models no real link speed), and
         // HardwareType 1 is S2WireType_Ethernet.
-        "S2_DEVICEQUERY: MTU=1512 BPS=1000000000 HardwareType=1",
+        "S2_DEVICEQUERY: MTU=1500 BPS=1000000000 HardwareType=1",
         // Rev 4 RawMTU: this driver's own struct Sana2DeviceQuery (no
         // RawMTU field at all) is smaller than SanaConform's own
         // extended query struct, so SizeSupplied comes back clamped to
@@ -4173,7 +4284,7 @@ fn kickstart_3_2_2_a1200_sanaconform_gates_virtionet_device_fixed_mode() {
         "OpenDevice: OK (Rev 2/3/7 buffer/DMA hooks all accepted without error --",
         "CONFIG: configured with the driver's own factory address",
         "S2_ONLINE: OK",
-        "S2_DEVICEQUERY: MTU=1512 BPS=1000000000 HardwareType=1",
+        "S2_DEVICEQUERY: MTU=1500 BPS=1000000000 HardwareType=1",
         "Station address: 02:6d:36:4b:00:01",
     ] {
         assert!(

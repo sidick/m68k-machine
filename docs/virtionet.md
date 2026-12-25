@@ -275,9 +275,24 @@ carries the full provenance note.
 
 **Implemented:** `CMD_READ`, `CMD_WRITE`, `CMD_FLUSH`,
 `S2_DEVICEQUERY`, `S2_GETSTATIONADDRESS`, `S2_CONFIGINTERFACE`,
-`S2_ONLINE`, `S2_OFFLINE`, `S2_BROADCAST` (accepted as a no-op —
-broadcast is an ordinary `CMD_WRITE` addressed `FF:FF:FF:FF:FF:FF`, no
-special per-frame handling needed).
+`S2_ONLINE`, `S2_OFFLINE`, `S2_BROADCAST` (a `CMD_WRITE` to
+`FF:FF:FF:FF:FF:FF`, which the driver fills in).
+
+**On a real card, and under a TCP/IP stack (2026-12-25, version 1.1).** The driver
+runs on QEMU's own virtio-net card on the UEFI board, through `prometheus.library`
+(`docs/pci-library.md` §2a). The card's registers may be in any BAR now (QEMU's are
+in BAR 4), and the driver resets the card before it frees its buffers.
+It says its MTU is 1500 now, not 1512, and drops
+a frame the card claims is longer than its buffer.
+PrismNet, the first TCP/IP stack to use the driver, found three things that
+`VNetTest` had not, as it never did them. `VNetTest` does now:
+
+- `S2_BROADCAST` answered success and sent nothing, so no ARP or DHCP request left.
+- A frame was compared with the first waiting `CMD_READ` only, and dropped if
+  that was for another type. A stack has reads for several types waiting.
+- `ios2_DataLength` of a `CMD_READ` was taken for the room in the buffer. It is the
+  driver's to fill in, and holds the last frame's length when a stack uses a
+  request again: frames were cut short.
 
 **Scoped down, honestly, not silently** (`virtionet_device.c`'s own
 file-top comment carries this list; mirrored here so it is not only
@@ -296,11 +311,8 @@ discoverable by reading 68k C):
 - `S2_ONEVENT`: `S2ERR_NOT_SUPPORTED` (no event tracking at all).
 - `S2_TRACKTYPE`/`S2_UNTRACKTYPE`/`S2_READORPHAN`/`S2_MULTICAST`:
   `S2ERR_NOT_SUPPORTED`.
-- `CMD_READ` matching: one pending-read FIFO, matched against the
-  incoming frame's ethertype only at the head of the queue — not the
-  full SANA-II multi-listener fan-out across differently-typed pending
-  reads. Sufficient for `VNetTest`'s single in-flight read; not a
-  general protocol stack.
+- `CMD_READ` matching: one FIFO of reads, and a frame goes to the first for its
+  type. With one opener there is no fan-out to several listeners.
 
 **The one-shot ISR marker.** `vnet_isr_handler` prints `"VNETDEV: isr:
 first queue interrupt observed (device INTx via INT2)"` exactly once —
@@ -321,10 +333,10 @@ interrupts; Emu68's does (`docs/pcie-library.md` §8.5).
 `m68k/vnettest/vnettest.c`: real 68k CLI tool, same startup shape as
 `m68k/pciprobe/pciprobe.c`. Exercises only the public SANA-II API a real
 network stack would use — `OpenDevice`, `S2_GETSTATIONADDRESS`,
-`S2_CONFIGINTERFACE`, `S2_ONLINE`, one `CMD_WRITE` of a deterministic
-recognisable frame (dst broadcast, ethertype `0x88b5`, payload
-`"M68KVNET-TX-0001"`), then one posted `CMD_READ` (wildcard
-`PacketType 0`), narrated over serial with `"VNETTEST "`-prefixed
+`S2_CONFIGINTERFACE`, `S2_ONLINE`, one `S2_BROADCAST` of a deterministic
+recognisable frame (ethertype `0x88b5`, payload
+`"M68KVNET-TX-0001"`), then a `CMD_READ` for that type, posted behind one for
+another type, narrated over serial with `"VNETTEST "`-prefixed
 markers. The `CMD_READ` step is observational by design — a bounded poll
 via `CheckIO`, not a hard requirement — because an earlier increment of
 this tool had no peer on the wire at all to guarantee a reply; a timeout
@@ -422,9 +434,9 @@ of complaint.
   `SYS:sanaconform.log` (no assertion passes on absence alone): the probe
   header naming `virtionet.device` unit 0; `OpenDevice: OK`; `CONFIG:
   configured with the driver's own factory address`; `S2_ONLINE: OK`;
-  `S2_DEVICEQUERY: MTU=1512 BPS=1000000000 HardwareType=1` — **1512, not
-  the conventional 1500, is this driver's honest MTU claim**
-  (`VNET_FRAME_MAX` 1526 minus the 14-byte Ethernet header); the Rev 4
+  `S2_DEVICEQUERY: MTU=1500 BPS=1000000000 HardwareType=1`
+  (`VNET_FRAME_MAX` 1514 minus the 14-byte Ethernet header; until 2026-12-25 the
+  driver said 1512, more than an Ethernet carries); the Rev 4
   `RawMTU` line reporting it unsupported (`SizeSupplied=30 bytes,
   pre-Rev-4 driver` — this driver's own `struct Sana2DeviceQuery` carries
   no `RawMTU` field at all); the station address

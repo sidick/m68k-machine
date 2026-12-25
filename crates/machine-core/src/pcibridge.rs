@@ -117,7 +117,7 @@
 //! reads all-ones, writes discarded, the backend never asked. A naturally
 //! aligned access of at most 4 bytes cannot straddle two slices (slices
 //! are 512 KB-aligned within the aperture), so the sized path needs no
-//! split. Off (the reset state, and what `prometheus.library` leaves it),
+//! split. Off (the reset state, and what a guest library with BARs of its own wants),
 //! [`reg::APERTURE_BASE`] alone applies, unchanged. The slices are this
 //! card's own machinery, not a host decision, so [`features::SLICES`] is
 //! set whatever the backend.
@@ -428,7 +428,7 @@ pub mod reg {
     /// legacy contract: the guest library owns BAR assignment from its own
     /// fixed region, and bus address == guest physical address. That is why
     /// adding these registers needs no `VERSION` bump and leaves
-    /// `prometheus.library` (which never reads them) untouched.
+    /// a library that never reads them untouched.
     pub const FEATURES: u32 = 0x28;
     /// Base of the PCI memory window the guest may use, clipped to 32 bits.
     /// Valid when [`super::features::HOST_WINDOW`] is set. Read-only.

@@ -45,8 +45,8 @@
 #define PCIB_INTX_TEST     0x24 /* RW: diagnostic line assertion, bits 0-3 */
 
 /* Host layout registers (docs/pcibridge-protocol.md section 4a). Read-only,
- * and ZERO on a host that does not implement them -- the legacy contract
- * prometheus.library lives in (it never reads these, VERSION stays 2). */
+ * and ZERO on a host that does not implement them -- the legacy contract,
+ * where the library decides (docs/pci-library.md sections 2 and 2a). */
 #define PCIB_FEATURES      0x28 /* R:  PCIB_FEAT_* bits */
 #define PCIB_WINDOW_BASE   0x2C /* R:  PCI memory window to use for BARs */
 #define PCIB_WINDOW_LEN    0x30 /* R:  its length (base + len <= 2^32) */

@@ -801,9 +801,14 @@ fn boot_guest(
     if kickstart.is_some() {
         match ecam.as_mut() {
             Some(host) => {
-                machine_bus = machine_bus
-                    .with_pcibridge_personality(host, machine_core::pcibridge::Personality::Pcie);
-                print_line("pcibridge: pcie personality (board ROM) attached to the real ECAM bus");
+                use machine_core::pcibridge::Personality;
+                let (personality, name) = if cfg.prometheus {
+                    (Personality::Prometheus, "prometheus personality")
+                } else {
+                    (Personality::Pcie, "pcie personality (board ROM)")
+                };
+                machine_bus = machine_bus.with_pcibridge_personality(host, personality);
+                print_line(&format!("pcibridge: {name} attached to the real ECAM bus"));
             }
             None => print_line("pcibridge: no ECAM bus found -- guest has no PCI"),
         }
