@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Makes the files that the public stick images need and CI cannot make, into target/parts:
+#
+#   DRIVERS.ROM            the 68k drivers (scripts/build-driver-rom.sh)
+#   DRIVERS-LICENSES.TXT   which they are, where from, and their licences; it goes on the images
+#   drivers-source.tar     the source of each, as GPL, MPL and APL ask, changes included
+#   aros-disk.hdf.xz       the AROS system disk, from a nightly that AROS's site has no more
+#   SHA256SUMS             for vm/nightly-parts.txt
+#
+#   scripts/build-nightly-parts.sh TAG [AROS tree]
+#
+# TAG is the release of this repository that they are for (image-parts-1, ...); the texts name it. THIS
+# SCRIPT UPLOADS NOTHING: docs/nightly-images.md says how. Needs the m68k toolchain and amibake's Python.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+TAG="${1:?which release, such as image-parts-1}" TREE="${2:-nondistribution/aros/aros}"
+PY="${AMIBAKE_PY:-$HOME/src/amibake/.venv/bin/python}"
+[ -d "$TREE" ] || { echo "error: AROS tree $TREE not found" >&2; exit 1; }
+PARTS="$PWD/target/parts"
+rm -rf "$PARTS"
+mkdir -p "$PARTS/drivers-source"
+
+OUT="$PARTS/DRIVERS.ROM" SOURCES_DIR="$PARTS/drivers-source" scripts/build-driver-rom.sh
+# The changes that build-usb.sh makes are in the source already. How to build it:
+cp scripts/build-{driver-rom,usb,amigaports-drivers}.sh "$PARTS/drivers-source/"
+{
+    echo "The 68k drivers in DRIVERS.ROM"
+    echo "=============================="
+    echo
+    echo "They are separate works of others, not part of m68k-machine. Their source, with the changes made"
+    echo "to xhci.device, and the scripts that build them are in drivers-source.tar of the release $TAG at"
+    echo "https://github.com/sidick/m68k-machine/releases/tag/$TAG"
+    echo
+    sed "s#$PARTS/##" "$PARTS/DRIVERS-PROVENANCE.txt"
+    for f in "$PARTS"/drivers-source/LICENSES/*.TXT; do
+        printf '\n\n======== %s ========\n\n' "$(basename "$f" .TXT)"
+        cat "$f"
+    done
+} >"$PARTS/DRIVERS-LICENSES.TXT"
+rm "$PARTS/DRIVERS-PROVENANCE.txt"
+COPYFILE_DISABLE=1 tar -C "$PARTS" -cf "$PARTS/drivers-source.tar" drivers-source
+rm -r "$PARTS/drivers-source"
+
+# Below AmigaOS's usual 0: with a Kickstart, a disk that has AmigaOS on it goes first.
+"$PY" scripts/make-aros-image.py "$TREE" "$PARTS/aros-disk.hdf" --size-mb 512 --wanderer-stack 65536 --boot-pri -5
+xz -T0 -k "$PARTS/aros-disk.hdf"
+(cd "$PARTS" && shasum -a 256 DRIVERS.ROM DRIVERS-LICENSES.TXT drivers-source.tar aros-disk.hdf.xz >SHA256SUMS)
+ls -l "$PARTS"

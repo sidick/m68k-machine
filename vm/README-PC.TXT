@@ -4,16 +4,21 @@ m68k-machine -- stick for PCs, BIOS and UEFI (a trial)
 A chipset-less Amiga that starts from a USB stick, with nothing below it. For
 PCs with a 64-bit Intel or AMD processor, with UEFI or only a BIOS.
 
-THIS STICK HAS YOUR KICKSTART AND YOUR AMIGA DISK. DO NOT GIVE IT TO ANYONE.
+It needs a KICKSTART.ROM, which is licensed (Cloanto, Hyperion) and not on the image that is
+for download: copy yours, for an A1200, to the stick's first partition. That is an ordinary
+FAT one. The names count, and have to be as they are written here.
+
+A STICK WITH YOUR KICKSTART OR YOUR AMIGA DISK ON IT IS YOURS ONLY. DO NOT GIVE IT TO ANYONE.
 
 It has only been run in virtual machines so far.
 
 Write it to a stick (EVERYTHING ON THAT IS LOST)
 ------------------------------------------------
-Linux:   sudo dd if=m68k-machine-pc-private.img of=/dev/sdX bs=4M conv=fsync
+Linux:   sudo dd if=m68k-machine-pc.img of=/dev/sdX bs=4M conv=fsync
 macOS:   diskutil list
          diskutil unmountDisk /dev/diskN
-         sudo dd if=m68k-machine-pc-private.img of=/dev/rdiskN bs=4m
+         sudo dd if=m68k-machine-pc.img of=/dev/rdiskN bs=4m
+Windows: a program that writes disk images, such as Rufus ("DD image" mode)
 
 Start it
 --------
@@ -46,5 +51,8 @@ The files
 The first partition is an ordinary FAT one. KICKSTART.ROM, DRIVERS.ROM and
 M68K.CFG (the settings) there can be replaced.
 
+VERSION.TXT says which build this is. Please name it when you report something.
+
 https://github.com/sidick/m68k-machine (MIT OR Apache-2.0). The boot loader is
-Limine; its licences are in LICENSES.
+Limine, and the drivers in DRIVERS.ROM are others' work: LICENSES has their licences and
+says where the source is.

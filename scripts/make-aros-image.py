@@ -81,6 +81,8 @@ def main():
     ap.add_argument("--volume", default="AROS")
     ap.add_argument("--wanderer-stack", type=int, default=0, metavar="BYTES",
                     help="insert `Stack BYTES` before S:Startup-Sequence's WANDERER:Wanderer line")
+    ap.add_argument("--boot-pri", type=int, default=0, metavar="N",
+                    help="the partition's boot priority; below 0, a disk with AmigaOS goes first")
     args = ap.parse_args()
 
     entries, skipped = [], []
@@ -99,7 +101,7 @@ def main():
     rd = RDisk(blk)
     rd.create(blk.get_geometry())
     lo, hi = rd.get_free_cyl_ranges()[0]
-    part = rd.add_partition(FSString("DH0"), (lo, hi), dos_type=DosType.DOS_FFS_INTL, boot_pri=0,
+    part = rd.add_partition(FSString("DH0"), (lo, hi), dos_type=DosType.DOS_FFS_INTL, boot_pri=args.boot_pri,
                             flags=PartitionBlock.FLAG_BOOTABLE)
     pb = part.create_blkdev()
     pb.open()

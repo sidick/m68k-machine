@@ -73,6 +73,11 @@ if (first, second) != (1, 1):
 open(path, "w").write(text)
 PY
 
+# With the changes in them. Of the two repositories that name no licence only the interface goes along, as generated.
+# shellcheck source=lib/sources.sh
+. "$REPO_ROOT/scripts/lib/sources.sh"
+for name in xhci common gic400 pcie gen; do keep_source "$WORK/$name" "xhci.device-build-$name"; done
+
 component() { # name
     cmake -S "$WORK/$1" -B "$WORK/$1.build" \
         -DCMAKE_TOOLCHAIN_FILE="$WORK/common/cmake/toolchain.cmake" -DTOOLCHAIN_PATH="$TOOLCHAIN" \

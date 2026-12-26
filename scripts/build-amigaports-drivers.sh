@@ -58,7 +58,7 @@ select_driver() {
             [ "$DEBUG" != 1 ] || DEBUG_FLAGS=(-DSATA_DEBUG)
             SHIM=yes ;;
         virtionet.device)
-            REF=7a72d7c8f1f735d7a1b8d856deaed5d4e36d6fe2
+            REF=e9acaeb2cf999d532a07dda71ec010bc48bf4a9d
             SOURCES="main beginio pcie transport reset unit sana hardware"
             OPTIMIZE=(-Os)
             NOT_BUILT=info # a command, VirtioNetInfo
@@ -110,6 +110,8 @@ done
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/build-amigaports.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
+# shellcheck source=lib/sources.sh
+. "$REPO_ROOT/scripts/lib/sources.sh"
 clone() { # repository ref from
     git clone -q "$3/$1" "$WORK/$1"
     git -C "$WORK/$1" checkout -q "$2"
@@ -118,6 +120,7 @@ clone() { # repository ref from
 # Client bindings, from the library's own SFD.
 clone pcie.library "$PCIE_REF" "$AMIGAPORTS"
 PCIE_COMMIT="$(git -C "$WORK/pcie.library" rev-parse HEAD)"
+keep_source "$WORK/pcie.library" "pcie.library-${PCIE_COMMIT:0:7}"
 GEN="$WORK/gen"
 mkdir -p "$GEN/proto" "$GEN/inline" "$GEN/clib" "$OUT_DIR"
 for mode in proto:proto/pcie.h macros:inline/pcie.h clib:clib/pcie_protos.h; do
@@ -199,6 +202,7 @@ build() { # name ref
     "$CC" -m68020 -nostdlib -nostartfiles -noixemul "${STRIP[@]}" \
         -Wl,-T"$src/ldscript.lds" -o "$obj/$name" "${objects[@]}" -lgcc
 
+    keep_source "$src" "$name-${commit:0:7}"
     [ "$(od -An -t x1 -N 4 "$obj/$name" | tr -d ' \n')" = 000003f3 ] || {
         echo "error: $name is not a hunk executable" >&2
         exit 1

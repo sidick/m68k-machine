@@ -46,16 +46,17 @@ image. The stick's first partition is an ordinary FAT one, which every
 system can open:
 
 * KICKSTART.ROM there is started instead of AROS's own ROM.
-* DRIVERS.ROM there is a set of 68k drivers for it, which
-  scripts/build-driver-rom.sh in the source makes.
-* M68K.CFG is the configuration. Add these two lines for the Amiga to drive
-  USB and the disks itself, with DRIVERS.ROM:
+* DRIVERS.ROM there is a set of 68k drivers for it. If it is not on this
+  image, scripts/build-driver-rom.sh in the source makes it.
+* M68K.CFG is the configuration. These two lines let the Amiga drive
+  USB and the disks itself, with DRIVERS.ROM and a Kickstart. An image that
+  comes with DRIVERS.ROM has them:
       usb = guest
       disk = guest
 
 KICKSTART.ROM ALONE IS NOT ENOUGH: it does not start from the AROS disk in
-the second partition. It needs an AmigaOS disk (one with an RDB). Have it on the
-stick, by building the image with it (scripts/build-usb-image.sh). Or, for one
+the second partition. It needs an AmigaOS disk (one with an RDB), or the
+AmigaOS CD (below). Have the disk on the stick, by building the image with it (scripts/build-usb-image.sh). Or, for one
 in the same computer, set disk_from = any in M68K.CFG: that disk is then used
 instead of the stick's, AND WRITTEN TO.
 
@@ -81,6 +82,8 @@ such as HDToolBox can overwrite any disk that it is told to.
 
 Source, licences
 ----------------
+VERSION.TXT says which build this is. Please name it when you report something.
+LICENSES/DRIVERS.TXT, if it is there: the drivers' licences, and where their source is.
 The machine: https://github.com/sidick/m68k-machine (MIT OR Apache-2.0).
 See LICENSES/NOTICE.TXT for AROS (APL 1.1) and the other components'
 licences and source.
