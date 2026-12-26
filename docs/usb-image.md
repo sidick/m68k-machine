@@ -80,7 +80,8 @@ disk, UEFI on ARM64 in QEMU, with mouse and keyboard only. The result starts fro
 - **The clock says 1 January 1978,** and all installed files get that date: the machine has no clock that
   Kickstart knows.
 - **FAT partitions are not shown,** though AmigaOS 3.2 has `L:CrossDOSFileSystem`: that needs a mount entry
-  (`usbscsi.device`, unit 0, DosType `0x4D534800` showed this stick's first partition). With `fat95` 3.18 (LGPL,
+  (`usbscsi.device`, unit 0, DosType `0x4D534800` showed this stick's first partition; the README uses it once, to
+  bring `fat95` over). With `fat95` 3.18 (LGPL,
   Aminet) in `L:` Neptune mounts this stick's FAT partition by itself at the start, and a stick that is plugged in
   later too. An ADF file from there opens with `DAControl`.
 

@@ -123,10 +123,20 @@ floppy (an ADF file) as a disk by itself. With the file in reach of the Amiga,
 in a Shell:   DAControl LOAD name.adf
 
 To bring files over, use the FAT partition of this stick, where AMIGA.ISO is, or
-another USB stick. AmigaOS does not show them by itself. It does with fat95
-(https://aminet.net/package/disk/misc/fat95): copy its file l/fat95 to L: and
-restart. This stick is then the disk M68K:, and others appear when they are
-plugged in.
+another USB stick. AmigaOS does not show them until it has fat95 in L:. Once:
+
+1. On your other computer, get https://aminet.net/package/disk/misc/fat95 and
+   unpack it (an LHA archive). Copy the file fat95 from its drawer l to this
+   stick, next to AMIGA.ISO.
+2. In the installed AmigaOS, with no other USB disk plugged in, type in a Shell:
+       Echo >RAM:UZ0 "FileSystem=L:CrossDOSFileSystem*NDevice=usbscsi.device"
+       Echo >>RAM:UZ0 "Unit=0*NSurfaces=1*NSectorsPerTrack=1*NLowCyl=0"
+       Echo >>RAM:UZ0 "HighCyl=9*NBuffers=50*NStackSize=8192*NGlobVec=-1"
+       Echo >>RAM:UZ0 "DosType=0x4D534800"
+       Mount RAM:UZ0
+       Copy UZ0:fat95 L:
+3. Restart. This stick is now the disk M68K:, and others appear when they are
+   plugged in.
 
 Disks
 -----
