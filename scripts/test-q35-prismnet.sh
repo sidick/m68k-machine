@@ -52,6 +52,7 @@ C:wget -q -O RAM:done http://10.0.2.2:$HTTP_PORT/done >>SYS:net.log
 FailAt 10
 EOF
 REALTEK=
+[ -z "${CARD:-}" ] || [ "$CARD" = rtl8139 ] || { echo "error: CARD is rtl8139 or not set" >&2; exit 1; }
 if [ "${CARD:-}" = rtl8139 ]; then
     [ "${LIBRARY:-pcie}" = pcie ] || { echo "error: CARD=rtl8139 goes with LIBRARY=pcie" >&2; exit 1; }
     REALTEK=1

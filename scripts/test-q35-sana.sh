@@ -94,5 +94,7 @@ grep -q "^$NAME: expunged" "$TMP/sana.log" || fail "the driver did not unload"
 for line in "OpenDevice: OK" "CONFIG: configured" "S2_ONLINE: OK" "S2_DEVICEQUERY: MTU=1500"; do
     grep -qF "$line" "$TMP/sana.log" || fail "SanaConform did not say \"$line\""
 done
-! sed -n '/^SanaConform:/,$p' "$TMP/sana.log" | grep -E "FAIL|MISMATCH|WARNING" || fail "SanaConform found a fault"
+# SanaStress goes on after these, and counts the cycle.
+! grep -E "^(offline|online|config|special statistics) error" "$TMP/sana.log" || fail "a command of SanaStress failed"
+! sed -n '/^SanaConform:/,$p' "$TMP/sana.log" | grep -E "FAIL|MISMATCH|WARNING|completed with an error|io_Error=" || fail "SanaConform found a fault"
 echo "ALL PASS: $NAME on QEMU's $CARD"
