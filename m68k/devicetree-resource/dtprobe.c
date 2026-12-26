@@ -337,7 +337,7 @@ int main(void)
         {
             struct ConfigDev *dt =
                 ExpansionBase ? FindConfigDev(NULL, DTBOARD_MANUFACTURER, DTBOARD_PRODUCT) : NULL;
-            const UBYTE *regs = dt ? (const UBYTE *)dt->cd_BoardAddr : NULL;
+            const UBYTE *regs = dt ? (const UBYTE *)dt->cd_BoardAddr + DTBOARD_AT : NULL;
             const ULONG *hdr = regs ? (const ULONG *)(regs + *(const ULONG *)(regs + DTB_FDT_OFFSET))
                                     : NULL;
             const UBYTE *structs = (const UBYTE *)FIELD(res, DT_BASE_STRUCTS);

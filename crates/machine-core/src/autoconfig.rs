@@ -80,10 +80,13 @@ pub mod ec {
     pub const SHUTUP: u32 = 0x4C;
 }
 
-/// The most boards this machine will ever offer at once. Picasso II
-/// alone takes two (a linear VRAM aperture and a register window, both
-/// backed by one device), so this is not as generous as it looks.
-pub const MAX_BOARDS: usize = 8;
+/// The most boards a machine can have here. AUTOCONFIG has no such limit: it is the size of the
+/// list, as nothing here allocates. All that the hosted runner can attach is 8.
+pub const MAX_BOARDS: usize = 12;
+
+/// Address space that a host leaves for boards when it chooses a place for the guest's RAM:
+/// for 8 of 16 MB. Those hosts attach 4 at most.
+pub const ROOM_FOR_BOARDS: u64 = 8 << 24;
 
 /// A board's AUTOCONFIG identity — what `expansion.library` reads to
 /// decide what the board is and how much space to give it.
@@ -164,11 +167,6 @@ impl AutoConfig {
         let idx = self.specs.iter().position(|s| s.is_none())?;
         self.specs[idx] = Some(spec);
         Some(idx)
-    }
-
-    /// Whether the chain takes one more board.
-    pub fn has_room(&self) -> bool {
-        self.specs.iter().any(|s| s.is_none())
     }
 
     /// Where the OS put board `index`, if it has configured it yet.

@@ -14,6 +14,9 @@
 //! already reaches Workbench with neither -- so it is the first device
 //! where native-first costs nothing.
 //!
+//! It was a Zorro III board of its own, and is a part of the system board now
+//! ([`crate::sysboard`]). Offsets here count from the start of that part.
+//!
 //! This increment builds the host side only: this card's register
 //! interface and event queue, plus [`NativeInput::push_key`]/
 //! [`NativeInput::push_button`]/[`NativeInput::push_pointer_motion`] as
@@ -384,8 +387,6 @@
 //! posture `serial_script.rs` already established, rather than this
 //! module ever being asked to interpret one.
 
-use crate::autoconfig::{BoardSpec, ERTF_DIAGVALID, ERT_ZORROIII};
-
 /// This card's DiagArea boot ROM plus guest driver task
 /// (`m68k/input-rom/input-diagrom.s`), assembled to a flat binary by
 /// `scripts/build-input-rom.sh` and vendored here the same way
@@ -410,53 +411,6 @@ pub const ROM_BASE: u32 = 0x1000;
 /// (right after the 14-byte DiagArea header), that
 /// `hostblk::DIAG_MARKER_OFFSET` uses for `hostblk`'s own boot ROM.
 pub const DIAG_MARKER_OFFSET: u32 = 14;
-
-/// Offset into the DiagArea's RAM copy of the cell `BootStub` writes
-/// (`$B007B007`), immediately after [`DIAG_MARKER_OFFSET`]'s.
-///
-/// Answers whether `da_BootPoint` is reached on a board that offers no
-/// `BootNode`. `libraries/configregs.h` describes `DAC_CONFIGTIME` as
-/// "call da_BootPoint when first configing the device", which reads as
-/// unconditional; what was observed in Kickstart 3.2.2's strap is
-/// narrower, the call being made for a non-floppy `BootNode` as that
-/// node's whole boot attempt. This card has no boot node, so the two
-/// readings disagree, and nothing depended on the answer -- which is
-/// exactly why it was worth four bytes to stop guessing.
-pub const BOOT_MARKER_OFFSET: u32 = 18;
-
-/// Reuses `hostblk`'s reserved manufacturer ID rather than minting a
-/// second placeholder: both are the same NDK 3.2 `libraries/configregs.h`
-/// "hacker" ID (`$7DB`, decimal 2011) reserved for test use, and
-/// `hostblk.rs`'s own module docs already carry the full story of why
-/// `0xFFFF` was tried first and rejected (real Kickstart 3.2.2 silently
-/// drops the AUTOCONFIG base-address write for a board asking to join the
-/// memory list with that manufacturer -- this card doesn't set
-/// `ERTF_MEMLIST` so it was never at risk, but there is no reason to
-/// reinvent a second stand-in ID when product numbers already keep every
-/// board on this bus distinguishable). Still a stand-in, same caveat as
-/// `hostblk::MANUFACTURER`: a real registered number is needed before
-/// this ships on hardware.
-pub const MANUFACTURER: u16 = crate::hostblk::MANUFACTURER;
-
-/// This card's product number under [`MANUFACTURER`] -- distinct from
-/// `mirage::PRODUCT` (`0`), `hostblk::PRODUCT` (`1`) and
-/// `fastram::PRODUCT` (`2`), per the brief.
-pub const PRODUCT: u8 = 3;
-
-/// The Zorro III AUTOCONFIG window: 16 MB, "extended-table code 0" --
-/// see `graffity.rs`'s module docs (or `hostblk.rs`'s, which reuses the
-/// same explanation) for why a 16 MB Zorro III board's `er_Type` carries
-/// no size bits of its own. This card's register file uses only its
-/// first `0x30` bytes; the rest is unimplemented board space, the same
-/// posture `hostblk.rs`/`mirage.rs` take for their own unused tails.
-pub const WINDOW_BYTES: u32 = 0x0100_0000;
-
-/// `er_Flags` bit 4: this is a genuine Zorro III board (`graffity.rs`/
-/// `hostblk.rs` module docs).
-const ERFF_ZORRO_III: u8 = 1 << 4;
-/// `er_Flags` bit 5: `er_Type`'s size bits index the 16 MB-1 GB extended
-/// table rather than Zorro II's 64 KB-8 MB one.
-const ERFF_EXTENDED: u8 = 1 << 5;
 
 /// How many events [`NativeInput`] holds before falling back to dropping
 /// one -- see the module docs' "Overflow policy". One more than
@@ -749,22 +703,6 @@ impl NativeInput {
     /// The reset line: events that wait are lost.
     pub fn reset(&mut self) {
         *self = Self::new();
-    }
-
-    /// The `BoardSpec` this card registers on the AUTOCONFIG chain: one
-    /// Zorro III board, no DiagArea (`ERTF_DIAGVALID` unset) -- this
-    /// increment carries no boot ROM, per the module docs and the brief's
-    /// explicit scope.
-    pub fn board_spec() -> BoardSpec {
-        BoardSpec {
-            board_type: ERT_ZORROIII | ERTF_DIAGVALID, // extended-table code 0 == 16 MB, plus a DiagArea
-            product: PRODUCT,
-            flags: ERFF_ZORRO_III | ERFF_EXTENDED,
-            manufacturer: MANUFACTURER,
-            serial: 0,
-            init_diag_vec: ROM_BASE as u16, // fits: ROM_BASE (0x1000) << u16::MAX
-            size_bytes: WINDOW_BYTES,
-        }
     }
 
     /// Whether `input` is asserting its interrupt, which the bus routes
@@ -1494,20 +1432,6 @@ mod tests {
     }
 
     // ---- DiagArea boot ROM (m68k/input-rom/input-diagrom.s) ---------------
-
-    #[test]
-    fn board_spec_carries_a_diagarea_pointing_at_rom_base() {
-        let spec = NativeInput::board_spec();
-        assert_eq!(spec.manufacturer, MANUFACTURER);
-        assert_eq!(spec.size_bytes, WINDOW_BYTES);
-        assert_eq!(spec.board_type, ERT_ZORROIII | ERTF_DIAGVALID);
-        assert_eq!(spec.flags, ERFF_ZORRO_III | ERFF_EXTENDED);
-        assert_eq!(
-            spec.init_diag_vec, ROM_BASE as u16,
-            "expansion.library adds er_InitDiagVec to the configured base \
-             address to find the DiagArea -- must point at ROM_BASE"
-        );
-    }
 
     #[test]
     fn diag_rom_is_served_byte_for_byte_at_rom_base() {

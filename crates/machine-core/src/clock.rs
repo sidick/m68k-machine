@@ -1,24 +1,16 @@
-//! `clock` -- the host's clock for the guest, as a Zorro III board (`docs/clock-protocol.md`).
+//! `clock` -- the host's clock for the guest, on the system board (`docs/clock-protocol.md`).
 //!
 //! Kickstart's own `battclock.resource` drives the clock chips of old Amigas, and this machine has
-//! none. The board's ROM (`m68k/clock-rom/`) has a `battclock.resource` that reads this
-//! board, and takes the place of Kickstart's.
+//! none. The ROM here (`m68k/clock-rom/`) has a `battclock.resource` that reads the registers here,
+//! and takes the place of Kickstart's.
 //!
 //! Also here, for the hosts: Amiga time from and to a date, and a PC's battery clock.
 
-use crate::autoconfig::{BoardSpec, ERTF_DIAGVALID, ERT_ZORROIII};
-
-pub const MANUFACTURER: u16 = 0x07DB;
-pub const PRODUCT: u8 = 9;
 pub const MAGIC: u32 = 0x434C_4F4B; // "CLOK"
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const ROM_BASE: u32 = 0x1000;
-pub const WINDOW_BYTES: u32 = 0x0100_0000;
 
 pub const DIAG_ROM: &[u8] = include_bytes!("../../../assets/clock-rom/clock-diagrom.bin");
-
-const ERFF_ZORRO_III: u8 = 1 << 4;
-const ERFF_EXTENDED: u8 = 1 << 5;
 
 pub mod reg {
     pub const MAGIC: u32 = 0x00;
@@ -54,19 +46,6 @@ impl<'a> ClockBoard<'a> {
     pub fn reset(&mut self) {
         self.read = [0; 4];
         self.written = [0; 4];
-    }
-
-    pub fn board_spec() -> BoardSpec {
-        BoardSpec {
-            // extended-table code 0 == 16 MB, with a board ROM
-            board_type: ERT_ZORROIII | ERTF_DIAGVALID,
-            product: PRODUCT,
-            flags: ERFF_ZORRO_III | ERFF_EXTENDED,
-            manufacturer: MANUFACTURER,
-            serial: 0,
-            init_diag_vec: ROM_BASE as u16,
-            size_bytes: WINDOW_BYTES,
-        }
     }
 
     pub fn read(&mut self, offset: u32) -> u8 {

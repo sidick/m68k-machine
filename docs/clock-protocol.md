@@ -1,16 +1,15 @@
-# The clock board and its `battclock.resource`
+# The clock and its `battclock.resource`
 
 **Status:** built 2026-12-26: `crates/machine-core/src/clock.rs`, `m68k/clock-rom/clock-diagrom.s`
 (`scripts/build-clock-rom.sh`). Before it the Amiga believed at each start that it was 1 January 1978.
 
 AmigaOS asks `battclock.resource` for the date when it starts (`SetClock LOAD`), and sets the clock with it
 (`SetClock SAVE`). Kickstart's own drives the clock chips of old Amigas at `$DC0000`. This machine has none, and then
-Kickstart has no such resource at all. This board's ROM has one that asks the host.
+Kickstart has no such resource at all. This one's ROM has one that asks the host.
 
-## 1. The board
+## 1. The registers
 
-Zorro III, manufacturer `0x07DB`, **product 9**, 16 MB, a DiagArea at `0x1000`. It has no interrupt. Attached after all other
-boards, which so keep their addresses.
+At `0x30000` of the system board (`system-board.md`), with the ROM at `0x1000` from there. There is no interrupt.
 
 | Offset | Register | Access | |
 |---|---|---|---|
@@ -34,8 +33,8 @@ There are no time zones: the time is what a clock on the wall shows, as on every
 | -18 | `WriteBattClock(d0)` | Writes `TIME` |
 | -24, -30 | private | Return 0: the spare memory of an old chip is not there |
 
-The ROM starts it with the other board ROMs, so before DOS. If there is a `battclock.resource` already, it is taken out of
-the list. If `TIME` reads as 0 the board's own is not added, and all is as without the board.
+The system board's ROM starts it, with the other board ROMs, so before DOS. If there is a `battclock.resource` already, it is taken out of
+the list. If `TIME` reads as 0 ours is not added, and all is as without it.
 
 ## 3. Where the time comes from
 
@@ -45,7 +44,7 @@ the list. If `TIME` reads as 0 the board's own is not added, and all is as witho
 | `board-pc` | The PC's CMOS clock (ports `0x70`, `0x71`) | The same |
 | Hosted runner, `--clock` | The computer's local time | For this run only |
 | Hosted runner, `--clock=SECONDS` | That, standing still, for runs that have to be the same (`--record`, `--replay`) | For this run only |
-| `board-qemu-virt`, the CI boot of the UEFI board | No board | |
+| `board-qemu-virt`, the CI boot of the UEFI board | None | |
 
 - The computer's clock is set only to a date from 2000 to 2077. Otherwise the log says `NOT set`.
 - **A clock that is set to UTC,** as Linux does it and Windows does not, shows UTC on the Amiga. The firmware rarely knows
@@ -53,7 +52,7 @@ the list. If `TIME` reads as 0 the board's own is not added, and all is as witho
 - A CMOS clock has two digits for the year: 78 to 99 are taken as 1978 to 1999 (many PCs start at 1980 when the battery is
   empty), the others as 2000 to 2077. Where a PC keeps the century differs, and only ACPI knows.
 
-## 4. What others do, and why this is a board
+## 4. What others do, and why this is a device of our own
 
 Looked at on 2026-12-26, for facts only (their licences are not ours):
 
@@ -67,7 +66,7 @@ Looked at on 2026-12-26, for facts only (their licences are not ours):
 
 The last is the native way, and would fit here for PCs. It needs those three in our device tree, and the HPET within the guest's
 reach, which are not there. ARM computers have no CMOS clock, and the hosted runner has none either, so this
-board would have to stay for them. It also steps back if there is a `battclock.resource` already; ours, which replaces what it
+one would have to stay for them. It also steps back if there is a `battclock.resource` already; ours, which replaces what it
 finds, would have to do the same then.
 
 ## 5. Evidence

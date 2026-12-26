@@ -94,7 +94,7 @@ impl Ram {
     /// where Kickstart starts to place boards, or else past them.
     pub fn same_address(&mut self, size: u64) -> Option<(u32, &'static mut [u8])> {
         const BOARDS: u64 = 0x4000_0000;
-        const ROOM: u64 = (machine_core::autoconfig::MAX_BOARDS as u64) << 24;
+        const ROOM: u64 = machine_core::autoconfig::ROOM_FOR_BOARDS;
         for range in [
             UNBOARDED_RANGE.start..BOARDS,
             BOARDS + ROOM..UNBOARDED_RANGE.end,

@@ -1033,153 +1033,72 @@ fn find_hostblk_config_dev(bus: &mut MachineBus, expected_base: u32) -> Option<H
     None
 }
 
-/// Search chip RAM for a byte-for-byte copy of [`machine_core::hostblk::
-/// DIAG_ROM`]'s own header, so this check does not depend on
-/// `ConfigDev.cd_Rom.er_Reserved0c..0f` actually holding the copy address
-/// -- that field is, after all, named `Reserved`, and the RKRM behaviour
-/// this module cites for it is Release 2 (V37, 1991); a V47 Kickstart is
-/// not contractually bound to keep using it the same way. Finding the raw
-/// bytes is a second, independent way to answer "did expansion.library
-/// copy this board's DiagArea into RAM at all", not dependent on that one
-/// field's meaning having survived unchanged for three decades. If found,
-/// also reports the scratch marker cell DiagEntry writes to
-/// (`hostblk::DIAG_MARKER_OFFSET`) -- nonzero there is conclusive
-/// (DiagEntry's first instruction is the register read that feeds it),
-/// independent of both mechanisms above.
-/// One `input` card `ConfigDev` located in guest memory -- see
-/// [`find_input_config_dev`], the `input`-card twin of
-/// [`find_hostblk_config_dev`] (identical reasoning, different
-/// manufacturer/product pair).
-struct InputConfigDev {
-    address: u32,
-    er_type: u8,
-    er_init_diag_vec: u16,
-    board_addr: u32,
-    board_size: u32,
-    diag_copy_addr: u32,
+/// The system board's `ConfigDev` in guest memory, by the same scan as
+/// [`find_hostblk_config_dev`]: its address, and that of the copy of the board's DiagArea.
+fn find_system_config_dev(bus: &mut MachineBus, board: u32) -> Option<(u32, u32)> {
+    use machine_core::sysboard::{MANUFACTURER, PRODUCT};
+    (0..machine_core::CHIP_RAM_SIZE as u32)
+        .step_by(4)
+        .find(|&addr| {
+            let rom = addr + configdev::CD_ROM;
+            bus.read_long(addr + configdev::CD_BOARD_ADDR) == board
+                && bus.read_word(rom + expansionrom::ER_MANUFACTURER) == MANUFACTURER
+                && bus.read_byte(rom + expansionrom::ER_PRODUCT) == PRODUCT
+        })
+        .map(|addr| {
+            let copy = bus.read_long(addr + configdev::CD_ROM + expansionrom::ER_RESERVED_0C);
+            (addr, copy)
+        })
 }
 
-/// [`find_hostblk_config_dev`], adapted for the `input` card's own
-/// `MANUFACTURER`/`PRODUCT` pair. See that function's doc comment for the
-/// full reasoning (why a scan against known-good ground truth rather than
-/// a guess at `ExpansionBase`'s private list layout).
-fn find_input_config_dev(bus: &mut MachineBus, expected_base: u32) -> Option<InputConfigDev> {
-    use machine_core::input;
-    let mut addr = 0u32;
-    while (addr as usize) < machine_core::CHIP_RAM_SIZE {
-        if bus.read_long(addr + configdev::CD_BOARD_ADDR) == expected_base
-            && bus.read_word(addr + configdev::CD_ROM + expansionrom::ER_MANUFACTURER)
-                == input::MANUFACTURER
-            && bus.read_byte(addr + configdev::CD_ROM + expansionrom::ER_PRODUCT) == input::PRODUCT
-        {
-            return Some(InputConfigDev {
-                address: addr,
-                er_type: bus.read_byte(addr + configdev::CD_ROM + expansionrom::ER_TYPE),
-                er_init_diag_vec: bus
-                    .read_word(addr + configdev::CD_ROM + expansionrom::ER_INIT_DIAG_VEC),
-                board_addr: expected_base,
-                board_size: bus.read_long(addr + configdev::CD_BOARD_SIZE),
-                diag_copy_addr: bus
-                    .read_long(addr + configdev::CD_ROM + expansionrom::ER_RESERVED_0C),
-            });
-        }
-        addr += 4;
-    }
-    None
-}
-
-/// [`find_diag_rom_copy_by_signature`], adapted for `input::DIAG_ROM`.
-fn find_input_diag_rom_copy_by_signature(bus: &mut MachineBus) -> Option<(u32, u32)> {
-    let needle = &machine_core::input::DIAG_ROM[0..8];
-    let mut addr = 0u32;
-    while (addr as usize) + needle.len() <= machine_core::CHIP_RAM_SIZE {
-        if (0..needle.len() as u32).all(|i| bus.read_byte(addr + i) == needle[i as usize]) {
-            let marker = bus.read_long(addr + machine_core::input::DIAG_MARKER_OFFSET);
-            return Some((addr, marker));
-        }
-        addr += 1;
-    }
-    None
-}
-
-/// Summarise what Kickstart did with the native `input` card
-/// (`--input-script`): whether AUTOCONFIG placed it, whether
-/// `expansion.library` created a `ConfigDev` and accepted its DiagArea,
-/// and whether `DiagEntry` actually ran -- the `input`-card twin of
-/// [`format_hostblk_state`] (identical reasoning; see that function's
-/// doc comment). There is no boot-node section here: this card is never
-/// a `BootNode` (`m68k/input-rom/input-diagrom.s`'s own DiagArea comment
-/// explains why `da_BootPoint` is non-zero anyway).
-pub fn format_input_state(bus: &mut MachineBus) -> String {
-    let Some(base) = bus.input_board_base() else {
-        return "input state: no board attached, or not yet configured by AUTOCONFIG".to_string();
+/// The copy that the system board's ROM made of `input::DIAG_ROM`'s DiagArea, by its first
+/// bytes: in chip or fast RAM, at a multiple of 8 as `AllocMem` gives it. With the marker that its
+/// DiagEntry writes there.
+fn find_input_diag_rom_copy(bus: &mut MachineBus) -> Option<(u32, u32)> {
+    let long = |at: usize| {
+        let bytes = &machine_core::input::DIAG_ROM[at..at + 4];
+        u32::from_be_bytes(bytes.try_into().expect("four bytes"))
     };
-    let mut out = format!("input state: AUTOCONFIG placed the board at {base:#010x}\n");
+    let start = (long(0), long(4));
+    let fast = bus.fast_ram_window().unwrap_or((0, 0));
+    [(0, machine_core::CHIP_RAM_SIZE as u32), fast]
+        .into_iter()
+        .flat_map(|(base, len)| (base..base + (len & !7)).step_by(8))
+        .find(|&addr| bus.read_long(addr) == start.0 && bus.read_long(addr + 4) == start.1)
+        .map(|addr| {
+            let marker = bus.read_long(addr + machine_core::input::DIAG_MARKER_OFFSET);
+            (addr, marker)
+        })
+}
 
-    match find_input_config_dev(bus, base) {
-        Some(cd) => {
-            let diagvalid = cd.er_type & machine_core::autoconfig::ERTF_DIAGVALID != 0;
-            out.push_str(&format!(
-                "  ConfigDev at {:#010x}: er_Type {:#04x} ({}DIAGVALID)  er_InitDiagVec {:#06x}  cd_BoardAddr {:#010x}  cd_BoardSize {:#010x}\n",
-                cd.address,
-                cd.er_type,
-                if diagvalid { "" } else { "no " },
-                cd.er_init_diag_vec,
-                cd.board_addr,
-                cd.board_size,
-            ));
-            match find_input_diag_rom_copy_by_signature(bus) {
-                Some((addr, marker)) => out.push_str(&format!(
-                    "  DiagArea RAM copy found by signature scan at {addr:#010x}  \
-                     DiagMarker there: {marker:#010x}\n"
-                )),
-                None => out.push_str(
-                    "  no DiagArea RAM copy found anywhere in chip RAM by signature scan \
-                     -- not copied there. Note this scan covers chip RAM \
-                     only, so a copy placed in fast RAM is not found by it; \
-                     trust the cd_Rom.er_Reserved0c line below over this one \
-                     when they disagree\n",
-                ),
-            }
-            if cd.diag_copy_addr == 0 {
-                out.push_str(
-                    "  ConfigDev.cd_Rom.er_Reserved0c..0f: 0 (DiagEntry returned failure, \
-                     was never called, or this Kickstart no longer uses this field the way \
-                     RKRM 3rd ed. describes -- see the signature-scan line above instead)\n",
-                );
-            } else {
-                let marker =
-                    bus.read_long(cd.diag_copy_addr + machine_core::input::DIAG_MARKER_OFFSET);
-                out.push_str(&format!(
-                    "  DiagArea RAM copy kept at {:#010x} (DiagEntry returned success)\n",
-                    cd.diag_copy_addr
-                ));
-                let boot_marker =
-                    bus.read_long(cd.diag_copy_addr + machine_core::input::BOOT_MARKER_OFFSET);
-                // Settles whether da_BootPoint is reached on a board with no
-                // BootNode -- see input::BOOT_MARKER_OFFSET.
-                out.push_str(&format!(
-                    "  BootMarker {boot_marker:#010x} -- da_BootPoint (BootStub) {}\n",
-                    if boot_marker == 0xB007_B007 {
-                        "WAS called, despite this board offering no BootNode"
-                    } else {
-                        "was never called; DAC_CONFIGTIME alone does not reach it without a BootNode"
-                    }
-                ));
-                out.push_str(&format!(
-                    "  DiagMarker {marker:#010x}{}\n",
-                    if marker == machine_core::input::PROTOCOL_VERSION {
-                        " == input::PROTOCOL_VERSION -- DiagEntry read the board's own VERSION register"
-                    } else {
-                        " (unexpected -- DiagEntry may not have run, or read a stale register)"
-                    }
-                ));
-            }
-        }
-        None => out.push_str(
-            "  no ConfigDev found matching this board's manufacturer/product/address -- \
-             expansion.library either hasn't run yet or never created one\n",
-        ),
+/// Summarise what became of the `input` card (`--input-script`): whether AUTOCONFIG placed the
+/// system board that it is on, whether `expansion.library` created a `ConfigDev` for that,
+/// and whether the board's ROM started the card's.
+pub fn format_input_state(bus: &mut MachineBus) -> String {
+    let (Some(board), Some(base)) = (bus.system_board_base(), bus.input_board_base()) else {
+        return "input state: not attached, or its board is not yet configured by AUTOCONFIG"
+            .to_string();
+    };
+    let mut out = format!("input state: at {base:#010x}, on the system board at {board:#010x}\n");
+
+    match find_system_config_dev(bus, board) {
+        Some((address, 0)) => out.push_str(&format!(
+            "  ConfigDev at {address:#010x}, with no copy of the board's DiagArea\n"
+        )),
+        Some((address, copy)) => out.push_str(&format!(
+            "  ConfigDev at {address:#010x}, copy of the board's DiagArea at {copy:#010x}\n"
+        )),
+        None => out.push_str("  no ConfigDev found for the system board\n"),
+    }
+    match find_input_diag_rom_copy(bus) {
+        Some((address, machine_core::input::PROTOCOL_VERSION)) => out.push_str(&format!(
+            "  input's DiagArea copy at {address:#010x}, and its DiagEntry ran\n"
+        )),
+        Some((address, marker)) => out.push_str(&format!(
+            "  input's DiagArea copy at {address:#010x}, but its DiagEntry did NOT run \
+             (marker {marker:#010x})\n"
+        )),
+        None => out.push_str("  no copy of input's DiagArea: the board's ROM did not start it\n"),
     }
 
     // Live register snapshot -- independent of whether DiagArea/ConfigDev
@@ -1333,6 +1252,19 @@ pub fn format_pcibridge_state(bus: &mut MachineBus) -> String {
     out
 }
 
+/// Search chip RAM for a byte-for-byte copy of [`machine_core::hostblk::
+/// DIAG_ROM`]'s own header, so this check does not depend on
+/// `ConfigDev.cd_Rom.er_Reserved0c..0f` actually holding the copy address
+/// -- that field is, after all, named `Reserved`, and the RKRM behaviour
+/// this module cites for it is Release 2 (V37, 1991); a V47 Kickstart is
+/// not contractually bound to keep using it the same way. Finding the raw
+/// bytes is a second, independent way to answer "did expansion.library
+/// copy this board's DiagArea into RAM at all", not dependent on that one
+/// field's meaning having survived unchanged for three decades. If found,
+/// also reports the scratch marker cell DiagEntry writes to
+/// (`hostblk::DIAG_MARKER_OFFSET`) -- nonzero there is conclusive
+/// (DiagEntry's first instruction is the register read that feeds it),
+/// independent of both mechanisms above.
 fn find_diag_rom_copy_by_signature(bus: &mut MachineBus) -> Option<(u32, u32)> {
     // First 8 bytes of the embedded ROM's own DiagArea header (da_Config,
     // da_Flags, da_Size, da_DiagPoint) -- read from `hostblk::DIAG_ROM`

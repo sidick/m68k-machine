@@ -22,6 +22,7 @@ that then jumps to the ROM.
 | `input` | waiting events are dropped |
 | `rtgboard`, Cirrus/Graffity | no mode set, so the chipset's picture is shown; VRAM kept |
 | `dtboard` | no tree until one is asked for |
+| `clock` | goes on: it is the host's |
 | `pcibridge` | registers cleared, every message interrupt released, then the PCI bus is reset (below) |
 
 The frame count stays because the host's run loops wait for frames by number. RAM stays

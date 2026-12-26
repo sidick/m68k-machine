@@ -491,7 +491,7 @@ pub struct Args {
     )]
     pub pcibridge: Option<PcibridgeArg>,
 
-    /// Attach the `dtboard` Zorro III card: the machine's description as a
+    /// Attach the `dtboard` card (on the system board): the machine's description as a
     /// flattened device tree, served with its own board ROM so
     /// `devicetree.resource` is resident with no files installed
     /// (`docs/devicetree-resource.md`, issue #19). The tree is generated
@@ -501,7 +501,7 @@ pub struct Args {
     #[arg(long)]
     pub dtboard: bool,
 
-    /// Attach the clock board, whose ROM has a `battclock.resource`, so that AmigaOS
+    /// Attach the clock, whose ROM has a `battclock.resource`, so that AmigaOS
     /// knows the date (`docs/clock-protocol.md`). `host`, the default, is this computer's
     /// time; the guest can set its own but not the computer's. A number is seconds since
     /// 1 January 1978, and that clock stands still, so each run is the same: `--record`

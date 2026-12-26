@@ -205,11 +205,12 @@ from `MachineBus::reset_devices`.
 | MIRAGE block plane | **dormant** — kept in the tree, attached by nothing | `hostblk` (already the storage path) | not scheduled; MIRAGE was dropped from the plan 2026-12-10 and the code is kept just in case |
 | Cirrus CL-GD542x | **bring-up** | generic virtual board (ADR 0002) | demoted to compatibility tier, not removed |
 | Graffity Z2/Z3 | **bring-up** | as Cirrus | as Cirrus |
+| System board (`docs/system-board.md`) | permanent | — | never; one board for `input`, `dtboard`, `clock` and small functions to come |
 | `input` native input card | permanent | — | never; the machine's own keyboard/mouse path |
 | `rtgboard` native RTG display board | permanent | — | never; ADR 0002's generic-board tier. Has its P96 `.card` driver. In the hosted runner only: no board attaches it yet |
 | `pcibridge` PCI/ECAM shim | permanent | — | never; ADR 0005 — the machine's real bus surface, growing more load-bearing over time like AUTOCONFIG itself |
 | `dtboard` device-tree card + `devicetree.resource` | permanent | — | never; the machine describing itself to the guest (issue #19). Generated from the live map, so it cannot drift from it |
-| `clock` board + `battclock.resource` | permanent | — | on PCs a 68k driver for the CMOS clock could take its place (`docs/clock-protocol.md` section 4); ARM and the hosted runner need it |
+| `clock` + `battclock.resource` | permanent | — | on PCs a 68k driver for the CMOS clock could take its place (`docs/clock-protocol.md` section 4); ARM and the hosted runner need it |
 | virtio-net function + `virtionet.device` | permanent, QEMU/KVM tier | — | never on that tier; ADR 0005 — under KVM this is the production NIC, not a stand-in. On a real PC the Amiga drives the network card itself (`docs/realtek-network.md`, `docs/intel-network.md`) |
 | virtio-blk function (`--virtio-disk`) | permanent, hosted test device | — | never needed on a real PCI bus. Lets `virtioblk.device` and drivers like it run without QEMU (`docs/virtio-disk.md`). `hostblk` stays the default disk |
 
@@ -360,7 +361,7 @@ with neither. It is therefore the first place where native-first costs
 nothing, and choosing legacy because it is cheap and half-built is
 precisely the reasoning this ledger exists to interrupt.
 
-A native input board carries its driver in its own AUTOCONFIG ROM via
+The native card (on the system board since 2026-12-26) carries its driver in its own ROM via
 DiagArea injection, so unlike the RTG case it needs nothing installed on
 the guest — the "needs a file on disk" objection does not apply here.
 
@@ -540,7 +541,7 @@ product without it. `sata.device` followed on the UEFI board (`docs/pcie-library
 `hostblk` drive (`docs/boot-modules.md`, proof of concept; `hostblk` stays the default).
 
 **`dtboard` device-tree card** — `dtboard.rs` + `fdt.rs`, issue #19,
-`docs/devicetree-resource.md`. A Zorro III card (product 8) that serves the
+`docs/devicetree-resource.md`. A part of the system board that serves the
 guest the machine's description as a flattened device tree and carries
 `devicetree.resource` in its own board ROM (`assets/dt-rom/`, generated from
 the one loader source `pcie-diagrom.s` shares). The tree is generated when

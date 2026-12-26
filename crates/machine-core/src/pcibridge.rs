@@ -1415,7 +1415,7 @@ mod tests {
         assert_ne!(spec.product, crate::mirage::PRODUCT);
         assert_ne!(spec.product, crate::hostblk::PRODUCT);
         assert_ne!(spec.product, crate::fastram::PRODUCT);
-        assert_ne!(spec.product, crate::input::PRODUCT);
+        assert_ne!(spec.product, crate::sysboard::PRODUCT);
         assert_ne!(spec.product, crate::rtgboard::PRODUCT);
         assert_ne!(spec.product, crate::pktport::PRODUCT);
         assert_eq!(spec.size_bytes, WINDOW_BYTES);
@@ -2137,7 +2137,7 @@ mod tests {
             crate::mirage::PRODUCT,
             crate::hostblk::PRODUCT,
             crate::fastram::PRODUCT,
-            crate::input::PRODUCT,
+            crate::sysboard::PRODUCT,
             crate::rtgboard::PRODUCT,
             crate::pktport::PRODUCT,
             PRODUCT,
