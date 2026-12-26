@@ -15,8 +15,8 @@
 # (docs/pci-library.md section 2a).
 # LIBRARY=openpci: a driver from the time, openpci_8139.device of 2005, with its
 # openpci.library over our prometheus.library, on QEMU's RTL8139 (section 2b there).
-# CARD=rtl8139: AmigaPorts' realteknet.device on QEMU's RTL8139 (docs/realtek-network.md), over
-# pcie.library. DRIVER_FILE= another build of it.
+# CARD=rtl8139: AmigaPorts' realteknet.device on QEMU's RTL8139 (docs/realtek-network.md), and
+# CARD=e1000, e1000e or igb: their intelgigabit.device (docs/intel-network.md), over pcie.library. DRIVER_FILE= another build of it.
 # BEHIND=bridge: the card is where a PC has its PCI slots, behind a PCI bridge that is
 # behind a root port, and the boot disk behind another root port (docs/pcie-library.md
 # section 14.3).
@@ -51,12 +51,16 @@ C:PrismNet STATUS >>SYS:net.log
 C:wget -q -O RAM:done http://10.0.2.2:$HTTP_PORT/done >>SYS:net.log
 FailAt 10
 EOF
-REALTEK=
-[ -z "${CARD:-}" ] || [ "$CARD" = rtl8139 ] || { echo "error: CARD is rtl8139 or not set" >&2; exit 1; }
-if [ "${CARD:-}" = rtl8139 ]; then
-    [ "${LIBRARY:-pcie}" = pcie ] || { echo "error: CARD=rtl8139 goes with LIBRARY=pcie" >&2; exit 1; }
-    REALTEK=1
-    export DRIVER_FILE="${DRIVER_FILE:-$PWD/nondistribution/emu68/realteknet.device}"
+CARD="${CARD:-}" CARD_DRIVER=
+case "$CARD" in
+    "") ;;
+    rtl8139) CARD_DRIVER=realteknet.device ;;
+    e1000 | e1000e | igb) CARD_DRIVER=intelgigabit.device ;;
+    *) echo "error: CARD is rtl8139, e1000, e1000e, igb or not set" >&2; exit 1 ;;
+esac
+if [ -n "$CARD" ]; then
+    [ "${LIBRARY:-pcie}" = pcie ] || { echo "error: CARD= goes with LIBRARY=pcie" >&2; exit 1; }
+    export DRIVER_FILE="${DRIVER_FILE:-$PWD/nondistribution/emu68/$CARD_DRIVER}"
 fi
 ./scripts/patch-prismnet-hdf.sh "${PRISMNET:-nondistribution/prismnet/PrismNet}" "$TMP/boot.hdf" "$TMP/lines" >/dev/null
 
@@ -74,16 +78,16 @@ LOG="${SERIAL_LOG:-$TMP/serial.log}"
 cp vm/M68K.CFG "$TMP/M68K.CFG"
 KIND="MSI or MSI-X"
 export LIBRARY="${LIBRARY:-pcie}" # patch-prismnet-hdf.sh checked it, or its default
-DRIVER=virtionet.device ON="$LIBRARY.library" CARD=virtio-net PCI="$LIBRARY"
+DRIVER=virtionet.device ON="$LIBRARY.library" CARD_NAME=virtio-net PCI="$LIBRARY"
 NIC=virtio-net-pci,netdev=net,disable-legacy=on,romfile=
 if [ "$LIBRARY" = openpci ]; then
-    DRIVER=openpci_8139.device ON="openpci.library on prometheus.library" CARD=RTL8139 PCI=prometheus
+    DRIVER=openpci_8139.device ON="openpci.library on prometheus.library" CARD_NAME=RTL8139 PCI=prometheus
     NIC=rtl8139,netdev=net,romfile=
 fi
-if [ "${REALTEK:-}" ]; then
-    DRIVER=realteknet.device CARD=RTL8139
-    NIC=rtl8139,netdev=net,romfile=
-    [ "${CARDS:-}" = old ] || KIND= # it has INTx alone
+if [ -n "$CARD" ]; then
+    DRIVER="$CARD_DRIVER" CARD_NAME="$CARD"
+    NIC="$CARD,netdev=net,romfile="
+    case "$CARD:${CARDS:-}" in rtl8139: | e1000:) KIND= ;; esac # they have INTx alone
 fi
 echo "pci = $PCI" >>"$TMP/M68K.CFG"
 BRIDGES=() BOOT=virtio-blk-pci,drive=boot
@@ -98,7 +102,7 @@ if [ "${CARDS:-}" = old ]; then
 elif [ "$LIBRARY" != pcie ]; then
     KIND= # INTx, polled: the board has no count of those
 fi
-M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" BUILD_PROFILE=release \
+M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" BUILD_PROFILE=release E1000E=no \
     ./scripts/run-qemu-q35.sh \
     -drive "file=$TMP/boot.hdf,if=none,id=boot,format=raw" \
     ${BRIDGES[@]+"${BRIDGES[@]}"} -device "$BOOT" \
@@ -131,4 +135,4 @@ if [ "${ARCH:-x86_64}" = x86_64 ] && [ -n "$KIND" ]; then
     [ -n "$COUNT" ] || fail "the card sent no interrupts of the expected kind ($KIND)"
     echo "$COUNT(s) from the card"
 fi
-echo "ALL PASS: PrismNet over $DRIVER and $ON, on QEMU's $CARD"
+echo "ALL PASS: PrismNet over $DRIVER and $ON, on QEMU's $CARD_NAME"

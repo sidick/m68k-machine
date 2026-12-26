@@ -113,7 +113,7 @@ Not yet done:
   - AROS: whether it can drive either (the plan's "resolve P96-vs-HIDD") is unanswered and, per the note at the top, not a gate.
 - **Network on the UEFI board:** QEMU's virtio-net-pci through `pcie.library`. Every piece exists; the combination has not been run. **Drivers to try, later (owner's pointer, 2026-12-10)** — three SANA-II drivers from AmigaPorts, all written against `pcie.library` and tested on Emu68 x86 under QEMU with sana2loop's tools and Roadshow, so they are exactly the shared-driver case:
   - [`virtionet.device`](https://github.com/AmigaPorts/virtionet.device) — virtio-net-pci (`1af4:1041`/`1000`), modern interface only.
-  - [`intelgigabit.device`](https://github.com/AmigaPorts/intelgigabit.device) — the Intel gigabit family; QEMU's `e1000`, `e1000e` and `igb`, and one real I219 laptop.
+  - [`intelgigabit.device`](https://github.com/AmigaPorts/intelgigabit.device) — the Intel gigabit family; QEMU's `e1000`, `e1000e` and `igb`, and one real I219 laptop. Passes our tests on QEMU's three, on x86 and ARM (`docs/intel-network.md`).
   - [`realteknet.device`](https://github.com/AmigaPorts/realteknet.device) — Realtek 8139/8169 family; early, QEMU's `rtl8139` only. Passes our tests there on x86 and ARM (`docs/realtek-network.md`); its code for the gigabit chips has never run.
 
   All three are MPL-2.0, so the firewall applies: run their built binaries as-is, read never copy. Their READMEs name the two things most likely to bite here: they use MSI-X by default with INTx as the alternative, and virtio-net's 64-bit BAR has to land where the host can map it (the UEFI board moves it there, `pcie-library.md` §14.5). The Intel and Realtek drivers are also the natural first cards for the VFIO step below, on real silicon.

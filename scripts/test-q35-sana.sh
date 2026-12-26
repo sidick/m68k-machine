@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A SANA-II driver for a PCI network card on the UEFI board, without a TCP/IP stack
-# (docs/realtek-network.md): SanaStress of AmigaPorts' drivers pings QEMU's gateway with frames of all
+# (docs/realtek-network.md, docs/intel-network.md): SanaStress of AmigaPorts' drivers pings QEMU's gateway with frames of all
 # sizes and goes offline and online between them, unloads the driver and starts again. Before
 # that it restarts the Amiga with the card receiving, which has to be harmless. Then
 # sana2loop's SanaConform asks the driver everything the standard has. test-q35-prismnet.sh is
@@ -8,12 +8,14 @@
 #
 #   test-q35-sana.sh [DRIVER_FILE [QEMU_CARD [INFO_PROGRAM]]]
 #   default: nondistribution/emu68/realteknet.device rtl8139 nondistribution/emu68/RealtekNetInfo
+#   e1000, e1000e and igb are for nondistribution/emu68/intelgigabit.device and IntelGigabitInfo
 #
 # Needs licensed media and tools CI does not have, so it is run by hand: a Kickstart ROM
 # ($KICKSTART_ROM), nondistribution/m68k-machine.hdf, nondistribution/emu68/
 # (scripts/build-amigaports-drivers.sh), SanaConform ($SANACONFORM, default
 # ~/src/sana2loop/build/SanaConform), xdftool, QEMU, OVMF.
 #
+# SANASTRESS= another SanaStress than the one built with the driver, which is beside it.
 # ARCH=aarch64 for the ARM board. PINGS=600. TIMEOUT=400. CARDS=old: as if the card were from
 # before PCI 2.3 (docs/pcie-library.md section 14.7), x86 only.
 set -euo pipefail
@@ -25,10 +27,11 @@ cd "$SCRIPT_DIR/.."
 xdf_find
 
 DRIVER="${1:-nondistribution/emu68/realteknet.device}" CARD="${2:-rtl8139}"
-INFO="${3:-nondistribution/emu68/RealtekNetInfo}" STRESS=nondistribution/emu68/SanaStress
+INFO="${3:-nondistribution/emu68/RealtekNetInfo}"
 CONFORM="${SANACONFORM:-$HOME/src/sana2loop/build/SanaConform}"
 ROM="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}" PINGS="${PINGS:-600}"
 NAME="${DRIVER##*/}"
+STRESS="${SANASTRESS:-$(dirname "$DRIVER")/SanaStress-${NAME%.device}}" # the driver's own
 for f in "$ROM" nondistribution/m68k-machine.hdf "$DRIVER" "$INFO" "$STRESS" "$CONFORM"; do
     [ -f "$f" ] || { echo "error: $f not found; see the top of $0" >&2; exit 1; }
 done
@@ -68,7 +71,7 @@ LOG="$TMP/serial.log"
 cp vm/M68K.CFG "$TMP/M68K.CFG"
 echo "pci = pcie" >>"$TMP/M68K.CFG"
 [ "${CARDS:-}" != old ] || echo "interrupts = lines" >>"$TMP/M68K.CFG"
-M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" BUILD_PROFILE=release ./scripts/run-qemu-q35.sh \
+M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" BUILD_PROFILE=release E1000E=no ./scripts/run-qemu-q35.sh \
     -drive "file=$HDF,if=none,id=boot,format=raw" -device virtio-blk-pci,drive=boot \
     -netdev user,id=net -device "$CARD,netdev=net,romfile=" >"$LOG" 2>&1 &
 QPID=$!

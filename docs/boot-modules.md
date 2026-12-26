@@ -147,6 +147,7 @@ PC yet. "Boots": from the board ROM, with Kickstart on the driver's disk.
 | `virtiogfx.card` (AmigaPorts) | MPL-2.0 | `506cd5c` | runs | runs |
 | `intelhd.audio` (AmigaPorts) | MPL-2.0 | `589dc59` | plays with two fixes (`docs/sound.md`) | the same |
 | `realteknet.device` (AmigaPorts) | MPL-2.0 | `c49e1e6` | runs, on an RTL8139 (`docs/realtek-network.md`) | the same |
+| `intelgigabit.device` (AmigaPorts) | MPL-2.0 | `6629239` | runs, on `e1000`, `e1000e` and `igb` (`docs/intel-network.md`) | the same |
 
 `scripts/build-amigaports-drivers.sh` and `build-virtiogfx-card.sh` build AmigaPorts' ones at these
 commits. Drivers for `prometheus.library` are in `docs/pci-library.md`.
@@ -155,7 +156,6 @@ commits. Drivers for `prometheus.library` are in `docs/pci-library.md`.
 [x86ume-tools](https://github.com/AmigaPorts/x86ume-tools), the tools of Emu68's PC version. It
 pins a commit of each driver next to the `pcie.library` that it goes with. It is no list of what
 works here, though: it calls itself work in progress, much of it is for the PiStorm alone, and
-its drivers have been tested on Emu68. Not tried here, with a card that QEMU has or may have:
-`intelgigabit.device` (`e1000`, `e1000e`, `igb`), and `xhci.device` with the Neptune USB
-stack (GPL-2.0). For real hardware only: `intelgfx.card`, `nvidia.card`,
+its drivers have been tested on Emu68. Not tried here, with a card that QEMU has:
+`xhci.device` with the Neptune USB stack (GPL-2.0). For real hardware only: `intelgfx.card`, `nvidia.card`,
 `matrox.card`, `bcm5720.device`, `hdaudio.audio`.
