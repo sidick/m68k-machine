@@ -2,7 +2,8 @@
 # The image for everybody (docs/nightly-images.md), as it is and as a USB stick in QEMU, without licensed files. From
 # each of these it has to reach AROS's desktop, by the picture on the screen, with the Amiga's own USB driver:
 #
-#   uefi-x86_64, uefi-aarch64, bios, and uefi-ia32: a 64-bit PC whose UEFI is a 32-bit one
+#   uefi-x86_64, uefi-aarch64, bios, and uefi-ia32: a 64-bit PC whose UEFI is a 32-bit one (not in CI: Ubuntu has no such firmware.
+#   OVMF32_CODE=FILE, one without Secure Boot; Homebrew's QEMU brings it)
 #
 #   PARTS=target/parts scripts/build-usb-image.sh
 #   scripts/test-public-images.sh [CASE...]
@@ -52,17 +53,11 @@ for case in "$@"; do
         fw=() started="started from BIOS" drivers="DRIVERS.ROM: .* modules"
         if [ "$case" = uefi-ia32 ]; then
             code="${OVMF32_CODE:-}"
-            for f in /opt/homebrew/share/qemu/edk2-i386-code.fd /usr/share/OVMF/OVMF32_CODE_4M.secboot.fd /usr/share/OVMF/OVMF32_CODE_4M.fd; do
+            for f in /opt/homebrew/share/qemu/edk2-i386-code.fd; do
                 [ -n "$code" ] || [ ! -f "$f" ] || code="$f"
             done
             [ -n "$code" ] || { echo "error: no 32-bit OVMF found; set OVMF32_CODE" >&2; exit 1; }
             fw=(-drive "if=pflash,format=raw,readonly=on,file=$code")
-            # Debian's needs its variables in flash, and the processor's system management mode.
-            vars="${code/_CODE/_VARS}" vars="${vars/.secboot/}"
-            if [ "$vars" != "$code" ] && [ -f "$vars" ]; then
-                cp "$vars" "$TMP/vars.fd"
-                fw+=(-drive "if=pflash,format=raw,file=$TMP/vars.fd" -machine smm=on -global driver=cfi.pflash01,property=secure,value=on)
-            fi
             started="started from 32-bit UEFI"
         fi
         qemu-system-x86_64 -M q35,i8042=off -m 1024 -display none -vga std -serial "file:$LOG" -device qemu-xhci,id=usb \

@@ -39,7 +39,8 @@ impl Config {
             warn!("M68K.CFG: NOT used, as it is no text");
             return c;
         };
-        let mut disk = "guest";
+        // What the UEFI board does without such a line.
+        let mut disk = "read-only";
         for (key, value) in settings(text) {
             say!("M68K.CFG: {key} = {value}");
             let is = |word: &str| value.eq_ignore_ascii_case(word);

@@ -37,7 +37,7 @@ A release that is in use stays as it is: its images point to it for the source.
 ## Tests
 
 - `scripts/test-public-images.sh`, in CI before anything is published: the image as a USB stick has to reach
-  AROS's desktop on x86-64 from UEFI, from a BIOS and from a 32-bit UEFI, and on ARM64, judged by the picture (`tools/is-aros-desktop.py`). It also refuses an image with a Kickstart or an ISO on it.
+  AROS's desktop on x86-64 from UEFI and from a BIOS, and on ARM64, judged by the picture (`tools/is-aros-desktop.py`). From a 32-bit UEFI by hand (`uefi-ia32`), as Ubuntu has no such firmware. It also refuses an image with a Kickstart or an ISO on it.
 - `IMAGE=FILE scripts/test-iso.sh`, by hand, as it needs licensed files: a Kickstart and the AmigaOS 3.2 CD copied to a
   finished image, nothing else changed. The CD starts, and copies a file to a hard disk that the Amiga's own driver runs. Passed on 2026-12-26
   for the PC image from BIOS, and the UEFI one on x86-64 and ARM64.

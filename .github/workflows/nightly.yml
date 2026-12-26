@@ -56,7 +56,7 @@ jobs:
         if: steps.changed.outputs.changed == 'yes'
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf ovmf-ia32 qemu-system-arm qemu-efi-aarch64 qemu-utils mtools
+          sudo apt-get install -y qemu-system-x86 ovmf qemu-system-arm qemu-efi-aarch64 qemu-utils mtools
 
       - name: Build the image
         if: steps.changed.outputs.changed == 'yes'
@@ -66,7 +66,7 @@ jobs:
 
       - name: Start it on each kind of computer
         if: steps.changed.outputs.changed == 'yes'
-        run: KEEP=nightly-logs scripts/test-public-images.sh
+        run: KEEP=nightly-logs scripts/test-public-images.sh uefi-x86_64 uefi-aarch64 bios
 
       - name: Pack
         if: steps.changed.outputs.changed == 'yes'
