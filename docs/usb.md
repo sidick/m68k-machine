@@ -18,6 +18,8 @@ usb = guest
   the `input` card's, which works from the first boot screen on.
 - One that the host needs for more, such as the disk it serves with `hostblk`, or a serial port, stays the
   host's either way, and the log says so. Tried with the Amiga's disk on a USB stick.
+- If the hand-over fails, firmware gets the controller back, and the keyboard is the host's again.
+  Tried with both kinds of failure forced.
 - **A USB keyboard does nothing until the stack has started,** so not in the early boot menu.
   PS/2 and virtio keyboards are not affected. Neptune has a kit to put USB in a Kickstart ROM; starting it
   from `module =` (`docs/boot-modules.md`) is not tried.

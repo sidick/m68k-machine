@@ -801,14 +801,18 @@ fn boot_guest(
             // count; a disk or a serial port the host uses there still does.
             use uefi::proto::console::pointer::{AbsolutePointer, Pointer};
             use uefi::proto::console::{serial::Serial, text::Input};
+            let mut usb = Vec::new();
             for handles in [
                 boot::find_handles::<Input>(),
                 boot::find_handles::<Pointer>(),
                 boot::find_handles::<AbsolutePointer>(),
             ] {
-                let mut handles = handles.unwrap_or_default();
-                handles.retain(|&h| !cfg.guest_usb || !pci::is_on_usb(host, h));
-                in_use.extend(handles);
+                for h in handles.unwrap_or_default() {
+                    match pci::usb_controller_behind(host, h) {
+                        Some(bdf) if cfg.guest_usb => usb.push(bdf),
+                        _ => in_use.push(h),
+                    }
+                }
             }
             in_use.extend(boot::find_handles::<Serial>().unwrap_or_default());
             let shown = interactive::Display::handle();
@@ -835,6 +839,26 @@ fn boot_guest(
             }
             let disk = disk.map(pci::pci_function_behind);
             let split = pci::hand_over(host, &in_use, cfg.old_cards);
+            // Firmware's keyboard is on these. One that the guest did not get after all must
+            // not be left with nobody: its driver may be stopped, or half stopped.
+            usb.sort_unstable_by_key(|b| (b.bus, b.device, b.function));
+            usb.dedup();
+            for bdf in usb {
+                if split && pci::guest_sees(host, bdf) {
+                    continue;
+                }
+                print_line(&format!(
+                    "usb = guest: NOT done for {:02x}:{:02x}.{} -- the host has it",
+                    bdf.bus, bdf.device, bdf.function
+                ));
+                // Left alone if it was kept for something else, such as the disk.
+                if !in_use
+                    .iter()
+                    .any(|&h| pci::pci_function_behind(h) == Some(bdf))
+                {
+                    pci::take_back(Some(bdf));
+                }
+            }
             let lost = if !split {
                 print_line("PCI: the bus could not be split safely (above) -- guest gets no PCI");
                 if guest_disk {
