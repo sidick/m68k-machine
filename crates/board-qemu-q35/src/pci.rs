@@ -622,12 +622,53 @@ pub fn pci_function_behind(handle: Handle) -> Option<Bdf> {
     pci_location(boot::locate_device_path::<PciIo>(&mut rest).ok()?)
 }
 
-/// The USB controller, of any kind, that `handle`'s device sits behind.
-pub fn usb_controller_behind(host: &mut EcamHost, handle: Handle) -> Option<Bdf> {
+/// The USB controller that `handle`'s device sits behind, and whether it is an xHCI: the
+/// guest has no driver for the older kinds (docs/usb.md).
+pub fn usb_controller_behind(host: &mut EcamHost, handle: Handle) -> Option<(Bdf, bool)> {
     /// Serial bus controller, USB: subclass and class, at 0x0A.
     const USB: u32 = 0x0C03;
-    pci_function_behind(handle)
-        .filter(|&bdf| host.host_config_read(bdf, 0x0A, AccessWidth::W16) == USB)
+    /// The programming interface, at 0x09.
+    const XHCI: u32 = 0x30;
+    let bdf = pci_function_behind(handle)?;
+    (host.host_config_read(bdf, 0x0A, AccessWidth::W16) == USB).then(|| {
+        let kind = host.host_config_read(bdf, 0x09, AccessWidth::W8);
+        (bdf, kind == XHCI)
+    })
+}
+
+/// The device path of the disk that `handle` is a partition of, or `None` if it is none.
+pub fn disk_of_partition(handle: Handle) -> Option<Vec<u8>> {
+    use uefi::proto::device_path::{DeviceSubType, DeviceType};
+    let path = device_path(handle)?;
+    let mut disk = Vec::new();
+    let mut nodes = path.node_iter().peekable();
+    while let Some(node) = nodes.next() {
+        if nodes.peek().is_none() {
+            let partition = (DeviceType::MEDIA, DeviceSubType::MEDIA_HARD_DRIVE);
+            return (node.full_type() == partition).then_some(disk);
+        }
+        disk.extend_from_slice(&[node.device_type().0, node.sub_type().0]);
+        disk.extend_from_slice(&node.length().to_le_bytes());
+        disk.extend_from_slice(node.data());
+    }
+    None
+}
+
+/// The disk with the partition that firmware started the board from.
+pub fn own_disk() -> Option<Vec<u8>> {
+    // SAFETY: `GetProtocol`, read-only use of our own image's `DeviceHandle` in this scope.
+    let image = unsafe {
+        boot::open_protocol::<uefi::proto::loaded_image::LoadedImage>(
+            OpenProtocolParams {
+                handle: boot::image_handle(),
+                agent: boot::image_handle(),
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }
+    .ok()?;
+    disk_of_partition(image.device()?)
 }
 
 /// Where `handle`'s device sits, for the log: `PCI bb:dd.f`, or `not on

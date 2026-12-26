@@ -6,7 +6,7 @@ chose: no Linux inside. The disk boots the UEFI board (`board-qemu-q35`,
 built for both `x86_64-unknown-uefi` and `aarch64-unknown-uefi`) in its
 **interactive mode**, and the 68k guest boots AROS from the same disk. A
 Linux-host image running `machine-hosted` stays a later follow-up: it needs a
-live display/input frontend `machine-hosted` does not have.
+live display/input frontend `machine-hosted` does not have.  For a USB stick: `docs/usb-image.md`.
 
 ## Build
 
@@ -52,7 +52,8 @@ Storage (`storage.rs`): every Block I/O handle is opened **shared** -- an
 exclusive open of a whole disk makes firmware disconnect its partition
 driver and destroys the partition handles still to be scanned -- and an RDB
 on a **whole disk wins over one in a partition**, so a user's own disk image
-replaces the built-in AROS system with no configuration.
+replaces the built-in AROS system with no configuration. `disk_from = own` in `M68K.CFG` is the opposite, for
+a USB stick: only partitions of the disk the board was started from count.
 
 `\KICKSTART.ROM` is looked for on the board's ESP, then on any other FAT
 volume: the run scripts attach `./dropin/` as a read-only QEMU virtual FAT

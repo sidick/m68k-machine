@@ -31,6 +31,8 @@ use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtoco
 use uefi::proto::media::block::BlockIO;
 use uefi::Handle;
 
+use super::pci;
+
 /// How many leading 512-byte sectors to scan for the RDB `'RDSK'`
 /// signature -- mirrors `hostblk-diagrom.s`'s own mounter
 /// (`RDB_LOCATION_LIMIT`), which is itself the documented Amiga RDB
@@ -269,8 +271,18 @@ pub struct RdbScan {
 /// `device` comes back `None` and the log says so plainly -- the
 /// caller boots on with no drive attached rather than serving
 /// something arbitrary.
-pub fn find_rdb_disk() -> RdbScan {
+///
+/// With `only_on` (`disk_from = own`) the only candidates are partitions of the disk with that
+/// device path, `pci::own_disk`'s, so that a USB stick leaves the disks of the PC alone. An empty
+/// path is that of no disk. The caller asks for it once: after the hand-over firmware may have
+/// made new handles, and the one the board was started from be gone.
+pub fn find_rdb_disk(only_on: Option<&[u8]>) -> RdbScan {
     let mut log = Vec::new();
+    if only_on.is_some_and(<[u8]>::is_empty) {
+        log.push(String::from(
+            "storage: disk_from = own, but firmware does not say which disk that is",
+        ));
+    }
 
     let handles: Vec<Handle> = match boot::locate_handle_buffer(SearchType::from_proto::<BlockIO>())
     {
@@ -289,6 +301,15 @@ pub fn find_rdb_disk() -> RdbScan {
 
     let mut partition_candidate: Option<(EfiBlockDevice, Handle)> = None;
     for (index, handle) in handles.into_iter().enumerate() {
+        if only_on.is_some_and(|own| {
+            own.is_empty() || pci::disk_of_partition(handle).as_deref() != Some(own)
+        }) {
+            log.push(format!(
+                "storage: handle {index}: not a partition of the disk the board was started \
+                 from -- left alone (disk_from = own)"
+            ));
+            continue;
+        }
         // Shared, never exclusive: an exclusive open of a whole disk makes
         // firmware disconnect its partition driver, which destroys that
         // disk's partition handles -- the ones still to be scanned (EDK2
@@ -407,7 +428,7 @@ pub fn find_rdb_disk() -> RdbScan {
 
     if let Some((device, handle)) = partition_candidate {
         log.push(String::from(
-            "storage: no whole disk carries an RDB -- serving the partition kept above to hostblk",
+            "storage: no whole disk to use carries an RDB -- serving the partition kept above to hostblk",
         ));
         return RdbScan {
             device: Some(device),

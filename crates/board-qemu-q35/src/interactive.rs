@@ -64,7 +64,10 @@ pub struct Config {
     /// `disk = guest`: the host serves no disk (`hostblk`) and keeps none for itself. The
     /// guest has the controllers, and boots with a driver of its own from `modules`.
     pub guest_disk: bool,
-    /// `usb = guest`: a USB controller that the host uses for nothing but keyboards and
+    /// `disk_from = own`: look for the Amiga's disk only on the one the board was started
+    /// from, and leave all others alone. `any`, the default, takes a whole disk first.
+    pub own_disk: bool,
+    /// `usb = guest`: a USB controller (xHCI) that the host uses for nothing but keyboards and
     /// pointers is the guest's, for a USB stack of its own (docs/usb.md).
     pub guest_usb: bool,
     /// `module = \SATA.DEVICE`, once for each: 68k drivers on the ESP, name and contents,
@@ -129,6 +132,8 @@ impl Config {
                 ("disk", "read-only" | "readonly" | "ro", _) => {
                     (cfg.disk_writable, cfg.guest_disk) = (false, false);
                 }
+                ("disk_from", "own", _) => cfg.own_disk = true,
+                ("disk_from", "any", _) => cfg.own_disk = false,
                 ("usb", "guest", _) => cfg.guest_usb = true,
                 ("usb", "host", _) => cfg.guest_usb = false,
                 ("interrupts", "lines", _) => cfg.old_cards = true,
@@ -138,7 +143,8 @@ impl Config {
                 ("fast_ram", "board", _) => cfg.ram_board = true,
                 ("fast_ram", "same" | "same-address", _) => cfg.ram_board = false,
                 (
-                    "interactive" | "disk" | "drivers" | "usb" | "interrupts" | "pci" | "fast_ram",
+                    "interactive" | "disk" | "disk_from" | "drivers" | "usb" | "interrupts" | "pci"
+                    | "fast_ram",
                     _,
                     _,
                 ) => print_line(&alloc::format!(
@@ -167,7 +173,7 @@ impl Config {
             }
         }
         print_line(&alloc::format!(
-            "M68K.CFG: interactive {}, disk {}{}{}{}{}",
+            "M68K.CFG: interactive {}, disk {}{}{}{}{}{}",
             cfg.interactive,
             if cfg.guest_disk {
                 "the guest's own"
@@ -175,6 +181,11 @@ impl Config {
                 "writable"
             } else {
                 "read-only"
+            },
+            if cfg.own_disk {
+                ", only from the disk the board was started from"
+            } else {
+                ""
             },
             if cfg.guest_usb {
                 ", USB the guest's own"

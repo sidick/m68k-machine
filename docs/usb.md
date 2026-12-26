@@ -19,6 +19,10 @@ usb = guest
   the `input` card's, which works from the first boot screen on.
 - One that the host needs for more, such as the disk it serves with `hostblk`, or a serial port, stays the
   host's either way, and the log says so. Tried with the Amiga's disk on a USB stick.
+- Only an xHCI (USB 3) controller goes to the guest from its keyboard or pointer: `xhci.device` drives no other. An older one
+  (EHCI, OHCI, UHCI) stays the host's, and the host serves a disk on it even with `disk = guest`; the other
+  controllers are still the guest's. The log says so. Tried with
+  `usb-ehci` (`CASE=ehci scripts/test-usb-image.sh`).
 - If the hand-over fails, firmware gets the controller back, and the keyboard is the host's again.
   Tried with both kinds of failure forced.
 - **A USB keyboard does nothing until the stack has started.** PS/2 and virtio keyboards are not
