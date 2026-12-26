@@ -404,6 +404,7 @@ CD_BLOCK        equ     2048
 CD_ENV_LONGS    equ     DE_DOSTYPE+1
 CD_BOOTPRI      equ     2       ; before a hard disk's usual 0: whoever puts an
                                 ; installation CD in wants it. A floppy's 5 wins.
+NO_BOOTPRI      equ     -128    ; never booted from
 ID_CD01         equ     $43443031       ; 'CD01'
 DE_HIGHCYL      equ     10
 FSR_ENTRIES     equ     18
@@ -881,8 +882,13 @@ dev_open:
         bhs     .fail
 
         move.l  DEV_BOARDBASE(a6),a5
-        move.l  d0,(HB_UNIT_SELECT)(a5)
-        move.l  (HB_UNIT_PRESENT)(a5),d2
+        move.l  d0,d2                    ; the unit, kept for .checked
+        move.l  a6,-(sp)
+        move.l  DEV_SYSBASE(a6),a6
+        moveq   #HB_UNIT_PRESENT,d1
+        bsr     unit_reg
+        move.l  (sp)+,a6
+        exg     d0,d2                    ; d0 = unit, d2 = whether it is there
         bra     .checked
 .fail:
         move.b  #IOERR_OPENFAIL,IO_ERROR(a1)
@@ -1066,17 +1072,16 @@ dev_beginio:
 
 .changenum:
         move.l  IO_UNIT(a1),d0
-        move.l  d0,(HB_UNIT_SELECT)(a5)
-        move.l  (HB_UNIT_CHANGE_COUNT)(a5),d0
+        moveq   #HB_UNIT_CHANGE_COUNT,d1
+        bsr     unit_reg
         move.l  d0,IO_ACTUAL(a1)
         clr.b   IO_ERROR(a1)
         bra     .maybe_reply
 
 .changestate:
         move.l  IO_UNIT(a1),d0
-        move.l  d0,(HB_UNIT_SELECT)(a5)
-        move.l  (HB_UNIT_PRESENT)(a5),d0
-        tst.l   d0
+        moveq   #HB_UNIT_PRESENT,d1
+        bsr     unit_reg
         beq.s   .cs_absent
         clr.l   IO_ACTUAL(a1)             ; 0 = disk present (RKRM convention)
         bra.s   .cs_done
@@ -1089,8 +1094,8 @@ dev_beginio:
 
 .protstatus:
         move.l  IO_UNIT(a1),d0
-        move.l  d0,(HB_UNIT_SELECT)(a5)
-        move.l  (HB_UNIT_WRITE_PROTECT)(a5),d0
+        moveq   #HB_UNIT_WRITE_PROTECT,d1
+        bsr     unit_reg
         move.l  d0,IO_ACTUAL(a1)
         clr.b   IO_ERROR(a1)
         bra     .maybe_reply
@@ -1117,17 +1122,21 @@ dev_beginio:
 *-----------------------------------------------------------------------------
 do_geometry:
         move.l  IO_UNIT(a1),d0
-        move.l  d0,(HB_UNIT_SELECT)(a5)
+        moveq   #HB_UNIT_BLOCK_BYTES,d1
+        bsr     unit_reg
         move.l  IO_DATA(a1),a0
-        cmp.l   #CD_BLOCK,(HB_UNIT_BLOCK_BYTES)(a5)
+        cmp.l   #CD_BLOCK,d0
         beq.s   .cd
         move.l  #512,DG_SECTORSIZE(a0)
         move.b  #DG_DIRECT_ACCESS,DG_DEVICETYPE(a0)
-        move.l  (HB_UNIT_SECTORS_LO)(a5),d0
+        move.l  IO_UNIT(a1),d0
+        moveq   #HB_UNIT_SECTORS_LO,d1
+        bsr     unit_reg
         bra.s   .sized
 .cd:
         move.l  #CD_BLOCK,DG_SECTORSIZE(a0)
         move.b  #DG_CDROM,DG_DEVICETYPE(a0)
+        move.l  IO_UNIT(a1),d0
         bsr     cd_blocks                 ; -> d0
 .sized:
         move.l  d0,DG_TOTALSECTORS(a0)
@@ -1461,12 +1470,14 @@ mount_all:
         beq     .done
 
         move.l  d7,d0
-        move.l  d0,(HB_UNIT_SELECT)(a5)
-        move.l  (HB_UNIT_PRESENT)(a5),d0
-        tst.l   d0
+        moveq   #HB_UNIT_PRESENT,d1
+        bsr     unit_reg
         beq     .next_unit
 
-        cmp.l   #CD_BLOCK,(HB_UNIT_BLOCK_BYTES)(a5)
+        move.l  d7,d0
+        moveq   #HB_UNIT_BLOCK_BYTES,d1
+        bsr     unit_reg
+        cmp.l   #CD_BLOCK,d0
         bne.s   .disk
         bsr     mount_cd
         bra     .next_unit
@@ -1665,24 +1676,52 @@ mount_partition:
         rts
 
 *-----------------------------------------------------------------------------
-* cd_blocks -- input a5=boardbase, with the unit selected. Output d0: how
-* many blocks of 2048 bytes it has. d1 is scratch.
+* unit_reg -- input d0=unit, d1=a discovery register's offset, a5=boardbase,
+* a6=sysbase. Output d0: the register for that unit, and the flags for it.
+* Everything else is kept. ALL READS OF THOSE REGISTERS GO THROUGH HERE: the
+* card has one UNIT_SELECT for every task that uses it.
 *-----------------------------------------------------------------------------
-cd_blocks:
-        move.l  (HB_UNIT_SECTORS_HI)(a5),d1
-        ror.l   #2,d1
-        and.l   #$c0000000,d1
-        move.l  (HB_UNIT_SECTORS_LO)(a5),d0
-        lsr.l   #2,d0
-        or.l    d1,d0
+unit_reg:
+        movem.l d1-d3/a0-a1,-(sp)
+        move.l  d0,d2
+        move.l  d1,d3
+        jsr     _LVODisable(a6)
+        move.l  d2,(HB_UNIT_SELECT)(a5)
+        move.l  (a5,d3.l),d2
+        jsr     _LVOEnable(a6)
+        move.l  d2,d0
+        movem.l (sp)+,d1-d3/a0-a1
+        tst.l   d0
         rts
 
 *-----------------------------------------------------------------------------
-* mount_cd -- input a3=devbase, a4=mount_all's frame, a5=boardbase (the unit
-* selected), a6=sysbase, d4=CDs so far, d7=unit. Counts d4 up; d0-d3/d6 and
+* cd_blocks -- input d0=unit, a5=boardbase, a6=sysbase. Output d0: how many
+* blocks of 2048 bytes it has. Everything else is kept.
+*-----------------------------------------------------------------------------
+cd_blocks:
+        movem.l d1-d3,-(sp)
+        move.l  d0,d2
+        moveq   #HB_UNIT_SECTORS_HI,d1
+        bsr     unit_reg
+        ror.l   #2,d0
+        and.l   #$c0000000,d0
+        move.l  d0,d3
+        move.l  d2,d0
+        moveq   #HB_UNIT_SECTORS_LO,d1
+        bsr     unit_reg
+        lsr.l   #2,d0
+        or.l    d3,d0
+        movem.l (sp)+,d1-d3
+        rts
+
+*-----------------------------------------------------------------------------
+* mount_cd -- input a3=devbase, a4=mount_all's frame, a5=boardbase,
+* a6=sysbase, d4=CDs so far, d7=unit. Counts d4 up; d0-d3/d6 and
 * a0-a2 are scratch.
 *
-* A CD has no RDB. It becomes one bootable volume, CD0 (CD1, ...), for the
+* A CD has no RDB. It becomes one volume, CD0 (CD1, ...), bootable only if
+* its System ID is "CDTV" or "AMIGA BOOT", as with the boot ROMs of other
+* controllers: DOS does not try the next disk if there is no system. For the
 * file system that FileSystem.resource has for 'CD01'. Kickstart for an A1200
 * has none: it has to have been put there by a board that was started before
 * this one (docs/hostblk-protocol.md section 4a). WITHOUT ONE THERE IS NO
@@ -1720,10 +1759,39 @@ mount_cd:
 .env_copy:
         move.l  (a0)+,(a1)+
         dbra    d1,.env_copy
+        move.l  d7,d0
         bsr     cd_blocks
         subq.l  #1,d0
         bcs     .out                      ; an empty one
         move.l  d0,MA_PARMPKT+PP_ENV+DE_HIGHCYL*4(a4)
+
+        ; ISO 9660: the volume descriptor is in block 16, from byte 0: type 1,
+        ; "CD001", version 1, 0, and the System ID, 32 characters.
+        moveq   #0,d3                     ; d3 = whether it is to be booted
+        moveq   #16*(CD_BLOCK/512),d1
+        bsr     read_block
+        tst.l   d0
+        bne.s   .is_data
+        lea     MA_SECBUF(a4),a0
+        cmp.l   #$01434430,(a0)+          ; 1, 'CD0'
+        bne.s   .is_data
+        cmp.l   #$30310100,(a0)+          ; '01', 1, 0
+        bne.s   .is_data
+        cmp.l   #$43445456,(a0)           ; 'CDTV'
+        beq.s   .system_id
+        cmp.l   #$414d4947,(a0)+          ; 'AMIG'
+        bne.s   .is_data
+        cmp.l   #$4120424f,(a0)+          ; 'A BO'
+        bne.s   .is_data
+        cmp.w   #$4f54,(a0)               ; 'OT'
+        bne.s   .is_data
+.system_id:
+        moveq   #1,d3
+        bra.s   .boots
+.is_data:
+        moveq   #NO_BOOTPRI,d0
+        move.l  d0,MA_PARMPKT+PP_ENV+DE_BOOTPRI*4(a4)
+.boots:
 
         lea     MA_NAMEBUF(a4),a0
         move.l  a0,MA_PARMPKT+PP_DOSNAME(a4)
@@ -1760,10 +1828,14 @@ mount_cd:
         addq.l  #4,a1
         dbra    d1,.patch
 
-        moveq   #CD_BOOTPRI,d0
+        move.l  MA_PARMPKT+PP_ENV+DE_BOOTPRI*4(a4),d0
         moveq   #1,d1                     ; ADNF_STARTPROC, as for a disk
         move.l  d6,a0
+        suba.l  a1,a1                     ; NULL ConfigDev: not bootable
+        tst.l   d3
+        beq.s   .add
         move.l  DEV_CONFIGDEV(a3),a1
+.add:
         jsr     _LVOAddBootNode(a6)
         addq.l  #1,d4
 .no_node:

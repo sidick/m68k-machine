@@ -100,7 +100,7 @@ listed below reads `0` and discards writes.
 | `0x40` | `UNIT_BLOCK_BYTES` | u32 | R | block size to tell the OS: `512`, or `2048` for a CD (§4a). `0` for an absent unit, and from a host older than 2026-12-26: take it for 512. `UNIT_SECTORS_*` and §3 are in 512 bytes for a CD too |
 
 Discovery registers (`UNIT_SELECT` through `UNIT_SECTORS_LO`) are
-synchronous — no doorbell round trip, since they only read host-side
+synchronous, `UNIT_BLOCK_BYTES` too — no doorbell round trip, since they only read host-side
 struct fields. A boot ROM's RDB mounter can walk all 8 units this way
 before issuing a single `READ`.
 
@@ -109,8 +109,13 @@ before issuing a single `READ`.
 A unit can be the image of a CD (`MachineBus::with_hostblk_cd`, `--iso FILE`): write-protected, with
 `UNIT_BLOCK_BYTES` 2048. `TD_GETGEOMETRY` then reports blocks of that size and a CD-ROM. The ISO is served as it is.
 
-A CD has no RDB. The boot ROM makes one bootable volume of it, `CD0:` (then `CD1:`), with DOS type `CD01` and boot priority
+A CD has no RDB. The boot ROM makes one volume of it, `CD0:` (then `CD1:`), with DOS type `CD01` and boot priority
 2: before a hard disk's usual 0, as somebody who puts an installation CD in wants it, and after a floppy's 5.
+Only one whose System ID (ISO 9660, block 16, byte 8) is `CDTV` or `AMIGA BOOT` is bootable, the rule that the boot ROMs of `lide.device` and
+the A4091 have. The ISOs of 3.2 and 3.3 have `CDTV`. Any other is just mounted: DOS does not go on to the hard disk when what was
+booted has no system.
+
+**One `UNIT_SELECT` for all tasks:** a driver has to write it and read the register after it under `Disable()`.
 
 **The file system** is not in an A1200's Kickstart. The boot ROM looks for one in `FileSystem.resource`, and applies what
 its `fse_PatchFlags` ask for. `DRIVERS.ROM` starts with one, [ODFileSystem](https://github.com/reinauer/ODFileSystem)
@@ -123,7 +128,7 @@ its `fse_PatchFlags` ask for. `DRIVERS.ROM` starts with one, [ODFileSystem](http
 - **A hard disk whose volume is named `SYS`** breaks the CD's startup-sequence: `SYS:` then is that disk. The test image
   `m68k-machine.hdf` has that name. Any other will do.
 
-**Evidence:** `kickstart_3_2_2_a1200_boots_from_an_iso`: from the CD with a hard disk there, and a file of 880 KB copied to it is
+**Evidence:** `kickstart_3_2_2_a1200_boots_from_an_iso`, also with a CD that is not bootable: from the CD with a hard disk there, and a file of 880 KB copied to it is
 the same. By hand: the ISOs of AmigaOS 3.2 and 3.3, each with the A1200 Kickstart on it, come to "Welcome to the
 Amiga Preinstallation Environment". Not tried: installing from it to the end. The PC boards cannot take an ISO yet.
 
