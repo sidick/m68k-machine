@@ -2,6 +2,7 @@
 # Builds DRIVERS.ROM, one file with the 68k drivers that are known to start from the PCI
 # bridge's board ROM (docs/boot-modules.md section 3), into the git-ignored nondistribution/:
 #
+#   CDs        ODFileSystem (Stefan Reinauer, BSD-2-Clause), first: a disk driver after it can mount one
 #   disks      sata.device, virtioblk.device (AmigaPorts, MPL-2.0), nvme.device (rondoval, GPL-2.0)
 #   network    virtionet.device, realteknet.device, intelgigabit.device (AmigaPorts, MPL-2.0)
 #   input      ps2.resource (AmigaPorts, MPL-2.0, docs/ps2.md); it does nothing without ps2 = guest
@@ -40,16 +41,22 @@ mkdir "$WORK/stack"
 NVME="$(find "$WORK/stack" -name nvme.device -type f)"
 [ -s "$NVME" ] || { echo "error: not one nvme.device in $STACK.lha" >&2; exit 1; }
 
+ODFS_URL="https://github.com/reinauer/ODFileSystem/releases/download/v1.0.0-rc2/ODFileSystem-rom"
+ODFS_SHA=af47dde2f59ba2276d537da985a5c2c4953360aa7ffcd0baaba7b4c18efb80c1
+curl -fsSL -o "$WORK/ODFileSystem" "$ODFS_URL"
+echo "$ODFS_SHA  $WORK/ODFileSystem" | shasum -a 256 -c - >/dev/null || { echo "error: ODFileSystem-rom is another file" >&2; exit 1; }
+
 usb=()
 for f in neptune.library {hub,hubss,massstorage,bootmouse,bootkeyboard}.usbclass xhci.device usbromstart; do
     usb+=("$WORK/usb/boot/$f")
 done
-python3 tools/driver-rom.py pack "$OUT" "$WORK"/ports/{sata,virtioblk}.device "$NVME" \
+python3 tools/driver-rom.py pack "$OUT" "$WORK/ODFileSystem" "$WORK"/ports/{sata,virtioblk}.device "$NVME" \
     "$WORK"/ports/{virtionet,realteknet,intelgigabit}.device "$WORK/ports/ps2.resource" "$@" "${usb[@]}"
 {
     echo "$OUT, packed $(date -u +%Y-%m-%dT%H:%M:%SZ) by scripts/build-driver-rom.sh"
     python3 tools/driver-rom.py list "$OUT"
-    printf '\nnvme.device: GPL-2.0, as released, from %s\n\n' "$STACK_URL"
+    printf '\nODFileSystem: BSD-2-Clause, as released, from %s\n' "$ODFS_URL"
+    printf 'nvme.device: GPL-2.0, as released, from %s\n\n' "$STACK_URL"
     tail -n +1 "$WORK"/ports/*-PROVENANCE.txt "$WORK/usb/PROVENANCE.txt"
 } >"${OUT%.*}-PROVENANCE.txt"
 echo "built $OUT:"

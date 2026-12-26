@@ -17,8 +17,8 @@
 * than ever over-submitting; and an RDB partition mounter run from
 * rt_Init that calls expansion.library's MakeDosNode/AddBootNode per
 * partition. NOT implemented this increment: HD_SCSICMD direct-SCSI CDBs,
-* TD_ADDCHANGEINT/TD_EJECT, and FileSystem.resource hunk-loading for a
-* non-ROM-resident file system (PFS3/SFS) -- see the file's end-of-file
+* TD_ADDCHANGEINT/TD_EJECT, and loading a file system from the RDB for a
+* non-ROM-resident one (PFS3/SFS) -- see the file's end-of-file
 * summary comment for exactly what that means for the acceptance gate.
 *
 * Assembled with vasm (Motorola syntax) to a flat binary; see
@@ -134,6 +134,8 @@ HB_COMPLETION_COUNT     equ     $30     ; R  u32
 HB_INT_ENABLE           equ     $34     ; RW byte
 HB_SUBMIT_CAPACITY      equ     $38     ; R  u32 -- read it, never hardcode
 HB_VERSION              equ     $3c     ; R  u32
+HB_UNIT_BLOCK_BYTES     equ     $40     ; R  u32, 512 or 2048 (a CD); 0 from
+                                        ; a host that is older than this
 
 * Descriptor command codes and completion error codes (protocol section 3
 * and section 6; hostblk.rs's `cmd`/`error` modules).
@@ -299,6 +301,7 @@ DG_DEVICETYPE   equ     28
 DG_FLAGS        equ     29
 DG_SIZE         equ     32
 DG_DIRECT_ACCESS equ    0
+DG_CDROM        equ     5
 
 * devices/newstyle.h: struct NSDeviceQueryResult (20 bytes read-only
 * part used here).
@@ -395,6 +398,22 @@ PP_UNIT         equ     8
 PP_FLAGS        equ     12
 PP_ENV          equ     16      ; longword 4 (env table size) onward
 
+* CDs (mount_cd). struct FileSysResource and FileSysEntry (NDK
+* resources/filesysres.h), and struct DeviceNode (dos/filehandler.h).
+CD_BLOCK        equ     2048
+CD_ENV_LONGS    equ     DE_DOSTYPE+1
+CD_BOOTPRI      equ     2       ; before a hard disk's usual 0: whoever puts an
+                                ; installation CD in wants it. A floppy's 5 wins.
+NO_BOOTPRI      equ     -128    ; never booted from
+ID_CD01         equ     $43443031       ; 'CD01'
+DE_HIGHCYL      equ     10
+FSR_ENTRIES     equ     18
+FSE_DOSTYPE     equ     14
+FSE_PATCHFLAGS  equ     22
+FSE_TYPE        equ     26
+FSE_PATCHES     equ     9
+DN_TYPE         equ     4
+
 * This device's own private data, appended after the standard Device
 * (struct Library) fields MakeLibrary allocates -- offsets past LIB_SIZE
 * are this file's own layout, not an OS structure, so no citation beyond
@@ -460,6 +479,9 @@ _LVOMakeDosNode equ     -144
 
 _LVOMakeLibrary equ     -84
 _LVOFindResident equ    -96
+_LVOForbid      equ     -132
+_LVOPermit      equ     -138
+_LVOOpenResource equ    -498
 _LVOInitResident equ    -102
 _LVOOpenLibrary equ     -552
 
@@ -860,8 +882,13 @@ dev_open:
         bhs     .fail
 
         move.l  DEV_BOARDBASE(a6),a5
-        move.l  d0,(HB_UNIT_SELECT)(a5)
-        move.l  (HB_UNIT_PRESENT)(a5),d2
+        move.l  d0,d2                    ; the unit, kept for .checked
+        move.l  a6,-(sp)
+        move.l  DEV_SYSBASE(a6),a6
+        moveq   #HB_UNIT_PRESENT,d1
+        bsr     unit_reg
+        move.l  (sp)+,a6
+        exg     d0,d2                    ; d0 = unit, d2 = whether it is there
         bra     .checked
 .fail:
         move.b  #IOERR_OPENFAIL,IO_ERROR(a1)
@@ -1045,17 +1072,16 @@ dev_beginio:
 
 .changenum:
         move.l  IO_UNIT(a1),d0
-        move.l  d0,(HB_UNIT_SELECT)(a5)
-        move.l  (HB_UNIT_CHANGE_COUNT)(a5),d0
+        moveq   #HB_UNIT_CHANGE_COUNT,d1
+        bsr     unit_reg
         move.l  d0,IO_ACTUAL(a1)
         clr.b   IO_ERROR(a1)
         bra     .maybe_reply
 
 .changestate:
         move.l  IO_UNIT(a1),d0
-        move.l  d0,(HB_UNIT_SELECT)(a5)
-        move.l  (HB_UNIT_PRESENT)(a5),d0
-        tst.l   d0
+        moveq   #HB_UNIT_PRESENT,d1
+        bsr     unit_reg
         beq.s   .cs_absent
         clr.l   IO_ACTUAL(a1)             ; 0 = disk present (RKRM convention)
         bra.s   .cs_done
@@ -1068,8 +1094,8 @@ dev_beginio:
 
 .protstatus:
         move.l  IO_UNIT(a1),d0
-        move.l  d0,(HB_UNIT_SELECT)(a5)
-        move.l  (HB_UNIT_WRITE_PROTECT)(a5),d0
+        moveq   #HB_UNIT_WRITE_PROTECT,d1
+        bsr     unit_reg
         move.l  d0,IO_ACTUAL(a1)
         clr.b   IO_ERROR(a1)
         bra     .maybe_reply
@@ -1096,17 +1122,29 @@ dev_beginio:
 *-----------------------------------------------------------------------------
 do_geometry:
         move.l  IO_UNIT(a1),d0
-        move.l  d0,(HB_UNIT_SELECT)(a5)
+        moveq   #HB_UNIT_BLOCK_BYTES,d1
+        bsr     unit_reg
         move.l  IO_DATA(a1),a0
+        cmp.l   #CD_BLOCK,d0
+        beq.s   .cd
         move.l  #512,DG_SECTORSIZE(a0)
-        move.l  (HB_UNIT_SECTORS_LO)(a5),d0
+        move.b  #DG_DIRECT_ACCESS,DG_DEVICETYPE(a0)
+        move.l  IO_UNIT(a1),d0
+        moveq   #HB_UNIT_SECTORS_LO,d1
+        bsr     unit_reg
+        bra.s   .sized
+.cd:
+        move.l  #CD_BLOCK,DG_SECTORSIZE(a0)
+        move.b  #DG_CDROM,DG_DEVICETYPE(a0)
+        move.l  IO_UNIT(a1),d0
+        bsr     cd_blocks                 ; -> d0
+.sized:
         move.l  d0,DG_TOTALSECTORS(a0)
         move.l  #1,DG_CYLINDERS(a0)       ; no real CHS geometry behind this
         move.l  d0,DG_CYLSECTORS(a0)      ; card -- one giant "cylinder"
         move.l  #1,DG_HEADS(a0)
         move.l  d0,DG_TRACKSECTORS(a0)
         move.l  #MEMF_PUBLIC,DG_BUFMEMTYPE(a0)
-        move.b  #DG_DIRECT_ACCESS,DG_DEVICETYPE(a0)
         clr.b   DG_FLAGS(a0)
         clr.w   30(a0)                    ; dg_Reserved
         move.l  #DG_SIZE,IO_ACTUAL(a1)
@@ -1425,17 +1463,25 @@ mount_all:
         move.l  DEV_SYSBASE(a3),a6
         move.l  DEV_BOARDBASE(a3),a5
 
+        moveq   #0,d4                     ; d4 = CDs mounted so far
         moveq   #0,d7                     ; d7 = unit number, 0..7
 .unit_loop:
         cmp.b   #UNIT_COUNT,d7
         beq     .done
 
         move.l  d7,d0
-        move.l  d0,(HB_UNIT_SELECT)(a5)
-        move.l  (HB_UNIT_PRESENT)(a5),d0
-        tst.l   d0
+        moveq   #HB_UNIT_PRESENT,d1
+        bsr     unit_reg
         beq     .next_unit
 
+        move.l  d7,d0
+        moveq   #HB_UNIT_BLOCK_BYTES,d1
+        bsr     unit_reg
+        cmp.l   #CD_BLOCK,d0
+        bne.s   .disk
+        bsr     mount_cd
+        bra     .next_unit
+.disk:
         moveq   #0,d6                     ; d6 = candidate RDSK block number
 .rdsk_scan:
         cmp.l   #RDB_LOCATION_LIMIT,d6
@@ -1629,6 +1675,174 @@ mount_partition:
 .out:
         rts
 
+*-----------------------------------------------------------------------------
+* unit_reg -- input d0=unit, d1=a discovery register's offset, a5=boardbase,
+* a6=sysbase. Output d0: the register for that unit, and the flags for it.
+* Everything else is kept. ALL READS OF THOSE REGISTERS GO THROUGH HERE: the
+* card has one UNIT_SELECT for every task that uses it.
+*-----------------------------------------------------------------------------
+unit_reg:
+        movem.l d1-d3/a0-a1,-(sp)
+        move.l  d0,d2
+        move.l  d1,d3
+        jsr     _LVODisable(a6)
+        move.l  d2,(HB_UNIT_SELECT)(a5)
+        move.l  (a5,d3.l),d2
+        jsr     _LVOEnable(a6)
+        move.l  d2,d0
+        movem.l (sp)+,d1-d3/a0-a1
+        tst.l   d0
+        rts
+
+*-----------------------------------------------------------------------------
+* cd_blocks -- input d0=unit, a5=boardbase, a6=sysbase. Output d0: how many
+* blocks of 2048 bytes it has. Everything else is kept.
+*-----------------------------------------------------------------------------
+cd_blocks:
+        movem.l d1-d3,-(sp)
+        move.l  d0,d2
+        moveq   #HB_UNIT_SECTORS_HI,d1
+        bsr     unit_reg
+        ror.l   #2,d0
+        and.l   #$c0000000,d0
+        move.l  d0,d3
+        move.l  d2,d0
+        moveq   #HB_UNIT_SECTORS_LO,d1
+        bsr     unit_reg
+        lsr.l   #2,d0
+        or.l    d3,d0
+        movem.l (sp)+,d1-d3
+        rts
+
+*-----------------------------------------------------------------------------
+* mount_cd -- input a3=devbase, a4=mount_all's frame, a5=boardbase,
+* a6=sysbase, d4=CDs so far, d7=unit. Counts d4 up; d0-d3/d6 and
+* a0-a2 are scratch.
+*
+* A CD has no RDB. It becomes one volume, CD0 (CD1, ...), bootable only if
+* its System ID is "CDTV" or "AMIGA BOOT", as with the boot ROMs of other
+* controllers: DOS does not try the next disk if there is no system. For the
+* file system that FileSystem.resource has for 'CD01'. Kickstart for an A1200
+* has none: it has to have been put there by a board that was started before
+* this one (docs/hostblk-protocol.md section 4a). WITHOUT ONE THERE IS NO
+* VOLUME: DOS would take its own file system for the node and crash.
+*
+* What a file system wants changed in the node is told by fse_PatchFlags
+* (NDK resources/filesysres.h): bit n for the nth longword from fse_Type,
+* which are those from dn_Type on.
+*-----------------------------------------------------------------------------
+mount_cd:
+        lea     FsResName(pc),a1
+        jsr     _LVOOpenResource(a6)
+        tst.l   d0
+        beq     .out
+        move.l  d0,a2
+        jsr     _LVOForbid(a6)
+        move.l  FSR_ENTRIES+LH_HEAD(a2),a2
+.entry:
+        move.l  (a2),d0                   ; ln_Succ: 0 for the list's own end
+        beq.s   .none
+        cmp.l   #ID_CD01,FSE_DOSTYPE(a2)
+        beq.s   .found
+        move.l  d0,a2
+        bra.s   .entry
+.none:
+        suba.l  a2,a2
+.found:
+        jsr     _LVOPermit(a6)            ; entries are never removed
+        move.l  a2,d0
+        beq     .out
+
+        lea     CdEnv(pc),a0
+        lea     MA_PARMPKT+PP_ENV(a4),a1
+        moveq   #CD_ENV_LONGS-1,d1
+.env_copy:
+        move.l  (a0)+,(a1)+
+        dbra    d1,.env_copy
+        move.l  d7,d0
+        bsr     cd_blocks
+        subq.l  #1,d0
+        bcs     .out                      ; an empty one
+        move.l  d0,MA_PARMPKT+PP_ENV+DE_HIGHCYL*4(a4)
+
+        ; ISO 9660: the volume descriptor is in block 16, from byte 0: type 1,
+        ; "CD001", version 1, 0, and the System ID, 32 characters.
+        moveq   #0,d3                     ; d3 = whether it is to be booted
+        moveq   #16*(CD_BLOCK/512),d1
+        bsr     read_block
+        tst.l   d0
+        bne.s   .is_data
+        lea     MA_SECBUF(a4),a0
+        cmp.l   #$01434430,(a0)+          ; 1, 'CD0'
+        bne.s   .is_data
+        cmp.l   #$30310100,(a0)+          ; '01', 1, 0
+        bne.s   .is_data
+        cmp.l   #$43445456,(a0)           ; 'CDTV'
+        beq.s   .system_id
+        cmp.l   #$414d4947,(a0)+          ; 'AMIG'
+        bne.s   .is_data
+        cmp.l   #$4120424f,(a0)+          ; 'A BO'
+        bne.s   .is_data
+        cmp.w   #$4f54,(a0)               ; 'OT'
+        bne.s   .is_data
+.system_id:
+        moveq   #1,d3
+        bra.s   .boots
+.is_data:
+        moveq   #NO_BOOTPRI,d0
+        move.l  d0,MA_PARMPKT+PP_ENV+DE_BOOTPRI*4(a4)
+.boots:
+
+        lea     MA_NAMEBUF(a4),a0
+        move.l  a0,MA_PARMPKT+PP_DOSNAME(a4)
+        move.b  #'C',(a0)+
+        move.b  #'D',(a0)+
+        move.b  d4,d0
+        add.b   #'0',d0
+        move.b  d0,(a0)+
+        clr.b   (a0)
+        lea     DevName(pc),a0
+        move.l  a0,MA_PARMPKT+PP_DEVNAME(a4)
+        move.l  d7,MA_PARMPKT+PP_UNIT(a4)
+        clr.l   MA_PARMPKT+PP_FLAGS(a4)
+
+        move.l  a6,-(sp)
+        move.l  DEV_EXPBASE(a3),a6
+        lea     MA_PARMPKT(a4),a0
+        jsr     _LVOMakeDosNode(a6)
+        tst.l   d0
+        beq.s   .no_node
+        move.l  d0,d6
+
+        move.l  d0,a1
+        addq.l  #DN_TYPE,a1
+        lea     FSE_TYPE(a2),a0
+        move.l  FSE_PATCHFLAGS(a2),d0
+        moveq   #FSE_PATCHES-1,d1
+.patch:
+        move.l  (a0)+,d2
+        lsr.l   #1,d0
+        bcc.s   .keep
+        move.l  d2,(a1)
+.keep:
+        addq.l  #4,a1
+        dbra    d1,.patch
+
+        move.l  MA_PARMPKT+PP_ENV+DE_BOOTPRI*4(a4),d0
+        moveq   #1,d1                     ; ADNF_STARTPROC, as for a disk
+        move.l  d6,a0
+        suba.l  a1,a1                     ; NULL ConfigDev: not bootable
+        tst.l   d3
+        beq.s   .add
+        move.l  DEV_CONFIGDEV(a3),a1
+.add:
+        jsr     _LVOAddBootNode(a6)
+        addq.l  #1,d4
+.no_node:
+        move.l  (sp)+,a6
+.out:
+        rts
+
 *=============================================================================
 * Static data -- lives permanently in the board's own ROM window (this
 * file header explains why that needs no patching). Placed after all
@@ -1642,6 +1856,23 @@ DevName:
 DevIdString:
         dc.b    "hostblk.device 1.0 (2026)",0
         even
+
+FsResName:
+        dc.b    "FileSystem.resource",0
+        even
+
+* dos/filehandler.h: struct DosEnvec for a CD. DE_HIGHCYL is filled in. A
+* block is a cylinder.
+CdEnv:
+        dc.l    CD_ENV_LONGS-1             ; de_TableSize
+        dc.l    CD_BLOCK/4                 ; de_SizeBlock, in longwords
+        dc.l    0,1,1,1                    ; SecOrg, Surfaces, SectorPerBlock,
+                                           ;   BlocksPerTrack
+        dc.l    0,0,0                      ; Reserved, PreAlloc, Interleave
+        dc.l    0,0                        ; LowCyl, HighCyl
+        dc.l    20,MEMF_PUBLIC             ; NumBuffers, BufMemType
+        dc.l    $7ffffe00,$fffffffe        ; MaxTransfer, Mask: the host copies
+        dc.l    CD_BOOTPRI,ID_CD01         ; BootPri, DosType
 
 ExpName:
         dc.b    "expansion.library",0

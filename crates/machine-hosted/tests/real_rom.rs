@@ -2815,6 +2815,88 @@ fn kickstart_3_2_2_a1200_board_rom_starts_drivers_before_dos() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `docs/hostblk-protocol.md` section 4a: Kickstart boots from an ISO as it is, by the file system
+/// in `DRIVERS.ROM`, though there is a hard disk, and copies a file of 880 KB from the one to the
+/// other. The hard disk is booted if the CD is not marked as bootable, and can then read it, and
+/// if there is no file system for it.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM, HDF, AmigaOS 3.2 ISO and DRIVERS.ROM on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_boots_from_an_iso() {
+    let (rom, hd) = (kickstart_a1200(), hd_image());
+    let iso = fixture("M68K_TEST_ISO", "AmigaOS3.2CD.iso");
+    let drivers = fixture("M68K_TEST_DRIVERS_ROM", "DRIVERS.ROM");
+    let sata = fixture("M68K_TEST_SATA_DEVICE", "emu68/sata.device");
+    if !have_fixtures(&[&rom, &hd, &iso, &drivers, &sata]) {
+        return;
+    }
+    // The startup-sequences are written over in place. The rest of the old one is not reached.
+    let put = |image: &mut [u8], old: &[u8], script: &[u8]| {
+        let at = image.windows(old.len()).position(|w| w == old);
+        let at = at.expect("a startup-sequence");
+        assert_eq!(at % 512, 0, "the start of a block");
+        image[at..at + script.len()].copy_from_slice(script);
+    };
+    let mut disk_image = std::fs::read(&hd).unwrap();
+    put(
+        &mut disk_image,
+        b"; $VER: Startup-Sequence_HardDrive",
+        b"Echo >DH0:booted disk\nCopy CD0:ADF/Install3.2.adf DH0:copied\nQuit\n",
+    );
+    let mut iso_image = std::fs::read(&iso).unwrap();
+    put(
+        &mut iso_image,
+        b"; $VER: Startup-Sequence_Preinstallation",
+        b"Copy CD0:ADF/Install3.2.adf DH0:copied\nEcho >DH0:booted CD\nQuit\n",
+    );
+
+    let dir = std::env::temp_dir().join(format!("machine-hosted-iso-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (disk, cd) = (path("disk.hdf"), path("cd.iso"));
+    let (data_cd, other_cd) = (path("data.iso"), path("other.iso"));
+    std::fs::write(&cd, &iso_image).unwrap();
+    let mut without = iso_image.clone();
+    let system_id = 16 * 2048 + 8;
+    assert_eq!(&without[system_id..][..4], b"CDTV");
+    without[system_id..][..4].copy_from_slice(b"DATA");
+    std::fs::write(&data_cd, &without).unwrap();
+    without[system_id..][..10].copy_from_slice(b"AMIGA BOOT");
+    std::fs::write(&other_cd, without).unwrap();
+    for (cd, modules, booted, copied) in [
+        (&cd, &drivers, "CD\n", true),
+        (&other_cd, &drivers, "CD\n", true),
+        (&data_cd, &drivers, "disk\n", true),
+        (&cd, &sata, "disk\n", false),
+    ] {
+        std::fs::write(&disk, &disk_image).unwrap();
+        let (status, stdout) = run(&[
+            "--rom",
+            &rom,
+            "--pcibridge=pcie",
+            "--boot-module",
+            modules,
+            "--iso",
+            cd,
+            "--hostblk",
+            &disk,
+            "--hostblk-writable",
+            "--max-frames",
+            "1500",
+        ])
+        .unwrap();
+        let context = format!("{cd}, {modules}: {status:?}\n{stdout}");
+        assert_eq!(xdftool_read(&disk, "booted"), booted, "{context}");
+        if copied {
+            let copy = xdftool_read_bytes(&disk, "copied");
+            assert_eq!(copy.len(), 901_120);
+            let whole = iso_image.chunks(2048).position(|c| copy.starts_with(c));
+            let at = whole.expect("a block of the CD") * 2048;
+            assert!(copy == iso_image[at..at + copy.len()], "the copy differs");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `docs/virtio-disk.md`: Kickstart boots from a `--virtio-disk` with AmigaPorts' driver from
 /// the board ROM, and no other disk, and a file that the startup-sequence writes is in the
 /// image. By INTx, and by MSI-X on a bus that is like a real host's. Then read-only, where the

@@ -288,6 +288,13 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub hostblk_writable: bool,
 
+    /// The image of a CD (ISO 9660), such as AmigaOS 3.2's: a write-protected `hostblk` unit
+    /// that Kickstart can start from. Needs a file system for it, which `DRIVERS.ROM` has
+    /// (`--pcibridge=pcie --boot-module DRIVERS.ROM`). `hostblk`'s board then comes
+    /// after the bridge's (docs/hostblk-protocol.md section 4a).
+    #[arg(long, value_name = "FILE", requires = "boot_module")]
+    pub iso: Option<PathBuf>,
+
     /// Path to an `.hdf` image to serve behind the `pktport` card
     /// (`docs/pktport-protocol.md`, ADR 0004): a DosPacket transport, the
     /// FFS/OFS filesystem semantics answered host-side by `pktvol.rs`

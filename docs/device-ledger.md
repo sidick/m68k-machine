@@ -201,7 +201,7 @@ from `MachineBus::reset_devices`.
 | Floppy "no drive attached" | permanent | — | never; models absence, not a drive |
 | Planar renderer | capped | RTG | never fully; stops growing (below) |
 | Blitter | capped | RTG | never fully; stops growing (below) |
-| `hostblk` doorbell card | permanent | — | never; the machine's own storage |
+| `hostblk` doorbell card | permanent | — | never; the machine's own storage. Also the image of a CD (`docs/hostblk-protocol.md` §4a) |
 | MIRAGE block plane | **dormant** — kept in the tree, attached by nothing | `hostblk` (already the storage path) | not scheduled; MIRAGE was dropped from the plan 2026-12-10 and the code is kept just in case |
 | Cirrus CL-GD542x | **bring-up** | generic virtual board (ADR 0002) | demoted to compatibility tier, not removed |
 | Graffity Z2/Z3 | **bring-up** | as Cirrus | as Cirrus |
