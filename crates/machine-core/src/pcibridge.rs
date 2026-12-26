@@ -719,6 +719,11 @@ impl<'a> PciBridge<'a> {
         }
     }
 
+    /// Whether the guest has the PC's PS/2 controller, by way of the port window.
+    pub fn has_i8042(&self) -> bool {
+        self.backend.has_i8042()
+    }
+
     /// What this bridge publishes, as `devicetree.resource`'s `/pci` node
     /// states it (`docs/devicetree-resource.md` section 4): derived from the
     /// very same queries the registers answer from, so the tree and the
@@ -910,7 +915,7 @@ impl<'a> PciBridge<'a> {
     fn port_at(&self, offset: u32) -> Option<u16> {
         let port = offset.checked_sub(PORT_WINDOW_OFFSET)?;
         let port = u16::try_from(port).ok()?;
-        self.backend.has_ports().then_some(port)
+        (self.backend.has_ports() || self.backend.has_i8042()).then_some(port)
     }
 
     /// Whether an aligned access at window offset `offset` is to reach PCI as one of
@@ -1080,7 +1085,10 @@ impl<'a> PciBridge<'a> {
     /// can change with no register write at all).
     pub fn irq_pending(&mut self) -> bool {
         self.collect_messages();
-        self.message_irq_pending() || (self.intx_status() & self.intx_enable) != 0
+        // The PS/2 controller has its own switch, in its configuration byte.
+        self.message_irq_pending()
+            || (self.intx_status() & self.intx_enable) != 0
+            || self.backend.i8042_interrupt()
     }
 
     /// Advance whatever engine the backend holds by one step -- ADR 0005

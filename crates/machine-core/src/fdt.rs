@@ -540,7 +540,12 @@ pub struct MachineDesc<'a> {
     /// `devicetree.resource` has to add it to exec's memory ([`ADD_MEMORY`]).
     pub unannounced: Option<u32>,
     pub pci: Option<PciDesc>,
+    /// Where the guest finds port 0 of the PC, if it has the PS/2 controller.
+    pub i8042: Option<u32>,
 }
+
+/// The property of a device whose interrupt is the Amiga's `INT2`, shared with others.
+pub const INT2: &str = "m68k,int2";
 
 /// `prefix` + lowercase hex of `value` into `out`; the text it produced.
 fn unit_name<'b>(prefix: &str, value: u32, out: &'b mut [u8; 32]) -> &'b str {
@@ -645,6 +650,24 @@ pub fn build_machine_tree(desc: &MachineDesc<'_>, buf: &mut [u8]) -> Result<usiz
         w.end_node();
     }
 
+    if let Some(ports) = desc.i8042 {
+        // As Emu68 for PCs describes what ACPI does, with the names that ACPI has for
+        // these two, so that one driver finds them on both.
+        use crate::i8042::{DATA, STATUS};
+        let (data, status) = (ports + u32::from(DATA), ports + u32::from(STATUS));
+        w.begin_node(unit_name("keyboard@", data, &mut name));
+        w.prop_str("compatible", "acpi,device");
+        w.prop_str("acpi,hid", "PNP0303");
+        w.prop_cells("reg", &[data, 1, status, 1]);
+        w.prop_flag(INT2);
+        w.end_node();
+        w.begin_node("mouse");
+        w.prop_str("compatible", "acpi,device");
+        w.prop_str("acpi,hid", "PNP0F13");
+        w.prop_flag(INT2);
+        w.end_node();
+    }
+
     w.end_node();
     w.finish()
 }
@@ -664,6 +687,7 @@ mod tests {
             memory_count: 2,
             unannounced: None,
             pci: None,
+            i8042: None,
         }
     }
 
@@ -772,6 +796,31 @@ mod tests {
         );
         // No ECAM claim: the guest has no memory-mapped config space.
         assert!(fdt.find_property("/pci", "reg").is_none());
+    }
+
+    #[test]
+    fn the_ps2_controller_is_there_only_if_the_guest_has_it() {
+        assert!(Fdt::new(&build(&desc()))
+            .unwrap()
+            .find_property("/mouse", "acpi,hid")
+            .is_none());
+        let d = MachineDesc {
+            i8042: Some(0x4340_0000),
+            ..desc()
+        };
+        let blob = build(&d);
+        let t = Fdt::new(&blob).unwrap();
+        let get = |path, prop| t.find_property(path, prop);
+        assert_eq!(
+            get("/keyboard@43400060", "acpi,hid"),
+            Some(&b"PNP0303\0"[..])
+        );
+        assert_eq!(get("/mouse", "acpi,hid"), Some(&b"PNP0F13\0"[..]));
+        assert_eq!(
+            cells(get("/keyboard@43400060", "reg").unwrap()),
+            [0x4340_0060, 1, 0x4340_0064, 1]
+        );
+        assert_eq!(get("/keyboard@43400060", INT2), Some(&[][..]));
     }
 
     #[test]

@@ -496,6 +496,11 @@ board has it on x86, not on ARM yet; the hosted virtual bus has none. `prometheu
 as released, `openpci_8139.device` of 2005 (`docs/pci-library.md` §2b). New shared drivers
 still do no port I/O (the rule above): ARM does not have it. See `docs/pcibridge-protocol.md` §5b.
 
+**The PC's PS/2 controller (2026-12-26).** With `ps2 = guest` the UEFI board on x86 takes it from
+firmware and opens its two ports in the port window, for `ps2.resource`, a 68k driver that is shared with
+Emu68 for PCs. No device of ours: the hardware as it is. The default stays `ps2 = host`, where
+firmware's driver feeds the `input` card. See `docs/ps2.md`.
+
 **Buses behind bridges (2026-12-25).** No register changed: `CFG_ADDR` always had the bus.
 The UEFI board gives the guest every bus behind bus 0, and turns the bridges to them on;
 `pcie.library` 3.2 and `prometheus.library` 3.4 enumerate them (`docs/pcie-library.md`

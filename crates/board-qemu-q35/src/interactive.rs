@@ -70,6 +70,9 @@ pub struct Config {
     /// `usb = guest`: a USB controller (xHCI) that the host uses for nothing but keyboards and
     /// pointers is the guest's, for a USB stack of its own (docs/usb.md).
     pub guest_usb: bool,
+    /// `ps2 = guest`: the PC's PS/2 keyboard and mouse are the guest's, for a driver of its
+    /// own (docs/ps2.md).
+    pub guest_ps2: bool,
     /// `module = \SATA.DEVICE`, once for each: 68k drivers on the ESP, name and contents,
     /// that the PCI bridge's ROM starts before DOS (docs/boot-modules.md). Those of the set
     /// `\DRIVERS.ROM` come first, if it is there; `drivers = no` leaves it alone.
@@ -136,6 +139,8 @@ impl Config {
                 ("disk_from", "any", _) => cfg.own_disk = false,
                 ("usb", "guest", _) => cfg.guest_usb = true,
                 ("usb", "host", _) => cfg.guest_usb = false,
+                ("ps2", "guest", _) => cfg.guest_ps2 = true,
+                ("ps2", "host", _) => cfg.guest_ps2 = false,
                 ("interrupts", "lines", _) => cfg.old_cards = true,
                 ("interrupts", "best", _) => cfg.old_cards = false,
                 ("pci", "prometheus", _) => cfg.prometheus = true,
@@ -143,8 +148,8 @@ impl Config {
                 ("fast_ram", "board", _) => cfg.ram_board = true,
                 ("fast_ram", "same" | "same-address", _) => cfg.ram_board = false,
                 (
-                    "interactive" | "disk" | "disk_from" | "drivers" | "usb" | "interrupts" | "pci"
-                    | "fast_ram",
+                    "interactive" | "disk" | "disk_from" | "drivers" | "usb" | "ps2" | "interrupts"
+                    | "pci" | "fast_ram",
                     _,
                     _,
                 ) => print_line(&alloc::format!(
@@ -173,7 +178,7 @@ impl Config {
             }
         }
         print_line(&alloc::format!(
-            "M68K.CFG: interactive {}, disk {}{}{}{}{}{}",
+            "M68K.CFG: interactive {}, disk {}{}{}{}{}{}{}",
             cfg.interactive,
             if cfg.guest_disk {
                 "the guest's own"
@@ -189,6 +194,11 @@ impl Config {
             },
             if cfg.guest_usb {
                 ", USB the guest's own"
+            } else {
+                ""
+            },
+            if cfg.guest_ps2 {
+                ", PS/2 the guest's own"
             } else {
                 ""
             },

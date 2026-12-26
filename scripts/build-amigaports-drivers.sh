@@ -11,8 +11,10 @@
 #                      RealtekNetInfo and SanaStress-realteknet
 #   intelgigabit.device  Intel network     docs/intel-network.md. With IntelGigabitInfo and
 #                      SanaStress-intelgigabit
+#   ps2.resource       PS/2 keyboard and mouse  docs/ps2.md. With EventLog. Not at AmigaPorts yet:
+#                      only by name, from a directory, as FROM=~/src ... ps2.resource@main
 #
-#   scripts/build-amigaports-drivers.sh [NAME[@REF]...]     (default: all)
+#   scripts/build-amigaports-drivers.sh [NAME[@REF]...]     (default: all but ps2.resource)
 #
 # docs/boot-modules.md section 7 says what each was tested with. virtiogfx.card needs the
 # Picasso96 headers and has a script of its own, build-virtiogfx-card.sh.
@@ -82,6 +84,11 @@ select_driver() {
             SOURCES="main beginio pcie transport reset unit sana stats hardware devices"
             OPTIMIZE=(-Os)
             NOT_BUILT=info ;; # a command, IntelGigabitInfo
+        ps2.resource)
+            REF=main
+            SOURCES="main devicetree controller interrupt events decode end"
+            OPTIMIZE=(-O2 -Wno-pointer-sign)
+            [ "$DEBUG" != 1 ] || DEBUG_FLAGS=(-DPS2_DEBUG) ;;
         *) echo "error: no driver $1; see the list at the top of $0" >&2; exit 1 ;;
     esac
 }
@@ -117,6 +124,22 @@ mkdir -p "$GEN/proto" "$GEN/inline" "$GEN/clib" "$OUT_DIR"
 for mode in proto:proto/pcie.h macros:inline/pcie.h clib:clib/pcie_protos.h; do
     "$SFDC" --target=m68k-amigaos --mode="${mode%%:*}" -q -o "$GEN/${mode#*:}" "$WORK/pcie.library/sfd/pcie.sfd"
 done
+
+# And those of the two that ps2.resource uses.
+bindings_for_ps2() {
+    local name sfd
+    clone devicetree.resource 84fe330ef7a975407008ab3652f08fd4e96e0786 "$AMIGAPORTS"
+    clone interrupt.library 1fd55d40511ebc6ceea34322558a3e8b7814d20c "$AMIGAPORTS"
+    for name in devicetree interrupt; do
+        sfd="$WORK/interrupt.library/sfd/interrupt.sfd"
+        [ "$name" = interrupt ] || sfd="$WORK/devicetree.resource/sfd/devicetree_lib.sfd"
+        for mode in proto:proto/$name.h macros:inline/$name.h clib:clib/${name}_protos.h; do
+            "$SFDC" --target=m68k-amigaos --mode="${mode%%:*}" -q -o "$GEN/${mode#*:}" "$sfd"
+        done
+    done
+    mkdir -p "$GEN/libraries"
+    cp "$WORK/interrupt.library/include/libraries/"*.h "$GEN/libraries/"
+}
 
 # GCC 16 makes a memcpy() call of a struct copy in sata.device's ata.c, and their -nostdlib
 # link has none. Written here, not their code, and linked in as an object of its own.
@@ -222,9 +245,13 @@ for arg in "$@"; do
     name="${arg%%@*}"
     select_driver "$name"
     [ "$arg" = "$name" ] || REF="${arg#*@}"
+    [ "$name" != ps2.resource ] || bindings_for_ps2
     build "$name" "$REF"
     case "$name" in
         intelhd.audio) build_intelhd_extras ;;
+        ps2.resource)
+            "$CC" -O2 -m68020 -noixemul -Wall -Wextra -Wno-pointer-sign "$WORK/$name/tests/eventlog.c" -o "$OUT_DIR/EventLog"
+            echo "built $OUT_DIR/EventLog" ;;
         realteknet.device) build_network_extras "$name" RealtekNetInfo ;;
         intelgigabit.device) build_network_extras "$name" IntelGigabitInfo ;;
     esac

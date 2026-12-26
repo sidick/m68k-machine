@@ -327,6 +327,10 @@ into config space. The root bridge's range, which is the measure for memory (§5
 the guest at some of those. So the UEFI board sizes the I/O BARs once, after it has divided
 the bus between host and guest (`EcamBackend::set_ports`), and:
 
+- the two ports of the PC's PS/2 controller, `0x60` and `0x64`, are the exception, with `ps2 = guest` on
+  the UEFI board (`docs/ps2.md`). `PORTS` does not tell of them; the device tree does. Bytes only. Its
+  interrupt is on `INT2` with the others and has no bit in the registers here: the controller's own
+  configuration byte turns it on, and its status port tells of it;
 - a function the host keeps, a bridge, and anything off the guest's bus give no ports;
 - no BAR below port `0x1000` counts, where a PC's own devices are;
 - a guest that moves such a BAR loses the use of it, and gains no other port. The guest's

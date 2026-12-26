@@ -101,11 +101,11 @@ grep -qa "SET TEST OVER" "$HDF" || fail "the test did not end"
 if [ "$CASE" != all ] && [ "$CASE" != plain ]; then
     [ -z "$(guest)" ] || fail "a driver was started"
 else
-    # usbromstart has nothing to return, and the log says so.
+    # usbromstart has nothing to return, and the log says so. ps2.resource has no controller here.
     guest | grep "NOT started" && fail "a driver did not start"
     python3 tools/driver-rom.py list "$SET" | awk '$2 != "in" {print $2}' >"$TMP/names"
     while read -r name; do
-        [ "$name" = usbromstart ] || [ "$(guest | grep -cxF "$name: started")" = 2 ] || fail "$name did not start twice"
+        [ "$name" = usbromstart ] || [ "$name" = ps2.resource ] || [ "$(guest | grep -cxF "$name: started")" = 2 ] || fail "$name did not start twice"
     done <"$TMP/names"
 fi
 if [ "$CASE" = all ]; then

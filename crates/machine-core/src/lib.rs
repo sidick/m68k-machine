@@ -57,6 +57,7 @@ pub mod fastram;
 pub mod fdt;
 pub mod graffity;
 pub mod hostblk;
+pub mod i8042;
 pub mod input;
 pub mod mirage;
 pub mod msi;
@@ -1005,12 +1006,19 @@ impl<'a> MachineBus<'a> {
             memory_count: 0,
             unannounced: self.ram.fast_ram_at.filter(|_| regions[1].len != 0),
             pci: None,
+            i8042: None,
         };
         for r in regions.iter().filter(|r| r.len != 0) {
             desc.memory[desc.memory_count] = (r.guest_base, r.len);
             desc.memory_count += 1;
         }
         desc.pci = self.pcibridge.as_mut().map(|b| b.device_tree_desc());
+        desc.i8042 = self
+            .pcibridge
+            .as_ref()
+            .filter(|b| b.has_i8042())
+            .and(self.pcibridge_board_base())
+            .map(|board| board + pcibridge::PORT_WINDOW_OFFSET);
         // First the RAM that a PCI device reaches at the address the guest has for it, if
         // that is so. Drivers written for Emu68 take what `/memory` finds for such memory:
         // any other fast RAM there and they would have a device write over the host's.

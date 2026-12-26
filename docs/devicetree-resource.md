@@ -158,7 +158,15 @@ Generated, never hand-written addresses. A conservative, honest subset:
                        compatible="m68k-machine,pcibridge" device_type="pci"
                        #address-cells=3 #size-cells=2
                        ranges=<…> dma-ranges=<…>   (m68k,bars-preassigned flag)
+  keyboard@<port 60>   only with the PC's PS/2 controller (docs/ps2.md):
+                       compatible="acpi,device" acpi,hid="PNP0303" m68k,int2
+                       reg=<port 60, 1, port 64, 1>
+  mouse                the same controller's: acpi,hid="PNP0F13" m68k,int2
 ```
+
+The last two are named as Emu68 for PCs names what ACPI describes, so that one driver finds them on
+both. There `interrupts-extended` says which interrupt it is. Here `m68k,int2` says that it is the
+Amiga's `INT2`, shared, for `AddIntServer()`.
 
 The node deliberately claims **no** ECAM `reg`, `bus-range` or
 `pci-host-ecam-generic` compatible: the guest reaches PCI config space

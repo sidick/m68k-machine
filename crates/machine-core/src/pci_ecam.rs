@@ -52,6 +52,9 @@
 //! reached is the board's to say ([`HostPorts`]): a PC has instructions for it, other hosts
 //! a stretch of memory.
 //!
+//! The one exception is the PS/2 controller, which a board may give to the guest
+//! ([`EcamBackend::set_i8042`]): two single ports, and only those.
+//!
 //! # What a guest may write
 //!
 //! Config *writes* to a bridge (base class `0x06`, or a type-1/2 header), or
@@ -129,6 +132,7 @@
 //! when no guest function wants anything. A shared line always could.
 
 use crate::acpi::EcamRegion;
+use crate::i8042::I8042;
 use crate::msi::MessageTarget;
 use crate::pci::{AccessWidth, Bdf, HostLayout, PciBackend};
 
@@ -317,6 +321,7 @@ pub struct EcamBackend<M: Mmio> {
     shown_bus: Option<u8>,
     layout: Option<HostLayout>,
     messages: Option<(MessageTarget, fn() -> u32)>,
+    i8042: Option<I8042>,
     ports: Option<HostPorts>,
     port_ranges: [PortRange; MAX_PORT_RANGES],
     port_range_count: usize,
@@ -363,6 +368,7 @@ impl<M: Mmio> EcamBackend<M> {
             shown_bus: None,
             layout: None,
             messages: None,
+            i8042: None,
             ports: None,
             port_ranges: [PortRange {
                 bdf: NO_FUNCTION.bdf,
@@ -464,6 +470,11 @@ impl<M: Mmio> EcamBackend<M> {
         let given =
             self.cfg_read(bdf, OFF_VENDOR, AccessWidth::W16) != 0xFFFF && !self.is_bridge(bdf);
         given.then_some(bdf)
+    }
+
+    /// Give the guest the PC's PS/2 controller, which nobody else may use from now on.
+    pub fn set_i8042(&mut self, controller: I8042) {
+        self.i8042 = Some(controller);
     }
 
     /// Let the guest use the ports of its functions' I/O BARs, by way of `ports` (module
@@ -1268,6 +1279,9 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
     /// says which.
     fn reset(&mut self) {
         self.restore_port_bars();
+        if let Some(controller) = &mut self.i8042 {
+            controller.quiet();
+        }
         for n in 0..=u16::MAX {
             let Some(bdf) = self.guest_function(n) else {
                 continue;
@@ -1319,7 +1333,18 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
             .any(|r| r.open)
     }
 
+    fn has_i8042(&self) -> bool {
+        self.i8042.is_some()
+    }
+
+    fn i8042_interrupt(&mut self) -> bool {
+        self.i8042.as_mut().is_some_and(I8042::interrupt)
+    }
+
     fn port_read(&mut self, port: u16, width: AccessWidth) -> u32 {
+        if let (Some(controller), true) = (&mut self.i8042, I8042::takes(port, width)) {
+            return controller.read(port);
+        }
         match self.ports_for(port, width) {
             Some(ports) => (ports.read)(port, width),
             None => all_ones(width),
@@ -1327,6 +1352,9 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
     }
 
     fn port_write(&mut self, port: u16, width: AccessWidth, value: u32) {
+        if let (Some(controller), true) = (&mut self.i8042, I8042::takes(port, width)) {
+            return controller.write(port, value);
+        }
         if let Some(ports) = self.ports_for(port, width) {
             (ports.write)(port, width, value);
             self.note_write();
@@ -2416,6 +2444,34 @@ mod tests {
         host.port_bar(bad, 2, 0x1_6000, 0xFF);
         host.port_bar(bad, 3, 0, u32::MAX); // no address bits at all
         host
+    }
+
+    #[test]
+    fn the_ps2_controller_is_two_ports_and_no_more() {
+        let (w8, w16) = (AccessWidth::W8, AccessWidth::W16);
+        let (mut b, _) = backend(host_with_ports());
+        b.confine_guest_to_bus(0);
+        assert!(!b.has_i8042());
+        b.set_i8042(I8042::new(PORTS).unwrap());
+        assert!(b.has_i8042());
+        assert!(!b.has_ports(), "of functions there are none yet");
+        PORT_LOG.with_borrow_mut(Vec::clear);
+        for port in [0x5F, 0x61, 0x62, 0x63, 0x65, 0x66, 0x92, 0xCF9] {
+            assert_eq!(b.port_read(port, w8), 0xFF, "{port:#x}");
+            b.port_write(port, w8, 0xFE);
+        }
+        assert_eq!(b.port_read(0x60, w16), 0xFFFF);
+        b.port_write(0x64, w16, 0xFEFE);
+        assert!(PORT_LOG.with_borrow(Vec::is_empty));
+        assert_eq!(b.port_read(0x64, w8), 0);
+        b.port_write(0x60, w8, 0xED);
+        PORT_LOG.with_borrow(|l| assert_eq!(l[..], [(0x64, 1, None), (0x60, 1, Some(0xED))]));
+        // The reset turns its devices off.
+        PORT_LOG.with_borrow_mut(Vec::clear);
+        b.reset();
+        PORT_LOG.with_borrow(|l| {
+            assert!(l.contains(&(0x64, 1, Some(0xAD))) && l.contains(&(0x64, 1, Some(0xA7))));
+        });
     }
 
     #[test]
