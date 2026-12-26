@@ -465,7 +465,14 @@ pub mod reg {
     /// exists yet, so it costs one register now and cannot be added
     /// afterwards without the very version check it provides.
     pub const VERSION: u32 = 0x3C;
+    /// The selected unit's block size in bytes: 512, or [`super::CD_BLOCK_BYTES`]. `0` for an
+    /// absent unit. Read-only. What the driver tells the OS; `UNIT_SECTORS_*` and the
+    /// descriptor count as ever.
+    pub const UNIT_BLOCK_BYTES: u32 = 0x40;
 }
+
+/// The block size of a unit that is a CD ([`Hostblk::attach_cd`]).
+pub const CD_BLOCK_BYTES: u32 = 2048;
 
 /// The value [`reg::VERSION`] reports (module docs).
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -613,6 +620,7 @@ struct Unit<'a> {
     device: &'a mut dyn BlockDevice,
     write_protect: bool,
     change_count: u32,
+    block_bytes: u32,
 }
 
 /// `hostblk`'s register file and transfer engine. See the module docs
@@ -678,7 +686,18 @@ impl<'a> Hostblk<'a> {
                 device,
                 write_protect,
                 change_count: 0,
+                block_bytes: SECTOR_BYTES as u32,
             });
+        }
+    }
+
+    /// Attach the image of a CD (ISO 9660) to unit `unit`: write-protected, in blocks of 2048
+    /// bytes. The boot ROM mounts it if there is a file system for it by then
+    /// (`docs/hostblk-protocol.md` section 4a).
+    pub fn attach_cd(&mut self, unit: u8, device: &'a mut dyn BlockDevice) {
+        self.attach_unit(unit, device, true);
+        if let Some(Some(u)) = self.units.get_mut(unit as usize) {
+            u.block_bytes = CD_BLOCK_BYTES;
         }
     }
 
@@ -922,6 +941,10 @@ impl<'a> Hostblk<'a> {
                 byte_of(SUBMIT_QUEUE_CAPACITY as u32, o - reg::SUBMIT_CAPACITY)
             }
             o if in_slot(o, reg::VERSION) => byte_of(PROTOCOL_VERSION, o - reg::VERSION),
+            o if in_slot(o, reg::UNIT_BLOCK_BYTES) => byte_of(
+                self.selected_unit().map(|u| u.block_bytes).unwrap_or(0),
+                o - reg::UNIT_BLOCK_BYTES,
+            ),
             o if (ROM_BASE..ROM_BASE + DIAG_ROM.len() as u32).contains(&o) => {
                 DIAG_ROM[(o - ROM_BASE) as usize]
             }
@@ -1382,6 +1405,22 @@ mod tests {
     }
 
     // ---- a detached unit -----------------------------------------------------
+
+    #[test]
+    fn a_cd_says_so_and_cannot_be_written_to() {
+        let (mut disk, mut cd) = (MemDisk::new(16), MemDisk::new(16));
+        let mut hb = Hostblk::new();
+        hb.attach_unit(0, &mut disk, false);
+        hb.attach_cd(1, &mut cd);
+        for (unit, block, protected) in [(0, 512, 0), (1, 2048, 1), (2, 0, 0)] {
+            select_unit(&mut hb, unit);
+            assert_eq!(read_u32(&hb, reg::UNIT_BLOCK_BYTES), block);
+            assert_eq!(read_u32(&hb, reg::UNIT_WRITE_PROTECT), protected);
+        }
+        // Its size is in sectors, as any unit's.
+        select_unit(&mut hb, 1);
+        assert_eq!(read_u32(&hb, reg::UNIT_SECTORS_LO), 16);
+    }
 
     #[test]
     fn a_detached_unit_fails_cleanly() {

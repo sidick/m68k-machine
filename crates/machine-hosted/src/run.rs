@@ -432,6 +432,20 @@ impl Report {
     }
 }
 
+/// The hard disk on unit 0.
+fn with_hostblk_disk<'a>(
+    bus: MachineBus<'a>,
+    disk: Option<&'a mut FileBlockDevice>,
+) -> MachineBus<'a> {
+    match disk {
+        Some(disk) => {
+            let write_protect = !disk.writable();
+            bus.with_hostblk(0, disk, write_protect)
+        }
+        None => bus,
+    }
+}
+
 fn setup_error(console: &mut Console, reason: String) -> Report {
     console.diag(&format!("machine-hosted: {reason}"));
     Report {
@@ -757,6 +771,23 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         None => None,
     };
 
+    let mut iso_device = match &args.iso {
+        Some(path) => match FileBlockDevice::open(path, false) {
+            Ok(dev) => {
+                console.diag(&format!(
+                    "hostblk: unit 1 = {}, a CD ({} blocks of 2048 bytes)",
+                    path.display(),
+                    dev.sector_count() / 4
+                ));
+                Some(dev)
+            }
+            Err(e) => {
+                return setup_error(console, format!("opening --iso {}: {e}", path.display()))
+            }
+        },
+        None => None,
+    };
+
     // `pktport`'s host-side filesystem backend (`docs/pktport-protocol.md`,
     // ADR 0004): opened the same way `hostblk_device` is above -- before
     // `machine_bus`, outside the `Option` match, so it outlives the bus
@@ -1056,15 +1087,14 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     };
     let machine_bus = machine_bus.with_floppy(args.floppy.into());
     console.diag(&format!("floppy: {:?}", args.floppy));
-    let machine_bus = match &mut hostblk_device {
-        // Not writable-by-default matters here too: see
-        // `--hostblk-writable`'s doc comment.
-        Some(dev) => {
-            let write_protect = !dev.writable();
-            machine_bus.with_hostblk(0, dev, write_protect)
-        }
-        None => machine_bus,
+    // With a CD the card comes after `pcibridge`, whose ROM brings the CD's file system:
+    // Kickstart starts the boards' ROMs in the order of the boards.
+    let (hostblk_first, hostblk_last) = match iso_device {
+        None => (hostblk_device.as_mut(), None),
+        Some(_) => (None, hostblk_device.as_mut()),
     };
+    // Not writable-by-default matters here too: see `--hostblk-writable`'s doc comment.
+    let machine_bus = with_hostblk_disk(machine_bus, hostblk_first);
     let machine_bus = match &mut pktvol_backend {
         // Borrowed for the bus's lifetime, exactly as `hostblk_device`
         // is above -- `with_pktport` takes `&'a mut dyn PacketBackend`
@@ -1215,6 +1245,11 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         }
     } else {
         machine_bus
+    };
+    let machine_bus = with_hostblk_disk(machine_bus, hostblk_last);
+    let machine_bus = match &mut iso_device {
+        Some(dev) => machine_bus.with_hostblk_cd(1, dev),
+        None => machine_bus,
     };
     // Attached last, once every board above has had its chance to place
     // itself -- `set_device_write_log` never affects placement, but this

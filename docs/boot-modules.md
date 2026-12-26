@@ -60,11 +60,13 @@ guest's half, and a unit test compares the numbers.
 ## 3. Using it
 
 **All drivers in one file.** `scripts/build-driver-rom.sh` builds `nondistribution/DRIVERS.ROM` from the
-drivers that are known to start from here: `sata`, `virtioblk` and `nvme.device`, `virtionet`, `realteknet`
+drivers that are known to start from here: ODFileSystem for CDs, first, so that a disk driver after it
+can mount one (`docs/hostblk-protocol.md` §4a), `sata`, `virtioblk` and `nvme.device`, `virtionet`, `realteknet`
 and `intelgigabit.device`, and Neptune with `xhci.device` (`docs/usb.md`). It is about 700 KB.
 
 - As `\DRIVERS.ROM` on the EFI partition, the UEFI board takes it by itself in interactive mode, with a
   Kickstart and `pci = pcie`. `drivers = no` in `M68K.CFG` leaves it alone.
+- ODFileSystem and `usbromstart` return 0 from their init, so the log says that they "may not have started". They have.
 - **It gives nothing away.** What the guest gets is still for `disk = guest` and `usb = guest` to say; a driver
   whose hardware is not there finds none.
 - A `module` line adds to it. One with the name of a driver in the set takes its place, such as a newer version.

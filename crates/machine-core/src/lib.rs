@@ -792,14 +792,23 @@ impl<'a> MachineBus<'a> {
         device: &'a mut dyn BlockDevice,
         write_protect: bool,
     ) -> Self {
+        self.hostblk_card().attach_unit(unit, device, write_protect);
+        self
+    }
+
+    /// The same for the image of a CD ([`Hostblk::attach_cd`]). For the boot ROM to mount it,
+    /// the card that brings its file system (`with_boot_modules`) has to be attached before the
+    /// first unit of this one: Kickstart starts the boards' ROMs in their order.
+    pub fn with_hostblk_cd(mut self, unit: u8, device: &'a mut dyn BlockDevice) -> Self {
+        self.hostblk_card().attach_cd(unit, device);
+        self
+    }
+
+    fn hostblk_card(&mut self) -> &mut Hostblk<'a> {
         if self.hostblk.is_none() {
             self.hostblk_board = self.autoconfig.add_board(Hostblk::board_spec());
-            self.hostblk = Some(Hostblk::new());
         }
-        if let Some(h) = &mut self.hostblk {
-            h.attach_unit(unit, device, write_protect);
-        }
-        self
+        self.hostblk.get_or_insert_with(Hostblk::new)
     }
 
     /// Attach a Zorro II Graffity graphics card over caller-owned VRAM
