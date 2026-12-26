@@ -24,7 +24,7 @@ skipped forever while still reporting success.
 | `kickstart-46.143.rom` | A byte-swapped image, which is why it is here: it is the fixture for the transparent byte-swap path | as above |
 | `kickstart-47.7.rom` | Kickstart 3.2's first release | as above |
 | `emu68/sata.device`, `emu68/virtionet.device`, `emu68/virtioblk.device` | AmigaPorts' unmodified drivers (MPL-2.0), run against this project's `pcie.library` | `scripts/build-amigaports-drivers.sh` (fetches and builds their source; also writes a `-PROVENANCE.txt` for each). Not licensed media, but kept out of the tree: it is their work, run as-is, never part of this repository |
-| `emu68/intelhd.audio`, `emu68/INTELHD`, `emu68/IntelHdTone`, `emu68/IntelHdInfo` | AmigaPorts' AHI driver for Intel HDA sound, its mode file and test programs (MPL-2.0) | `scripts/build-amigaports-drivers.sh intelhd.audio`. In QEMU it needs two fixes that are not theirs yet (`docs/sound.md`) |
+| `emu68/intelhd.audio`, `emu68/INTELHD`, `emu68/IntelHdTone`, `emu68/IntelHdInfo` | AmigaPorts' AHI driver for Intel HDA sound, its mode file and test programs (MPL-2.0) | `scripts/build-amigaports-drivers.sh intelhd.audio`. In QEMU it needs two fixes: `intelhd.audio@8f77bf2` (`docs/sound.md`) |
 | `ahi/ahi.device` | AHI 4.18's `User/Devs/ahi.device` | [Aminet](https://aminet.net/package/driver/audio/ahiusr_4.18) |
 | `prismnet/PrismNet/` | A release of [PrismNet](https://github.com/lainejones/PrismNet), unpacked (GPL-3.0-only; run, never copied from) | Its `.lha`, unpacked here with `lha` |
 | `m68k-machine-prismnet.hdf` | A disk with PrismNet over Emu68's `virtionet.device`, for the UEFI board | `scripts/patch-prismnet-hdf.sh nondistribution/prismnet/PrismNet` |

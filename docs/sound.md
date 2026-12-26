@@ -2,7 +2,8 @@
 
 **Status:** tried 2026-12-26. AHI plays through AmigaPorts' `intelhd.audio` on the UEFI board in
 QEMU, on x86 and ARM, over this project's `pcie.library`. **The driver needs two small fixes for
-that**, in section 3; they are not in its repository yet. Nothing has played on a real PC here.
+that**, in section 3; they are offered to its author as
+[intelhd.audio#1](https://github.com/AmigaPorts/intelhd.audio/pull/1). Nothing has played on a real PC here.
 
 This project has no sound device of its own, and this is no plan for one: PCs have the hardware,
 and the driver is an ordinary AHI driver.
@@ -23,9 +24,7 @@ desktop PC with nothing but a line output will probably stay silent.
 - AHI 4.18, from [Aminet](https://aminet.net/package/driver/audio/ahiusr_4.18). `User/Devs/ahi.device`
   goes to `nondistribution/ahi/`.
 - `scripts/build-amigaports-drivers.sh intelhd.audio` builds the driver, its mode file `INTELHD`, and its
-  test programs, without the fixes of section 3. With them, from a clone that has them on a
-  branch: `FROM=DIRECTORY_OF_THE_CLONE scripts/build-amigaports-drivers.sh intelhd.audio@BRANCH`. The
-  directory is the one that the clone, `intelhd.audio`, is in.
+  test programs, without the fixes of section 3. `intelhd.audio@8f77bf2` has them.
 - On the Amiga: `DEVS:ahi.device`, `DEVS:AHI/intelhd.audio`, `DEVS:AudioModes/INTELHD`. `ENV:` must be there
   before AHI is opened, or a requester waits for it.
 - QEMU: `-audiodev coreaudio,id=snd -device ich9-intel-hda -device hda-micro,audiodev=snd`
