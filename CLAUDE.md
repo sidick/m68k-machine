@@ -28,6 +28,7 @@ cargo fmt --all -- --check               # CI gate
 cargo clippy -p machine-core --all-targets -- -D warnings                 # CI gate (also machine-hosted)
 cargo clippy -p board-qemu-virt --target aarch64-unknown-none -- -D warnings
 cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
+cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
 ```
 
 - **Never `cargo build/test --workspace`**: the board crates are
@@ -85,6 +86,8 @@ cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
   scripts serves the display over VNC (password printed at start, for
   macOS Screen Sharing; `vm/vnc.sh`); `tools/rfb_client.py` drives it
   (screenshot/click/menu/type) while you watch in a viewer.
+- `crates/board-pc` — trial: a PC started by the Limine boot loader from BIOS or UEFI, with no
+  firmware service left running (`docs/boot-without-uefi.md`).
 - `m68k/` — the guest-side stack (MIT, own LICENSE): DiagArea boot ROMs
   in vasm (`hostblk-rom`, `input-rom`, `pktport-rom` — read
   `hostblk-diagrom.s`'s header for the two addressing regimes and the

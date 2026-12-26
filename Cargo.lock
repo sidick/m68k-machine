@@ -122,6 +122,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "board-pc"
+version = "0.1.0"
+dependencies = [
+ "board-cpu",
+ "machine-core",
+]
+
+[[package]]
 name = "board-qemu-q35"
 version = "0.1.0"
 dependencies = [
