@@ -2,6 +2,6 @@
 # repository that has them, and their sums. scripts/build-nightly-parts.sh makes them, fetch-nightly-parts.sh gets them.
 release image-parts-1
 ce096a3fd2757e6df8b3468592b8f264b41cba04b6167437c1bf58f9aab7354c  DRIVERS.ROM
-7e3bbc7cf8cb602164e7f9eb733884752c26ea89029e9608e2b0e5b545fb0435  DRIVERS-LICENSES.TXT
-1b8af6cc8c9b38d54af47ff443e0398640f474381bd924a5417074491b93e1ae  drivers-source.tar
+ad23a08deb802ea3232965e2c9afff6ff3a662734807cc2f2c963e24a28afc78  DRIVERS-LICENSES.TXT
+c5aa9a94488c8b4d9fa88ae6c61d3f5084c510aabfbf0d52c61f33296d0e161b  drivers-source.tar
 10a3ff16344f97da7303ed6def1688fdb8c88a41d0cfe2b5db7a0878551f1f16  aros-disk.hdf.xz

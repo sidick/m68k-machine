@@ -27,7 +27,11 @@ for case in "$@"; do
     [[ "$case" != pc-* ]] || IMAGE=target/pc/m68k-machine-pc.img
     [ -f "$IMAGE" ] || { echo "error: $IMAGE not found; see the top of $0" >&2; exit 1; }
     # Nothing of anybody's. A Kickstart would also make the test another one.
-    if MTOOLS_SKIP_CHECK=1 mdir -b -i "$IMAGE@@1M" ::/ | grep -i "KICKSTART.ROM\|AMIGA.ISO"; then
+    files="$(MTOOLS_SKIP_CHECK=1 mdir -b -i "$IMAGE@@1M" ::/)" || { echo "FAIL: $case: $IMAGE cannot be looked into" >&2; exit 1; }
+    for f in DRIVERS.ROM M68K.CFG README.TXT; do
+        grep -q "/$f\$" <<<"$files" || { echo "FAIL: $case: no $f on $IMAGE" >&2; exit 1; }
+    done
+    if grep -i "KICKSTART.ROM\|AMIGA.ISO" <<<"$files"; then
         echo "FAIL: $case: $IMAGE is not for everybody" >&2; exit 1
     fi
     cp "$IMAGE" "$STICK"

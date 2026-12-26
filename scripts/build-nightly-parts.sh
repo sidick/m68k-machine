@@ -38,7 +38,9 @@ cp scripts/build-{driver-rom,usb,amigaports-drivers}.sh "$PARTS/drivers-source/"
     done
 } >"$PARTS/DRIVERS-LICENSES.TXT"
 rm "$PARTS/DRIVERS-PROVENANCE.txt"
-COPYFILE_DISABLE=1 tar -C "$PARTS" -cf "$PARTS/drivers-source.tar" drivers-source
+# shellcheck source=lib/sources.sh
+. scripts/lib/sources.sh
+pack_source "$PARTS/drivers-source" >"$PARTS/drivers-source.tar"
 rm -r "$PARTS/drivers-source"
 
 # Below AmigaOS's usual 0: with a Kickstart, a disk that has AmigaOS on it goes first.

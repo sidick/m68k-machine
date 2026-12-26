@@ -62,14 +62,14 @@ if [ -n "$SOURCES_DIR" ]; then
     # shellcheck source=lib/sources.sh
     . scripts/lib/sources.sh
     mkdir "$WORK/src"
-    get() { # repository tag
+    get() { # repository tag [licence file]
         local dir="$WORK/src/${1##*/}-$2"
         git clone -q --depth 1 --branch "$2" --recurse-submodules --shallow-submodules "https://github.com/$1.git" "$dir"
-        keep_source "$dir" "${1##*/}-$2"
+        keep_source "$dir" "${1##*/}-$2" "${3:-}"
     }
     get reinauer/ODFileSystem v1.0.0-rc2
     get AmigaPorts/sata.device 1.0.0
-    get rondoval/emu68-driver-stack v2.4.2
+    get rondoval/emu68-driver-stack v2.4.2 components/emu68-nvme-driver/LICENSE
     get rondoval/neptune-usb-stack v6.5
 fi
 

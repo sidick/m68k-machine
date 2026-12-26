@@ -38,8 +38,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          last="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/nightly" --jq .object.sha 2>/dev/null || true)"
-          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$last" = "$GITHUB_SHA" ]; then
+          # The notes are written after the images are all there, so they name what is.
+          notes="$(gh release view nightly -R "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)"
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [[ "$notes" == *"$GITHUB_SHA"* ]]; then
             echo "changed=no" >>"$GITHUB_OUTPUT"
             echo "main is still at $GITHUB_SHA: no new images" >>"$GITHUB_STEP_SUMMARY"
           else
@@ -63,8 +64,8 @@ jobs:
         if: steps.changed.outputs.changed == 'yes'
         run: |
           scripts/fetch-nightly-parts.sh
-          PARTS=target/parts scripts/build-usb-image.sh
-          PARTS=target/parts scripts/build-pc-image.sh
+          PARTS=target/nightly-parts scripts/build-usb-image.sh
+          PARTS=target/nightly-parts scripts/build-pc-image.sh
 
       - name: Start each of them
         if: steps.changed.outputs.changed == 'yes'
@@ -127,8 +128,10 @@ jobs:
           END
           if gh release view nightly >/dev/null 2>&1; then
             gh release upload nightly images/* --clobber
-            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true >/dev/null
             gh release edit nightly --prerelease --title "Nightly images" --notes-file notes.md
+            # GitHub may refuse this to a workflow if the commit changes a workflow. The notes say which commit it is.
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true >/dev/null ||
+              echo "::warning::the tag nightly still names an older commit"
           else
             gh release create nightly images/* --prerelease --target "$GITHUB_SHA" --title "Nightly images" --notes-file notes.md
           fi

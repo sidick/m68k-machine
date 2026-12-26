@@ -56,11 +56,12 @@ system can open:
 
 KICKSTART.ROM ALONE IS NOT ENOUGH: it does not start from the AROS disk in
 the second partition. It needs an AmigaOS disk (one with an RDB), or the
-AmigaOS CD (below). Have the disk on the stick, by building the image with it (scripts/build-usb-image.sh). Or, for one
-in the same computer, set disk_from = any in M68K.CFG: that disk is then used
-instead of the stick's, AND WRITTEN TO.
+AmigaOS CD (below). Have the disk on the stick, by building the image with it
+(scripts/build-usb-image.sh). Or use one in the same computer, WHICH IS THEN
+WRITTEN TO. With disk = guest the Amiga finds it by itself; without that line,
+set disk_from = any in M68K.CFG.
 
-With disk = guest it is Kickstart that chooses, from all the disks it has drivers
+With disk = guest, disk_from does not count, and it is Kickstart that chooses, from all the disks it has drivers
 for: the partition with the highest boot priority wins. Hold both mouse buttons
 at the start for the boot menu.
 
@@ -76,9 +77,12 @@ goes with the CD, for an A1200.
 
 Disks
 -----
-As it comes, the stick uses no disk but itself. THE AMIGA CAN REACH THE
-COMPUTER'S OWN DISKS once it has drivers for them, with DRIVERS.ROM. It mounts only Amiga partitions by itself, but a program
-such as HDToolBox can overwrite any disk that it is told to.
+As it comes, with AROS, the stick uses no disk but itself. WITH A KICKSTART AND
+disk = guest THE AMIGA HAS ALL THE COMPUTER'S DISKS that DRIVERS.ROM has a driver
+for. If one of them has AmigaOS, the Amiga may start from that and write to it.
+It mounts only Amiga partitions by itself, but a program such as HDToolBox can
+overwrite any disk that it is told to. To keep it away from them, take out the
+line disk = guest: the Amiga then has the stick, and the CD if there is one.
 
 Source, licences
 ----------------

@@ -141,6 +141,9 @@ bindings_for_ps2() {
     done
     mkdir -p "$GEN/libraries"
     cp "$WORK/interrupt.library/include/libraries/"*.h "$GEN/libraries/"
+    # Its headers go into the driver. Of devicetree.resource, which names no licence, only the interface does.
+    keep_source "$WORK/interrupt.library" interrupt.library-1fd55d4
+    keep_source "$GEN" ps2.resource-build-gen none
 }
 
 # GCC 16 makes a memcpy() call of a struct copy in sata.device's ata.c, and their -nostdlib
