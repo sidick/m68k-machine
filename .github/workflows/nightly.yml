@@ -1,6 +1,6 @@
 name: Nightly images
 
-# The stick images for everybody, as the pre-release "nightly": docs/nightly-images.md.
+# The stick image for everybody, as the pre-release "nightly": docs/nightly-images.md.
 on:
   schedule:
     - cron: "17 2 * * *"
@@ -10,9 +10,7 @@ on:
     paths:
       - .github/workflows/nightly.yml
       - vm/**
-      - scripts/build-pc-image.sh
       - scripts/build-usb-image.sh
-      - scripts/build-vm-image.py
       - scripts/fetch-nightly-parts.sh
       - scripts/test-public-images.sh
       - tools/is-aros-desktop.py
@@ -58,16 +56,15 @@ jobs:
         if: steps.changed.outputs.changed == 'yes'
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf qemu-system-arm qemu-efi-aarch64 qemu-utils mtools
+          sudo apt-get install -y qemu-system-x86 ovmf ovmf-ia32 qemu-system-arm qemu-efi-aarch64 qemu-utils mtools
 
-      - name: Build the images
+      - name: Build the image
         if: steps.changed.outputs.changed == 'yes'
         run: |
           scripts/fetch-nightly-parts.sh
           PARTS=target/nightly-parts scripts/build-usb-image.sh
-          PARTS=target/nightly-parts scripts/build-pc-image.sh
 
-      - name: Start each of them
+      - name: Start it on each kind of computer
         if: steps.changed.outputs.changed == 'yes'
         run: KEEP=nightly-logs scripts/test-public-images.sh
 
@@ -76,8 +73,7 @@ jobs:
         run: |
           mkdir images
           xz -T0 -c target/usb/m68k-machine-usb.img >images/m68k-machine-usb.img.xz
-          xz -T0 -c target/pc/m68k-machine-pc.img >images/m68k-machine-pc.img.xz
-          cp vm/README-USB.TXT vm/README-PC.TXT images/
+          cp vm/README-USB.TXT images/
           cd images
           sha256sum -- * >SHA256SUMS
 
@@ -117,17 +113,19 @@ jobs:
           Built from $GITHUB_SHA on $(date -u +%Y-%m-%d). Replaced whenever \`main\` has changed. **Only ever run in virtual machines so far:
           expect surprises on a real PC, and please report them** with the build that VERSION.TXT on the stick names.
 
-          | | Starts on | What to do |
-          |---|---|---|
-          | \`m68k-machine-usb.img.xz\` | PCs and ARM machines with UEFI | Starts AROS as it is. For AmigaOS copy your \`KICKSTART.ROM\` and the CD as \`AMIGA.ISO\` to its first partition |
-          | \`m68k-machine-pc.img.xz\` | 64-bit PCs, with a BIOS or UEFI | Needs your \`KICKSTART.ROM\` on its first partition; \`AMIGA.ISO\` as above |
+          \`m68k-machine-usb.img.xz\` is one stick for 64-bit PCs, with UEFI or only a BIOS, and for ARM machines with UEFI. It starts AROS
+          as it is. For AmigaOS copy your \`KICKSTART.ROM\` and the CD as \`AMIGA.ISO\` to its first partition.
 
-          Unpack, then write to a stick, which loses everything on it. **Read the README of the image first:** with a Kickstart, the Amiga
-          can reach the computer's own disks. Kickstart and AmigaOS are licensed and not included. The licences of what is
-          included, and where its source is, are in LICENSES on each image.
+          Unpack, then write to a stick, which loses everything on it. **Read README-USB.TXT first: the Amiga
+          can reach the computer's own disks.** Kickstart and AmigaOS are licensed and not included. The licences of what is
+          included, and where its source is, are in LICENSES on the image.
           END
           if gh release view nightly >/dev/null 2>&1; then
             gh release upload nightly images/* --clobber
+            # What an earlier nightly had and this one does not.
+            gh release view nightly --json assets --jq '.assets[].name' | while read -r old; do
+              [ -e "images/$old" ] || gh release delete-asset nightly "$old" --yes
+            done
             gh release edit nightly --prerelease --title "Nightly images" --notes-file notes.md
             # GitHub may refuse this to a workflow if the commit changes a workflow. The notes say which commit it is.
             gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true >/dev/null ||

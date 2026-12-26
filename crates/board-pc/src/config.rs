@@ -54,6 +54,18 @@ impl Config {
                 "interactive" if flag(value) == Some(true) => {}
                 "disk" | "usb" | "ps2" if is("guest") => {}
                 "pci" if is("pcie") => {}
+                // One stick starts both boards, with one file. These say what the UEFI board does with
+                // a disk that it serves itself, and there it is the same: not with `disk = guest`.
+                "disk"
+                    if ["writable", "rw", "read-only", "readonly", "ro"]
+                        .into_iter()
+                        .any(is) =>
+                {
+                    say!("    only for a start from UEFI: here the Amiga has the disks itself");
+                }
+                "disk_from" if is("own") || is("any") => {
+                    say!("    only for a start from UEFI: the Amiga chooses, by the partitions' boot priority");
+                }
                 "disk" | "usb" | "ps2" => {
                     warn!("    NOT done: this board can only give it to the Amiga ({key} = guest)");
                 }
@@ -61,10 +73,7 @@ impl Config {
                 "pci" if is("prometheus") => {
                     warn!("    NOT done: the Amiga would have no driver for its disk");
                 }
-                "disk_from" => {
-                    warn!("    NOT done: the Amiga chooses, by the partitions' boot priority");
-                }
-                "drivers" | "interrupts" | "fast_ram" | "interactive" | "pci" => {
+                "drivers" | "interrupts" | "fast_ram" | "interactive" | "pci" | "disk_from" => {
                     warn!("    NOT understood, so left as it was");
                 }
                 _ => warn!("    NOT done: there is no such setting"),

@@ -35,7 +35,11 @@ for USB 1 and 2 controllers; Secure Boot; ARM boards without UEFI firmware.
 
 ## Try it
 
-There is nothing ready to download yet. For building you need Rust (`rust-toolchain.toml` has the
+**A USB stick** that starts on 64-bit PCs, with UEFI or only a BIOS, and on ARM machines with UEFI is built each night: the
+[pre-release `nightly`](https://github.com/sidick/m68k-machine/releases/tag/nightly). It starts AROS as it is, and AmigaOS with
+your own Kickstart and CD. Read its README first: the Amiga can reach the computer's own disks.
+
+For building you need Rust (`rust-toolchain.toml` has the
 version and the targets). QEMU runs the results.
 
 **AROS in the hosted runner**, on macOS or Linux, with nothing but this repository. It
@@ -54,10 +58,8 @@ and more are in its `--help`, and `docs/screenshots.md` and `docs/serial-debuggi
 
 | Script | Makes |
 |---|---|
-| `.github/workflows/nightly.yml` | Both sticks below, each night, with drivers and without a Kickstart: the pre-release `nightly` (`docs/nightly-images.md`) |
 | `scripts/build-vm-image.sh` | A disk for QEMU that starts AROS, or your Kickstart from its `dropin` folder with your Amiga disk (`AMIGA_HDF=`, `docs/vm-image.md`) |
-| `scripts/build-usb-image.sh` | A stick for PCs and ARM machines with UEFI (`docs/usb-image.md`) |
-| `scripts/build-pc-image.sh` | A stick for PCs with UEFI or only a BIOS, with your Kickstart and Amiga disk (`docs/boot-without-uefi.md`) |
+| `scripts/build-usb-image.sh` | That stick, or one with your Kickstart and Amiga disk (`docs/usb-image.md`, `docs/nightly-images.md`) |
 | `scripts/build-driver-rom.sh` | `DRIVERS.ROM`, the set of Amiga drivers that goes on such a stick |
 
 The documents say what each of them needs. `nondistribution/README.md` lists the licensed
@@ -74,7 +76,7 @@ for each place it runs:
 | `crates/machine-core` | The machine: bus, the little of the chipset that is needed, Zorro III boards, the PCI bridge. No allocator, no dependencies |
 | `crates/m68k-vp` | The project's own 68040. The [`m68k`](https://crates.io/crates/m68k) crate, in a fork, is the backup (`--cpu-core m68k-rs`) |
 | `crates/board-qemu-q35` | The UEFI board, for x86-64 and ARM64. The name is from its beginnings |
-| `crates/board-pc` | The trial board for PCs, started by the Limine boot loader, with nothing of the firmware left running |
+| `crates/board-pc` | The board for PCs with only a BIOS, started by the Limine boot loader, with nothing of the firmware left running |
 | `crates/board-qemu-virt` | An early board for bare ARM64, kept as a test |
 | `crates/board-cpu` | What the boards share: the CPU cores behind one interface, settings, interrupts |
 | `crates/machine-hosted` | The runner for macOS and Linux, and the tests with real ROMs |

@@ -2,17 +2,20 @@ m68k-machine -- USB stick image
 ===============================
 
 A chipset-less Amiga that starts from a USB stick, without an operating
-system below it. It boots into AROS. One stick is for both of these:
+system below it. It starts AROS as it is, and AmigaOS with your own Kickstart
+and CD. The same stick is for all of these:
 
-* PCs with a 64-bit Intel or AMD processor and UEFI firmware
+* PCs with a 64-bit Intel or AMD processor, with UEFI or only a BIOS
 * 64-bit ARM machines with UEFI firmware. Few boards have that; one that
   starts from a boot loader of its own does not start this stick.
 
-NOT FOR: PCs that only have a BIOS or "legacy" boot, UEFI that is 32-bit
-(some small tablets), Macs with Apple's own processors.
+NOT FOR: Macs with Apple's own processors, PCs with a 32-bit processor.
 
 It has only been run in virtual machines so far. Expect surprises on real
 hardware, and please report them.
+
+THE AMIGA CAN REACH THE COMPUTER'S OWN DISKS: see "Disks" below. The sure way
+to protect them is to unplug them.
 
 Write it to a stick
 -------------------
@@ -26,70 +29,68 @@ Windows: a program that writes disk images, such as Rufus ("DD image" mode)
 
 Start it
 --------
-* Turn off Secure Boot in the firmware's settings: these files are not signed.
-* Choose the stick in the firmware's boot menu (often F12, F11, F8 or Esc).
-* Turn the machine off with its power button: wait a few seconds after the
+* Turn off Secure Boot in the computer's settings: these files are not signed.
+* Choose the stick in the computer's boot menu (often F12, F11, F8 or Esc). If
+  it is there twice, with and without UEFI, take the one with UEFI first.
+* The screen fills with text, and then the Amiga starts. If it stops with
+  text on the screen, a photo of that says why.
+* Turn the computer off with its power button: wait a few seconds after the
   last file has been saved.
 
-THE MOUSE MAY NOT WORK. AROS gets keyboard and mouse from the computer's
-firmware here, and not every firmware has a driver for a mouse; the one in QEMU
-has none. Without a mouse there is little to do in AROS but look: firmware does
-not pass on the Windows keys either, which would be the Amiga keys. With a
-Kickstart, DRIVERS.ROM and an AmigaOS disk the Amiga drives USB itself, and the
-mouse works, if the computer has USB 3 (xHCI). On older USB controllers the
-firmware stays in charge.
+What the Amiga needs from the computer
+--------------------------------------
+Its own drivers run everything: SATA disks (AHCI), NVMe, USB 3 (xHCI). There is
+none for IDE disks nor for USB 1 and 2 controllers. So have the stick, the keyboard and
+the mouse on a computer with USB 3. A PS/2 keyboard and mouse work on a PC that starts from its BIOS.
+
+With older USB controllers a computer with UEFI still starts from the stick and
+has a keyboard, but maybe no mouse. A PC with only a BIOS then finds no disk.
 
 Bring your own Kickstart and AmigaOS
 ------------------------------------
 Kickstart and AmigaOS are licensed (Cloanto, Hyperion) and are not on this
 image. The stick's first partition is an ordinary FAT one, which every
-system can open:
+system can open. Copy these there, with these names:
 
-* KICKSTART.ROM there is started instead of AROS's own ROM.
-* DRIVERS.ROM there is a set of 68k drivers for it. If it is not on this
-  image, scripts/build-driver-rom.sh in the source makes it.
-* M68K.CFG is the configuration. These two lines let the Amiga drive
-  USB and the disks itself, with DRIVERS.ROM and a Kickstart. An image that
-  comes with DRIVERS.ROM has them:
-      usb = guest
-      disk = guest
+* KICKSTART.ROM   your Kickstart, for an A1200. It is started instead of AROS.
+* AMIGA.ISO       the image of your AmigaOS CD. The Amiga starts from it, before any
+                  hard disk. The Kickstart has to be one that goes with the CD.
+
+All of the CD is read into memory first, which can take a while on a slow
+stick. When AmigaOS is installed, delete AMIGA.ISO, or put "iso = no" into
+M68K.CFG.
 
 KICKSTART.ROM ALONE IS NOT ENOUGH: it does not start from the AROS disk in
-the second partition. It needs an AmigaOS disk (one with an RDB), or the
-AmigaOS CD (below). Have the disk on the stick, by building the image with it
-(scripts/build-usb-image.sh). Or use one in the same computer, WHICH IS THEN
-WRITTEN TO. With disk = guest the Amiga finds it by itself; without that line,
-set disk_from = any in M68K.CFG.
+the second partition. It needs the CD, or a disk with AmigaOS in the computer.
 
-With disk = guest, disk_from does not count, and it is Kickstart that chooses, from all the disks it has drivers
-for: the partition with the highest boot priority wins. Hold both mouse buttons
-at the start for the boot menu.
-
-Install AmigaOS from its CD
----------------------------
-Copy the CD's image (an ISO file) to the first partition, next to KICKSTART.ROM
-and DRIVERS.ROM, with the name AMIGA.ISO. The Amiga then starts from it, before
-any hard disk.
-All of it is read into memory first, which can take a while on a slow stick.
-When AmigaOS is installed, delete the file, or put "iso = no" into M68K.CFG.
-It needs "interactive = yes" there, as it comes. The Kickstart has to be one that
-goes with the CD, for an A1200.
+A STICK WITH YOUR KICKSTART OR YOUR AMIGA DISK ON IT IS YOURS ONLY. DO NOT
+GIVE IT TO ANYONE.
 
 Disks
 -----
-As it comes, with AROS, the stick uses no disk but itself. WITH A KICKSTART AND
-DRIVERS.ROM THE AMIGA HAS ALL THE COMPUTER'S DISKS that there is a driver for. If one of them has AmigaOS, the Amiga may start from that and write to it.
-It mounts only Amiga partitions by itself, but a program such as HDToolBox can
-overwrite any disk that it is told to.
-To keep it away from them, take the lines disk = guest and usb = guest out of
-M68K.CFG and add drivers = no. Taking out disk = guest alone does not do it. The
-Amiga then has only the disk on the stick, no AmigaOS CD, and maybe no mouse. The
-sure way is to unplug the disks.
+THE AMIGA HAS ALL THE COMPUTER'S DISKS that there is a driver for, with AROS and with
+AmigaOS. It starts from the Amiga partition with the highest boot priority, on
+whichever disk, and writes to it. If the computer has an Amiga disk, that
+comes before the AROS on the stick. It mounts only Amiga partitions by itself, but
+a program such as HDToolBox can overwrite any disk that it is told to. In
+AmigaOS, hold both mouse buttons at the start for the boot menu.
+
+To keep it away from them on a computer with UEFI, take the lines usb = guest and
+disk = guest out of M68K.CFG and add drivers = no. Taking out disk = guest
+alone does not do it. The Amiga then has only the disk on the stick, no AmigaOS
+CD, and maybe no mouse. On a PC with only a BIOS there is no such setting.
+The sure way is to unplug the disks.
+
+The other files
+---------------
+M68K.CFG has the settings, and says what they do. DRIVERS.ROM is the Amiga's
+drivers. If it is not there, scripts/build-driver-rom.sh in the source makes
+it. VERSION.TXT says which build this is: please name it when you report
+something.
 
 Source, licences
 ----------------
-VERSION.TXT says which build this is. Please name it when you report something.
-LICENSES/DRIVERS.TXT, if it is there: the drivers' licences, and where their source is.
 The machine: https://github.com/sidick/m68k-machine (MIT OR Apache-2.0).
+LICENSES/DRIVERS.TXT, if it is there: the drivers' licences, and where their source is.
 See LICENSES/NOTICE.TXT for AROS (APL 1.1) and the other components'
-licences and source.
+licences and source. PCs with only a BIOS are started by Limine (LICENSES/LIMINE.TXT).

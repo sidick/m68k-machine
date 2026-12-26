@@ -196,6 +196,14 @@ range is
 Anything else is refused with a line on the serial port, and the resource stays. A guest without
 the `dtboard` never learns of such RAM.
 
+**AROS** (since 2026-12-26) runs with the 68040's MMU on, over the memory it knew at the start, and any other address is a bus
+error: the resource's first look at such RAM ended in an alert. So before that look it asks AROS to map the range. The facts, from AROS's
+`kernel.conf` and `aros/kernel.h`:
+
+* `kernel.resource` exists on AROS only. Kickstart has none, and nothing is called there.
+* `int KrnMapGlobal(virt A0, phys A1, length D0, flags D1)` is its vector 16, at -96, with the base in A6. 0 is a failure.
+* Flags: readable `0x100`, writable `0x200`, executable `0x400`; `0x001` would keep caches off.
+
 **The first memory node is chip RAM, unless a PCI device reaches fast RAM at the guest's own
 address for it; then it is fast RAM.** Drivers of the Emu68 family open the bare `/memory`, which
 finds the first, and take it for memory they can hand to a device without translation.
@@ -266,8 +274,8 @@ description (ACPI on q35, the real FDT on `virt`) describes the *host*; the
 guest sees the machine the bus builds, whose RAM, bridge window and DMA map
 the tree already generates from live state. Re-exporting host nodes would
 describe hardware the guest cannot touch. So the bare-metal boards attach the
-same generated tree: q35 does so for Kickstart boots (like the bridge it
-describes); `virt` runs AROS only and has no bridge yet, so it has no consumer.
+same generated tree: q35 does so for Kickstart boots and for AROS with drivers (like the bridge it
+describes), `board-pc` always; `virt` runs AROS only and has no bridge yet, so it has no consumer.
 
 * **Emu68's own `ListDeviceTree` (2026-12-15):**
   `kickstart_3_2_2_a1200_emu68_listdevicetree_walks_the_served_tree` runs

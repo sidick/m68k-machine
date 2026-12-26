@@ -1124,7 +1124,7 @@ is there (staged by `KICKSTART_ROM=… scripts/run-qemu-q35.sh`), and only
 then attaches the `pcibridge` (pcie personality, board ROM) to the real ECAM
 bus it built for the M1/M2 checks. Without that file it boots its embedded
 AROS exactly as before and no bridge is attached — what public CI asserts is
-unchanged. Kickstart runs with larger limits (6000 frames, 4G instructions);
+unchanged. (Since 2026-12-26 AROS gets the bridge too in the interactive mode, if there are drivers to start: `docs/usb-image.md`.) Kickstart runs with larger limits (6000 frames, 4G instructions);
 it is a much longer boot.
 
 `scripts/test-q35-sata.sh` (by hand: it needs licensed media) then:

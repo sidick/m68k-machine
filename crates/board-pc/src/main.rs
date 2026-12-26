@@ -34,6 +34,10 @@ use machine_core::block::MemoryCd;
 use machine_core::pcibridge::Personality;
 use machine_core::{bootmod, fdt, MachineBus, CHIP_RAM_SIZE};
 
+/// Started where there is no `KICKSTART.ROM`. Free to give away (`assets/aros/PROVENANCE.md`).
+static AROS_ROM: &[u8] = include_bytes!("../../../assets/aros/aros-amiga-m68k-rom.bin");
+static AROS_EXT_ROM: &[u8] = include_bytes!("../../../assets/aros/aros-amiga-m68k-ext.bin");
+
 const HEAP: u64 = 32 << 20;
 const FAST_RAM_MB: [u64; 3] = [256, 128, 64];
 const PROGRESS_FRAMES: u64 = 50;
@@ -102,15 +106,25 @@ fn run() -> Result<(), &'static str> {
     let mut clock = pc::Clock::new().ok_or("the PC has no clock that runs")?;
     say!("processor clock: {} MHz", clock.hz() / 1_000_000);
 
-    let kickstart = limine::file("KICKSTART.ROM").ok_or("there is no KICKSTART.ROM beside it")?;
-    say!("KICKSTART.ROM: {} bytes", kickstart.len());
+    let kickstart = limine::file("KICKSTART.ROM");
+    match kickstart {
+        Some(rom) => say!("KICKSTART.ROM: {} bytes", rom.len()),
+        None => say!("KICKSTART.ROM: not there, so this starts AROS"),
+    }
     let modules = modules(&config);
-    let mut iso = iso(&config);
+    // As on the UEFI board: a CD of AmigaOS is for a Kickstart.
+    let mut iso = kickstart.and_then(|_| iso(&config));
+    if kickstart.is_none() && limine::file(ISO).is_some() {
+        warn!("{ISO}: NOT used, as it needs a KICKSTART.ROM beside it");
+    }
     let mut host = pci::guest_bus(irq::messages(), config.old_cards);
     clock.rest();
 
     let mut tree = vec![0; fdt::MACHINE_TREE_MAX];
-    let mut machine = MachineBus::new(chip, kickstart);
+    let mut machine = match kickstart {
+        Some(rom) => MachineBus::new(chip, rom),
+        None => MachineBus::new(chip, AROS_ROM).with_ext_rom(AROS_EXT_ROM),
+    };
     match fast {
         Some((None, mem)) => {
             say!("fast RAM: {} MB as a Zorro board", mem.len() >> 20);
