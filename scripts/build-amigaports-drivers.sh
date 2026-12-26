@@ -26,7 +26,8 @@
 # DEBUG=0 leaves out the drivers' own log on exec's raw serial output (sata, virtioblk),
 # which is how a run on this machine is verified and not assumed.
 # FROM= where the drivers' repositories are, for one with changes that are not theirs yet: an
-# address or a directory (default https://github.com/AmigaPorts).
+# address or a directory (default https://github.com/AmigaPorts). Say which commit with @REF, as
+# the pinned one is without the changes. What is not committed there is not built.
 # PCIE_REF= another pcie.library, whose SFD file the bindings are made from.
 set -euo pipefail
 
@@ -76,7 +77,13 @@ for tool in "$CC" "$SFDC"; do
 done
 
 [ $# -gt 0 ] || set -- sata.device virtionet.device virtioblk.device intelhd.audio
-for arg in "$@"; do select_driver "${arg%%@*}"; done
+for arg in "$@"; do
+    select_driver "${arg%%@*}"
+    [ "$FROM" = "$AMIGAPORTS" ] || [[ "$arg" == *@?* ]] || {
+        echo "error: with FROM=, say which commit or branch: $arg@REF" >&2
+        exit 1
+    }
+done
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/build-amigaports.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT

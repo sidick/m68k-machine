@@ -8,7 +8,8 @@
 # Needs licensed media and tools CI does not have, so it is run by hand:
 #   a Kickstart ROM ($KICKSTART_ROM, default nondistribution/A1200.47.115.rom),
 #   nondistribution/m68k-machine.hdf (amibake), nondistribution/ahi/ahi.device (docs/sound.md),
-#   nondistribution/emu68/ (scripts/build-amigaports-drivers.sh), xdftool, QEMU, OVMF.
+#   nondistribution/emu68/ with the FIXED driver (docs/sound.md section 2 has the command; what
+#   build-amigaports-drivers.sh builds by default is without the fixes), xdftool, QEMU, OVMF.
 #
 # ARCH=aarch64 for the ARM board. CARD=intel-hda for the older controller (ICH6).
 # SECONDS_OF_TONE=5. KEEP=DIR keeps the recording and the logs there.
@@ -29,7 +30,13 @@ for f in "$ROM" nondistribution/m68k-machine.hdf nondistribution/ahi/ahi.device 
 done
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-q35-sound.XXXXXX")"
-trap 'pkill -f "qemu-system-.*$TMP" 2>/dev/null || true; [ -z "${KEEP:-}" ] || { mkdir -p "$KEEP"; cp "$TMP"/*.log "$TMP"/*.txt "$TMP"/*.wav "$KEEP/" 2>/dev/null || true; }; rm -rf "$TMP"' EXIT
+QPID=
+# run-qemu-q35.sh builds first, so there may be no QEMU yet, or a cargo below it.
+stop() {
+    [ -z "$QPID" ] || { pkill -P "$QPID" || true; kill "$QPID" || true; } 2>/dev/null
+    pkill -f "qemu-system-.*$TMP" 2>/dev/null || true
+}
+trap 'stop; [ -z "${KEEP:-}" ] || { mkdir -p "$KEEP"; cp "$TMP"/*.log "$TMP"/*.txt "$TMP"/*.wav "$KEEP/" 2>/dev/null || true; }; rm -rf "$TMP"' EXIT
 
 HDF="$TMP/boot.hdf"
 cp nondistribution/m68k-machine.hdf "$HDF"
@@ -65,8 +72,8 @@ for _ in $(seq 400); do
     sleep 1
 done
 sleep 2
-pkill -f "qemu-system-.*$TMP" 2>/dev/null || true # the WAV file is whole when QEMU has ended
-wait "$QPID" 2>/dev/null || true
+stop
+wait "$QPID" 2>/dev/null || true # the WAV file is whole when QEMU has ended
 
 for f in info.txt tone.txt; do
     "$XDFTOOL" -r "$HDF" read "$f" "$TMP/$f" >/dev/null 2>&1 && cat "$TMP/$f" || echo "(no $f)"

@@ -5,7 +5,10 @@
 
 What is silent at the start and at the end does not count. Fails when a pitch is off by more
 than 1 %, a half wave has the wrong length (a gap, or a buffer played twice), a side is silent,
-or the length is off by more than a quarter of a second."""
+or the length is off by more than a quarter of a second.
+
+It cannot see a cut or a repeat that is a whole number of waves on both sides, as the tone goes on
+as if nothing had happened: for 500 and 750 Hz at 48 kHz, any multiple of 192 samples."""
 import array
 import struct
 import sys

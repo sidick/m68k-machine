@@ -23,7 +23,9 @@ desktop PC with nothing but a line output will probably stay silent.
 - AHI 4.18, from [Aminet](https://aminet.net/package/driver/audio/ahiusr_4.18). `User/Devs/ahi.device`
   goes to `nondistribution/ahi/`.
 - `scripts/build-amigaports-drivers.sh intelhd.audio` builds the driver, its mode file `INTELHD`, and its
-  test programs. `FROM=` takes it from another repository or directory.
+  test programs, without the fixes of section 3. With them, from a clone that has them on a
+  branch: `FROM=DIRECTORY_OF_THE_CLONE scripts/build-amigaports-drivers.sh intelhd.audio@BRANCH`. The
+  directory is the one that the clone, `intelhd.audio`, is in.
 - On the Amiga: `DEVS:ahi.device`, `DEVS:AHI/intelhd.audio`, `DEVS:AudioModes/INTELHD`. `ENV:` must be there
   before AHI is opened, or a requester waits for it.
 - QEMU: `-audiodev coreaudio,id=snd -device ich9-intel-hda -device hda-micro,audiodev=snd`
@@ -31,7 +33,9 @@ desktop PC with nothing but a line output will probably stay silent.
 
 `scripts/test-q35-sound.sh` does it all. The driver's `IntelHdTone` plays 500 Hz on the left and 750 Hz
 on the right, QEMU records it, and `tools/check_tone.py` measures the recording: the pitch and the
-length of each side, and every half wave, so that a block that is lost or played twice shows.
+length of each side, and every half wave. Old blocks that are played again always show, however many
+in a row (tried with up to 7). Blocks that are left out show too, but not three or six of them:
+the tone is the same after three blocks.
 
 ## 3. What is wrong in the driver
 
@@ -43,7 +47,7 @@ length of each side, and every half wave, so that a block that is lost or played
    the driver fills the one that has just played. When two have played by then, the older one is
    never filled, and is heard again. Fix: fill all that have played.
 
-| Seconds of tone, blocks played twice or lost | as it is | with 1 | with 1 and 2 |
+| Seconds of tone, breaks in it | as it is | with 1 | with 1 and 2 |
 |---|---|---|---|
 | x86, emulated on a Mac, MSI | no sound | 10 s: 310 | 10 s: 0 |
 | ARM, native, INTx | no sound | 20 s: 1 | 20 s: 0 |
