@@ -1,6 +1,6 @@
 # The try-it VM image
 
-**Status:** built and proven on QEMU (2026-12-10). The roadmap's Phase 4
+**Status:** built and proven on QEMU (2026-12-10). In use since as the base of the USB stick. The roadmap's Phase 4
 intermediate deliverable, taken in the UEFI-first shape the project owner
 chose: no Linux inside. The disk boots the UEFI board (`board-qemu-q35`,
 built for both `x86_64-unknown-uefi` and `aarch64-unknown-uefi`) in its
@@ -144,7 +144,7 @@ the client took a screenshot of Wanderer on the same shared session.
   Under Kickstart 3.2, `virtiogfx.card` gives a real RTG Workbench on a
   `virtio-gpu-pci` (`scripts/patch-virtiogfx-hdf.sh`), but on the GPU's
   own QEMU console, not in this window (`docs/pcie-library.md` §14.3).
-* No sound, network or floppy. The AROS nightly the userland comes from
+* No sound, network or floppy with AROS. Kickstart with `DRIVERS.ROM` has drivers for more (`docs/boot-modules.md`). The AROS nightly the userland comes from
   (2026-09-30) has been pruned from SourceForge, so a rebuild needs the
   local tree; the 2026-12-09 nightly's Wanderer crashes at start on this
   machine and is not used.

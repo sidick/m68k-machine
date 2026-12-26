@@ -2,7 +2,7 @@
 
 *Sequencing the unified machine (one Rust host, ARM + x86 board layers) to "basically usable". Companion to `m68k-machine-proposal.md` (v2, which supersedes the separate ARM/x86 proposals).*
 
-*Revised 2026-12-10 against what has actually been built. The phases are the original plan's and each exit line is quoted as originally written; each now carries its status, and where the work went a different way from the plan the difference is recorded rather than smoothed over ("What changed from the plan", below). Git history has the original text.*
+*Revised 2026-12-10 against what has actually been built, and its status on 2026-12-26. The phases are the original plan's and each exit line is quoted as originally written; each now carries its status, and where the work went a different way from the plan the difference is recorded rather than smoothed over ("What changed from the plan", below). Git history has the original text.*
 
 **Definition of "basically usable"** (per platform): boots unattended from a maintained image to Workbench on RTG, with keyboard, mouse, storage and network, on (a) QEMU/KVM on commodity hardware and (b) at least one bare-metal target — Kickstart 3.2 first, AROS 68k gating from Phase 4. (Storage was "MIRAGE storage" when this was written; the machine's storage is `hostblk`, ADR 0003.)
 
@@ -12,7 +12,7 @@
 
 ---
 
-## Where things stand (2026-12-10)
+## Where things stand (2026-12-26)
 
 | Phase | Status |
 |---|---|
@@ -20,23 +20,24 @@
 | 1 — Blind boot | **Done** |
 | 2 — Visible Workbench | **Done** |
 | 3 — The m68k stack under emulation | **Exit met 2026-09-15**, in the hosted runner |
-| (unplanned) Speed work | **Done as far as it goes**, 2026-09-26..30; the CPU-core decision it led to is parked |
-| 4 — Real hardware via KVM + AROS gate | **Under way.** The cheap half (board device bring-up, real PCIe, the try-it image, AROS to a desktop) is built; the half that needs physical machines (KVM on Linux, VFIO, the period-card rig, Rock 5B numbers) has not started |
-| 5 — Standalone machine | **Not started as a phase**, but its first step has largely been built early: the try-it image *is* a UEFI payload |
-| 6 — Comfort and depth | Two items done early (host-side filesystems; a JIT backend measured), the rest untouched |
+| (unplanned) Speed work, own CPU core | **Done:** `m68k-vp` is the default core everywhere since 2026-12-23 (`cpu-core-c2.md`). A JIT only if it falls short |
+| 4 — Real hardware via KVM + AROS gate | **Under way.** All that QEMU can show is built: real PCIe, interrupts, and 68k drivers for disks, USB, network, sound and PS/2. What needs physical machines (KVM on Linux, VFIO, the period-card rig, Rock 5B numbers) has not started |
+| 5 — Standalone machine | **Prepared, in QEMU:** USB stick images for UEFI (`usb-image.md`) and for PCs with only a BIOS (`boot-without-uefi.md`). Neither has been on a real machine |
+| 6 — Comfort and depth | Some items done early (host-side filesystems, sound by a driver of AmigaPorts'), the rest untouched |
 
 Against the definition of "basically usable", per place the machine runs:
 
-| | Hosted runner (`machine-hosted`) | UEFI board under QEMU, x86-64 and ARM64 | Real hardware |
+| | Hosted runner (`machine-hosted`) | UEFI board under QEMU, x86-64 and ARM64 | `board-pc` under QEMU (trial, BIOS and UEFI) |
 |---|---|---|---|
-| Unattended boot to a desktop | Yes: Kickstart 3.2.2 to Workbench (the Phase 3 gate) | Yes: AROS to Wanderer from the try-it image; Kickstart 3.2.2 + AmigaOS 3.2.2 to Workbench through the drop-in | Not tried |
-| RTG | Yes (`rtgboard` + our P96 `.card`) | **No** — the stop-gap chipset renderer only; `rtgboard` is not attached | — |
-| Keyboard and mouse | Yes (native `input` card) | Yes, through our own virtio-input driver into the same `input` card. The firmware-protocol fallback has never delivered a pointer event (EDK2 under QEMU publishes none) and gives press-only keys | — |
-| Storage | Yes (`hostblk`, plus host-side filesystems over `pktport`) | Yes: `hostblk` over UEFI Block I/O; also a real AHCI disk through Emu68's unmodified `sata.device`, on both architectures; on x86 Kickstart can boot from it, with the driver from the board ROM (`docs/boot-modules.md`), and on both from an NVMe disk with the unmodified `nvme.device` | — |
-| Network | **Proof of chain only:** driver, library and device model round-trip one frame; there is no backend to a real network (tap/socket `NetBackend` deferred) | **Not proven.** The guest reaches real PCIe through `pcie.library`, but no NIC has been driven there | — |
-| Hardware virtualisation | n/a | Hypervisor.framework on Apple silicon; **KVM not yet run** | — |
+| Unattended boot to a desktop | Yes: Kickstart 3.2.2 to Workbench (the Phase 3 gate) | Yes: AROS to Wanderer from the images; Kickstart 3.2.2 to Workbench; the AmigaOS 3.2 CD from its ISO | Kickstart 3.2.2 to a shell from the Amiga's disk, and the AmigaOS 3.2 CD to its desktop. No AROS |
+| RTG | Yes (`rtgboard` + our P96 `.card`) | `virtiogfx.card` on QEMU's virtio-gpu, on that card's own screen. `rtgboard` is not attached, so none on a real PC | No |
+| Keyboard and mouse | Yes (native `input` card) | Yes: the `input` card from virtio-input or firmware, or the Amiga's own USB (`usb.md`) and PS/2 (`ps2.md`, x86) drivers. Firmware has never delivered a pointer event in QEMU, and gives press-only keys | Yes, by the Amiga's own drivers |
+| Storage | Yes (`hostblk`, plus host-side filesystems over `pktport`) | Yes: `hostblk` over UEFI Block I/O, or booting with the Amiga's own drivers from SATA (x86), NVMe, USB and virtio (`boot-modules.md`) | Yes, by the Amiga's own drivers |
+| Network | **Proof of chain only:** there is no backend to a real network (tap/socket `NetBackend` deferred) | Yes: TCP/IP with PrismNet over virtio-net; Realtek and Intel cards pass SANA-II tests | Not tried; the same bus and drivers |
+| Hardware virtualisation | n/a | Hypervisor.framework on Apple silicon; **KVM not yet run** | Not yet run |
 
-So the gaps between today and "basically usable (a)" are RTG on the UEFI board, a real network path (anywhere — QEMU's virtio-net-pci on the UEFI board would be the first), and one run under real KVM. Everything else left is hardware reach.
+Nothing has run on real hardware. So the gaps between today and "basically usable (a)" are RTG on a screen that every PC has,
+and one run under real KVM. Everything else left is hardware reach.
 
 ## What changed from the plan
 
@@ -96,7 +97,7 @@ Not a phase in the original plan, which put all performance questions at Phase 4
 
 ## Phase 4 — Real hardware via KVM + AROS gate (medium) — under way
 
-Built (all 2026-12-09/10, all under QEMU):
+Built (all under QEMU; 2026-12-09/10 where no other date is given):
 
 - **Real PCIe behind the unchanged `pcibridge`:** an ECAM `PciBackend` on q35, then on ARM `virt` (`pcie-library.md` §14); the host's BAR window and a DMA map published to the guest; Emu68's unmodified `sata.device` reading and writing a real AHCI disk. This is the path a VFIO-passed-through card would appear on.
 - **The UEFI board has devices and an interactive mode:** `hostblk` over UEFI Block I/O, the `input` card fed from virtio-input or firmware protocols, live display, `\M68K.CFG` on the ESP.
@@ -112,7 +113,7 @@ Not yet done:
   - **A shared driver for a QEMU-modelled PCI display — runs (2026-12-13).** AmigaPorts' unmodified [`virtiogfx.card`](https://github.com/AmigaPorts/virtiogfx.card) (MPL-2.0; owner's pointer; built from source by `scripts/build-virtiogfx-card.sh`, installed by `scripts/patch-virtiogfx-hdf.sh`) on our `pcie.library`: Kickstart 3.2 cold-boots straight into a 1280×800×32 Workbench on `virtio-gpu-pci`, on ARM (hvf) and q35 (TCG). It took three things (`pcie-library.md` §14.3): fast RAM allocated below 4 GiB so its DMA-table bus address fits 32 bits; **aperture slices** (16 × 512 KB, each with a 64-bit base, `pcibridge-protocol.md` §5a) so the library keeps every firmware BAR, including virtio's 64-bit BAR above 4 GiB; and **interactive mode sharing the bus**: the host's own functions hidden, firmware drivers disconnected from the rest. The pointer follows absolute input across the RTG screen (`input-protocol.md` §16). Still open: the RTG screen is on the GPU's own QEMU console rather than in the board's window.
   - AROS: whether it can drive either (the plan's "resolve P96-vs-HIDD") is unanswered and, per the note at the top, not a gate.
 - **USB on the Amiga side — runs under QEMU (2026-12-26).** `usb = guest` gives the guest the xHCI controller, for the Neptune stack with a slightly changed `xhci.device`: storage, keyboard, mouse, hub and hot-plug, on x86 and ARM (`docs/usb.md`). From the board ROM too: USB keyboard and mouse in the boot menu, and the Amiga boots from a USB stick with its own driver. Open: real hardware.
-- **Network on the UEFI board:** QEMU's virtio-net-pci through `pcie.library`. Every piece exists; the combination has not been run. **Drivers to try, later (owner's pointer, 2026-12-10)** — three SANA-II drivers from AmigaPorts, all written against `pcie.library` and tested on Emu68 x86 under QEMU with sana2loop's tools and Roadshow, so they are exactly the shared-driver case:
+- **Network on the UEFI board — runs under QEMU (2026-12-24..26):** virtio-net with PrismNet's TCP/IP, and Realtek and Intel cards with SanaStress. Open: real cards. **The drivers (owner's pointer, 2026-12-10):** three SANA-II drivers from AmigaPorts, all written against `pcie.library` and tested on Emu68 x86 under QEMU with sana2loop's tools and Roadshow, so they are exactly the shared-driver case:
   - [`virtionet.device`](https://github.com/AmigaPorts/virtionet.device) — virtio-net-pci (`1af4:1041`/`1000`), modern interface only.
   - [`intelgigabit.device`](https://github.com/AmigaPorts/intelgigabit.device) — the Intel gigabit family; QEMU's `e1000`, `e1000e` and `igb`, and one real I219 laptop. Passes our tests on QEMU's three, on x86 and ARM (`docs/intel-network.md`).
   - [`realteknet.device`](https://github.com/AmigaPorts/realteknet.device) — Realtek 8139/8169 family; early, QEMU's `rtl8139` only. Passes our tests there on x86 and ARM (`docs/realtek-network.md`); its code for the gigabit chips has never run.
@@ -131,31 +132,31 @@ Not yet done:
 
   **The mechanism, spelled out because it is easy to underestimate how cheap this is:** VFIO passthrough is transparent to the guest — a physical card bound to the host's `vfio-pci` driver and attached via `qemu ... -enable-kvm -device vfio-pci,host=<BDF>` just appears in the guest's normal ECAM config space and BAR windows; the host IOMMU handles isolation and DMA remapping underneath, and no VFIO-aware code is needed on the guest side, only an ordinary working PCI driver. The UEFI board already finds that ECAM window and those BARs. That makes the whole period-card rig — and real driver development against physical PCIe silicon generally — reachable from an ordinary x86 dev box with an IOMMU, before any real-hardware boot of our own.
 - **AROS joins the gate properly** (superseded 2026-12-13: AROS is not a gate, see the note at the top; kept as a nice-to-have): today's CI asserts the AROS ROM boot; "reaches Wanderer from the image" is proven by hand and by VNC, not gated. Known AROS-side issues to carry: Wanderer's 8 KiB stack (worked around in the image; worth reporting upstream), and the 2026-12-09 nightly's Wanderer crashing at start here (uninvestigated; the image pins the 2026-09-30 userland).
-- **A USB stick image — built (2026-12-26),** `scripts/build-usb-image.sh`, `docs/usb-image.md`: one image starts on x86-64 and ARM64 machines with UEFI. In QEMU so far; item 4 of "What to do next" is trying it on a PC.
+- **A USB stick image — built (2026-12-26),** `scripts/build-usb-image.sh`, `docs/usb-image.md`: one image starts on x86-64 and ARM64 machines with UEFI. In QEMU so far; item 3 of "What to do next" is trying it on a PC. For PCs with only a BIOS there is the trial of `scripts/build-pc-image.sh`.
 - **A stick that starts the PC but boots the Amiga from the local drive** (owner's idea, 2026-12-26; later, not started). The native way is the boot priority that each partition has in its RDB: with `disk = guest` Kickstart sees the stick and the local drive with its own drivers and starts from the highest. A stick whose partition has a low priority is then only the fallback, HDToolBox changes the order, and the boot menu overrides it once. To be tried: that order with two disks, and a drive that is slow to appear. With the host serving the disk (`hostblk`, one disk) only `disk_from = any` or `own` chooses; following priorities there would need it to offer several.
 - **A Linux-host variant of the try-it image** (minimal Linux + `machine-hosted`): waits on `machine-hosted` growing a live frontend. It is also what option B of ADR 0001 would look like, so it is worth more than its size.
 - **Exit:** both platforms usable as KVM guests on real hardware; `pci.library` validated against physical devices; AROS boots.
   - "`pci.library`" now names two libraries. Read it as: `pcie.library` driving at least one physical device through VFIO with an unmodified driver, *and* `prometheus.library` passing the period-card rig. "AROS boots" is already true, and since 2026-12-13 nothing further is owed on it (AROS is not a gate).
 
-## Phase 5 — Standalone machine (large) — first step largely built early
+## Phase 5 — Standalone machine (large) — prepared in QEMU
 
 **Decided 2026-12-23: bare metal, no host OS** (`adr-0001-bare-metal-vs-linux-host.md`), as part of accepting the CPU core proposal. A UEFI application using the firmware's drivers counts. Which board is first, and which drivers it needs beyond the firmware's, still waits on the Phase 4 evidence.
 
 What has shifted since this phase was written:
 
-- **Install AmigaOS from an ISO on the boot partition** (owner's idea, 2026-12-26; starting from one works in QEMU, the Kickstart part is not started). The user copies the AmigaOS 3.2 or 3.3 ISO to the EFI partition next to the Kickstart, and the Amiga can boot from it, to make an installation easier. A further step: at the first start the board takes the Kickstart image out of the ISO itself and writes it to the partition, so that the ISO is all the user has to supply. The board would read ISO 9660 for that, and show the ISO to the Amiga as a read-only CD drive. To find out first: which Kickstart images are on those CDs, and under what names (take the A1200 one, owner 2026-12-26: it configures Zorro III boards, and it is the one this project runs and tests with); whether the CD can be booted, or needs a small boot volume of ours that starts its installer; whether a CD file system is in the ROM, or has to come with the bridge's boot modules. The media are licensed: we supply none of it.
+- **Install AmigaOS from an ISO on the boot partition** (owner's idea, 2026-12-26; starting from one works in QEMU, the Kickstart part is not started). The user copies the AmigaOS 3.2 or 3.3 ISO to the EFI partition next to the Kickstart, and the Amiga can boot from it, to make an installation easier. A further step: at the first start the board takes the Kickstart image out of the ISO itself and writes it to the partition, so that the ISO is all the user has to supply. The board would read ISO 9660 for that, and show the ISO to the Amiga as a read-only CD drive. Of the Kickstarts on a CD it is to be the A1200 one (owner, 2026-12-26: it configures Zorro III boards, and it is the one this project runs and tests with). The media are licensed: we supply none of it.
   - **File system:** [ODFileSystem](https://github.com/reinauer/ODFileSystem) (owner's suggestion; BSD-2-Clause, so it may be shipped) reads ISO 9660 with Rock Ridge, and its releases have a small build for a ROM (31 KB in v1.0.0-rc2). It takes blocks from any Exec device that has 2048-byte ones.
   - **How the image gets to a device without QEMU:** the board reads the whole ISO into memory with firmware's file system before it hands anything over, and shows it as one more, write-protected `hostblk` unit. This is the only way that does not depend on what the guest takes later: with `disk = guest` or `usb = guest` firmware can no longer read the stick. It costs memory of the ISO's size and the time to read it, only at a start with an ISO there. Reading it piece by piece instead saves the memory but works only while the host has the disk. The all-native way is later: the ISO's blocks in a partition of their own, which the Amiga's own driver and ODFileSystem read, but then copying a file onto the stick is not enough.
   - **Done 2026-12-26, hosted runner (`--iso`):** `hostblk` units of 2048-byte blocks, and ODFileSystem in `DRIVERS.ROM`; the untouched ISOs of 3.2 and 3.3 boot (`docs/hostblk-protocol.md` §4a). Both have a Kickstart for the A1200 on them (`ROM/kicka1200.rom`, `ROMs/A1200.48.43.rom`). **PC boards (2026-12-26):** both read `AMIGA.ISO` from their FAT partition into memory. Next: the Kickstart out of the ISO. It has to be found by what it is (path, and the ROM's own header) and never by a checksum: users' ISOs need not be the same byte for byte, and the 3.3 one here is from before the release (owner).
 - **One source for the virtio code of the drivers** (owner's question, 2026-12-26; not started). `virtionet.device`, `virtioblk.device` and `virtiogfx.card` each have their own copy of the virtio transport and queues. A run-time library would be one more thing to load before the disk works, so rather one source repository that each links in. Worth doing when there is a fourth virtio driver, or when a fault has to be fixed in all three.
 - **Firmware's drivers are a stopgap (owner, 2026-12-26):** they were meant to do until there are native ones. USB input and storage have them now, and PS/2 (`docs/ps2.md`), all in QEMU so far. With those, a PC that has only a BIOS is no port of its own: the board needs a boot loader that starts from BIOS and UEFI alike and hands over a framebuffer, the memory map, the ACPI tables and the files. Limine does that, and the trial works in QEMU from both (2026-12-26, `docs/boot-without-uefi.md`, with what is missing). What the board still takes from UEFI besides: PCI access and taking cards from firmware's drivers, the timer, sleep. Older PCs may have an image of their own (owner). Proposed order: the USB image as it is, a PS/2 driver, then a trial without UEFI's services.
 - **There is a third position, and the project is standing on it:** a UEFI application that stays in boot services and borrows the *firmware's* drivers — GOP and Block I/O today, with console and pointer protocols as an input fallback. That is what the try-it image is, except for input, which under QEMU is our own virtio-input driver. It is neither a host OS nor hand-written board drivers, it already works on both architectures under QEMU, and ADR 0001 records EDK2 firmware for the Rock 5B that would give it the same surface there.
-- So step 1 below starts as a **test** rather than a build: write the image to a USB stick and boot a real PC. Display and storage should simply work. **Input is the known risk:** a real PC has no virtio-input, and the firmware path it would fall back to has never produced a pointer event here and cannot report key releases — so expect the test to end in "needs a USB HID path", whether through better use of firmware protocols or an xHCI driver. Also exposed: Block I/O speed, no network without a driver, and the DMA/identity-mapping assumptions that are QEMU's today (`pcie-library.md` §14.2).
+- So step 1 below starts as a **test** rather than a build: write the image to a USB stick and boot a real PC. Display and storage should simply work. Input was the known risk, as firmware has never produced a pointer event here and cannot report key releases; since 2026-12-26 the Amiga has its own USB and PS/2 drivers. What the test exposes now: those drivers on real controllers, IOMMUs (`pcie-library.md` §15), Block I/O speed where the host serves the disk, and the DMA/identity-mapping assumptions that are QEMU's today (`pcie-library.md` §14.2).
 - A netboot loop for real-hardware iteration (UEFI PXE/HTTP, after x86sume's) is noted and parked until this phase. The USB stick work is a start for it (owner, 2026-12-26; later): the same two programs serve x86-64 and ARM64. What is missing: `M68K.CFG`, `KICKSTART.ROM` and `DRIVERS.ROM` are read from the FAT volume the board was started from, which there is none of with PXE, so they have to come over the network too. `disk_from = own` means no disk there; the Amiga's would be a local one (`any`, or `disk = guest`).
 
 If bare metal, in order of effort and reuse (original list, annotated):
 
-1. **x86 UEFI payload** — smallest step; proves the whole stack on metal; the target most people can try. *Built for QEMU; untested on real hardware.* Leaving boot services (own NVMe + xHCI) is the later, optional part.
+1. **x86 UEFI payload** — smallest step; proves the whole stack on metal; the target most people can try. *Built for QEMU; untested on real hardware.* Leaving boot services is what `board-pc` does (trial, 2026-12-26), with the Amiga's drivers for NVMe and xHCI.
 2. **RK3588 (the Rock 5B)** — originally U-Boot-derived UART/MMC/GIC/PCIe-RC bring-up. *Now try the same UEFI image on edk2-rk3588 first;* a native RK3588 layer is only worth weighing if that fails.
 3. **Pi 5** — the community target. Unchanged, and further off: no SystemReady-class firmware assumption has been checked for it.
 
@@ -169,11 +170,11 @@ If bare metal, in order of effort and reuse (original list, annotated):
   plays through AmigaPorts' `intelhd.audio` (`docs/sound.md`).
 - **CPU speed:** the plan said "Cranelift trace JIT". The September work replaced that with a measured question — the fork's JIT backend exists behind `machine-hosted`'s `jit` feature and is not enough; the answer is the purpose-built core in `cpu-core-proposal.md`, accepted 2026-12-23; its C3 template JIT replaces this item if the interpreter falls short (see "Speed work").
 - **P96 FakeNativeModes on `rtgboard`**, shrinking the planar renderer to the pre-RTG window; needs the board to grow an 8-bit CLUT format first (`device-ledger.md`, "Capped").
-- PCI GPU stage 2 (m68k modesetting on Radeon/Voodoo), now under the x86sume-shared rule; USB HID via xHCI on ARM bare metal; further boards by demand.
+- PCI GPU stage 2 (m68k modesetting on Radeon/Voodoo), now under the x86sume-shared rule; further boards by demand. USB HID is the Amiga's own now (`usb.md`).
 - Recorded deferrals from Phase 3: a tap/socket `NetBackend` for the hosted runner (without it the hosted runner has no real network), SANA-II multicast.
-- Docs + first public release: README answering "why not WinUAE" (instant boot, no host OS, real-hardware drivers, open stack, no games by design), supported-hardware list, image downloads. The try-it image is the first artefact of this; it is built locally and not yet published anywhere.
+- Docs + first public release: README (rewritten 2026-12-26 for what there is) answering "why not WinUAE" (instant boot, no host OS, real-hardware drivers, open stack, no games by design), supported-hardware list, image downloads. The try-it image and the AROS USB stick are the first artefacts of this; they are built locally and not yet published anywhere.
 - **An SMBus interface for the Amiga side** (owner's idea, 2026-12-25; unscheduled): temperatures, fans, memory-module details. The PC's own controller is the guest's, with its ports, on the x86 UEFI board (`pcibridge-protocol.md` §5b), so a 68k driver can use it as it is.
-- **68k drivers from a boot ROM for what the host keeps now** (owner's direction, 2026-12-25; unscheduled): the UEFI board hides the disk, display and input devices that it drives itself (`pcie-library.md` §14.3). Eventually they are to need no special handling: passed through like any other card, with 68k drivers that a board ROM brings, as `pcibridge`'s brings `pcie.library`. To settle then: which drivers have to be there before DOS (the boot disk, a display, a keyboard), what the board itself still needs from firmware's drivers, and where a host-side device (`device-ledger.md`) stays, as an option. The owner's rule for the choice: have both where it is worth it, and lean to native Amiga code as far as is reasonable.
+- **68k drivers from a boot ROM for what the host keeps now** (owner's direction, 2026-12-25; built for disks, USB, PS/2 and network on 2026-12-26, `boot-modules.md`, as an option on the UEFI board and the only way on `board-pc`; the display is left): the UEFI board hides the disk, display and input devices that it drives itself (`pcie-library.md` §14.3). Eventually they are to need no special handling: passed through like any other card, with 68k drivers that a board ROM brings, as `pcibridge`'s brings `pcie.library`. To settle then: which drivers have to be there before DOS (the boot disk, a display, a keyboard), what the board itself still needs from firmware's drivers, and where a host-side device (`device-ledger.md`) stays, as an option. The owner's rule for the choice: have both where it is worth it, and lean to native Amiga code as far as is reasonable.
 
 ---
 
@@ -182,16 +183,15 @@ If bare metal, in order of effort and reuse (original list, annotated):
 In the order that closes the most for the least, with the owner's open decisions kept separate:
 
 1. **Run the try-it image under KVM on a Linux x86 box** (and an ARM one if there is one). Hours, not days; turns "should work" into a proven half of Phase 4's exit, and the same box gives the owed Linux fault-cost number.
-2. **RTG on the UEFI board.** The QEMU route runs (`virtiogfx.card`, above). Left: make the GPU's head the one the user sees, then the native track (attach `rtgboard`, present through GOP), which is what bare metal needs. Closes the larger of the two gaps to "basically usable".
-3. **Network on the UEFI board** with virtio-net-pci (the driver runs and exchanges frames with the host since 2026-12-24, `scripts/test-q35-virtionet.sh`, and PrismNet runs TCP/IP over it, `scripts/test-q35-prismnet.sh`), then `e1000`/`rtl8139`, using the AmigaPorts `pcie.library` drivers listed under Phase 4: the project's first path to a real network. Closes the other.
-4. **Boot the image on a real PC from USB.** Phase 5's first step as a test; what breaks (input, most likely) sets Phase 5's real scope and feeds ADR 0001.
-5. **VFIO and the period-card rig** on an IOMMU-capable x86 box. What had to come first is there: `prometheus.library` on real ECAM, and interrupts on the x86 UEFI board, MSI/MSI-X and the lines of older cards.
-6. **Rock 5B:** the week-one checks, the image under KVM, the image on edk2-rk3588, and the interpreter numbers.
+2. **RTG on the UEFI board.** The QEMU route runs (`virtiogfx.card`, above). Left: make the GPU's head the one the user sees, then the native track (attach `rtgboard`, present through GOP), which is what bare metal needs. Closes the last gap to "basically usable" that needs no hardware.
+3. **Boot the image on a real PC from USB.** Phase 5's first step as a test; what breaks sets Phase 5's real scope. There are two sticks to try: the UEFI one, and `board-pc`'s.
+4. **VFIO and the period-card rig** on an IOMMU-capable x86 box. What had to come first is there: `prometheus.library` on real ECAM, and interrupts on the x86 UEFI board, MSI/MSI-X and the lines of older cards.
+5. **Rock 5B:** the week-one checks, the image under KVM, the image on edk2-rk3588, and the interpreter numbers.
 
-Decisions that are the owner's and are waiting, none of them blocking 1–4:
+Decisions that are the owner's and are waiting, none of them blocking 1–3:
 
 - Whether to drop m68k-rs, now that `m68k-vp` is the default core (2026-12-23). It is the only core with cycle counts, and the oracle for the other's tests.
-- Which board Phase 5 targets first, and whether it needs drivers beyond the firmware's. ADR 0001 settled bare metal over a Linux host on 2026-12-23; items 4 and 6 are the evidence for the rest.
+- Which board Phase 5 targets first, and whether it needs drivers beyond the firmware's. ADR 0001 settled bare metal over a Linux host on 2026-12-23; items 3 and 5 are the evidence for the rest.
 - The fate of `board-qemu-virt`.
 
 ## Why this order

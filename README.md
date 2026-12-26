@@ -19,7 +19,7 @@ real PC or board.** You need your own Kickstart and AmigaOS: they are licensed, 
 | Start | From UEFI on x86-64 and ARM64. PCs also from a plain BIOS (a trial: `docs/boot-without-uefi.md`) |
 | System | Kickstart 3.2 to Workbench, AROS to its desktop. An AmigaOS 3.2 or 3.3 CD starts from its ISO file (`docs/hostblk-protocol.md` section 4a). Installing from one has not been tried to the end |
 | CPU | The project's own 68040 with MMU and FPU: CoreMark 829 on an Apple silicon Mac in the hosted runner (`docs/cpu-core-c2.md`) |
-| Disks | SATA (AHCI), NVMe, USB and virtio by Amiga drivers (`docs/boot-modules.md`), or by the host through the `hostblk` card (`docs/storage.md`) |
+| Disks | SATA (AHCI, on PCs), NVMe, USB and virtio by Amiga drivers (`docs/boot-modules.md`), or by the host through the `hostblk` card (`docs/storage.md`) |
 | USB | The Neptune stack over `xhci.device`: keyboard and mouse, also in Kickstart's boot menu, and sticks (`docs/usb.md`) |
 | PS/2 | `ps2.resource`: keyboard and mouse, on PCs (`docs/ps2.md`) |
 | Network | virtio, Realtek and Intel cards through SANA-II (`docs/realtek-network.md`, `docs/intel-network.md`), and the internet with the PrismNet TCP/IP stack on virtio (`docs/pcie-library.md` section 14.6) |

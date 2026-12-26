@@ -950,8 +950,8 @@ real-ROM evidence, not absence of complaint.
    images carrying **no library files**; the loader's own serial marker
    proves the ROM path, and the disk form's tests assert it is absent.)*
 6. First real-driver proof (§11). *(Emu68's `virtionet.device` done
-   2026-12-09, see §12a; `sata.device` against a virtual AHCI device
-   not started.)*
+   2026-12-09, see §12a; `sata.device` runs since then against QEMU's AHCI
+   controllers on the UEFI board, §14.)*
 7. Docs in the same commits: `docs/device-ledger.md` row for product 7,
    ADR 0005 / `pci-library.md` status lines, `docs/combined-roadmap.md`.
 

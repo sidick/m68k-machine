@@ -12,8 +12,10 @@ records what a real driver found once this contract had to be lived
 with, the same feedback loop `docs/hostblk-protocol.md` went through for
 `hostblk`'s own driver.
 
-**Context:** `docs/device-ledger.md` ("Not built -- decided
-native-first", the "Keyboard / mouse" row this device fills in);
+It is also the UEFI board's keyboard and mouse, fed from virtio-input or firmware
+(`docs/vm-image.md`), unless the Amiga drives the PC's own (`docs/usb.md`, `docs/ps2.md`).
+
+**Context:** `docs/device-ledger.md` (the `input` row);
 `docs/hostblk-protocol.md` (the sibling document this one's shape and
 section numbering follow); `~/src/amipilot/server/src/action.c` (BSD
 2-Clause, the project owner's own on-Amiga GUI automation server --
@@ -33,7 +35,7 @@ One Zorro III AUTOCONFIG board:
 | `er_Product` | `3` -- distinct from `mirage` (`0`), `hostblk` (`1`) and `fastram` (`2`). |
 | `er_Type` | `ERT_ZORROIII` (extended-table code 0 -> 16 MB window; no size bits of its own, same as `hostblk`/`fastram`) |
 | `er_Flags` | `ERFF_ZORRO_III \| ERFF_EXTENDED` |
-| `er_InitDiagVec` | `0` -- **no DiagArea in this increment.** `ERTF_DIAGVALID` is unset. Unlike `hostblk`, which carries a boot ROM proving Kickstart can run code from its DiagArea, this card cannot yet -- see §12. |
+| `er_InitDiagVec` | The boot ROM with the driver (`m68k/input-rom/`), which Kickstart runs from the card's DiagArea. `ERTF_DIAGVALID` is set. |
 | Window size | 16 MB, of which only the first `0x30` bytes carry registers; the rest is unimplemented board space (reads `0`, writes discarded), same posture as `hostblk`/`mirage`. |
 
 ## 2. Why native, not the CIA-A/`JOY0DAT` legacy path
@@ -438,9 +440,9 @@ guest task that reports what it received (e.g. via `IDCMP_RAWKEY`/
 `IDCMP_MOUSEBUTTONS` on a test window, the same diagnostic shape
 `action.c`'s own commit history used to find the `RELATIVEMOUSE` bug),
 and confirm the reported code/qualifier/position match what
-`--input-script` asked for. No such guest fixture exists in this
-repository yet; building one is the natural first task for the driver
-increment, not something to invent speculatively here.
+`--input-script` asked for. No such guest
+fixture was built. What checks the driver instead are the real-ROM tests that move the
+pointer, open drawers by double-click and type in a shell (§13).
 
 ## 13. Driver retrospective: what changed once real 68k code depended on this
 

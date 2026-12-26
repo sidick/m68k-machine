@@ -1,9 +1,9 @@
 # `hostblk` register and wire-format contract
 
-**Status:** host side implemented (`crates/machine-core/src/hostblk.rs`),
-and a first m68k driver and DiagArea boot ROM exist
-(`m68k/hostblk-rom/`). That driver registers, mounts an RDB and offers a
-boot node, but **does not yet boot a machine** — see §14. Sections
+**Status:** built, and the machine's default disk: the host side
+(`crates/machine-core/src/hostblk.rs`) and the m68k driver in the card's boot ROM
+(`m68k/hostblk-rom/`), which mounts an RDB, or a CD (§4a), and boots Kickstart 3.2 and
+AROS from it. Soaked with devsoak (`docs/hostblk-soak.md`). Sections
 carrying "driver feedback" record where this contract turned out to be
 wrong or underspecified once real 68k code used it.
 
@@ -68,9 +68,7 @@ byte, never transmutes):
 | `0x08` | 8 | `offset` | byte offset into the unit; multiple of 512; ignored for `FLUSH` |
 | `0x10` | 4 | `buffer` | guest RAM address of the transfer buffer; ignored for `FLUSH` |
 
-The driver allocates this in guest RAM (chip RAM only for now -- this
-card's own bounds check has not yet been updated to also accept fast
-RAM, §12), fills it in, and writes its address to `DOORBELL`.
+The driver allocates this in guest RAM, chip or fast (§12), fills it in, and writes its address to `DOORBELL`.
 
 ## 4. Register map
 
@@ -360,10 +358,8 @@ bumps the unit's change counter, which `UNIT_CHANGE_COUNT` exposes for
 `TD_CHANGENUM`-style polling. There is no `TD_ADDCHANGEINT` mechanism
 yet — that is driver/interrupt-server work for when the driver exists.
 
-## 12. What this increment does not include
+## 12. What it does not include
 
-- No m68k driver, no DiagArea boot ROM, no RDB mounter. This card
-  cannot boot a machine unaided yet.
 - No `TD_ADDCHANGEINT`/change-interrupt delivery to the guest — the
   change counter exists, nothing wakes a waiting task on it yet.
 - No write caching, hence no real flush underneath `FLUSH` (§10).

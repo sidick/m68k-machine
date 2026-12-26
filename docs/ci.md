@@ -1,9 +1,10 @@
 # CI
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull
-request, all on `ubuntu-latest`. Five jobs: the Phase 0 skeleton ("CI
+request, all on `ubuntu-latest`. Six jobs, those with QEMU once for each CPU core: the Phase 0 skeleton ("CI
 skeleton: amiga-gcc toolchain container; both QEMU harnesses") plus the
-Phase 1 `aros-smoke` gate described below. The Phase 3 unattended-boot
+Phase 1 `aros-smoke` gate described below, and `qemu-uefi`, the UEFI board on ARM. `board-pc` is only
+linted: what runs it needs a Kickstart (`scripts/test-pc.sh`, by hand). The Phase 3 unattended-boot
 gate has its own section at the end of this document, recording exactly
 what of it runs where — that split (public runners vs local media) is
 deliberate and load-bearing.
@@ -12,7 +13,7 @@ deliberate and load-bearing.
 
 Hosted lint/build/test. `cargo fmt --all -- --check`, then
 `cargo clippy -p machine-core --all-targets -- -D warnings`, plus clippy
-for both board crates with their explicit bare-metal `--target` (they
+for the board crates with their explicit bare-metal `--target` (they
 cannot be built for the host target, see `Cargo.toml`'s workspace-layout
 note), then `cargo test -p machine-core`, `cargo clippy -p machine-hosted
 --all-targets -- -D warnings`, and `cargo test -p machine-hosted` (not
