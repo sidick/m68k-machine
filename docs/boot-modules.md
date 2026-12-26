@@ -61,12 +61,20 @@ guest's half, and a unit test compares the numbers.
 
 **All drivers in one file.** `scripts/build-driver-rom.sh` builds `nondistribution/DRIVERS.ROM` from the
 drivers that are known to start from here: ODFileSystem for CDs, first, so that a disk driver after it
-can mount one (`docs/hostblk-protocol.md` §4a), `sata`, `virtioblk` and `nvme.device`, `virtionet`, `realteknet`
-and `intelgigabit.device`, and Neptune with `xhci.device` (`docs/usb.md`). It is about 700 KB.
+can mount one (`docs/hostblk-protocol.md` §4a), `fat95` for FAT, `sata`, `virtioblk` and `nvme.device`, `virtionet`, `realteknet`
+and `intelgigabit.device`, and Neptune with `xhci.device` (`docs/usb.md`). It is about 750 KB.
 
 - As `\DRIVERS.ROM` on the EFI partition, the UEFI board takes it by itself in interactive mode, with a
   Kickstart and `pci = pcie`. `drivers = no` in `M68K.CFG` leaves it alone.
 - ODFileSystem and `usbromstart` return 0 from their init, so the log says that they "may not have started". They have.
+- **`fat95` makes PC disks appear by themselves.** It enters itself in `FileSystem.resource` as `FAT\1`, for which Neptune and
+  `nvme.device` look before `L:fat95`. So with an unchanged AmigaOS each FAT12, FAT16 and FAT32 volume on USB and NVMe is there at
+  the start, and that of a stick when it is plugged in: in an MBR partition, in a GPT one of the type "basic data", or on the
+  whole stick. The volumes have low names such as `UMSD0:` and `NVME0:`, can be written to, and are never booted from. An EFI system partition on a GPT disk is left alone;
+  in an MBR it is a partition like any other. `sata.device` and `virtioblk.device` show Amiga partitions only.
+- It is 5.2 of the [maintained fork](https://github.com/pulchart/fat95), for the 68020 and up, and not Aminet's `disk/misc/fat95` 3.18 of 2013: the
+  fork's notes say that 3.18 damages the file system on `MakeDir name/`. Its `ptable.library` is not needed, as both drivers read the partition
+  table themselves.
 - **It gives nothing away.** What the guest gets is still for `disk = guest` and `usb = guest` to say; a driver
   whose hardware is not there finds none.
 - A `module` line adds to it. One with the name of a driver in the set takes its place, such as a newer version.
@@ -77,7 +85,7 @@ and `intelgigabit.device`, and Neptune with `xhci.device` (`docs/usb.md`). It is
 - **`sata.device` costs 5 seconds of each start for every SATA controller** that the guest gets with five empty ports, as
   QEMU's have: it waits a second for each, one after the other. The rest of the set costs nothing that can be
   seen, but for the 2 seconds of USB when there is a controller.
-- The drivers are not ours, and under the GPL and MPL-2.0. `DRIVERS-PROVENANCE.txt` beside the file says what is
+- The files are not ours, and under licences of their own (GPL, LGPL, MPL, APL, BSD). `DRIVERS-PROVENANCE.txt` beside the file says what is
   from where. The file is built, and not in this repository or a release of it.
 
 **UEFI board**, in `M68K.CFG`, with the files on the EFI partition:
@@ -120,6 +128,11 @@ disks: `--virtio-disk FILE`, for `virtioblk.device` (`docs/virtio-disk.md`).
   on ARM), NVMe and USB each copy a file; pings go through a virtio, a Realtek and an Intel network card; no
   driver is on the Amiga's disk, and all of it works again after a restart. `CASE=plain` has none of that hardware,
   `CASE=off` is `drivers = no`, and with `CASE=damaged` and `CASE=empty` the host serves the disk instead.
+- `scripts/test-q35-fat.sh`: `fat95` with an AmigaOS that has none in `L:`. Two USB sticks (FAT32 in an MBR partition, FAT16 on the whole
+  stick), a GPT disk on NVMe, and a stick that is plugged in later: a file is copied from and to each, into a new drawer. The
+  copies are the same on the host, `fsck_msdos` finds nothing wrong, and the EFI system partition is not shown. Passed 2026-12-26 on x86 and ARM; without `fat95` in the set it fails.
+  By hand, with the stick image: the Workbench of an unchanged AmigaOS 3.2 has an icon for the stick's own FAT partition, and one more
+  when a stick is plugged in; AROS has the first one too.
 - `scripts/test-q35-usb-boot.sh`: eight modules, Neptune and `xhci.device`, and the Amiga boots from a USB
   stick (`docs/usb.md` section 2).
 - `scripts/test-q35-blank-disk.sh`: a second SATA disk with nothing on it. AmiPart, run on the

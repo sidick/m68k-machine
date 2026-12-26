@@ -61,7 +61,7 @@ and more are in its `--help`, and `docs/screenshots.md` and `docs/serial-debuggi
 |---|---|
 | `scripts/build-vm-image.sh` | A disk for QEMU that starts AROS, or your Kickstart from its `dropin` folder with your Amiga disk (`AMIGA_HDF=`, `docs/vm-image.md`) |
 | `scripts/build-usb-image.sh` | That stick, or one with your Kickstart and Amiga disk (`docs/usb-image.md`, `docs/nightly-images.md`) |
-| `scripts/build-driver-rom.sh` | `DRIVERS.ROM`, the set of Amiga drivers that goes on such a stick |
+| `scripts/build-driver-rom.sh` | `DRIVERS.ROM`, the set of Amiga drivers and file systems (CD, FAT) that goes on such a stick |
 
 The documents say what each of them needs. `nondistribution/README.md` lists the licensed
 files, and where the project's tests look for them. **The Amiga has the PC's own disks within

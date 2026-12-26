@@ -14,9 +14,9 @@ of this repository called TAG:
 
 | File | |
 |---|---|
-| `DRIVERS.ROM` | `scripts/build-driver-rom.sh`. Drivers with a release of their authors' are that release |
+| `DRIVERS.ROM` | `scripts/build-driver-rom.sh`. Drivers and file systems with a release of their authors' are that release |
 | `DRIVERS-LICENSES.TXT` | What is in it, from where, and the licences. It is on the image too |
-| `drivers-source.tar` | The source of each driver, with our changes to `xhci.device`, and the build scripts. GPL, MPL and APL ask for it |
+| `drivers-source.tar` | The source of each driver, with our changes to `xhci.device`, and the build scripts. GPL, LGPL, MPL and APL ask for it |
 | `aros-disk.hdf.xz` | The AROS system disk (APL 1.1) |
 
 `vm/nightly-parts.txt` names that release and has the sums. `scripts/fetch-nightly-parts.sh` takes nothing else.
@@ -24,9 +24,9 @@ of this repository called TAG:
 To change a part: build with the next TAG, publish it, and then commit the new `vm/nightly-parts.txt`:
 
 ```sh
-scripts/build-nightly-parts.sh image-parts-2
-gh release create image-parts-2 target/parts/{DRIVERS.ROM,DRIVERS-LICENSES.TXT,drivers-source.tar,aros-disk.hdf.xz,SHA256SUMS} \
-    --latest=false --title "Parts for the stick images (2)" --notes "Drivers and the AROS disk: docs/nightly-images.md"
+scripts/build-nightly-parts.sh image-parts-3
+gh release create image-parts-3 target/parts/{DRIVERS.ROM,DRIVERS-LICENSES.TXT,drivers-source.tar,aros-disk.hdf.xz,SHA256SUMS} \
+    --latest=false --title "Parts for the stick images (3)" --notes "Drivers and the AROS disk: docs/nightly-images.md"
 ```
 
 A release that is in use stays as it is: its images point to it for the source.

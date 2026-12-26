@@ -79,11 +79,9 @@ disk, UEFI on ARM64 in QEMU, with mouse and keyboard only. The result starts fro
   restart from the CD, not in the same session as the installation.
 - The clock said 1 January 1978, and all installed files got that date. Since then the Amiga has the computer's
   date (`clock-protocol.md`).
-- **FAT partitions are not shown,** though AmigaOS 3.2 has `L:CrossDOSFileSystem`: that needs a mount entry
-  (`usbscsi.device`, unit 0, DosType `0x4D534800` showed this stick's first partition; the README uses it once, to
-  bring `fat95` over). With `fat95` 3.18 (LGPL,
-  Aminet) in `L:` Neptune mounts this stick's FAT partition by itself at the start, and a stick that is plugged in
-  later too. An ADF file from there opens with `DAControl`.
+- FAT partitions were not shown, though AmigaOS 3.2 has `L:CrossDOSFileSystem`: that needs a mount entry. Since then
+  `DRIVERS.ROM` has `fat95`, and this stick's FAT partition is there at the start, as is that of a stick that is plugged in later
+  (`boot-modules.md` §3). An ADF file from there opens with `DAControl`.
 
 Not tried: SATA (HDToolBox with `sata.device`), x86, a start from a BIOS, the 3.3 CD.
 
