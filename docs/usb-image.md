@@ -63,6 +63,30 @@ for `disk` counts, so `disk = guest` has to come after `disk = writable`.
 
 Kickstart does not start from the AROS disk: the screen stays dark. It needs the CD, or an AmigaOS disk.
 
+## Installing AmigaOS from the CD
+
+Done once from end to end (2026-12-26): the public image, the AmigaOS 3.2 CD as `AMIGA.ISO`, a blank 4 GB NVMe
+disk, UEFI on ARM64 in QEMU, with mouse and keyboard only. The result starts from the hard disk with
+`AMIGA.ISO` deleted. `vm/README-USB.TXT` has the steps. What a user cannot guess:
+
+- **HDToolBox looks for `scsi.device`** and shows an empty list, with no message. `HDToolBox nvme.device` in a
+  Shell is enough. It writes its drive definitions to the current directory, so `CD RAM:` comes first: from the
+  CD it fails with "write protected".
+- **HDToolBox does not restart the machine** after saving. The CD's `Reboot` command does.
+- **Without a `68040.library` AmigaOS 3.2 stops at each start** and then offers only its failsafe mode. The
+  installer does not install one: that is its fourth choice, "Install CPU Support Libraries". Started from the CD
+  it does not find the installation (it names the partition `""`), and "No" leads to the choice. Tried after a
+  restart from the CD, not in the same session as the installation.
+- **The clock says 1 January 1978,** and all installed files get that date: the machine has no clock that
+  Kickstart knows.
+- **FAT partitions are not shown,** though AmigaOS 3.2 has `L:CrossDOSFileSystem`: that needs a mount entry
+  (`usbscsi.device`, unit 0, DosType `0x4D534800` showed this stick's first partition; the README uses it once, to
+  bring `fat95` over). With `fat95` 3.18 (LGPL,
+  Aminet) in `L:` Neptune mounts this stick's FAT partition by itself at the start, and a stick that is plugged in
+  later too. An ADF file from there opens with `DAControl`.
+
+Not tried: SATA (HDToolBox with `sata.device`), x86, a start from a BIOS, the 3.3 CD.
+
 ## Evidence
 
 - `scripts/test-public-images.sh`: the public image reaches AROS's desktop from each of the four, with the Amiga's own USB

@@ -62,8 +62,9 @@ That is all. The Amiga then starts from the CD, before any hard disk, with the
 Kickstart for the A1200 that is on the CD. All of the CD is read into memory
 first, which can take a while on a slow stick.
 
-When AmigaOS is installed, put "iso = no" into M68K.CFG. The Amiga then starts
-from the hard disk, still with the Kickstart from AMIGA.ISO, so leave that there.
+When AmigaOS is installed (next section), put "iso = no" into M68K.CFG. The
+Amiga then starts from the hard disk, still with the Kickstart from AMIGA.ISO,
+so leave that there.
 
 To have another Kickstart, copy it there as KICKSTART.ROM: that goes first. It
 has to be one for an A1200, and one that goes with the CD. A computer with UEFI
@@ -77,13 +78,67 @@ the CD, or a disk with AmigaOS in the computer.
 A STICK WITH YOUR CD, KICKSTART OR AMIGA DISK ON IT IS YOURS ONLY. DO NOT GIVE
 IT TO ANYONE.
 
+Install AmigaOS 3.2 on a hard disk
+----------------------------------
+EVERYTHING ON THAT DISK IS LOST. Unplug the disks that you want to keep.
+
+Partition it. The CD's HDToolBox looks for scsi.device, which is not here, and
+then shows an empty list. It has to be told the name of the disk's driver:
+
+    nvme.device        NVMe
+    sata.device        SATA
+    virtioblk.device   the virtio disk of a virtual machine
+    usbscsi.device     USB. This stick is one of those: take care.
+
+1. Open the CD, then its Install drawer. Double-click CopyToRAMandRun_HDToolBox.
+   Its list is empty: click Exit. The program is in the RAM disk now.
+2. Double-click Shell, and type, with your driver's name:
+       CD RAM:
+       HDToolBox nvme.device
+   Without the first line it cannot save the drive's definition.
+3. Click the disk, then Change Drive Type, Define New, Read Configuration,
+   Continue, Ok, and Ok again.
+4. Click Partition Drive. It proposes two partitions, the first one to start
+   from. Change them if you like, and click Ok.
+5. Click Save Changes to Drive, then Exit. Type   Reboot   in the Shell.
+6. The new partitions have icons now. Click the first one, and choose Format
+   disk in the Icons menu (right mouse button). Name it, and click Quick Format.
+
+Install:
+
+7. Open the CD's Install drawer again and double-click StartHere. Then open the
+   Install3.2 disk, its Install drawer, and your language.
+8. Choose Install Release 3.2, and the partition that you have formatted. AROS
+   in that list is the one on this stick.
+9. NOT YET DONE: start the installer once more and choose Install CPU Support
+   Libraries. It asks if AmigaOS is in the partition "": click No, and choose
+   yours. The CPU card is Other. Without this AmigaOS stops at each start with
+   a message about a missing CPU library.
+10. Turn the computer off, and put "iso = no" into M68K.CFG.
+
 Floppy disks
 ------------
 There is no floppy drive here, but AmigaOS 3.2 and later can use the image of a
 floppy (an ADF file) as a disk by itself. With the file in reach of the Amiga,
 in a Shell:   DAControl LOAD name.adf
-A way to bring ADF files over is a second USB stick: AmigaOS 3.2 has a file
-system for the FAT ones that PCs use. (Not tried on this machine yet.)
+
+To bring files over, use the FAT partition of this stick, where AMIGA.ISO is, or
+another USB stick. AmigaOS does not show them until it has fat95 in L:. Once:
+
+1. On your other computer, get https://aminet.net/package/disk/misc/fat95 and
+   unpack it (an LHA archive). Copy the file fat95 from its drawer l to this
+   stick, next to AMIGA.ISO.
+2. In the installed AmigaOS, with no other USB disk plugged in, type in a Shell:
+       Echo >RAM:UZ0 "FileSystem=L:CrossDOSFileSystem*NDevice=usbscsi.device"
+       Echo >>RAM:UZ0 "Unit=0*NSurfaces=1*NSectorsPerTrack=1*NLowCyl=0"
+       Echo >>RAM:UZ0 "HighCyl=9*NBuffers=50*NStackSize=8192*NGlobVec=-1"
+       Echo >>RAM:UZ0 "DosType=0x4D534800"
+       Mount RAM:UZ0
+       Copy UZ0:fat95 L:
+   If AmigaOS is on a USB disk itself, the stick may have another number. If
+   the copy fails, restart and do this again with Unit=1 in place of Unit=0.
+3. Restart. This stick is now the disk M68K:, and others appear when they are
+   plugged in.
 
 Disks
 -----
