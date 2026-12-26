@@ -525,12 +525,23 @@ pub struct Args {
     )]
     pub pcibridge_layout: PcibridgeLayoutArg,
 
-    /// Give the virtual network card MSI-X, and a host that takes message
-    /// interrupts. Without it the card interrupts by INTx, as every existing
+    /// Give the virtual network card and disks MSI-X, and a host that takes message
+    /// interrupts. Without it they interrupt by INTx, as every existing
     /// image expects. Only for the pcie personalities: `prometheus.library`
     /// knows no message interrupts.
     #[arg(long, requires = "pcibridge")]
     pub pcibridge_msix: bool,
+
+    /// Put a virtio disk (`docs/virtio-disk.md`) with this image on the PCI bus, for a 68k
+    /// driver such as AmigaPorts' `virtioblk.device`. Repeat it for more; the driver's units
+    /// are in this order. Read-only unless `--virtio-disk-writable`.
+    #[arg(long, value_name = "FILE", requires = "pcibridge")]
+    pub virtio_disk: Vec<PathBuf>,
+
+    /// Open every `--virtio-disk` for writing. Off by default for the reason
+    /// `--hostblk-writable` gives.
+    #[arg(long, requires = "virtio_disk")]
+    pub virtio_disk_writable: bool,
 
     /// Put a 68k driver on the PCI bridge's board, whose ROM starts it before DOS
     /// (`docs/boot-modules.md`): a file as it would be in `DEVS:`. Repeat it for more; they

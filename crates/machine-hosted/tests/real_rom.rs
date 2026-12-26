@@ -2804,6 +2804,68 @@ fn kickstart_3_2_2_a1200_board_rom_starts_drivers_before_dos() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `docs/virtio-disk.md`: Kickstart boots from a `--virtio-disk` with AmigaPorts' driver from
+/// the board ROM, and no other disk, and a file that the startup-sequence writes is in the
+/// image. By INTx, and by MSI-X on a bus that is like a real host's. Then read-only, where the
+/// image has to stay as it was.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM, HDF and AmigaPorts' virtioblk.device on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_boots_from_a_virtio_disk() {
+    let (rom, hd) = (kickstart_a1200(), hd_image());
+    let driver = fixture("M68K_TEST_VIRTIOBLK_DEVICE", "emu68/virtioblk.device");
+    if !have_fixtures(&[&rom, &hd, &driver]) {
+        return;
+    }
+    // FFS has no checksum over a file's data, so a script no longer than the file's first block
+    // can be put over the startup-sequence. What it writes is not in the script as such.
+    let mut image = std::fs::read(&hd).unwrap();
+    let find = |image: &[u8], what: &[u8]| image.windows(what.len()).position(|w| w == what);
+    let script = b"Echo >SYS:virtio.txt \"written by\" \"the Amiga\"\nQuit\n";
+    let written = b"written by the Amiga\n";
+    let at = find(&image, b"; $VER: Startup-Sequence_HardDrive").expect("a startup-sequence");
+    assert_eq!(at % 512, 0, "the start of a data block");
+    image[at..at + script.len()].copy_from_slice(script);
+    assert!(find(&image, written).is_none());
+
+    let dir = std::env::temp_dir().join(format!("machine-hosted-virtio-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (disk, log) = (path("disk.hdf"), path("serial.log"));
+    let host: &[&str] = &["--pcibridge-msix", "--pcibridge-layout=host"];
+    for (writable, extra, interrupt) in [
+        (true, &[][..], "INTx"),
+        (true, host, "MSI-X"),
+        (false, &[], "INTx"),
+    ] {
+        std::fs::write(&disk, &image).unwrap();
+        let mut args = vec!["--rom", &rom, "--pcibridge=pcie", "--boot-module", &driver];
+        args.extend([
+            "--virtio-disk",
+            &disk,
+            "--max-frames",
+            "900",
+            "--serial-log",
+            &log,
+        ]);
+        args.extend(extra);
+        if writable {
+            args.push("--virtio-disk-writable");
+        }
+        let (status, stdout) = run(&args).unwrap();
+        let serial = std::fs::read_to_string(&log).unwrap();
+        let context = format!("writable {writable}, {interrupt}: {status:?}\n{stdout}\n{serial}");
+        assert!(serial.contains("[virtioblk] Boot node DH0"), "{context}");
+        assert!(serial.contains(interrupt), "{context}");
+        let after = std::fs::read(&disk).unwrap();
+        if writable {
+            assert!(find(&after, written).is_some(), "{context}");
+        } else {
+            assert!(after == image, "a read-only disk was written to: {context}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// M2 (`docs/pcie-library.md` §14): the same probe against a bus that behaves
 /// like a real host -- every BAR already assigned by "firmware" inside a PCI
 /// window the host publishes, and RAM visible to devices at a bus address
