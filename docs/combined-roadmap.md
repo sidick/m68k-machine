@@ -138,6 +138,9 @@ Not yet done:
   this machine should do. There so far: a partition of MBR type `0x76`, or of the GPT type in `scripts/build-vm-image.py`, holds a whole Amiga
   disk with its RDB, and the drivers show it as one more disk (`boot-modules.md` §3). To settle: several on one disk, making them from the
   Amiga side, and whether all drivers treat them alike.
+- **An easier installation of AmigaOS** (from the first full one, 2026-12-26, `usb-image.md`; not started). Three things would take the
+  traps away: a small `68040.library` in the board ROM, as Emu68 has one, so that a plain installation starts; the PC's clock for the
+  Amiga, which now believes it is 1978; and `fat95` among the drivers in `DRIVERS.ROM`, so that FAT sticks just appear.
 - **A Linux-host variant of the try-it image** (minimal Linux + `machine-hosted`): waits on `machine-hosted` growing a live frontend. It is also what option B of ADR 0001 would look like, so it is worth more than its size.
 - **Exit:** both platforms usable as KVM guests on real hardware; `pci.library` validated against physical devices; AROS boots.
   - "`pci.library`" now names two libraries. Read it as: `pcie.library` driving at least one physical device through VFIO with an unmodified driver, *and* `prometheus.library` passing the period-card rig. "AROS boots" is already true, and since 2026-12-13 nothing further is owed on it (AROS is not a gate).
