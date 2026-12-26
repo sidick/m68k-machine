@@ -3,6 +3,7 @@
 # bridge's board ROM (docs/boot-modules.md section 3), into the git-ignored nondistribution/:
 #
 #   CDs        ODFileSystem (Stefan Reinauer, BSD-2-Clause), first: a disk driver after it can mount one
+#   FAT        fat95 (Torsten Jager, Jaroslav Pulchart, LGPL-2.1), likewise: USB and NVMe use it
 #   disks      sata.device, virtioblk.device (AmigaPorts, MPL-2.0), nvme.device (rondoval, GPL-2.0)
 #   network    virtionet.device, realteknet.device, intelgigabit.device (AmigaPorts, MPL-2.0)
 #   input      ps2.resource (AmigaPorts, MPL-2.0, docs/ps2.md); it does nothing without ps2 = guest
@@ -13,7 +14,7 @@
 # On the EFI partition as \DRIVERS.ROM the UEFI board takes it by itself. Hosted runner:
 # --boot-module DRIVERS.ROM.
 #
-# Each is its authors' release where there is one (ODFileSystem, sata.device, nvme.device, Neptune), and
+# Each is its authors' release where there is one (ODFileSystem, fat95, sata.device, nvme.device, Neptune), and
 # otherwise built, at the commit that this project has tested, by the scripts named below. NOTHING of them is in this repository. The file holds separate works under their own licences:
 # DRIVERS-PROVENANCE.txt says which. Read those before giving the file to anyone.
 # Not in it: drivers that Picasso96 and AHI load from the disk (virtiogfx.card, intelhd.audio).
@@ -58,6 +59,15 @@ ODFS_URL="https://github.com/reinauer/ODFileSystem/releases/download/v1.0.0-rc2/
 ODFS_SHA=af47dde2f59ba2276d537da985a5c2c4953360aa7ffcd0baaba7b4c18efb80c1
 fetch "$ODFS_URL" "$ODFS_SHA" "$WORK/ODFileSystem"
 
+# The maintained fork of Aminet's disk/misc/fat95, whose 3.18 damages a volume on "MakeDir name/". Its
+# ptable.library stays out: Neptune and nvme.device read the partition table themselves.
+FAT_URL=https://github.com/pulchart/fat95/releases/download/v20261218/fat95.v20261218.lha
+fetch "$FAT_URL" c989a2b47c32e7a6e4920d66601fa97a324571506e49ba150fbc83f61ed13cbe "$WORK/fat95.lha"
+mkdir "$WORK/fat95"
+(cd "$WORK/fat95" && lha xq ../fat95.lha >/dev/null)
+FAT="$WORK/fat95/fat95/l/68020/fat95"
+[ -s "$FAT" ] || { echo "error: no fat95 for the 68020 in its release" >&2; exit 1; }
+
 if [ -n "$SOURCES_DIR" ]; then
     # shellcheck source=lib/sources.sh
     . scripts/lib/sources.sh
@@ -68,6 +78,7 @@ if [ -n "$SOURCES_DIR" ]; then
         keep_source "$dir" "${1##*/}-$2" "${3:-}"
     }
     get reinauer/ODFileSystem v1.0.0-rc2
+    get pulchart/fat95 v20261218
     get AmigaPorts/sata.device 1.0.0
     get rondoval/emu68-driver-stack v2.4.2 components/emu68-nvme-driver/LICENSE
     get rondoval/neptune-usb-stack v6.5
@@ -77,12 +88,13 @@ usb=()
 for f in neptune.library {hub,hubss,massstorage,bootmouse,bootkeyboard}.usbclass xhci.device usbromstart; do
     usb+=("$WORK/usb/boot/$f")
 done
-python3 tools/driver-rom.py pack "$OUT" "$WORK/ODFileSystem" "$SATA" "$WORK/ports/virtioblk.device" "$NVME" \
+python3 tools/driver-rom.py pack "$OUT" "$WORK/ODFileSystem" "$FAT" "$SATA" "$WORK/ports/virtioblk.device" "$NVME" \
     "$WORK"/ports/{virtionet,realteknet,intelgigabit}.device "$WORK/ports/ps2.resource" "$@" "${usb[@]}"
 {
     echo "$OUT, packed $(date -u +%Y-%m-%dT%H:%M:%SZ) by scripts/build-driver-rom.sh"
     python3 tools/driver-rom.py list "$OUT"
     printf '\nODFileSystem: BSD-2-Clause, as released, from %s\n' "$ODFS_URL"
+    printf 'fat95: LGPL-2.1, as released, from %s\n' "$FAT_URL"
     printf 'sata.device: MPL-2.0, as released, from %s\n' "$SATA_URL"
     printf 'nvme.device: GPL-2.0, as released, from %s\n\n' "$STACK_URL"
     cat "$WORK"/ports/*-PROVENANCE.txt "$WORK/usb/PROVENANCE.txt"

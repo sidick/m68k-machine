@@ -14,9 +14,9 @@ of this repository called TAG:
 
 | File | |
 |---|---|
-| `DRIVERS.ROM` | `scripts/build-driver-rom.sh`. Drivers with a release of their authors' are that release |
+| `DRIVERS.ROM` | `scripts/build-driver-rom.sh`. Drivers and file systems with a release of their authors' are that release |
 | `DRIVERS-LICENSES.TXT` | What is in it, from where, and the licences. It is on the image too |
-| `drivers-source.tar` | The source of each driver, with our changes to `xhci.device`, and the build scripts. GPL, MPL and APL ask for it |
+| `drivers-source.tar` | The source of each driver, with our changes to `xhci.device`, and the build scripts. GPL, LGPL, MPL and APL ask for it |
 | `aros-disk.hdf.xz` | The AROS system disk (APL 1.1) |
 
 `vm/nightly-parts.txt` names that release and has the sums. `scripts/fetch-nightly-parts.sh` takes nothing else.

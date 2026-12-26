@@ -139,7 +139,7 @@ Not yet done:
   disk with its RDB, and the drivers show it as one more disk (`boot-modules.md` §3). To settle: several on one disk, making them from the
   Amiga side, and whether all drivers treat them alike.
 - **An easier installation of AmigaOS** (from the first full one, 2026-12-26, `usb-image.md`). ~~The date~~: done
-  2026-12-26, `clock-protocol.md`. Open: `fat95` among the drivers in `DRIVERS.ROM`, so that FAT sticks just appear. Not to
+  2026-12-26, `clock-protocol.md`. ~~FAT sticks just appear~~: done 2026-12-26, `fat95` in `DRIVERS.ROM` (`boot-modules.md` §3). Not to
   be done: a `68040.library` of our own. AmigaOS's stays, as on every Amiga with a 68040 (owner's decision, 2026-12-26).
 - **A Linux-host variant of the try-it image** (minimal Linux + `machine-hosted`): waits on `machine-hosted` growing a live frontend. It is also what option B of ADR 0001 would look like, so it is worth more than its size.
 - **Exit:** both platforms usable as KVM guests on real hardware; `pci.library` validated against physical devices; AROS boots.
