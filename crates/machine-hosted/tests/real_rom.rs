@@ -2772,7 +2772,16 @@ fn kickstart_3_2_2_a1200_board_rom_starts_drivers_before_dos() {
 
     std::fs::write(path("far.device"), far_module()).unwrap();
 
-    let far = path("far.device");
+    // A set of drivers, as scripts/build-driver-rom.sh makes, with the one that counts last of 21.
+    let net = std::fs::read(&net).unwrap();
+    let names: Vec<String> = (0..20).map(|i| format!("filler{i}.device")).collect();
+    let mut set: Vec<(&str, &[u8])> = names.iter().map(|n| (&**n, &b"no program"[..])).collect();
+    set.push(("virtionet.device", &net));
+    let mut store = vec![0; machine_core::bootmod::size(&set).unwrap()];
+    machine_core::bootmod::build(&set, &mut store).unwrap();
+    std::fs::write(path("drivers.rom"), store).unwrap();
+
+    let (far, set) = (path("far.device"), path("drivers.rom"));
     let (cut, text, wild, log) = (
         path("cut.device"),
         path("text.device"),
@@ -2780,7 +2789,7 @@ fn kickstart_3_2_2_a1200_board_rom_starts_drivers_before_dos() {
         path("serial.log"),
     );
     let mut args = vec!["--rom", &rom, "--hostblk", &hd, "--pcibridge=pcie"];
-    for module in [&cut, &sata, &text, &wild, &far, &net] {
+    for module in [&cut, &sata, &text, &wild, &far, &set] {
         args.extend(["--boot-module", module]);
     }
     args.extend(["--max-frames", "900", "--serial-log", &log]);
@@ -2796,6 +2805,8 @@ fn kickstart_3_2_2_a1200_board_rom_starts_drivers_before_dos() {
         "boot.modules: text.device: NOT started: not a program file",
         "boot.modules: wild.device: NOT started: a relocation is wrong",
         "boot.modules: far.device: started",
+        "boot.modules: filler0.device: NOT started: not a program file",
+        "boot.modules: filler19.device: NOT started: not a program file",
         "boot.modules: virtionet.device: started",
     ] {
         let at = serial[from..].find(marker);

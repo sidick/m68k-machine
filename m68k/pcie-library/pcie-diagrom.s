@@ -103,9 +103,9 @@ RtEndSkip:
         dc.b    RTF_COLDSTART                   ; rt_Flags
         dc.b    1                               ; rt_Version
         dc.b    NT_UNKNOWN                      ; rt_Type
-        dc.b    30                              ; rt_Pri: before hostblk (20),
-                                                ;   so the libraries exist
-                                                ;   before anything that opens them
+        dc.b    30                              ; rt_Pri: no effect, Kickstart
+                                                ;   starts board ROMs at romboot (-40)
+                                                ;   (docs/boot-modules.md section 1)
 RtName:
         dc.l    RomNameString-DiagStart         ; patched: + copy base
 RtIdString:

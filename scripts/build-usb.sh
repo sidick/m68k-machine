@@ -3,6 +3,7 @@
 #
 #   xhci.device   AmigaPorts' PC branch of rondoval's driver (GPL), built here
 #   Neptune/      rondoval's USB stack (derived from Poseidon), its release as it is
+#   boot/         those files of both that a module = line starts before DOS
 #   UsbTest       this project's own test program (m68k/usb/usbtest.c)
 #
 #   scripts/build-usb.sh
@@ -103,6 +104,11 @@ mkdir -p "$OUT_DIR"
 rm -rf "$OUT_DIR/Neptune"
 mv "$WORK/neptune/$NEPTUNE" "$OUT_DIR/Neptune"
 cp "$DEVICE" "$OUT_DIR/xhci.device"
+# The set that Neptune's own ROM kit has (ROM/ROM-ReadMe.md).
+rm -rf "$OUT_DIR/boot"
+mkdir "$OUT_DIR/boot"
+cp "$DEVICE" "$OUT_DIR/Neptune/LIBS/neptune.library" "$OUT_DIR/Neptune/ROM/usbromstart" \
+    "$OUT_DIR"/Neptune/DEVS/USBClasses/{hub,hubss,massstorage,bootmouse,bootkeyboard}.usbclass "$OUT_DIR/boot/"
 "$CC" -m68020 -mcrt=nix20 -Os -Wall -Wextra -Werror "$REPO_ROOT/m68k/usb/usbtest.c" -o "$OUT_DIR/UsbTest"
 cat >"$OUT_DIR/PROVENANCE.txt" <<PROV
 built $(date -u +%Y-%m-%dT%H:%M:%SZ) by scripts/build-usb.sh, debug output: $SINK

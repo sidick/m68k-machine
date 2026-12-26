@@ -888,9 +888,9 @@ product-7 personality (docs move with code), not here.
    DOS for them.
 3. ROM safety is a hard constraint on the code: **no writable
    statics**, state in the base/`AllocMem` block. Start-up ordering is the
-   *board ROM's* resident (`pcie.rom`, `RTF_COLDSTART`, priority 30 — late
-   enough that `expansion.library` and `FindConfigDev` are usable, early
-   enough to precede hostblk); the library's own Resident is not scanned.
+   *board ROM's* resident (`pcie.rom`, `RTF_COLDSTART`), which Kickstart starts
+   with the other boards' ROMs at `romboot` (-40), whatever its own priority says
+   (`docs/boot-modules.md` section 1); the library's own Resident is not scanned.
 
 ## 11. Verification plan (positive evidence)
 

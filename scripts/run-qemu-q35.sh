@@ -63,9 +63,11 @@ if [[ -n "${M68K_CFG:-}" ]]; then
     echo "==> staged $M68K_CFG as \\M68K.CFG" >&2
 fi
 # ESP_DISK=path boots from that raw disk image instead of the directory assembled here.
-# ESP_FILE=path stages one more file, such as a driver that M68K.CFG's module = names.
+# ESP_DISK=none attaches neither: the arguments bring a disk to boot from, on USB for one.
+# ESP_FILE=path stages one more file, such as a driver that M68K.CFG's module = names, or
+# all the files in that directory.
 if [[ -n "${ESP_FILE:-}" ]]; then
-    cp "$ESP_FILE" "$esp_dir/"
+    if [[ -d "$ESP_FILE" ]]; then cp "$ESP_FILE"/* "$esp_dir/"; else cp "$ESP_FILE" "$esp_dir/"; fi
     echo "==> staged $ESP_FILE" >&2
 fi
 # A Kickstart ROM (licensed, never in the repo) the board loads from the ESP
@@ -152,13 +154,15 @@ if [[ -n "${VNC:-}" ]]; then
     # ARM virt has no display device of its own; q35 has its VGA.
     [[ "$arch" == aarch64 ]] && display+=(-device ramfb)
 fi
+esp_drive=(-drive "format=raw,file=${ESP_DISK:-fat:rw:$esp_dir}")
+[[ "${ESP_DISK:-}" != none ]] || esp_drive=()
 echo "==> launching ${machine[0]} ($arch, ${VNC:+VNC $VNC, }-serial stdio)" >&2
 
 exec "${machine[@]}" \
     -m 512M \
     "${display[@]}" \
     -serial stdio \
-    -drive format=raw,file="${ESP_DISK:-fat:rw:$esp_dir}" \
+    ${esp_drive[@]+"${esp_drive[@]}"} \
     -net none \
     -device ich9-ahci,id=sata1 \
     "${sata_blockdev[@]}" \
