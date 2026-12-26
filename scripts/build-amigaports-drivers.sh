@@ -11,10 +11,9 @@
 #                      RealtekNetInfo and SanaStress-realteknet
 #   intelgigabit.device  Intel network     docs/intel-network.md. With IntelGigabitInfo and
 #                      SanaStress-intelgigabit
-#   ps2.resource       PS/2 keyboard and mouse  docs/ps2.md. With EventLog. Not at AmigaPorts yet:
-#                      only by name, from a directory, as FROM=~/src ... ps2.resource@main
+#   ps2.resource       PS/2 keyboard and mouse  docs/ps2.md. With EventLog
 #
-#   scripts/build-amigaports-drivers.sh [NAME[@REF]...]     (default: all but ps2.resource)
+#   scripts/build-amigaports-drivers.sh [NAME[@REF]...]     (default: all)
 #
 # docs/boot-modules.md section 7 says what each was tested with. virtiogfx.card needs the
 # Picasso96 headers and has a script of its own, build-virtiogfx-card.sh.
@@ -85,7 +84,7 @@ select_driver() {
             OPTIMIZE=(-Os)
             NOT_BUILT=info ;; # a command, IntelGigabitInfo
         ps2.resource)
-            REF=main
+            REF=f7fa34b
             SOURCES="main devicetree controller interrupt events decode end"
             OPTIMIZE=(-O2 -Wno-pointer-sign)
             [ "$DEBUG" != 1 ] || DEBUG_FLAGS=(-DPS2_DEBUG) ;;
@@ -99,7 +98,7 @@ for tool in "$CC" "$SFDC"; do
     [ -x "$tool" ] || { echo "error: $tool not found; set \$M68K_CC / \$SFDC" >&2; exit 1; }
 done
 
-[ $# -gt 0 ] || set -- sata.device virtionet.device virtioblk.device intelhd.audio realteknet.device intelgigabit.device
+[ $# -gt 0 ] || set -- sata.device virtionet.device virtioblk.device intelhd.audio realteknet.device intelgigabit.device ps2.resource
 for arg in "$@"; do
     select_driver "${arg%%@*}"
     [ "$FROM" = "$AMIGAPORTS" ] || [[ "$arg" == *@?* ]] || {

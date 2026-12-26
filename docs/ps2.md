@@ -27,10 +27,9 @@ Or without the `module` line, with a `\DRIVERS.ROM` that has the driver (`docs/b
 
 ## 2. The driver
 
-`ps2.resource`, MPL-2.0, in a repository of its own, laid out as AmigaPorts' drivers and meant for there.
-**Not published yet.** Nothing of it is in this repository. `FROM=DIRECTORY
-scripts/build-amigaports-drivers.sh ps2.resource@main` builds it, and `scripts/build-driver-rom.sh` takes
-it into the set if it is there.
+[`ps2.resource`](https://github.com/AmigaPorts/ps2.resource), MPL-2.0, was written for this project and x86ume and
+is at AmigaPorts. Nothing of it is in this repository. `scripts/build-amigaports-drivers.sh ps2.resource` builds
+it, and it is in the set of `scripts/build-driver-rom.sh`.
 
 It has no addresses and no code for one system. It finds the ports and the interrupt in the device tree
 (`docs/devicetree-resource.md` section 4), and goes by `m68k,int2` here and by `interrupts-extended` with
@@ -72,6 +71,9 @@ window (`docs/pcibridge-protocol.md` section 5b).
 - **The host has to recognise firmware's driver to stop it,** by the ACPI names in its device path. The log says how
   many devices it took. With `NO firmware driver was found`, firmware either had not started one, which is
   harmless, or it has one that still reads the same port: then keys and movements go missing.
+- **A USB driver that takes over from such a pretence** (`usb = guest`, with the set: `ps2.resource` starts first and
+  `xhci.device` asks firmware for the controller) should go smoothly, but QEMU has no such firmware, so it is
+  not tried. A key held at that moment would stay down, and repeat, until it is pressed again.
 - A mouse that is plugged in after the start is not found.
 
 ## 5. Evidence
