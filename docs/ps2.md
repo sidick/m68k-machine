@@ -69,6 +69,9 @@ window (`docs/pcibridge-protocol.md` section 5b).
 - **On real PCs firmware may pretend to be this controller** for a USB keyboard ("legacy support"). Reading the
   status is then slow, as each read enters the firmware. Not measured. The pretence ends when a USB driver takes
   the USB controller.
+- **The host has to recognise firmware's driver to stop it,** by the ACPI names in its device path. The log says how
+  many devices it took. With `NO firmware driver was found`, firmware either had not started one, which is
+  harmless, or it has one that still reads the same port: then keys and movements go missing.
 - A mouse that is plugged in after the start is not found.
 
 ## 5. Evidence

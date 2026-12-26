@@ -645,14 +645,21 @@ pub fn is_ps2(handle: Handle) -> bool {
     let Some(path) = device_path(handle) else {
         return false;
     };
-    let last = path.node_iter().last();
-    last.is_some_and(|node| {
-        node.full_type() == (DeviceType::ACPI, DeviceSubType::ACPI)
-            && node
-                .data()
-                .first_chunk::<4>()
+    // Firmware may put a node of its own after this one, or use the longer form, which has the
+    // name of a compatible device at byte 8.
+    let is_one = |node: &uefi::proto::device_path::DevicePathNode| {
+        let names: &[usize] = match node.full_type() {
+            (DeviceType::ACPI, DeviceSubType::ACPI) => &[0],
+            (DeviceType::ACPI, DeviceSubType::ACPI_EXPANDED) => &[0, 8],
+            _ => &[],
+        };
+        names.iter().any(|&at| {
+            node.data()
+                .get(at..at + 4)
                 .is_some_and(|id| KINDS.contains(&[id[0], id[1], id[3]]))
-    })
+        })
+    };
+    path.node_iter().any(is_one)
 }
 
 /// Take the PS/2 controller from firmware, whose devices on it are `handles`, and give it to

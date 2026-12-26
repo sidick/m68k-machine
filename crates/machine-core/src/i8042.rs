@@ -70,11 +70,15 @@ impl I8042 {
         (self.ports.read)(STATUS, AccessWidth::W8) as u8
     }
 
-    /// Whether the controller takes another byte.
+    /// Whether the controller takes another byte. Bytes that wait are read and forgotten: some
+    /// controllers take none before that.
     fn ready(&self) -> bool {
         // All ones is what a port reads that nothing answers at.
         (0..PATIENCE).any(|_| {
             let now = self.status();
+            if now != 0xFF && now & status::BYTE_WAITS != 0 {
+                (self.ports.read)(DATA, AccessWidth::W8);
+            }
             now != 0xFF && now & status::BUSY == 0
         })
     }
@@ -171,7 +175,7 @@ mod tests {
                 }
                 c.data_reads += 1;
                 if c.status != 0xFF && c.data_reads == 3 {
-                    c.status &= !status::BYTE_WAITS;
+                    c.status &= !(status::BYTE_WAITS | status::BUSY);
                 }
                 0x1C
             })
@@ -199,6 +203,16 @@ mod tests {
         CHIP.with_borrow(|c| {
             assert_eq!(c.written, [(STATUS, 0xAD), (STATUS, 0xA7)]);
             assert_eq!(c.data_reads, 3, "until nothing waits");
+        });
+    }
+
+    #[test]
+    fn one_that_is_busy_until_it_is_empty_is_emptied_first() {
+        chip(status::BYTE_WAITS | status::BUSY);
+        assert!(I8042::new(PORTS).is_some());
+        CHIP.with_borrow(|c| {
+            assert_eq!(c.written, [(STATUS, 0xAD), (STATUS, 0xA7)]);
+            assert_eq!(c.data_reads, 3);
         });
     }
 

@@ -895,8 +895,13 @@ fn boot_guest(
                     Err("the guest gets no PCI, and its ports with that")
                 };
                 print_line(&match given {
-                    Ok(()) => String::from(
-                        "ps2 = guest: ports 0x60 and 0x64 are the guest's, with their interrupts",
+                    Ok(()) => format!(
+                        "ps2 = guest: ports 0x60 and 0x64 are the guest's, with their interrupts; {}",
+                        match ps2.len() {
+                            // It may not have started one. If it did, both read the same bytes.
+                            0 => String::from("NO firmware driver was found on them"),
+                            n => format!("taken from {n} firmware device(s)"),
+                        }
                     ),
                     Err(why) => format!("ps2 = guest: NOT done, as {why}"),
                 });
