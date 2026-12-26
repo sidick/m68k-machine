@@ -7,6 +7,8 @@
 # LIBRARY=openpci: on Benjamin Vernoux' openpci_8139.device of 2005 and his
 # openpci.library, over our prometheus.library (docs/pci-library.md section 2b).
 #
+# DRIVER_FILE= another SANA-II driver than the library's own.
+#
 # PrismNet is GPL-3.0-only: its released binaries are run as they are, never copied
 # from, and stay in nondistribution/. This installs what its own installer would for
 # a DHCP set-up without servers and shares, plus its test tools.
@@ -35,6 +37,7 @@ case "${LIBRARY:-pcie}" in
     openpci) DEV="$REPO_ROOT/nondistribution/openpci/openpci_8139.device" ;;
     *) echo "error: LIBRARY is pcie, prometheus or openpci" >&2; exit 1 ;;
 esac
+DEV="${DRIVER_FILE:-$DEV}"
 [ -f "$SRC" ] || { echo "error: source image not found: $SRC" >&2; exit 1; }
 [ -f "$DEV" ] || { echo "error: $DEV not found; see nondistribution/README.md" >&2; exit 1; }
 [ -f "$PRISM/C/PrismNet" ] || { echo "error: no C/PrismNet in $PRISM" >&2; exit 1; }
