@@ -92,7 +92,7 @@ fn run() -> Result<(), &'static str> {
     let kickstart = limine::file("KICKSTART.ROM").ok_or("there is no KICKSTART.ROM beside it")?;
     say!("KICKSTART.ROM: {} bytes", kickstart.len());
     let modules = modules();
-    let mut host = pci::guest_bus();
+    let mut host = pci::guest_bus(irq::messages());
     clock.rest();
 
     let mut tree = vec![0; fdt::MACHINE_TREE_MAX];

@@ -5,6 +5,7 @@
 //! ours, and the processor's local APIC with it. As there, the handler only notes what has
 //! come: the main loop holds the machine. And as there, nothing is used that was not first seen to work.
 
+use core::arch::x86_64::{__cpuid, CpuidResult};
 use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
 use core::ptr::{addr_of, read_volatile, write_volatile};
@@ -192,7 +193,8 @@ fn write_apic(register: u32, value: u32) {
     }
 }
 
-pub type Take = fn() -> u32;
+/// Where to send them and what has come, or why there are none.
+pub type Messages = Result<(MessageTarget, fn() -> u32), &'static str>;
 
 fn take() -> u32 {
     // Asked often, and hardly ever anything there.
@@ -216,7 +218,7 @@ fn self_test() -> bool {
 
 /// Turn interrupts on. What comes back is where cards send their messages, and what tells which
 /// have come. The error says why there are none.
-pub fn messages() -> Result<(MessageTarget, Take), &'static str> {
+pub fn messages() -> Messages {
     let apic = read_msr(MSR_APIC_BASE);
     if apic & APIC_BASE_ON == 0 {
         return Err("the local APIC is off");
@@ -256,6 +258,20 @@ static READY: AtomicBool = AtomicBool::new(false);
 
 // ---- sleep ---------------------------------------------------------------
 
+/// Whether the APIC's timer and the processor's counter go on while it is halted. On older
+/// ones either may stop, and that cannot be tried: a halt might not end, and the counter would not
+/// tell what it missed. A virtual machine's do not stop, though it may not say so.
+fn goes_on_in_a_halt() -> bool {
+    let has = |leaf: u32, pick: fn(CpuidResult) -> u32, bit: u32| {
+        // The highest there is, of the leaf's own range.
+        __cpuid(leaf & 0x8000_0000).eax >= leaf && pick(__cpuid(leaf)) >> bit & 1 != 0
+    };
+    let virtual_machine = has(1, |r| r.ecx, 31);
+    let timer = has(6, |r| r.eax, 2);
+    let counter = has(0x8000_0007, |r| r.edx, 8);
+    virtual_machine || timer && counter
+}
+
 /// Halts the processor until a time, or until a card's message.
 pub struct Sleeper {
     now: fn() -> u64,
@@ -275,6 +291,9 @@ impl Sleeper {
         const LATEST_US: u64 = 200;
         if !READY.load(Ordering::Relaxed) {
             return Err("there are no interrupts");
+        }
+        if !goes_on_in_a_halt() {
+            return Err("this processor's timer or counter may stop in a halt");
         }
         write_apic(APIC_TIMER_DIVIDE, DIVIDE_BY_1);
         write_apic(APIC_TIMER_START, u32::MAX);

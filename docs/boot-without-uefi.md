@@ -62,7 +62,8 @@ put above 4 GiB (QEMU's UEFI does that to the USB controller) is moved down, amo
 
 As on the UEFI board, nothing is used that was not first seen to work: the processor sends itself every message vector,
 and the timer has to end sleeps of a raster line no more than 200 µs late. Otherwise the log says why cards get no messages, or
-why the board spins. QEMU emulating a PC on macOS is too late, by its own timers; on Linux it is 48 µs late, and takes 58%
+why the board spins. It also spins on a processor that does not promise (CPUID) that its timer and its counter go on in
+a halt, as older ones may not: that cannot be tried, only believed. QEMU emulating a PC on macOS is too late, by its own timers; on Linux it is 48 µs late, and takes about 60%
 of a processor with the Amiga idle, instead of all of it.
 
 Cards older than PCI 2.3 show an interrupt only on the PC's lines. `board_cpu::pic` reads those for both boards now (it was

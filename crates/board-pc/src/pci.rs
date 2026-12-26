@@ -342,7 +342,7 @@ fn window(host: &mut Host, gaps: &[MemWindow], kept: &[Bdf]) -> Option<MemWindow
 }
 
 /// The bus for the guest. The error says why there is none.
-pub fn guest_bus() -> Result<Host, &'static str> {
+pub fn guest_bus(messages: irq::Messages) -> Result<Host, &'static str> {
     let in_memory = limine::rsdp()
         .and_then(|rsdp| find_ecam(&Direct, rsdp))
         .filter(|r| r.base.checked_add(r.len()).is_some_and(|end| end <= LOW));
@@ -387,7 +387,7 @@ pub fn guest_bus() -> Result<Host, &'static str> {
             b.function
         );
     });
-    match irq::messages() {
+    match messages {
         // Cards that old have none.
         Ok(_) if OLD_CARDS => say!("PCI: no MSI or MSI-X, as every card is to be an old one"),
         Ok((target, take)) => {
