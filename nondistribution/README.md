@@ -37,7 +37,7 @@ skipped forever while still reporting success.
 | `emu68/ListDeviceTree` | Emu68-tools' own, unmodified release build of `ListDeviceTree` (MPL-2.0), the independent oracle for this project's `devicetree.resource` | `scripts/fetch-emu68-listdevicetree.sh` (downloads their v1.1 release, checks both SHA-256s, writes `emu68/listdevicetree-PROVENANCE.txt`). Their work, run as-is, never part of this repository |
 | `emu68/realteknet.device`, `emu68/RealtekNetInfo`, `emu68/SanaStress-realteknet` | AmigaPorts' driver for Realtek network cards and its programs (MPL-2.0) | `scripts/build-amigaports-drivers.sh realteknet.device` (`docs/realtek-network.md`) |
 | `emu68/intelgigabit.device`, `emu68/IntelGigabitInfo`, `emu68/SanaStress-intelgigabit` | AmigaPorts' driver for Intel network cards and its program (MPL-2.0) | `scripts/build-amigaports-drivers.sh intelgigabit.device` (`docs/intel-network.md`) |
-| `usb/` | `xhci.device` (GPL, built with two changes), rondoval's USB stack Neptune as released, and our `UsbTest` | `scripts/build-usb.sh` (`docs/usb.md`) |
+| `usb/` | `xhci.device` (GPL, built with two changes), rondoval's USB stack Neptune as released, the files of both that start before DOS in `boot/`, and our `UsbTest` | `scripts/build-usb.sh` (`docs/usb.md`) |
 | `m68k-machine-listdt.hdf` | `m68k-machine.hdf` running that tool once at boot into `SYS:listdt.log` | `scripts/patch-listdt-hdf.sh` |
 
 Each is overridable by environment variable — `M68K_TEST_HDF`,

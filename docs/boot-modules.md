@@ -29,9 +29,11 @@ RAM. So `boot.modules` gives each driver a copy of the bridge's `ConfigDev` with
 own memory as the board, as the current binding during `InitResident()`. It is not in
 expansion's list of boards. `da_BootPoint` of `pcie-diagrom.s` starts DOS.
 
-**All of them start at priority 30**, that of the board's own `Resident`, one after the
-other. A driver's `rt_Pri` has no effect. What starts later than that in Kickstart is not there
-yet; `timer.device`, `expansion.library` and `FileSystem.resource` are.
+**All of them start when Kickstart starts its boards' ROMs,** one after the other: at `romboot`,
+priority -40, before the boot menu (-50) and strap (-60). Neither a driver's `rt_Pri` nor that of the board's own
+`Resident` has an effect. So `timer.device`, `input.device`, `trackdisk.device` and `intuition.library` are there
+(checked with a module that looks for them, 2026-12-26), and `dos.library` is not. This document said priority 30
+before, which was wrong.
 
 **What is refused**, with a line on serial saying why, and its memory freed: a file that
 is damaged or no program, one with overlays or chip RAM hunks, one with no `Resident`,
@@ -91,6 +93,8 @@ disks: `--virtio-disk FILE`, for `virtioblk.device` (`docs/virtio-disk.md`).
   INTx) and ARM (INTx). [The driver](https://github.com/AmigaPorts/virtioblk.device) was written for
   this and is at AmigaPorts, under MPL-2.0: its disk half is from their `sata.device`, its virtio half
   from their `virtionet.device`. Nothing of it is in this repository.
+- `scripts/test-q35-usb-boot.sh`: eight modules, Neptune and `xhci.device`, and the Amiga boots from a USB
+  stick (`docs/usb.md` section 2).
 - `scripts/test-q35-blank-disk.sh`: a second SATA disk with nothing on it. AmiPart, run on the
   Amiga, gives it partitions; FFS and PFS3 ones mount by themselves after a reset and keep
   files. `NAME=virtioblk.device`: the same on virtio disks.
@@ -126,7 +130,7 @@ Nothing here is decided.
 | NVMe | `hostblk` over UEFI | `nvme.device` 1.10 of rondoval's `emu68-driver-stack` boots in QEMU, x86 and ARM | real hardware not tried; it needs fast RAM at its own address (`pcie-library.md` §15) |
 | Virtio disk | `hostblk` over UEFI | `virtioblk.device` boots in QEMU, x86 and ARM | file reads 2 to 3 times slower than with `hostblk` (`scripts/bench-q35-disk.sh`, ARM), writes from level to 3 times slower; virtual machines only |
 | Network | already the guest's | `virtionet.device` and others | nothing; could start from here too |
-| Keyboard, mouse | `input` card, from UEFI or virtio-input | Neptune with `xhci.device`, `usb = guest` (`docs/usb.md`): runs in QEMU, x86 and ARM | no keyboard before the stack has started; real hardware not tried |
+| Keyboard, mouse | `input` card, from UEFI or virtio-input | Neptune with `xhci.device`, `usb = guest` (`docs/usb.md`): runs in QEMU, x86 and ARM, also from here: boot menu, and booting from a USB stick | real hardware not tried |
 | Display | `rtgboard` and the chipset display on UEFI's GOP | `virtiogfx.card` in QEMU | the chipset display of early boot has no card of its own to go to |
 
 Finding drivers by themselves (all files in a directory of the EFI partition, or by PCI id)
@@ -148,7 +152,7 @@ PC yet. "Boots": from the board ROM, with Kickstart on the driver's disk.
 | `intelhd.audio` (AmigaPorts) | MPL-2.0 | `589dc59` | plays with two fixes (`docs/sound.md`) | the same |
 | `realteknet.device` (AmigaPorts) | MPL-2.0 | `c49e1e6` | runs, on an RTL8139 (`docs/realtek-network.md`) | the same |
 | `intelgigabit.device` (AmigaPorts) | MPL-2.0 | `6629239` | runs, on `e1000`, `e1000e` and `igb` (`docs/intel-network.md`) | the same |
-| `xhci.device` (AmigaPorts, rondoval), with Neptune 6.5 | GPL | `ea7ddee`, changed | runs, on `qemu-xhci` and `nec-usb-xhci` (`docs/usb.md`) | the same |
+| `xhci.device` (AmigaPorts, rondoval), with Neptune 6.5 | GPL | `ea7ddee`, changed | boots, on `qemu-xhci`; runs on `nec-usb-xhci` too (`docs/usb.md`) | boots, on both |
 
 `scripts/build-amigaports-drivers.sh` and `build-virtiogfx-card.sh` build AmigaPorts' ones at these
 commits, `build-usb.sh` the USB one. Drivers for `prometheus.library` are in `docs/pci-library.md`.

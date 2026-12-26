@@ -1,6 +1,7 @@
 # USB on the Amiga side
 
-**Status:** tried 2026-12-26. rondoval's USB stack Neptune 6.5 (derived from Poseidon) and `xhci.device` 6.7
+**Status:** tried 2026-12-26. It can also start from the board ROM: then a USB keyboard and mouse work in
+Kickstart's boot menu, and the Amiga can boot from a USB stick with its own driver. rondoval's USB stack Neptune 6.5 (derived from Poseidon) and `xhci.device` 6.7
 run over this project's `pcie.library` on the UEFI board in QEMU, on x86 and ARM. Not on real
 hardware. The driver is **changed** in two places; Neptune is as released.
 
@@ -20,9 +21,8 @@ usb = guest
   host's either way, and the log says so. Tried with the Amiga's disk on a USB stick.
 - If the hand-over fails, firmware gets the controller back, and the keyboard is the host's again.
   Tried with both kinds of failure forced.
-- **A USB keyboard does nothing until the stack has started,** so not in the early boot menu.
-  PS/2 and virtio keyboards are not affected. Neptune has a kit to put USB in a Kickstart ROM; starting it
-  from `module =` (`docs/boot-modules.md`) is not tried.
+- **A USB keyboard does nothing until the stack has started.** PS/2 and virtio keyboards are not
+  affected. Section 2 starts the stack before the boot menu.
 
 On the Amiga: Neptune's own installer, `xhci.device` in `DEVS:USBHardware/`, and
 `C:USBStart >NIL: xhci.device 1` in `S:User-Startup`, after `ENV:` is assigned. Unit 1 is the first PCI
@@ -30,7 +30,39 @@ controller; 0 is a Raspberry Pi's own port. Without MUI there are no settings wi
 
 `scripts/build-usb.sh` gets it all into `nondistribution/usb/`. `scripts/test-q35-usb.sh` is the test.
 
-## 2. What the driver assumes, and what was changed
+## 2. From the board ROM
+
+Neptune has a kit to put USB into a Kickstart ROM (`ROM/ROM-ReadMe.md` in its archive). The same files
+work as modules on the PCI bridge's board (`docs/boot-modules.md`), with Kickstart as it is. In `M68K.CFG`, in this order:
+
+```
+interactive = yes
+usb = guest
+module = \neptune.library
+module = \hub.usbclass
+module = \hubss.usbclass
+module = \massstorage.usbclass
+module = \bootmouse.usbclass
+module = \bootkeyboard.usbclass
+module = \xhci.device
+module = \usbromstart
+```
+
+`scripts/build-usb.sh` puts the files into `nondistribution/usb/boot/`; copy them to the EFI partition.
+
+- **Keyboard and mouse work from the boot menu on,** with nothing installed on the Amiga's disk. Hold both
+  mouse buttons at start for the menu. When it is left, Kickstart restarts by itself, once.
+- **`disk = guest` as well: the Amiga boots from a USB stick,** or from a disk on SATA or NVMe with that driver
+  as one more module (not tried together). The stick needs an RDB, or a partition with one, as in
+  `docs/boot-modules.md` section 3. The EFI partition can be on the same stick: the PC starts from it, and
+  then the Amiga does.
+- **It takes about 2 seconds of each start:** `usbromstart` waits until the devices are there. The most
+  is 8 seconds, by its source, or 20 with a slow medium.
+- `C:USBStart` later adds the classes on the disk, and `hid.usbclass` takes over from the two boot classes.
+  Neptune itself and `xhci.device` stay those from the ROM, whatever is on the disk.
+- The log says of `usbromstart` that its init returned 0. That is as it should be: it has nothing to return.
+
+## 3. What the driver assumes, and what was changed
 
 AmigaPorts' branch `integration/emu68-tools-pc` (`ea7ddee`, GPL) is for Emu68 on a PC. It finds the
 controller through `bcmpcie.library`, which ours answers to as well, and takes it from the firmware.
@@ -45,7 +77,7 @@ The script makes both changes to its own clone, and nothing of the driver is in 
 An alternative was to have the machine answer at the Pi's address. That is a fixed address in the
 guest's map, which this project does not do (`docs/device-ledger.md`), and the driver would stay tied to it.
 
-## 3. Results
+## 4. Results
 
 `scripts/test-q35-usb.sh` passed on each of these:
 
@@ -60,10 +92,21 @@ Each run: the Amiga restarts while a file is copied from the stick, and USB star
 file of 6 MB goes from the stick to RAM and back, and is the same. Keys, buttons and movement arrive in a window, with the
 host's own input silent. A second stick is plugged in, mounted, read and pulled out.
 
+`scripts/test-q35-usb-boot.sh` is the test for section 2, with the Amiga's disk on the stick and the host's
+disk and input silent. The USB mouse opens the boot menu, the USB keyboard chooses there and types in the shell. The Amiga
+restarts and boots from the stick, and input arrives in a window before and after `USBStart`. Passed:
+
+| | x86 | ARM |
+|---|---|---|
+| `qemu-xhci` | yes, also `CARDS=old` | yes |
+| `USB=nec-usb-xhci` | not run | yes |
+| `HUB=1 UAS=1` | yes | yes |
+| `DISK=one`, the PC starts from the same stick | yes | yes |
+
 No speeds were measured: the copy is over in about a second on x86, and faster on ARM.
 
-## 4. Not tried
+## 5. Not tried
 
 Real hardware; other USB classes than hub, HID and storage (sound, network, serial, printers); USB 2.0
 controllers (EHCI, OHCI, UHCI), for which this driver is not; Neptune USB, its settings program; more than one
-controller; starting USB before DOS, or booting the Amiga from it by the Amiga's own driver.
+controller; a stick that is slow to start.
