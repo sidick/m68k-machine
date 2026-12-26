@@ -797,17 +797,20 @@ fn boot_guest(
             // The host's own console input (UEFI keys and pointers are
             // interactive mode's fallback when there is no virtio-input --
             // a USB keyboard behind an xHCI, say) and serial devices: the
-            // controllers behind them stay the host's.
+            // controllers behind them stay the host's. With `usb = guest` those on USB do not
+            // count; a disk or a serial port the host uses there still does.
             use uefi::proto::console::pointer::{AbsolutePointer, Pointer};
             use uefi::proto::console::{serial::Serial, text::Input};
             for handles in [
                 boot::find_handles::<Input>(),
                 boot::find_handles::<Pointer>(),
                 boot::find_handles::<AbsolutePointer>(),
-                boot::find_handles::<Serial>(),
             ] {
-                in_use.extend(handles.unwrap_or_default());
+                let mut handles = handles.unwrap_or_default();
+                handles.retain(|&h| !cfg.guest_usb || !pci::is_on_usb(host, h));
+                in_use.extend(handles);
             }
+            in_use.extend(boot::find_handles::<Serial>().unwrap_or_default());
             let shown = interactive::Display::handle();
             let displays = boot::find_handles::<GraphicsOutput>().unwrap_or_default();
             // Firmware's console splitter is no device: it shows the picture on all the

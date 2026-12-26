@@ -622,6 +622,14 @@ pub fn pci_function_behind(handle: Handle) -> Option<Bdf> {
     pci_location(boot::locate_device_path::<PciIo>(&mut rest).ok()?)
 }
 
+/// Whether `handle`'s device sits behind a USB controller of any kind on PCI.
+pub fn is_on_usb(host: &mut EcamHost, handle: Handle) -> bool {
+    /// Serial bus controller, USB: subclass and class, at 0x0A.
+    const USB: u32 = 0x0C03;
+    pci_function_behind(handle)
+        .is_some_and(|bdf| host.host_config_read(bdf, 0x0A, AccessWidth::W16) == USB)
+}
+
 /// Where `handle`'s device sits, for the log: `PCI bb:dd.f`, or `not on
 /// PCI`.
 pub fn describe_location(handle: Handle) -> String {
