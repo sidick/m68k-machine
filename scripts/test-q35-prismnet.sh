@@ -15,6 +15,8 @@
 # (docs/pci-library.md section 2a).
 # LIBRARY=openpci: a driver from the time, openpci_8139.device of 2005, with its
 # openpci.library over our prometheus.library, on QEMU's RTL8139 (section 2b there).
+# CARD=rtl8139: AmigaPorts' realteknet.device on QEMU's RTL8139 (docs/realtek-network.md), over
+# pcie.library. DRIVER_FILE= another build of it.
 # BEHIND=bridge: the card is where a PC has its PCI slots, behind a PCI bridge that is
 # behind a root port, and the boot disk behind another root port (docs/pcie-library.md
 # section 14.3).
@@ -49,6 +51,12 @@ C:PrismNet STATUS >>SYS:net.log
 C:wget -q -O RAM:done http://10.0.2.2:$HTTP_PORT/done >>SYS:net.log
 FailAt 10
 EOF
+REALTEK=
+if [ "${CARD:-}" = rtl8139 ]; then
+    [ "${LIBRARY:-pcie}" = pcie ] || { echo "error: CARD=rtl8139 goes with LIBRARY=pcie" >&2; exit 1; }
+    REALTEK=1
+    export DRIVER_FILE="${DRIVER_FILE:-$PWD/nondistribution/emu68/realteknet.device}"
+fi
 ./scripts/patch-prismnet-hdf.sh "${PRISMNET:-nondistribution/prismnet/PrismNet}" "$TMP/boot.hdf" "$TMP/lines" >/dev/null
 
 : >"$TMP/peer.log"
@@ -70,6 +78,11 @@ NIC=virtio-net-pci,netdev=net,disable-legacy=on,romfile=
 if [ "$LIBRARY" = openpci ]; then
     DRIVER=openpci_8139.device ON="openpci.library on prometheus.library" CARD=RTL8139 PCI=prometheus
     NIC=rtl8139,netdev=net,romfile=
+fi
+if [ "${REALTEK:-}" ]; then
+    DRIVER=realteknet.device CARD=RTL8139
+    NIC=rtl8139,netdev=net,romfile=
+    [ "${CARDS:-}" = old ] || KIND= # it has INTx alone
 fi
 echo "pci = $PCI" >>"$TMP/M68K.CFG"
 BRIDGES=() BOOT=virtio-blk-pci,drive=boot
