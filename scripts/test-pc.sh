@@ -5,7 +5,7 @@
 #
 #   scripts/build-driver-rom.sh; scripts/test-pc.sh
 #
-# FIRMWARE=bios|uefi. CASE=stick: all on one USB stick, bigger than the image, and a USB keyboard. CASE=sata: SATA disks and a PS/2 keyboard. CASE=usb: both disks and the keyboard on xHCI.
+# FIRMWARE=bios|uefi; from UEFI a stick as it comes starts the other board. CASE=stick: all on one USB stick, bigger than the image, and a USB keyboard. CASE=sata: SATA disks and a PS/2 keyboard. CASE=usb: both disks and the keyboard on xHCI.
 # CASE=old: a PC from before PCI Express (BIOS only), with a SATA card. CASE=none: one with no PCI at all, where the
 # board has to say why the guest gets no cards.
 # SETTINGS='interrupts = lines' (or others) in M68K.CFG. With that one the interrupts have to come by the PC's lines.
@@ -30,7 +30,8 @@ printf '%s\n' 'If EXISTS SYS:first' 'Echo >SYS:second here' 'Else' 'Echo >SYS:fi
 printf '%s\n' "$SETTINGS" >"$TMP/M68K.CFG"
 on_image=none
 [ "$CASE" != stick ] || on_image="$HDF"
-OUT="$IMG" HDF="$on_image" CONFIG="$TMP/M68K.CFG" scripts/build-pc-image.sh >/dev/null
+OUT="$IMG" HDF="$on_image" CONFIG="$TMP/M68K.CFG" LIMINE=yes DRIVERS=nondistribution/DRIVERS.ROM \
+    KICKSTART="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}" scripts/build-usb-image.sh >/dev/null
 [ "$CASE" != stick ] || python3 -c 'import os, sys; os.truncate(sys.argv[1], 2 << 30)' "$IMG"
 
 args=(-m 1024 -display none -vga std -serial "file:$LOG" -qmp "unix:$SOCKET,server=on,wait=off")

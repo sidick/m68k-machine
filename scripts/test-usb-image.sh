@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One image from scripts/build-usb-image.sh starts on both kinds of machine (docs/usb-image.md): the
+# One image from scripts/build-usb-image.sh starts on both kinds of machine with UEFI (docs/usb-image.md; scripts/test-pc.sh has the BIOS): the
 # same file is a USB stick, bigger than the image and the only disk to boot from, first for an x86 and
 # then for an ARM machine. It has Kickstart, DRIVERS.ROM and an AmigaOS disk whose Startup-Sequence
 # writes to it. AROS, the image for others, has to be looked at: SHOT=FILE.ppm ONLY=arch IMAGE=FILE.

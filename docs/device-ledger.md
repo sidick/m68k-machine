@@ -554,8 +554,8 @@ trees. Emu68's unmodified `ListDeviceTree` also walks it on real Kickstart.
 That tool reads the resource's public structures rather than calling it, so
 this pins the structure layout too (revision 1, 2026-12-15). Attached by
 `machine-hosted --dtboard` (`--dtboard-blob` serves a file verbatim,
-`--dtboard-dump` writes out the tree served) and by `board-qemu-q35` for
-Kickstart boots. `board-qemu-virt` does not attach it, because it has no
+`--dtboard-dump` writes out the tree served), by `board-pc`, and by `board-qemu-q35` for
+Kickstart boots and, since 2026-12-26, for AROS with drivers. `board-qemu-virt` does not attach it, because it has no
 consumer there.
 
 **Stage 2 landed (2026-09-15), both halves.** Host side: the INTx→INT2

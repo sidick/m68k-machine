@@ -707,9 +707,13 @@ fn boot_guest(
     // `machine-hosted`'s 256 MB default (`tools/amibake/m68k-machine.toml`'s
     // declared machine shape) when boot services can spare it, falling
     // back gracefully otherwise (`fast_ram` module doc comment).
-    // At its own address only with a Kickstart: the `dtboard`, which AROS runs do without,
-    // has to tell the guest of it.
-    let fast_ram = fast_ram::allocate(kickstart.is_some() && !cfg.ram_board);
+    // The PCI bus, and the card that describes the machine. AROS gets them for the drivers in
+    // `DRIVERS.ROM`; without those, and in the bounded run that CI asserts, it stays as it was.
+    let bridged =
+        kickstart.is_some() || (cfg.interactive && !cfg.prometheus && !cfg.modules.is_empty());
+
+    // At its own address only with the `dtboard`, which has to tell the guest of it.
+    let fast_ram = fast_ram::allocate(bridged && !cfg.ram_board);
     print_line(&fast_ram.describe());
 
     // After those two, for which it matters where they are.
@@ -737,8 +741,8 @@ fn boot_guest(
     };
 
     // Without a driver of its own that will start, the guest would have no disk at all.
-    let cannot = if kickstart.is_none() {
-        Some("only a Kickstart boot has the PCI bridge")
+    let cannot = if !bridged {
+        Some("AROS has the PCI bridge only with drivers, for pci = pcie")
     } else if ecam.is_none() {
         Some("there is no PCI bus to give")
     } else if cfg.prometheus {
@@ -795,7 +799,7 @@ fn boot_guest(
     // Interactive: the guest gets only what the host is not using. Every
     // GOP handle is logged with the PCI function behind it, since which
     // display the board presents on decides what the guest may have.
-    if cfg.interactive && kickstart.is_some() {
+    if cfg.interactive && bridged {
         if let Some(host) = ecam.as_mut() {
             let mut in_use: Vec<uefi::Handle> = Vec::new();
             in_use.extend(rdb_scan.handle);
@@ -951,8 +955,7 @@ fn boot_guest(
         }
     }
 
-    // The tree the dtboard card generates into (Kickstart boots only, like
-    // the pcibridge it describes).
+    // The tree the dtboard card generates into (only with the pcibridge it describes).
     let mut dt_blob = vec![0u8; machine_core::fdt::MACHINE_TREE_MAX];
 
     let mut machine_bus = MachineBus::new(chip_ram, main_rom);
@@ -992,11 +995,10 @@ fn boot_guest(
     }
 
     // The pcibridge, in its ROM-carrying pcie personality, on the real ECAM
-    // bus -- only for a Kickstart boot, so the AROS run CI asserts is
-    // byte-for-byte what it was. The guest's pcie.library comes out of the
+    // bus. The guest's pcie.library comes out of the
     // card's own board ROM; nothing is installed on the disk for it.
     let has_bridge = ecam.is_some();
-    if kickstart.is_some() {
+    if bridged {
         // The machine's own device tree (docs/devicetree-resource.md), generated from the
         // live map when the guest asks. Before the bridge, as Kickstart starts board ROMs in
         // the order of the boards, and a driver from the bridge's may look for the resource.

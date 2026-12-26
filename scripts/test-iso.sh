@@ -75,7 +75,8 @@ if [ -n "${IMAGE:-}" ]; then
     MTOOLS_SKIP_CHECK=1 mcopy -i "$TMP/pc.img@@1M" "$TMP/cd.iso" ::/AMIGA.ISO
 fi
 if [ "$BOARD" = pc ]; then
-    [ -n "${IMAGE:-}" ] || OUT="$TMP/pc.img" HDF=none ISO="$TMP/cd.iso" KICKSTART="$ROM" CONFIG="$TMP/M68K.CFG" scripts/build-pc-image.sh >/dev/null
+    [ -n "${IMAGE:-}" ] || OUT="$TMP/pc.img" HDF=none ISO="$TMP/cd.iso" KICKSTART="$ROM" CONFIG="$TMP/M68K.CFG" \
+        LIMINE=yes DRIVERS=nondistribution/DRIVERS.ROM scripts/build-usb-image.sh >/dev/null
     args=()
     if [ "${FIRMWARE:-bios}" = uefi ]; then
         code="${OVMF_CODE:-}"

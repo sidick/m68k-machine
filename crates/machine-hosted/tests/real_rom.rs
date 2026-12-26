@@ -6159,6 +6159,34 @@ fn kickstart_3_2_2_a1200_is_told_of_fast_ram_without_a_board() {
     }
 }
 
+/// The same for AROS, whose MMU knows nothing of such RAM until the resource has it mapped
+/// (docs/devicetree-resource.md section 4a): without that, the first look at it is an alert.
+#[test]
+fn aros_68k_is_told_of_fast_ram_without_a_board() {
+    for at in ["2D100000", "60000000"] {
+        let (status, stdout) = run(&[
+            "--rom",
+            AROS_MAIN,
+            "--ext-rom",
+            AROS_EXT,
+            "--dtboard",
+            "--fast-ram-at",
+            &format!("0x{at}"),
+            "--max-frames",
+            "500",
+            "--max-instructions",
+            "0",
+        ])
+        .unwrap();
+        assert!(
+            stdout.contains(&format!(
+                "devicetree.resource: added 268435456 bytes of memory at ${at}"
+            )),
+            "{status:?}\n{stdout}"
+        );
+    }
+}
+
 /// `blob` with an `FDT_NOP` before the root's `BEGIN_NODE` and another after
 /// the root's (empty, one-longword) name, header fixed up to match.
 fn with_nops_around_the_root(blob: &[u8]) -> Vec<u8> {

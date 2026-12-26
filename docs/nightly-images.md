@@ -1,17 +1,10 @@
-# Nightly stick images
+# The nightly stick image
 
-**Status:** built 2026-12-26. The images start in QEMU; none has been on a real machine.
+**Status:** built 2026-12-26; one image instead of two since the same day. It starts in QEMU; it has not been on a real machine.
 
-`.github/workflows/nightly.yml` makes two images from `main` each night on which it has changed, starts them in QEMU, and
-puts them into the pre-release `nightly`, in place of the last ones. Nothing licensed is on them.
-
-| Image | Starts on | As it is | With files of the user's on the first partition |
-|---|---|---|---|
-| `m68k-machine-usb.img` (`docs/usb-image.md`) | UEFI, x86-64 and ARM64 | AROS | `KICKSTART.ROM` and `AMIGA.ISO`: the AmigaOS CD |
-| `m68k-machine-pc.img` (`docs/boot-without-uefi.md`) | 64-bit PCs, BIOS and UEFI | says that it wants a Kickstart | the same |
-
-Both have `DRIVERS.ROM`. On the UEFI one `usb = guest` and `disk = guest` are set, which the board ignores without a
-Kickstart. The AROS partition has boot priority -5, so a disk with AmigaOS, which has 0 as a rule, goes first.
+`.github/workflows/nightly.yml` makes `m68k-machine-usb.img` (`docs/usb-image.md`) from `main` each night on which it has changed, starts
+it in QEMU, and puts it into the pre-release `nightly`, in place of the last one. Nothing licensed is on it: it starts
+AROS, and AmigaOS once the user has copied `KICKSTART.ROM` and `AMIGA.ISO` to its first partition.
 
 ## What CI cannot make
 
@@ -22,7 +15,7 @@ of this repository called TAG:
 | File | |
 |---|---|
 | `DRIVERS.ROM` | `scripts/build-driver-rom.sh`. Drivers with a release of their authors' are that release |
-| `DRIVERS-LICENSES.TXT` | What is in it, from where, and the licences. It is on the images too |
+| `DRIVERS-LICENSES.TXT` | What is in it, from where, and the licences. It is on the image too |
 | `drivers-source.tar` | The source of each driver, with our changes to `xhci.device`, and the build scripts. GPL, MPL and APL ask for it |
 | `aros-disk.hdf.xz` | The AROS system disk (APL 1.1) |
 
@@ -43,11 +36,10 @@ A release that is in use stays as it is: its images point to it for the source.
 
 ## Tests
 
-- `scripts/test-public-images.sh`, in CI before anything is published: each image as a USB stick. The UEFI one has to reach
-  AROS's desktop on x86-64 and ARM64, judged by the picture (`tools/is-aros-desktop.py`); the PC one has to start from BIOS and
-  from UEFI and ask for a Kickstart. It also refuses an image with a Kickstart or an ISO on it.
+- `scripts/test-public-images.sh`, in CI before anything is published: the image as a USB stick has to reach
+  AROS's desktop on x86-64 from UEFI and from a BIOS, and on ARM64, judged by the picture (`tools/is-aros-desktop.py`). From a 32-bit UEFI by hand (`uefi-ia32`), as Ubuntu has no such firmware. It also refuses an image with a Kickstart or an ISO on it.
 - `IMAGE=FILE scripts/test-iso.sh`, by hand, as it needs licensed files: a Kickstart and the AmigaOS 3.2 CD copied to a
   finished image, nothing else changed. The CD starts, and copies a file to a hard disk that the Amiga's own driver runs. Passed on 2026-12-26
   for the PC image from BIOS, and the UEFI one on x86-64 and ARM64.
 
-A change to how the images are made builds and tests them in its pull request, without publishing.
+A change to how the image is made builds and tests it in its pull request, without publishing.

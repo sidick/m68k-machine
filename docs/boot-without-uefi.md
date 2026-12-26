@@ -1,12 +1,12 @@
 # Starting a PC without UEFI's services
 
-**Status:** a trial that works in QEMU, 2026-12-26. One image starts Kickstart 3.2 from a plain BIOS and from UEFI,
-from a SATA disk and from a USB stick, to a shell on the Amiga's own disk, with a PS/2 or a USB keyboard. Not on a
-real PC. `board-qemu-q35`, the UEFI application, is untouched and stays the board to use.
+**Status:** works in QEMU, 2026-12-26. It starts Kickstart 3.2 from a plain BIOS and from UEFI,
+from a SATA disk and from a USB stick, to a shell on the Amiga's own disk, with a PS/2 or a USB keyboard; without a Kickstart
+it starts AROS. Not on a real PC. On the stick image (`docs/usb-image.md`) it is what PCs with only a BIOS start, and those with a 32-bit UEFI; with a
+64-bit UEFI the board is `board-qemu-q35`.
 
 ```sh
 scripts/build-driver-rom.sh    # nondistribution/DRIVERS.ROM, if it is not there
-scripts/build-pc-image.sh      # target/pc/m68k-machine-pc-private.img: has your Kickstart, not to be given away
 FIRMWARE=bios CASE=stick scripts/test-pc.sh
 ```
 
@@ -21,7 +21,7 @@ left to ask of firmware is little, and a boot loader can answer it. PCs with onl
 [Limine](https://github.com/Limine-Bootloader/Limine) 12.12.0, BSD-2-Clause, with parts under other permissive
 licences: `3RDPARTY.md` has to go with its binaries, and is on the image. It starts from BIOS and from UEFI, reads FAT,
 and hands a 64-bit program the same things in both cases by its own protocol (0BSD): a framebuffer, the memory map,
-ACPI's tables, and files. `scripts/build-pc-image.sh` fetches the authors' build and checks it against a pinned hash.
+ACPI's tables, and files. `scripts/build-usb-image.sh` fetches the authors' build and checks it against a pinned hash.
 `crates/board-pc/src/limine.rs` is written from the protocol's specification.
 
 It ends UEFI's boot services before it starts us. So no firmware driver has to be talked into letting go of a card,
@@ -54,15 +54,14 @@ put above 4 GiB (QEMU's UEFI does that to the USB controller) is moved down, amo
   with one of those. The processor has to be a 64-bit one.
 - Nothing is said on the screen if there is no framebuffer of 32 bits per pixel, or before the loader starts the board.
 - An exception that comes from a full stack restarts the PC, as there is no second stack to report it on.
-- Disks, USB and PS/2 are always the Amiga's. There is no AROS, and `hostblk` only for a CD (`docs/hostblk-protocol.md` §4a). `M68K.CFG` (section 5) cannot change that.
+- Disks, USB and PS/2 are always the Amiga's. There is `hostblk` only for a CD (`docs/hostblk-protocol.md` §4a). `M68K.CFG` (section 5) cannot change that.
 - ARM64: Limine starts there too, from UEFI only. Port I/O, the PC's timer and the page tables are x86's here.
 - The target has no floating-point registers enabled. `m68k-vp` computes in software anyway. Speed was not measured.
 
 ## 5. The stick and its settings
 
-`scripts/build-pc-image.sh` makes one image with everything: a FAT partition (loader, board, `KICKSTART.ROM`, `DRIVERS.ROM`,
-`M68K.CFG`, a README) and the Amiga disk (`HDF=`) in a partition of type `0x76`, where the Amiga's own USB driver finds it. The
-partition table is an MBR, for old BIOSes; UEFI takes it too. The stick has to be on an xHCI controller.
+`docs/usb-image.md` has the stick. It has to be on an xHCI controller. `LIMINE=yes scripts/build-usb-image.sh` makes one that starts
+this board from a 64-bit UEFI too, for tests.
 
 `M68K.CFG` is written as for the UEFI board, and read by the same code (`board_cpu::config`):
 
@@ -70,11 +69,11 @@ partition table is an MBR, for old BIOSes; UEFI takes it too. The stick has to b
 |---|---|
 | `drivers = no` | `DRIVERS.ROM` is left alone |
 | `module = NAME` | One more driver or set, or another in place of one with that name. `limine.conf` needs a `module_path` line for it: the loader reads the files, and the board has no file system |
-| `iso = NAME`, `iso = no` | The image of a CD. Without the line it is `AMIGA.ISO`, if that is there, with no `module_path`; another name needs one. `ISO=FILE scripts/build-pc-image.sh` puts one on the stick |
+| `iso = NAME`, `iso = no` | The image of a CD. Without the line it is `AMIGA.ISO`, if that is there, with no `module_path`; another name needs one. `ISO=FILE scripts/build-usb-image.sh` puts one on the stick. Only with a `KICKSTART.ROM` |
 | `interrupts = lines` | Every card is taken for one older than PCI 2.3 |
 | `fast_ram = board` | A Zorro board. `xhci.device` and `nvme.device` do not work with that (`docs/pcie-library.md` §15), so not from the stick |
 
-`interactive = yes`, `disk = guest`, `usb = guest`, `ps2 = guest` and `pci = pcie` are how it always is. Anything else is named
+`interactive = yes`, `disk = guest`, `usb = guest`, `ps2 = guest` and `pci = pcie` are how it always is. `disk_from` is for the UEFI board, which reads the same file, and is only noted. The last line for `disk` counts, as there: if that is not `guest`, or there is none, a warning says that the Amiga has all disks. Anything else is named
 on the screen as not done, which holds the start for 10 seconds.
 
 ## 6. Interrupts
@@ -91,7 +90,7 @@ Cards older than PCI 2.3 show an interrupt only on the PC's lines. `board_cpu::p
 
 ## 7. Whether to go on
 
-It could replace the UEFI application on PCs one day: one image for old and new PCs, and nothing left
+It could replace the UEFI application on PCs one day, with nothing left
 running underneath. What speaks against it for now is section 4, and that the UEFI board can also serve
 the disk itself (`hostblk`), which is the way in when a driver of the Amiga's does not know the PC's controller.
 

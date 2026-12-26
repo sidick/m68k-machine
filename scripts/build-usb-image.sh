@@ -1,84 +1,137 @@
 #!/usr/bin/env bash
-# Builds an image for a USB stick that starts on 64-bit PCs and on ARM machines, both with UEFI
-# (docs/usb-image.md): target/usb/m68k-machine-usb.img, with vm/README-USB.TXT on it.
+# Builds an image for a USB stick that starts on 64-bit PCs, from UEFI or only a BIOS, and on ARM machines with
+# UEFI (docs/usb-image.md): target/usb/m68k-machine-usb.img, with vm/README-USB.TXT on it.
 #
 #   scripts/build-usb-image.sh [AROS userland tree]     (default nondistribution/aros/aros)
 #
-# Needs what build-vm-image.sh needs. For a stick of your own, NOT TO BE GIVEN TO ANYONE:
+# PARTS=DIR makes the image that is for everybody: with the drivers and the AROS disk of
+# scripts/build-nightly-parts.sh or fetch-nightly-parts.sh. Otherwise, for a stick of your own, NOT TO BE GIVEN TO ANYONE:
 #
 #   KICKSTART=FILE  your Kickstart ROM, started instead of AROS
-#   HDF=FILE        your AmigaOS disk (a whole disk with an RDB) instead of AROS's
-#   DRIVERS=FILE    nondistribution/DRIVERS.ROM (scripts/build-driver-rom.sh)
+#   HDF=FILE        your AmigaOS disk (a whole disk with an RDB) instead of AROS's; none: without any
+#   DRIVERS=FILE    nondistribution/DRIVERS.ROM (scripts/build-driver-rom.sh). Without it the Amiga has no disk on a
+#                   PC with only a BIOS, and elsewhere the one on the stick, from the host
 #   ISO=FILE        an AmigaOS CD to start from (AMIGA.ISO on the stick; needs KICKSTART and DRIVERS)
-#   CONFIG=FILE     instead of vm/M68K.CFG
+#   CONFIG=FILE     instead of vm/M68K-USB.CFG
 #
-# With KICKSTART and DRIVERS, and no CONFIG, the Amiga gets USB and the disks (usb = guest, disk = guest):
-# that is what makes a USB mouse work, as firmware may have no driver for one.
+# With any of the first four the result is target/usb/m68k-machine-usb-private.img. OUT=FILE is another name for it.
 #
-# PARTS=DIR instead of all these makes the image that is for everybody, with drivers as well: from the
-# files of scripts/build-nightly-parts.sh or fetch-nightly-parts.sh. The Amiga gets USB and the disks once there is
-# a KICKSTART.ROM; the board ignores that for AROS. Result: target/usb/m68k-machine-usb.img.
+# LIMINE=yes, for tests: a PC with UEFI gets the program that others start from a BIOS (docs/boot-without-uefi.md).
 #
-# With any of the first four the result is target/usb/m68k-machine-usb-private.img.
+# Limine (BSD-2-Clause) is fetched once, as its authors built it, into target/usb. Needs mtools, a C compiler, and for
+# the AROS disk what build-vm-image.sh needs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+VERSION=12.12.0 SHA256=112c67884dcd7c9d3c2305fa039776915ac1bd7d3eb971cb3e744ebb9218ad30
 TREE="${1:-nondistribution/aros/aros}"
 PY="${AMIBAKE_PY:-$HOME/src/amibake/.venv/bin/python}"
-OUT=target/usb/m68k-machine-usb.img
-extra=()
+IMG=target/usb/m68k-machine-usb.img
+for var in KICKSTART HDF DRIVERS ISO CONFIG; do
+    file="${!var:-}"
+    [ -n "$file" ] || continue
+    [ -z "${PARTS:-}" ] || { echo "error: PARTS= does not go with $var=" >&2; exit 1; }
+    [ "$var $file" = "HDF none" ] || [ -f "$file" ] || { echo "error: $var: $file not found" >&2; exit 1; }
+    [ "$var" = CONFIG ] || IMG=target/usb/m68k-machine-usb-private.img
+done
 if [ -n "${PARTS:-}" ]; then
-    [ -z "${KICKSTART:-}${HDF:-}${DRIVERS:-}${ISO:-}${CONFIG:-}" ] || { echo "error: PARTS= goes with none of the others" >&2; exit 1; }
     for f in DRIVERS.ROM DRIVERS-LICENSES.TXT aros-disk.hdf; do
         [ -s "$PARTS/$f" ] || { echo "error: $PARTS/$f not found" >&2; exit 1; }
     done
-    extra+=(--extra "DRIVERS.ROM=$PARTS/DRIVERS.ROM" --extra "LICENSES/DRIVERS.TXT=$PARTS/DRIVERS-LICENSES.TXT")
+    DRIVERS="$PARTS/DRIVERS.ROM" HDF="$PARTS/aros-disk.hdf"
 fi
-for var in KICKSTART HDF DRIVERS ISO; do
-    file="${!var:-}"
-    [ -n "$file" ] || continue
-    [ -f "$file" ] || { echo "error: $var: $file not found" >&2; exit 1; }
-    OUT=target/usb/m68k-machine-usb-private.img
-done
-[ -z "${KICKSTART:-}" ] || extra+=(--extra "KICKSTART.ROM=$KICKSTART")
-[ -z "${DRIVERS:-}" ] || extra+=(--extra "DRIVERS.ROM=$DRIVERS")
-[ -z "${ISO:-}" ] || extra+=(--extra "AMIGA.ISO=$ISO")
-[ -n "${HDF:-}${PARTS:-}" ] || [ -d "$TREE" ] || { echo "error: AROS tree $TREE not found" >&2; exit 1; }
+OUT="${OUT:-$IMG}"
+[ -n "${HDF:-}" ] || [ -d "$TREE" ] || { echo "error: AROS tree $TREE not found" >&2; exit 1; }
 mkdir -p target/usb
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/usb-image.XXXXXX")"; trap 'rm -rf "$TMP"' EXIT
 
-cp "${CONFIG:-vm/M68K.CFG}" "$TMP/M68K.CFG"
-[ -n "${CONFIG:-}" ] || printf '%s\n' "# disk_from = own: use only the Amiga disk on this stick; any: one in the computer first." \
-    "# It does not count for DRIVERS.ROM: with a Kickstart, the Amiga then has all the disks of the computer." "disk_from = own" >>"$TMP/M68K.CFG"
-if [ -n "${PARTS:-}" ] || { [ -n "${KICKSTART:-}" ] && [ -n "${DRIVERS:-}" ] && [ -z "${CONFIG:-}" ]; }; then
-    printf '%s\n' "# The Amiga drives USB and the disks itself, with DRIVERS.ROM and a KICKSTART.ROM." "usb = guest" "disk = guest" >>"$TMP/M68K.CFG"
+LIMINE_DIR="target/usb/limine-$VERSION"
+if [ ! -x "$LIMINE_DIR/limine" ]; then
+    curl -fsSL -o "$TMP/limine.tar.xz" \
+        "https://github.com/Limine-Bootloader/Limine/releases/download/v$VERSION/limine-binary.tar.xz"
+    echo "$SHA256  $TMP/limine.tar.xz" | shasum -a 256 -c - >/dev/null || { echo "error: not the Limine that is pinned" >&2; exit 1; }
+    rm -rf "$LIMINE_DIR"; mkdir "$LIMINE_DIR"
+    tar xf "$TMP/limine.tar.xz" -C "$LIMINE_DIR" --strip-components 1
+    cc -O2 -o "$LIMINE_DIR/limine" "$LIMINE_DIR/limine.c"
 fi
-
-printf 'm68k-machine %s, %s\n' "$(git describe --always --dirty)" "$(git log -1 --format=%cs)" >"$TMP/VERSION.TXT"
-
-# Room for a CD's image to be added later.
-MB=256
-[ -z "${ISO:-}" ] || MB=$((MB + ($(wc -c <"$ISO") >> 20) + 1))
-
 BUILD="${CARGO_TARGET_DIR:-target}"
 for triple in x86_64-unknown-uefi aarch64-unknown-uefi; do
     cargo build -q --release -p board-qemu-q35 --target $triple
 done
-[ -z "${PARTS:-}" ] || HDF="$PARTS/aros-disk.hdf"
-if [ -z "${HDF:-}" ]; then
-    HDF="$TMP/aros.hdf"
-    "$PY" scripts/make-aros-image.py "$TREE" "$HDF" --size-mb 512 --wanderer-stack 65536
-fi
-python3 -I scripts/build-vm-image.py --visible \
-    --efi-x64 "$BUILD/x86_64-unknown-uefi/release/board-qemu-q35.efi" \
-    --efi-aa64 "$BUILD/aarch64-unknown-uefi/release/board-qemu-q35.efi" \
-    --rdb "$HDF" --esp-mib $MB \
-    --extra "M68K.CFG=$TMP/M68K.CFG" \
-    --extra "README.TXT=vm/README-USB.TXT" --extra "VERSION.TXT=$TMP/VERSION.TXT" \
-    --extra "LICENSES/NOTICE.TXT=vm/NOTICE.TXT" \
-    --extra "LICENSES/LICENSE-AROS.TXT=assets/aros/LICENSE" \
-    --extra "LICENSES/LICENSE-MIT.TXT=LICENSE-MIT" \
-    --extra "LICENSES/LICENSE-APACHE.TXT=LICENSE-APACHE" \
-    ${extra[@]+"${extra[@]}"} "$OUT"
-cp vm/README-USB.TXT target/usb/README.TXT
+cargo build -q --release -p board-pc --target x86_64-unknown-none
+
+case "${HDF:-}" in
+    none) HDF=/dev/null ;;
+    "") HDF="$TMP/aros.hdf"
+        "$PY" scripts/make-aros-image.py "$TREE" "$HDF" --size-mb 512 --wanderer-stack 65536 --boot-pri -5 ;;
+esac
+[ "$HDF" = /dev/null ] || head -c 8192 "$HDF" | LC_ALL=C grep -qa RDSK || { echo "error: $HDF is no Amiga disk with an RDB" >&2; exit 1; }
+
+cp "${CONFIG:-vm/M68K-USB.CFG}" "$TMP/M68K.CFG"
+# Without drivers the Amiga could do nothing with what these give it.
+[ -n "${DRIVERS:-}${CONFIG:-}" ] || sed -i.bak '/^usb = guest$/d; /^disk = guest$/d' "$TMP/M68K.CFG"
+printf 'm68k-machine %s, %s\n' "$(git describe --always --dirty)" "$(git log -1 --format=%cs)" >"$TMP/VERSION.TXT"
+cat >"$TMP/limine.conf" <<'END'
+timeout: 0
+serial: yes
+
+/m68k Machine
+    protocol: limine
+    path: boot():/BOARD-PC
+END
+
+# An MBR, which UEFI takes too. FAT32 from 1 MiB on, marked active for the BIOSes that ask for that, and behind
+# it the Amiga disk, in a partition of the type that the Amiga's drivers look for (docs/boot-modules.md section 3).
+# Room for a CD's image to be added later.
+MB=256
+[ -z "${ISO:-}" ] || MB=$((MB + ($(wc -c <"$ISO") >> 20) + 1))
+rm -f "$OUT"
+python3 -I - "$OUT" $MB "$HDF" <<'END'
+import os, shutil, struct, sys
+out, fat, amiga = sys.argv[1], int(sys.argv[2]) << 11, sys.argv[3]
+def entry(active, kind, first, count):
+    return struct.pack("<B3sB3sII", active, b"\xfe\xff\xff", kind, b"\xfe\xff\xff", first, count)
+with open(out, "wb") as f, open(amiga, "rb") as disk:
+    f.truncate(fat << 9)
+    f.seek(fat << 9)
+    shutil.copyfileobj(disk, f)
+    count = -(-(f.tell() - (fat << 9)) // 512)
+    f.truncate((fat + count) << 9)
+    # Its signature: UEFI names the partitions by it.
+    f.seek(440)
+    f.write(os.urandom(4))
+    f.seek(446)
+    f.write(entry(0x80, 0x0C, 2048, fat - 2048))
+    if count:
+        f.write(entry(0, 0x76, fat, count))
+    f.seek(510)
+    f.write(b"\x55\xaa")
+END
+export MTOOLS_SKIP_CHECK=1
+FAT="$OUT@@1M"
+mformat -i "$FAT" -F -v M68K -T $(((MB - 1) * 2048)) -h 255 -s 63 ::
+mmd -i "$FAT" ::/EFI ::/EFI/BOOT ::/LICENSES
+put() { mcopy -i "$FAT" "$1" "::/$2"; }
+x64="$BUILD/x86_64-unknown-uefi/release/board-qemu-q35.efi"
+[ -z "${LIMINE:-}" ] || x64="$LIMINE_DIR/BOOTX64.EFI"
+put "$x64" EFI/BOOT/BOOTX64.EFI
+put "$BUILD/aarch64-unknown-uefi/release/board-qemu-q35.efi" EFI/BOOT/BOOTAA64.EFI
+put "$LIMINE_DIR/BOOTIA32.EFI" EFI/BOOT/BOOTIA32.EFI
+put "$LIMINE_DIR/limine-bios.sys" limine-bios.sys
+put "$TMP/limine.conf" limine.conf
+put "$BUILD/x86_64-unknown-none/release/board-pc" BOARD-PC
+[ -z "${KICKSTART:-}" ] || put "$KICKSTART" KICKSTART.ROM
+[ -z "${DRIVERS:-}" ] || put "$DRIVERS" DRIVERS.ROM
+[ -z "${ISO:-}" ] || put "$ISO" AMIGA.ISO
+[ -z "${PARTS:-}" ] || put "$PARTS/DRIVERS-LICENSES.TXT" LICENSES/DRIVERS.TXT
+put "$TMP/M68K.CFG" M68K.CFG
+put "$TMP/VERSION.TXT" VERSION.TXT
+put vm/README-USB.TXT README.TXT
+put vm/NOTICE.TXT LICENSES/NOTICE.TXT
+put assets/aros/LICENSE LICENSES/LICENSE-AROS.TXT
+put LICENSE-MIT LICENSES/LICENSE-MIT.TXT
+put LICENSE-APACHE LICENSES/LICENSE-APACHE.TXT
+put "$LIMINE_DIR/LICENSE" LICENSES/LIMINE.TXT
+put "$LIMINE_DIR/3RDPARTY.md" LICENSES/LIMINE-3RDPARTY.TXT
+"$LIMINE_DIR/limine" bios-install "$OUT" 2>"$TMP/install.log" || { cat "$TMP/install.log" >&2; exit 1; }
 echo "==> $OUT"
-[ "$OUT" = target/usb/m68k-machine-usb.img ] || echo "    has files of yours: do not give it to anyone"
+[ "$IMG" = target/usb/m68k-machine-usb.img ] || echo "    has files of yours: do not give it to anyone"

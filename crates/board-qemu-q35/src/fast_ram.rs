@@ -35,7 +35,7 @@
 //! (`main.rs`).
 //!
 //! **At its own address when it can be.** Drivers written for Emu68 give a PCI card the
-//! guest's address of a buffer as it is. So with a Kickstart, [`allocate`] first looks for
+//! guest's address of a buffer as it is. So with the `dtboard`, [`allocate`] first looks for
 //! pages that the guest can have at the address they have in the PC (`docs/pcie-library.md`
 //! §15). Which pages is up to firmware's memory map; no address is demanded.
 

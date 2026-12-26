@@ -11,8 +11,8 @@ UEFI board straight into AROS's Wanderer under QEMU/KVM, on x86-64 or ARM64.
     partition 2  the AROS system disk: an Amiga RDB disk (made by
                  scripts/make-aros-image.py), served by the board to the guest
 
-Called by scripts/build-vm-image.sh and build-usb-image.sh, which build the inputs. An output
-named *.img is raw, to be written to a USB stick; any other is qcow2. Needs mtools
+Called by scripts/build-vm-image.sh, which builds the inputs. An output named *.img is raw; any
+other is qcow2. A USB stick is scripts/build-usb-image.sh. Needs mtools
 (mformat/mmd/mcopy) and qemu-img. Pure Python otherwise: the GPT is written
 here (UEFI spec 2.10 §5.3), so no root, loop devices or Linux are needed.
 """
@@ -34,9 +34,6 @@ ESP_TYPE = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
 # looks for (docs/boot-modules.md). The board does not: it finds the RDB by its 'RDSK'
 # signature, also in images from before 2026-12-25, which have a type of our own.
 AMIGA_RDB_TYPE = uuid.UUID("3F82EEBC-87C9-4097-8165-89D6540557C0")
-# "Basic data". Operating systems hide a partition of the EFI type, and a stick's has to be open to
-# the user's files. Firmware goes by the FAT file system on removable disks (tried with EDK2).
-DATA_TYPE = uuid.UUID("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")
 ENTRIES = 128
 ENTRY_SIZE = 128
 
@@ -74,7 +71,7 @@ def gpt_header(current, backup, first_usable, last_usable, disk_guid, entries_lb
     return h.ljust(SECTOR, b"\0")
 
 
-def assemble(out_raw: Path, esp: Path, rdb: Path, seed: str, esp_type: uuid.UUID):
+def assemble(out_raw: Path, esp: Path, rdb: Path, seed: str):
     # Deterministic GUIDs from a seed, so the same inputs make the same disk.
     g = lambda tag: uuid.uuid5(uuid.NAMESPACE_URL, f"m68k-machine-vm/{seed}/{tag}")
     align = MIB // SECTOR
@@ -88,7 +85,7 @@ def assemble(out_raw: Path, esp: Path, rdb: Path, seed: str, esp_type: uuid.UUID
     total = -(-(p2_last + 1 + entry_sectors + 1) // align) * align + align
     last_usable = total - entry_sectors - 2
 
-    entries = gpt_entry(esp_type, g("esp"), p1_first, p1_last, "EFI System")
+    entries = gpt_entry(ESP_TYPE, g("esp"), p1_first, p1_last, "EFI System")
     entries += gpt_entry(AMIGA_RDB_TYPE, g("aros"), p2_first, p2_last, "m68k-machine AROS")
     entries = entries.ljust(ENTRIES * ENTRY_SIZE, b"\0")
     ecrc = binascii.crc32(entries) & 0xFFFFFFFF
@@ -128,8 +125,6 @@ def main():
                     help="another file for the ESP (README, licences, config)")
     ap.add_argument("--esp-mib", type=int, default=64)
     ap.add_argument("--seed", default="1")
-    ap.add_argument("--visible", action="store_true",
-                    help="have operating systems show the first partition, for a USB stick")
     ap.add_argument("out", type=Path, help="output, .qcow2 or .img")
     a = ap.parse_args()
 
@@ -141,7 +136,7 @@ def main():
         esp = Path(tmp) / "esp.img"
         make_esp(esp, a.esp_mib, files)
         raw = Path(tmp) / "disk.raw"
-        total = assemble(raw, esp, a.rdb, a.seed, DATA_TYPE if a.visible else ESP_TYPE)
+        total = assemble(raw, esp, a.rdb, a.seed)
         if a.out.suffix == ".img":
             shutil.copyfile(raw, a.out)
         else:

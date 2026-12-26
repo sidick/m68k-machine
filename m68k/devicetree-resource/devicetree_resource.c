@@ -443,6 +443,27 @@ static BOOL is_ram(volatile ULONG *p)
     return (BOOL)ok;
 }
 
+/* AROS runs with the 68040's MMU on, over the memory that it knew at the
+ * start, and any other is a bus error. Its kernel.resource maps more
+ * (section 4a). Kickstart has no such resource, and needs none. */
+static BOOL map_for_aros(ULONG base, ULONG size)
+{
+    APTR kernel = OpenResource((CONST_STRPTR)"kernel.resource");
+    register LONG ok __asm("d0");
+    register APTR virt __asm("a0") = (APTR)base;
+    register APTR phys __asm("a1") = (APTR)base;
+    register ULONG flags __asm("d1") = 0x0700; /* read, write, execute */
+    register APTR a6 __asm("a6") = kernel;
+
+    if (!kernel)
+        return TRUE;
+    ok = (LONG)size;
+    __asm volatile("jsr %%a6@(-96)" /* KrnMapGlobal(), its 16th */
+                   : "+r"(ok), "+r"(virt), "+r"(phys), "+r"(flags)
+                   : "r"(a6) : "cc", "memory");
+    return (BOOL)(ok != 0);
+}
+
 /* Give exec the RAM that the tree marks as announced by no board (section
  * 4a). Expansion adds a memory board's; nobody else would add this. */
 static void add_memory(struct DtBase *b)
@@ -479,6 +500,11 @@ static void add_memory(struct DtBase *b)
         Permit();
         if (known) {
             dbg("devicetree.resource: memory NOT added: exec has some at $%08lx\n",
+                base);
+            continue;
+        }
+        if (!map_for_aros(base, size)) {
+            dbg("devicetree.resource: memory NOT added: AROS did not map $%08lx\n",
                 base);
             continue;
         }
