@@ -4,8 +4,7 @@
 #
 #   disks      sata.device, virtioblk.device (AmigaPorts, MPL-2.0), nvme.device (rondoval, GPL-2.0)
 #   network    virtionet.device, realteknet.device, intelgigabit.device (AmigaPorts, MPL-2.0)
-#   input      ps2.resource (ours, MPL-2.0, docs/ps2.md): not published yet, so only if its repository is
-#              in PS2_FROM (default: beside this one). It does nothing without ps2 = guest
+#   input      ps2.resource (AmigaPorts, MPL-2.0, docs/ps2.md); it does nothing without ps2 = guest
 #   USB        rondoval's Neptune and xhci.device (docs/usb.md), last, as it waits for its disks
 #
 #   scripts/build-driver-rom.sh [MORE-FILES...]
@@ -29,14 +28,7 @@ command -v lha >/dev/null || { echo "error: lha not found" >&2; exit 1; }
 
 # Without their own logs on the serial output.
 DEBUG=0 OUT_DIR="$WORK/ports" scripts/build-amigaports-drivers.sh \
-    sata.device virtioblk.device virtionet.device realteknet.device intelgigabit.device
-PS2_FROM="${PS2_FROM:-$(cd .. && pwd)}" ps2=()
-if [ -d "$PS2_FROM/ps2.resource/.git" ]; then
-    DEBUG=0 OUT_DIR="$WORK/ports" FROM="$PS2_FROM" scripts/build-amigaports-drivers.sh ps2.resource@main
-    ps2=("$WORK/ports/ps2.resource")
-else
-    echo "NOT in the set: ps2.resource, as $PS2_FROM/ps2.resource is not there" >&2
-fi
+    sata.device virtioblk.device virtionet.device realteknet.device intelgigabit.device ps2.resource
 OUT_DIR="$WORK/usb" scripts/build-usb.sh
 
 STACK=emu68-drivers-2.4.2 STACK_SHA=313870030427aaea8bfe33bf71ae8c15ea86931ea35ae74a6b8b772e69eeb6a2
@@ -53,7 +45,7 @@ for f in neptune.library {hub,hubss,massstorage,bootmouse,bootkeyboard}.usbclass
     usb+=("$WORK/usb/boot/$f")
 done
 python3 tools/driver-rom.py pack "$OUT" "$WORK"/ports/{sata,virtioblk}.device "$NVME" \
-    "$WORK"/ports/{virtionet,realteknet,intelgigabit}.device ${ps2[@]+"${ps2[@]}"} "$@" "${usb[@]}"
+    "$WORK"/ports/{virtionet,realteknet,intelgigabit}.device "$WORK/ports/ps2.resource" "$@" "${usb[@]}"
 {
     echo "$OUT, packed $(date -u +%Y-%m-%dT%H:%M:%SZ) by scripts/build-driver-rom.sh"
     python3 tools/driver-rom.py list "$OUT"

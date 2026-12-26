@@ -178,7 +178,7 @@ PC yet. "Boots": from the board ROM, with Kickstart on the driver's disk.
 | `realteknet.device` (AmigaPorts) | MPL-2.0 | `c49e1e6` | runs, on an RTL8139 (`docs/realtek-network.md`) | the same |
 | `intelgigabit.device` (AmigaPorts) | MPL-2.0 | `6629239` | runs, on `e1000`, `e1000e` and `igb` (`docs/intel-network.md`) | the same |
 | `xhci.device` (AmigaPorts, rondoval), with Neptune 6.5 | GPL | `ea7ddee`, changed | boots, on `qemu-xhci`; runs on `nec-usb-xhci` too (`docs/usb.md`) | boots, on both |
-| `ps2.resource` (ours, not published yet) | MPL-2.0 | 1.0 | runs (`docs/ps2.md`) | no such controller |
+| `ps2.resource` (AmigaPorts) | MPL-2.0 | `f7fa34b` | runs (`docs/ps2.md`) | no such controller |
 
 `scripts/build-amigaports-drivers.sh` and `build-virtiogfx-card.sh` build AmigaPorts' ones at these
 commits, `build-usb.sh` the USB one. Drivers for `prometheus.library` are in `docs/pci-library.md`.

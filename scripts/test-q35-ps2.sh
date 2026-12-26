@@ -4,7 +4,7 @@
 # with a key; the shell takes what is typed; and EventLog, on the Amiga, writes down keys, qualifiers,
 # five buttons, wheel and movement. All after a restart as well, by Ctrl-Amiga-Amiga.
 #
-#   FROM=~/src scripts/build-amigaports-drivers.sh ps2.resource@main; scripts/test-q35-ps2.sh
+#   scripts/build-amigaports-drivers.sh ps2.resource; scripts/test-q35-ps2.sh
 #
 # CASE=host: ps2 = host, the default. The same keys come by the `input` card, and the driver finds nothing.
 # CASE=lines: the board without message interrupts.
