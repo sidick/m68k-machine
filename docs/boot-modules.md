@@ -155,7 +155,8 @@ Nothing here is decided.
 | NVMe | `hostblk` over UEFI | `nvme.device` 1.10 of rondoval's `emu68-driver-stack` boots in QEMU, x86 and ARM | real hardware not tried; it needs fast RAM at its own address (`pcie-library.md` §15) |
 | Virtio disk | `hostblk` over UEFI | `virtioblk.device` boots in QEMU, x86 and ARM | file reads 2 to 3 times slower than with `hostblk` (`scripts/bench-q35-disk.sh`, ARM), writes from level to 3 times slower; virtual machines only |
 | Network | already the guest's | `virtionet.device`, `realteknet.device`, `intelgigabit.device`, from here too | nothing |
-| Keyboard, mouse | `input` card, from UEFI or virtio-input | Neptune with `xhci.device`, `usb = guest` (`docs/usb.md`): runs in QEMU, x86 and ARM, also from here: boot menu, and booting from a USB stick | real hardware not tried |
+| Keyboard, mouse (PS/2) | `input` card, from UEFI | `ps2.resource`, `ps2 = guest` (`docs/ps2.md`): from here only, x86 in QEMU | real hardware not tried |
+| Keyboard, mouse (USB) | `input` card, from UEFI or virtio-input | Neptune with `xhci.device`, `usb = guest` (`docs/usb.md`): runs in QEMU, x86 and ARM, also from here: boot menu, and booting from a USB stick | real hardware not tried |
 | Display | `rtgboard` and the chipset display on UEFI's GOP | `virtiogfx.card` in QEMU | the chipset display of early boot has no card of its own to go to |
 
 Choosing drivers by PCI id, and not starting the others, would save the memory (about 700 KB). A driver that fails leaves no way back but the
@@ -177,6 +178,7 @@ PC yet. "Boots": from the board ROM, with Kickstart on the driver's disk.
 | `realteknet.device` (AmigaPorts) | MPL-2.0 | `c49e1e6` | runs, on an RTL8139 (`docs/realtek-network.md`) | the same |
 | `intelgigabit.device` (AmigaPorts) | MPL-2.0 | `6629239` | runs, on `e1000`, `e1000e` and `igb` (`docs/intel-network.md`) | the same |
 | `xhci.device` (AmigaPorts, rondoval), with Neptune 6.5 | GPL | `ea7ddee`, changed | boots, on `qemu-xhci`; runs on `nec-usb-xhci` too (`docs/usb.md`) | boots, on both |
+| `ps2.resource` (ours, not published yet) | MPL-2.0 | 1.0 | runs (`docs/ps2.md`) | no such controller |
 
 `scripts/build-amigaports-drivers.sh` and `build-virtiogfx-card.sh` build AmigaPorts' ones at these
 commits, `build-usb.sh` the USB one. Drivers for `prometheus.library` are in `docs/pci-library.md`.

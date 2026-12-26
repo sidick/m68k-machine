@@ -6126,6 +6126,7 @@ fn dt_good_blob() -> Vec<u8> {
         memory_count: 2,
         unannounced: None,
         pci: None,
+        i8042: None,
     };
     let mut buf = vec![0u8; MACHINE_TREE_MAX];
     let n = build_machine_tree(&desc, &mut buf).unwrap();

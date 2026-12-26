@@ -28,6 +28,7 @@ use alloc::vec::Vec;
 use core::ptr::{addr_of_mut, read_volatile, write_volatile};
 
 use machine_core::acpi::{find_ecam, EcamRegion, PhysRead};
+use machine_core::i8042::I8042;
 use machine_core::pci::{AccessWidth, Bdf, PciBackend};
 use machine_core::pci_ecam::{
     find_room, BridgeState, EcamBackend, HostLines, HostPorts, MemWindow, Mmio, PortBar,
@@ -634,6 +635,69 @@ pub fn usb_controller_behind(host: &mut EcamHost, handle: Handle) -> Option<(Bdf
         let kind = host.host_config_read(bdf, 0x09, AccessWidth::W8);
         (bdf, kind == XHCI)
     })
+}
+
+/// Whether `handle` is firmware's keyboard or mouse on the PC's PS/2 controller.
+pub fn is_ps2(handle: Handle) -> bool {
+    use uefi::proto::device_path::{DeviceSubType, DeviceType};
+    /// PNP03xx, a keyboard, and PNP0Fxx, a mouse, as ACPI packs such names.
+    const KINDS: [[u8; 3]; 2] = [[0xD0, 0x41, 0x03], [0xD0, 0x41, 0x0F]];
+    let Some(path) = device_path(handle) else {
+        return false;
+    };
+    // Firmware may put a node of its own after this one, or use the longer form, which has the
+    // name of a compatible device at byte 8.
+    let is_one = |node: &uefi::proto::device_path::DevicePathNode| {
+        let names: &[usize] = match node.full_type() {
+            (DeviceType::ACPI, DeviceSubType::ACPI) => &[0],
+            (DeviceType::ACPI, DeviceSubType::ACPI_EXPANDED) => &[0, 8],
+            _ => &[],
+        };
+        names.iter().any(|&at| {
+            node.data()
+                .get(at..at + 4)
+                .is_some_and(|id| KINDS.contains(&[id[0], id[1], id[3]]))
+        })
+    };
+    path.node_iter().any(is_one)
+}
+
+/// Take the PS/2 controller from firmware and give it to the guest. The error says why not;
+/// firmware then has it again.
+pub fn give_ps2(host: &mut EcamHost) -> Result<(), &'static str> {
+    let ports = host_ports().ok_or("this host has no such controller")?;
+    // Not only those that are a keyboard or a pointer: one may be the child of the device that
+    // the driver is on, and stopping it on the child stops nothing.
+    let mut handles =
+        boot::find_handles::<DevicePath>().map_err(|_| "firmware will not list its devices")?;
+    handles.retain(|&h| is_ps2(h));
+    let let_go = handles
+        .iter()
+        .all(|&h| match boot::disconnect_controller(h, None, None) {
+            Ok(()) => true,
+            // Nothing is on it, or it went away with its parent.
+            Err(e) => matches!(
+                e.status(),
+                uefi::Status::NOT_FOUND | uefi::Status::INVALID_PARAMETER
+            ),
+        });
+    let given = if let_go {
+        I8042::new(ports).ok_or("no controller answers at ports 0x60 and 0x64")
+    } else {
+        Err("firmware's driver would not let go of it")
+    };
+    match given {
+        Ok(controller) => {
+            host.set_i8042(controller);
+            Ok(())
+        }
+        Err(why) => {
+            for h in handles {
+                let _ = boot::connect_controller(h, &[], None, true);
+            }
+            Err(why)
+        }
+    }
 }
 
 /// The device path of the disk that `handle` is a partition of, or `None` if it is none.

@@ -818,12 +818,17 @@ fn boot_guest(
             use uefi::proto::console::pointer::{AbsolutePointer, Pointer};
             use uefi::proto::console::{serial::Serial, text::Input};
             let mut usb = Vec::new();
+            let mut ps2 = Vec::new();
             for handles in [
                 boot::find_handles::<Input>(),
                 boot::find_handles::<Pointer>(),
                 boot::find_handles::<AbsolutePointer>(),
             ] {
                 for h in handles.unwrap_or_default() {
+                    if cfg.guest_ps2 && pci::is_ps2(h) {
+                        ps2.push(h);
+                        continue;
+                    }
                     match pci::usb_controller_behind(host, h) {
                         Some((bdf, true)) if cfg.guest_usb => usb.push(bdf),
                         Some((bdf, false)) if cfg.guest_usb => {
@@ -882,6 +887,24 @@ fn boot_guest(
                 {
                     pci::take_back(Some(bdf));
                 }
+            }
+            if cfg.guest_ps2 {
+                let given = if split {
+                    pci::give_ps2(host)
+                } else {
+                    Err("the guest gets no PCI, and its ports with that")
+                };
+                print_line(&match given {
+                    Ok(()) => format!(
+                        "ps2 = guest: ports 0x60 and 0x64 are the guest's, with their interrupts; {}",
+                        match ps2.len() {
+                            // It may not have started one. If it did, both read the same bytes.
+                            0 => String::from("NO firmware driver was found on them"),
+                            n => format!("taken from {n} firmware device(s)"),
+                        }
+                    ),
+                    Err(why) => format!("ps2 = guest: NOT done, as {why}"),
+                });
             }
             let lost = if !split {
                 print_line("PCI: the bus could not be split safely (above) -- guest gets no PCI");

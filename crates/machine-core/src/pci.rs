@@ -202,6 +202,17 @@ pub trait PciBackend {
         false
     }
 
+    /// Whether the guest has the PC's PS/2 controller, at the ports it always has
+    /// ([`crate::i8042`]).
+    fn has_i8042(&self) -> bool {
+        false
+    }
+
+    /// Whether that controller asks for the guest's attention.
+    fn i8042_interrupt(&mut self) -> bool {
+        false
+    }
+
     /// Read from PCI I/O space, same contract as [`Self::mem_read`].
     fn port_read(&mut self, port: u16, width: AccessWidth) -> u32 {
         let _ = port;
