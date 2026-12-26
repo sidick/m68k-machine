@@ -139,6 +139,9 @@ fn run() -> Result<(), &'static str> {
     }
     if let Some(cd) = &mut iso {
         // After the bridge, whose ROM starts the CD's file system.
+        if modules.is_empty() {
+            warn!("The Amiga CANNOT use the CD, as its file system is in DRIVERS.ROM");
+        }
         machine = machine.with_hostblk_cd(1, cd);
     }
     let mut bus = Bus::new(machine);
@@ -170,7 +173,12 @@ fn iso(config: &Config) -> Option<MemoryCd<'static>> {
     };
     let cd = MemoryCd::new(data);
     match cd {
-        Some(_) => say!("{name}: a CD of {} MB", data.len() >> 20),
+        Some(ref cd) => {
+            say!("{name}: a CD of {} MB", data.len() >> 20);
+            if cd.is_cut_off() {
+                warn!("{name}: NOT complete, so files on the CD cannot be read");
+            }
+        }
         None => warn!("{name}: NOT used, as it is no image of a CD (ISO 9660)"),
     }
     cd

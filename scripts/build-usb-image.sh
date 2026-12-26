@@ -30,7 +30,7 @@ for var in KICKSTART HDF DRIVERS ISO; do
 done
 [ -z "${KICKSTART:-}" ] || extra+=(--extra "KICKSTART.ROM=$KICKSTART")
 [ -z "${DRIVERS:-}" ] || extra+=(--extra "DRIVERS.ROM=$DRIVERS")
-[ -z "${ISO:-}" ] || extra+=(--extra "AMIGA.ISO=$ISO" --esp-mib $((64 + ($(wc -c <"$ISO") >> 20) + 1)))
+[ -z "${ISO:-}" ] || extra+=(--extra "AMIGA.ISO=$ISO")
 [ -n "${HDF:-}" ] || [ -d "$TREE" ] || { echo "error: AROS tree $TREE not found" >&2; exit 1; }
 mkdir -p target/usb
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/usb-image.XXXXXX")"; trap 'rm -rf "$TMP"' EXIT
@@ -41,6 +41,10 @@ cp "${CONFIG:-vm/M68K.CFG}" "$TMP/M68K.CFG"
 if [ -n "${KICKSTART:-}" ] && [ -n "${DRIVERS:-}" ] && [ -z "${CONFIG:-}" ]; then
     printf '%s\n' "# The Amiga drives USB and the disks itself, with DRIVERS.ROM." "usb = guest" "disk = guest" >>"$TMP/M68K.CFG"
 fi
+
+# Room for a CD's image to be added later.
+MB=256
+[ -z "${ISO:-}" ] || MB=$((MB + ($(wc -c <"$ISO") >> 20) + 1))
 
 BUILD="${CARGO_TARGET_DIR:-target}"
 for triple in x86_64-unknown-uefi aarch64-unknown-uefi; do
@@ -53,7 +57,7 @@ fi
 python3 -I scripts/build-vm-image.py --visible \
     --efi-x64 "$BUILD/x86_64-unknown-uefi/release/board-qemu-q35.efi" \
     --efi-aa64 "$BUILD/aarch64-unknown-uefi/release/board-qemu-q35.efi" \
-    --rdb "$HDF" \
+    --rdb "$HDF" --esp-mib $MB \
     --extra "M68K.CFG=$TMP/M68K.CFG" \
     --extra "README.TXT=vm/README-USB.TXT" \
     --extra "LICENSES/NOTICE.TXT=vm/NOTICE.TXT" \

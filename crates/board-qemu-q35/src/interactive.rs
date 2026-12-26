@@ -328,7 +328,14 @@ fn read_iso(name: &str) -> Result<Option<&'static [u8]>, String> {
         }
     }
     match machine_core::block::MemoryCd::new(mem) {
-        Some(_) => Ok(Some(mem)),
+        Some(cd) => {
+            if cd.is_cut_off() {
+                print_line(&alloc::format!(
+                    "iso: {name}: NOT complete, so files on the CD cannot be read"
+                ));
+            }
+            Ok(Some(mem))
+        }
         None => Err(String::from("it is no image of a CD (ISO 9660)")),
     }
 }

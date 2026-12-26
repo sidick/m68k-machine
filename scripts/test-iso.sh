@@ -7,6 +7,8 @@
 # BOARD=pc (default) or q35. FIRMWARE=bios|uefi for pc; ARCH=aarch64 and ACCEL=hvf for q35.
 # DISK=guest (default) or host, for q35: who drives the hard disk.
 # CASE=boot. CASE=off: iso = no. CASE=bad: a file that is no ISO. With both the hard disk has to start.
+# CASE=nofs: drivers = no, so with nothing to read the CD (q35, and DISK=host). CASE=cut: an ISO that ends too early.
+# Both have to be reported.
 # ISO=FILE any bootable one with S/Startup-Sequence. Nothing depends on a certain version.
 # TIMEOUT= seconds. KEEP=DIR for the log. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
@@ -58,6 +60,8 @@ case "$CASE" in
     boot) ;;
     off) want=disk; echo "iso = no" >"$TMP/M68K.CFG" ;;
     bad) want=disk; head -c 3000000 /dev/urandom >"$TMP/cd.iso" ;;
+    nofs) want=disk DISK=host; echo "drivers = no" >"$TMP/M68K.CFG"; [ "$BOARD" = q35 ] || { echo "error: only for q35" >&2; exit 1; } ;;
+    cut) head -c 40000000 "$TMP/cd.iso" >"$TMP/cut.iso"; mv "$TMP/cut.iso" "$TMP/cd.iso" ;;
     *) echo "error: no CASE=$CASE" >&2; exit 1 ;;
 esac
 touch "$LOG" "$TMP/M68K.CFG"
@@ -89,6 +93,7 @@ fail() { echo "FAIL: $1 ($BOARD, $CASE)" >&2; grep -a "iso\|ISO\|hostblk\|CD\|ST
 for _ in $(seq "${TIMEOUT:-500}"); do
     ! grep -qa "ISO TEST OVER" "$HDF" || break
     kill -0 "$QPID" 2>/dev/null || break
+    [ "$CASE" != cut ] || ! grep -qa "NOT complete" "$LOG" || { echo "ALL PASS: ISO on $BOARD, case cut"; exit; }
     sleep 1
 done
 sleep 2
@@ -102,4 +107,8 @@ if [ "$want" = CD ]; then
     cmp "$TMP/original" "$TMP/copied" || fail "the copy is not the original"
 fi
 [ "$CASE" != bad ] || grep -qa "NOT used, as it is no image of a CD" "$LOG" || fail "the board did not say why"
+if [ "$CASE" = nofs ]; then
+    grep -qa "CANNOT use the CD" "$LOG" || fail "the board did not say that the CD is of no use"
+    grep -qa "the CD is NOT mounted" "$LOG" || fail "the boot ROM did not say so"
+fi
 echo "ALL PASS: ISO on $BOARD, case $CASE, started from the $booted"

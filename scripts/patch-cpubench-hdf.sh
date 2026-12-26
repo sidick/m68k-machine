@@ -16,7 +16,7 @@
 #
 # IMAGE LAYOUT (recorded, not assumed -- same note as
 # patch-virtionet-hdf.sh): nondistribution/m68k-machine.hdf is a PLAIN
-# FFS HDF, one volume "SYS", no RDB, so paths are used directly with no
+# FFS HDF, one volume "LiveWorkbench", no RDB, so paths are used directly with no
 # `open part=` indirection.
 
 set -euo pipefail

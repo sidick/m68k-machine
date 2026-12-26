@@ -995,6 +995,7 @@ fn boot_guest(
     // bus -- only for a Kickstart boot, so the AROS run CI asserts is
     // byte-for-byte what it was. The guest's pcie.library comes out of the
     // card's own board ROM; nothing is installed on the disk for it.
+    let has_bridge = ecam.is_some();
     if kickstart.is_some() {
         // The machine's own device tree (docs/devicetree-resource.md), generated from the
         // live map when the guest asks. Before the bridge, as Kickstart starts board ROMs in
@@ -1033,6 +1034,11 @@ fn boot_guest(
     if let Some(cd) = cd.as_mut() {
         machine_bus = machine_bus.with_hostblk_cd(1, cd);
         print_line("hostblk: unit 1 attached (the CD)");
+        if boot_modules.is_empty() || cfg.prometheus || !has_bridge {
+            print_line(
+                "iso: the Amiga CANNOT use the CD, as its file system is in DRIVERS.ROM, for pci = pcie",
+            );
+        }
     }
 
     if cfg.interactive {

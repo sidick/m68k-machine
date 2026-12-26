@@ -66,11 +66,12 @@ at the start for the boot menu.
 Install AmigaOS from its CD
 ---------------------------
 Copy the CD's image (an ISO file) to the first partition, next to KICKSTART.ROM
-and DRIVERS.ROM,
-with the name AMIGA.ISO. The Amiga then starts from it, before any hard disk.
+and DRIVERS.ROM, with the name AMIGA.ISO. The Amiga then starts from it, before
+any hard disk.
 All of it is read into memory first, which can take a while on a slow stick.
 When AmigaOS is installed, delete the file, or put "iso = no" into M68K.CFG.
-It needs DRIVERS.ROM and "interactive = yes". The Kickstart has to be one that goes with the CD, for an A1200.
+It needs "interactive = yes" there, as it comes. The Kickstart has to be one that
+goes with the CD, for an A1200.
 
 Disks
 -----

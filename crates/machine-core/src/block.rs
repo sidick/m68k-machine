@@ -57,6 +57,16 @@ impl<'a> MemoryCd<'a> {
         let is_iso = image.get(16 * 2048 + 1..)?.starts_with(b"CD001");
         is_iso.then_some(MemoryCd(image.as_chunks().0))
     }
+
+    /// Whether the volume is bigger than the image, as with one that was not copied to its end.
+    pub fn is_cut_off(&self) -> bool {
+        // The volume's size in blocks of 2048 bytes, at byte 80 of the descriptor.
+        let blocks = self
+            .0
+            .get(64)
+            .map_or(0, |s| u32::from_le_bytes([s[80], s[81], s[82], s[83]]));
+        u64::from(blocks) * 4 > self.sector_count()
+    }
 }
 
 impl BlockDevice for MemoryCd<'_> {
@@ -87,7 +97,11 @@ mod tests {
         assert!(MemoryCd::new(&image).is_none());
         assert!(MemoryCd::new(&image[..16 * 2048]).is_none());
         image[16 * 2048 + 1..][..5].copy_from_slice(b"CD001");
+        image[16 * 2048 + 80] = 18;
+        assert!(MemoryCd::new(&image).unwrap().is_cut_off());
+        image[16 * 2048 + 80] = 17;
         let mut cd = MemoryCd::new(&image).unwrap();
+        assert!(!cd.is_cut_off());
         // What is left at the end is no sector.
         assert_eq!(cd.sector_count(), 17 * 4);
         let mut buf = [0; SECTOR_BYTES];

@@ -463,6 +463,7 @@ SLOT_SIZE       equ     SLOT_OWNER+4
 * the numbers are exactly theirs, not independently derived).
 * ============================================================================
 _LVODisable     equ     -120
+_LVORawPutChar  equ     -516
 _LVOEnable      equ     -126
 _LVOAddIntServer equ    -168
 _LVOAllocMem    equ     -198
@@ -1735,7 +1736,7 @@ mount_cd:
         lea     FsResName(pc),a1
         jsr     _LVOOpenResource(a6)
         tst.l   d0
-        beq     .out
+        beq     .no_fs
         move.l  d0,a2
         jsr     _LVOForbid(a6)
         move.l  FSR_ENTRIES+LH_HEAD(a2),a2
@@ -1751,7 +1752,7 @@ mount_cd:
 .found:
         jsr     _LVOPermit(a6)            ; entries are never removed
         move.l  a2,d0
-        beq     .out
+        beq     .no_fs
 
         lea     CdEnv(pc),a0
         lea     MA_PARMPKT+PP_ENV(a4),a1
@@ -1843,6 +1844,16 @@ mount_cd:
 .out:
         rts
 
+.no_fs:
+        ; Say so, or nobody would know why there is no CD0.
+        lea     NoFsText(pc),a2
+.say:
+        moveq   #0,d0
+        move.b  (a2)+,d0
+        beq.s   .out
+        jsr     _LVORawPutChar(a6)
+        bra.s   .say
+
 *=============================================================================
 * Static data -- lives permanently in the board's own ROM window (this
 * file header explains why that needs no patching). Placed after all
@@ -1855,6 +1866,10 @@ DevName:
 
 DevIdString:
         dc.b    "hostblk.device 1.0 (2026)",0
+        even
+
+NoFsText:
+        dc.b    "hostblk: the CD is NOT mounted, as no file system for it (CD01) was started",10,0
         even
 
 FsResName:

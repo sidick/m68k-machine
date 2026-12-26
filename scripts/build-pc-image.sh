@@ -47,7 +47,8 @@ serial: yes
 END
 # An MBR, which UEFI takes too. FAT32 from 1 MiB on, marked active for the BIOSes that ask for that, and behind
 # it the Amiga disk, in a partition of the type that the Amiga's drivers look for (docs/boot-modules.md section 3).
-MB=64
+# Room for a CD's image to be added later.
+MB=256
 [ -z "${ISO:-}" ] || MB=$((MB + ($(wc -c <"$ISO") >> 20) + 1))
 rm -f "$OUT"
 python3 -I - "$OUT" $MB "$HDF" <<'END'
