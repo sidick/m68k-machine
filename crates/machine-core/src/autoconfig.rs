@@ -166,6 +166,11 @@ impl AutoConfig {
         Some(idx)
     }
 
+    /// Whether the chain takes one more board.
+    pub fn has_room(&self) -> bool {
+        self.specs.iter().any(|s| s.is_none())
+    }
+
     /// Where the OS put board `index`, if it has configured it yet.
     pub fn placement(&self, index: usize) -> Option<Configured> {
         self.placed.get(index).copied().flatten()

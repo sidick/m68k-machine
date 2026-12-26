@@ -47,10 +47,11 @@ the list. If `TIME` reads as 0 the board's own is not added, and all is as witho
 | Hosted runner, `--clock=SECONDS` | That, standing still, for runs that have to be the same (`--record`, `--replay`) | For this run only |
 | `board-qemu-virt`, the CI boot of the UEFI board | No board | |
 
-- The computer's clock is set only to a date from 2000 to 2099. Otherwise the log says `NOT set`.
+- The computer's clock is set only to a date from 2000 to 2077. Otherwise the log says `NOT set`.
 - **A clock that is set to UTC,** as Linux does it and Windows does not, shows UTC on the Amiga. The firmware rarely knows
   its time zone, and the Amiga has no way to be told. Setting the clock from the Amiga then changes it for that Linux too.
-- The century of a CMOS clock is taken to be this one. Where a PC keeps it differs, and only ACPI knows.
+- A CMOS clock has two digits for the year: 78 to 99 are taken as 1978 to 1999 (many PCs start at 1980 when the battery is
+  empty), the others as 2000 to 2077. Where a PC keeps the century differs, and only ACPI knows.
 
 ## 4. What others do, and why this is a board
 

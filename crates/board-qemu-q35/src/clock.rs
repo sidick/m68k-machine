@@ -24,7 +24,7 @@ impl TimeSource for FirmwareClock {
 
     fn set(&mut self, time: u32) {
         let Some(date) = Date::for_a_computer(time) else {
-            print_line("clock: NOT set, as the Amiga's date is not from 2000 to 2099");
+            print_line("clock: NOT set, as the Amiga's date is not from 2000 to 2077");
             return;
         };
         // What it says about its time zone stays.

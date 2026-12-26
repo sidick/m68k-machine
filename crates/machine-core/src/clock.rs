@@ -168,9 +168,9 @@ impl Date {
     }
 
     /// The date that the guest sets a computer's clock to: `None` before 2000, which is an Amiga
-    /// that does not know the time, and after 2099, which these clocks cannot tell.
+    /// that does not know the time, and after 2077, which a PC's two digits cannot tell.
     pub fn for_a_computer(time: u32) -> Option<Self> {
-        Some(Self::from_amiga(time)).filter(|d| (2000..2100).contains(&d.year))
+        Some(Self::from_amiga(time)).filter(|d| (2000..2078).contains(&d.year))
     }
 }
 
@@ -222,8 +222,12 @@ pub mod pc {
             h % 12 + if hour & PM != 0 { 12 } else { 0 }
         };
         Some(Date {
-            // Where the century is differs from PC to PC, if it is anywhere.
-            year: 2000 + u16::from(number(year)?),
+            // Where the century is differs from PC to PC, if it is anywhere. With an empty
+            // battery many PCs start at 1980.
+            year: match u16::from(number(year)?) {
+                y @ 78..=99 => 1900 + y,
+                y => 2000 + y,
+            },
             month: number(month)?,
             day: number(day)?,
             hour,
@@ -232,7 +236,7 @@ pub mod pc {
         })
     }
 
-    /// `date` is of this century ([`Date::for_a_computer`]).
+    /// `date` is one that two digits can tell ([`Date::for_a_computer`]).
     pub fn set(date: Date, read: impl FnOnce(u8) -> u8, mut write: impl FnMut(u8, u8)) {
         let mode = read(B);
         let number = |v: u8| match mode & BINARY != 0 {
@@ -332,6 +336,8 @@ mod tests {
         // BCD, 12 hours: 10 in the evening.
         let chip = [0x09, 0, 0x07, 0, 0x90, 0, 0, 0x26, 0x12, 0x26, 0, 0, 0, 0];
         assert_eq!(pc::now(|r| chip[r as usize]), Some(EVENING));
+        let empty = [0, 0, 0, 0, 0, 0, 0, 1, 1, 0x80, 0, 2, 0, 0];
+        assert_eq!(pc::now(|r| empty[r as usize]).unwrap().year, 1980);
         assert_eq!(pc::now(|_| 0xFF), None, "no clock there");
         let garbage = [0x7F, 0, 0x7F, 0, 0x7F, 0, 0, 0x7F, 0x7F, 0x7F, 0, 2, 0, 0];
         assert_eq!(pc::now(|r| garbage[r as usize]), None);

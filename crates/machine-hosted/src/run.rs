@@ -1259,6 +1259,12 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             "--record and --replay need a --clock=SECONDS that is the same each time".into(),
         );
     }
+    if args.clock.is_some() && !machine_bus.autoconfig.has_room() {
+        return setup_error(
+            console,
+            "--clock: there are too many other boards for one more".into(),
+        );
+    }
     let mut clock = args.clock.map(crate::clock::HostedClock::new);
     let machine_bus = match &mut clock {
         Some(clock) => {

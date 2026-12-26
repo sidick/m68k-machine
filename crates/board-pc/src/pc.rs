@@ -34,7 +34,7 @@ impl TimeSource for BatteryClock {
 
     fn set(&mut self, time: u32) {
         let Some(date) = Date::for_a_computer(time) else {
-            say!("clock: NOT set, as the Amiga's date is not from 2000 to 2099");
+            say!("clock: NOT set, as the Amiga's date is not from 2000 to 2077");
             return;
         };
         clock::pc::set(date, cmos_read, |register, value| {
