@@ -16,7 +16,7 @@ skipped forever while still reporting success.
 
 | File | What it is | Where it comes from |
 |---|---|---|
-| `m68k-machine.hdf` | Bootable AmigaOS 3.2.2 image: RDB, one `DH0` FFS partition, Picasso96 installed against the Graffity card | `tools/amibake/m68k-machine.toml`, built with [amibake](https://github.com/sidick/amibake) from licensed floppies — see `docs/storage.md` |
+| `m68k-machine.hdf` | Bootable AmigaOS 3.2.2 image: RDB, one `DH0` FFS partition, Picasso96 installed against the Graffity card | `tools/amibake/m68k-machine.toml`, built with [amibake](https://github.com/sidick/amibake) from licensed floppies, then `scripts/name-hdf.sh` — see `docs/storage.md` |
 | `A1200.47.115.rom` | Kickstart 3.2.2 for the A1200 | Cloanto Amiga Forever, or an image dumped from hardware you own |
 | `kickstart-3.1.rom` | Any Kickstart 3.1 image — 40.63 and 40.68 both shipped as 3.1, and the test asserts the major version rather than either one | as above |
 | `kickstart-3.2.rom` | Any Kickstart 3.2 image; 3.2, 3.2.1 and 3.2.2 all report version 47 | as above |

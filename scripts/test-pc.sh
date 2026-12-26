@@ -82,7 +82,7 @@ await() { # what, command...
 says() { grep -qa "$1" "$LOG"; }
 on_disk() {
     # The partition of the stick, as the disk that it is.
-    [ "$CASE" != stick ] || dd if="$IMG" of="$HDF" bs=1048576 skip=64 count=$(($(wc -c <nondistribution/m68k-machine.hdf) >> 20)) 2>/dev/null
+    [ "$CASE" != stick ] || dd if="$IMG" of="$HDF" bs=1048576 skip=256 count=$(($(wc -c <nondistribution/m68k-machine.hdf) >> 20)) 2>/dev/null
     "$XDFTOOL" -r "$HDF" list 2>/dev/null | grep -q "^ *$1 "
 }
 typed() { # a directory for the shell to make

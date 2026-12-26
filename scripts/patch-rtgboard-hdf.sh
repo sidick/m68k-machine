@@ -22,7 +22,7 @@
 #
 # IMAGE LAYOUT (recorded here, not assumed): nondistribution/
 # m68k-machine.hdf, as built by amibake, is an RDB disk with one FFS
-# partition, DH0, volume "SYS" (DOS3:ffs+intl) -- `rdbtool <hdf> info`
+# partition, DH0, volume "LiveWorkbench" (DOS3:ffs+intl) -- `rdbtool <hdf> info`
 # shows it. xdftool opens an RDB image's first partition by itself, so the
 # paths below (Devs/..., Libs/Picasso96/...) are used directly, with no
 # `open part=<name>` prefix; an image with several partitions would need

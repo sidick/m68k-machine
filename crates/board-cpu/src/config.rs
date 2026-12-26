@@ -18,3 +18,15 @@ pub fn flag(value: &str) -> Option<bool> {
         _ => None,
     }
 }
+
+/// `iso`: the name of the CD's image, or `None` for `no`. Without the setting it is [`ISO`], which
+/// need not be there.
+pub fn iso(value: &str) -> Option<&str> {
+    match flag(value) {
+        Some(yes) => yes.then_some(ISO),
+        None => Some(value),
+    }
+}
+
+/// The image of a CD that a board shows the guest, if it is beside `M68K.CFG`.
+pub const ISO: &str = "AMIGA.ISO";

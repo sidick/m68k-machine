@@ -29,7 +29,7 @@ The backup GPT is where the image ends, and not at the end of a bigger stick. ED
 
 ## The disks of the computer
 
-The stick's `M68K.CFG` has `disk_from = own`: the host serves only the Amiga disk on the stick itself. Without it a whole Amiga
+`ISO=FILE` puts the image of an AmigaOS CD on it, to start from (`docs/hostblk-protocol.md` §4a). The stick's `M68K.CFG` has `disk_from = own`: the host serves only the Amiga disk on the stick itself. Without it a whole Amiga
 disk in the computer would be taken first, as is meant for the VM image, and written to. `disk_from = any` allows that.
 With `own`, `KICKSTART.ROM` is looked for only on the stick as well, and not on other FAT volumes.
 

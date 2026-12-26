@@ -1094,7 +1094,7 @@ fn aros_68k_screenshot_shows_boot_screen_content_without_boot_media() {
 /// for margin clear of the capture boundary (same reasoning as the AROS
 /// test's frame-400-of-500 margin).
 /// Input reaches Intuition end to end: a scripted double-click on the
-/// `SYS` icon opens its drawer.
+/// `LiveWorkbench` icon opens its drawer.
 ///
 /// This exercises what a pointer move alone cannot -- button events, the
 /// full-held-state `ie_Qualifier` rule, and `IEQUALIFIER_RELATIVEMOUSE`
@@ -1106,7 +1106,7 @@ fn aros_68k_screenshot_shows_boot_screen_content_without_boot_media() {
 /// Coordinates are Intuition *screen* coordinates, which are not canvas
 /// pixels: this Workbench is hires, so `canvas_x = screen_x / 2 + 128`
 /// and `canvas_y = screen_y + 44`, derived by moving the pointer to two
-/// known positions and measuring where the sprite landed. The `SYS` icon
+/// known positions and measuring where the sprite landed. The `LiveWorkbench` icon
 /// sits at canvas (149, 117), hence screen (42, 73).
 #[test]
 #[ignore = "requires a user-supplied Kickstart ROM and HD image on disk; run with --ignored"]
@@ -1346,7 +1346,7 @@ fn kickstart_3_2_2_a1200_boots_from_hd_to_the_workbench_desktop() {
     assert!(
         non_background > 8_000,
         "expected a drawn Workbench desktop -- title bar, window and the \
-         RAM Disk and SYS icons -- got {non_background} non-background \
+         RAM Disk and LiveWorkbench icons -- got {non_background} non-background \
          pixels; see this test's doc comment"
     );
 
@@ -2854,6 +2854,7 @@ fn kickstart_3_2_2_a1200_boots_from_an_iso() {
     let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
     let (disk, cd) = (path("disk.hdf"), path("cd.iso"));
     let (data_cd, other_cd) = (path("data.iso"), path("other.iso"));
+    let log = path("serial.log");
     std::fs::write(&cd, &iso_image).unwrap();
     let mut without = iso_image.clone();
     let system_id = 16 * 2048 + 8;
@@ -2882,8 +2883,13 @@ fn kickstart_3_2_2_a1200_boots_from_an_iso() {
             "--hostblk-writable",
             "--max-frames",
             "1500",
+            "--serial-log",
+            &log,
         ])
         .unwrap();
+        // Copied in all cases but the one without a file system.
+        let serial = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(serial.contains("the CD is NOT mounted"), !copied);
         let context = format!("{cd}, {modules}: {status:?}\n{stdout}");
         assert_eq!(xdftool_read(&disk, "booted"), booted, "{context}");
         if copied {
@@ -4200,7 +4206,7 @@ fn kickstart_3_2_2_a1200_boots_from_hd_to_the_workbench_desktop_fixed_mode() {
     assert!(
         non_background > 8_000,
         "expected a drawn Workbench desktop -- title bar, window and the \
-         RAM Disk and SYS icons -- got {non_background} non-background pixels"
+         RAM Disk and LiveWorkbench icons -- got {non_background} non-background pixels"
     );
 
     let mut colours: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();

@@ -46,6 +46,7 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
   binaries are committed (see each script's verification steps).
 - Test boot images: built by amibake
   (`~/src/amibake/.venv/bin/amibake build tools/amibake/m68k-machine.toml`)
+  and then `scripts/name-hdf.sh` (names the volume LiveWorkbench)
   into `nondistribution/` (licensed media, git-ignored; real-ROM tests
   skip cleanly when absent — see `nondistribution/README.md`). Extra
   files for specific test images are added **post-generation** via

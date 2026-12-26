@@ -54,7 +54,7 @@ put above 4 GiB (QEMU's UEFI does that to the USB controller) is moved down, amo
   with one of those. The processor has to be a 64-bit one.
 - Nothing is said on the screen if there is no framebuffer of 32 bits per pixel, or before the loader starts the board.
 - An exception that comes from a full stack restarts the PC, as there is no second stack to report it on.
-- Disks, USB and PS/2 are always the Amiga's. There is no `hostblk` and no AROS. `M68K.CFG` (section 5) cannot change that.
+- Disks, USB and PS/2 are always the Amiga's. There is no AROS, and `hostblk` only for a CD (`docs/hostblk-protocol.md` §4a). `M68K.CFG` (section 5) cannot change that.
 - ARM64: Limine starts there too, from UEFI only. Port I/O, the PC's timer and the page tables are x86's here.
 - The target has no floating-point registers enabled. `m68k-vp` computes in software anyway. Speed was not measured.
 
@@ -70,6 +70,7 @@ partition table is an MBR, for old BIOSes; UEFI takes it too. The stick has to b
 |---|---|
 | `drivers = no` | `DRIVERS.ROM` is left alone |
 | `module = NAME` | One more driver or set, or another in place of one with that name. `limine.conf` needs a `module_path` line for it: the loader reads the files, and the board has no file system |
+| `iso = NAME`, `iso = no` | The image of a CD. Without the line it is `AMIGA.ISO`, if that is there, with no `module_path`; another name needs one. `ISO=FILE scripts/build-pc-image.sh` puts one on the stick |
 | `interrupts = lines` | Every card is taken for one older than PCI 2.3 |
 | `fast_ram = board` | A Zorro board. `xhci.device` and `nvme.device` do not work with that (`docs/pcie-library.md` §15), so not from the stick |
 
