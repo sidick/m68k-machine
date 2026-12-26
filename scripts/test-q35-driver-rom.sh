@@ -9,6 +9,7 @@
 # CASE=plain: none of that hardware is the guest's, and the host serves the disk: the set must do no harm.
 # CASE=off: the same with drivers = no, so nothing is started.
 # CASE=damaged: the set ends too early, and disk = guest: the host must serve the disk after all.
+# CASE=empty: the same with an empty file.
 #
 # ARCH=aarch64 for the ARM board, where sata.device finds no disk (docs/boot-modules.md section 5), so
 # that one is left out. ACCEL=hvf. TIMEOUT= seconds. KEEP=DIR for the logs. PINGS=100.
@@ -26,7 +27,7 @@ STRESS=nondistribution/emu68/SanaStress-realteknet CASE="${CASE:-all}" PINGS="${
 for f in "$ROM" nondistribution/m68k-machine.hdf "$SET" "$STRESS" "$RDBTOOL"; do
     [ -f "$f" ] || { echo "error: $f not found; see the top of $0" >&2; exit 1; }
 done
-case "$CASE" in all | plain | off | damaged) ;; *) echo "error: no CASE=$CASE" >&2; exit 1 ;; esac
+case "$CASE" in all | plain | off | damaged | empty) ;; *) echo "error: no CASE=$CASE" >&2; exit 1 ;; esac
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-q35-driver-rom.XXXXXX")"
 QPID=
@@ -74,9 +75,10 @@ case "$CASE" in
             -netdev user,id=n2 -device rtl8139,netdev=n2,romfile=
             -netdev user,id=n3 -device e1000e,netdev=n3,romfile=) ;;
     off) echo "drivers = no" >>"$TMP/M68K.CFG" ;;
-    damaged)
+    damaged | empty)
         echo "disk = guest" >>"$TMP/M68K.CFG"
-        head -c 300000 "$SET" >"$TMP/files/DRIVERS.ROM" ;;
+        : >"$TMP/files/DRIVERS.ROM"
+        [ "$CASE" = empty ] || head -c 300000 "$SET" >"$TMP/files/DRIVERS.ROM" ;;
 esac
 LOG="$TMP/serial.log"
 ESP_FILE="$TMP/files" M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" BUILD_PROFILE=release E1000E=no \
@@ -96,7 +98,7 @@ fail() { echo "FAIL: $1" >&2; grep -a "storage:\|M68K.CFG\|hostblk" "$LOG" | cut
 "$XDFTOOL" -r "$HDF" read info.log "$TMP/info.log" >/dev/null 2>&1 || fail "nothing booted"
 cat "$TMP/info.log"
 grep -qa "SET TEST OVER" "$HDF" || fail "the test did not end"
-if [ "$CASE" = off ] || [ "$CASE" = damaged ]; then
+if [ "$CASE" != all ] && [ "$CASE" != plain ]; then
     [ -z "$(guest)" ] || fail "a driver was started"
 else
     # usbromstart has nothing to return, and the log says so.
@@ -111,7 +113,7 @@ if [ "$CASE" = all ]; then
 else
     grep -qa "hostblk: unit 0 attached" "$LOG" || fail "the host did not serve the disk"
 fi
-[ "$CASE" != damaged ] || grep -qa "NOT loaded: it is a damaged set" "$LOG" || fail "the board did not say that the set is damaged"
+[[ "$CASE" != damaged && "$CASE" != empty ]] || grep -qa "NOT loaded: it is a damaged set" "$LOG" || fail "the board did not say that the set is damaged"
 for d in ${DISKS[@]+"${DISKS[@]}"}; do
     "$XDFTOOL" -r "$TMP/$d.hdf" open part="${d}0" + read back "$TMP/back" >/dev/null || fail "$d: no copy"
     cmp "$TMP/data" "$TMP/back" || fail "$d: the copy is not the original"

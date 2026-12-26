@@ -117,7 +117,7 @@ disks: `--virtio-disk FILE`, for `virtioblk.device` (`docs/virtio-disk.md`).
 - `scripts/test-q35-driver-rom.sh`: the whole set at once, x86 and ARM. Disks on virtio (booted from), SATA (not
   on ARM), NVMe and USB each copy a file; pings go through a virtio, a Realtek and an Intel network card; no
   driver is on the Amiga's disk, and all of it works again after a restart. `CASE=plain` has none of that hardware,
-  `CASE=off` is `drivers = no`, and with `CASE=damaged` the host serves the disk instead.
+  `CASE=off` is `drivers = no`, and with `CASE=damaged` and `CASE=empty` the host serves the disk instead.
 - `scripts/test-q35-usb-boot.sh`: eight modules, Neptune and `xhci.device`, and the Amiga boots from a USB
   stick (`docs/usb.md` section 2).
 - `scripts/test-q35-blank-disk.sh`: a second SATA disk with nothing on it. AmiPart, run on the

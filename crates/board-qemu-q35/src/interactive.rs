@@ -124,7 +124,7 @@ impl Config {
                     (cfg.disk_writable, cfg.guest_disk) = (true, false);
                 }
                 ("disk", "guest", _) => cfg.guest_disk = true,
-                ("module", path, _) => cfg.add_module(&mut fs, path),
+                ("module", path, _) => cfg.add_module(&mut fs, path, false),
                 ("drivers", _, Some(f)) => use_set = f,
                 ("disk", "read-only" | "readonly" | "ro", _) => {
                     (cfg.disk_writable, cfg.guest_disk) = (false, false);
@@ -159,7 +159,7 @@ impl Config {
                 // What the configuration names comes after the set, or in place of its own.
                 _ => {
                     let named = core::mem::take(&mut cfg.modules);
-                    cfg.add_module(&mut fs, "\\DRIVERS.ROM");
+                    cfg.add_module(&mut fs, "\\DRIVERS.ROM", true);
                     for module in named {
                         cfg.put_module(module);
                     }
@@ -200,11 +200,11 @@ impl Config {
         cfg
     }
 
-    /// A driver, or a set of them.
-    fn add_module(&mut self, fs: &mut uefi::fs::FileSystem, path: &str) {
+    /// A driver, or a set of them. With `set` it has to be one: an empty file is no driver.
+    fn add_module(&mut self, fs: &mut uefi::fs::FileSystem, path: &str, set: bool) {
         use machine_core::bootmod;
         let why = match read_module(fs, path) {
-            Ok((name, data)) if !bootmod::is_set(&data) => {
+            Ok((name, data)) if !set && !bootmod::is_set(&data) => {
                 let size = data.len();
                 print_line(&alloc::format!("M68K.CFG: module {path:?}: {size} bytes"));
                 return self.put_module((name, data));
