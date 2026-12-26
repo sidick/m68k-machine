@@ -662,15 +662,23 @@ pub fn is_ps2(handle: Handle) -> bool {
     path.node_iter().any(is_one)
 }
 
-/// Take the PS/2 controller from firmware, whose devices on it are `handles`, and give it to
-/// the guest. The error says why not; firmware then has it again.
-pub fn give_ps2(host: &mut EcamHost, handles: &[Handle]) -> Result<(), &'static str> {
+/// Take the PS/2 controller from firmware and give it to the guest. The error says why not;
+/// firmware then has it again.
+pub fn give_ps2(host: &mut EcamHost) -> Result<(), &'static str> {
     let ports = host_ports().ok_or("this host has no such controller")?;
+    // Not only those that are a keyboard or a pointer: one may be the child of the device that
+    // the driver is on, and stopping it on the child stops nothing.
+    let mut handles = boot::find_handles::<DevicePath>().unwrap_or_default();
+    handles.retain(|&h| is_ps2(h));
     let let_go = handles
         .iter()
         .all(|&h| match boot::disconnect_controller(h, None, None) {
             Ok(()) => true,
-            Err(e) => e.status() == uefi::Status::NOT_FOUND,
+            // Nothing is on it, or it went away with its parent.
+            Err(e) => matches!(
+                e.status(),
+                uefi::Status::NOT_FOUND | uefi::Status::INVALID_PARAMETER
+            ),
         });
     let given = if let_go {
         I8042::new(ports).ok_or("no controller answers at ports 0x60 and 0x64")
@@ -683,7 +691,7 @@ pub fn give_ps2(host: &mut EcamHost, handles: &[Handle]) -> Result<(), &'static 
             Ok(())
         }
         Err(why) => {
-            for &h in handles {
+            for h in handles {
                 let _ = boot::connect_controller(h, &[], None, true);
             }
             Err(why)

@@ -890,7 +890,7 @@ fn boot_guest(
             }
             if cfg.guest_ps2 {
                 let given = if split {
-                    pci::give_ps2(host, &ps2)
+                    pci::give_ps2(host)
                 } else {
                     Err("the guest gets no PCI, and its ports with that")
                 };
