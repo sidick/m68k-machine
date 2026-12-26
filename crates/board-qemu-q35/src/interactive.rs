@@ -32,12 +32,14 @@ use board_cpu::config;
 use board_cpu::paced::Host;
 use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::input::button;
+use machine_core::iso::{find_kickstart, Found, KICKSTART_SIZE};
 use machine_core::render::{DisplayLayout, Renderer};
 use machine_core::MachineBus;
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
 use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput};
 use uefi::proto::console::pointer::{AbsolutePointer, Pointer};
 use uefi::proto::console::text::{Key, ScanCode};
+use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, RegularFile};
 
 use super::print_line;
 use super::sleep::Sleeper;
@@ -287,10 +289,16 @@ pub fn load_iso(cfg: &Config) -> Option<&'static [u8]> {
     }
 }
 
-fn read_iso(name: &str) -> Result<Option<&'static [u8]>, String> {
-    use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode};
+fn says(what: &str, e: uefi::Error) -> String {
+    alloc::format!("{what} ({:?})", e.status())
+}
+
+/// Do something with a file on the ESP and its size. `None` if it is not there.
+fn with_file<T>(
+    name: &str,
+    then: impl FnOnce(RegularFile, usize) -> Result<T, String>,
+) -> Result<Option<T>, String> {
     use uefi::Status;
-    let says = |what: &str, e: uefi::Error| alloc::format!("{what} ({:?})", e.status());
     let path = uefi::CString16::try_from(name.replace('/', "\\").as_str())
         .map_err(|e| alloc::format!("that is no file name ({e:?})"))?;
     let mut sfs = boot::get_image_file_system(boot::image_handle())
@@ -313,6 +321,14 @@ fn read_iso(name: &str) -> Result<Option<&'static [u8]>, String> {
     if size == 0 {
         return Err(String::from("it is empty"));
     }
+    then(file, size).map(Some)
+}
+
+fn read_iso(name: &str) -> Result<Option<&'static [u8]>, String> {
+    with_file(name, |file, size| read_whole_iso(name, file, size))
+}
+
+fn read_whole_iso(name: &str, mut file: RegularFile, size: usize) -> Result<&'static [u8], String> {
     print_line(&alloc::format!("iso: {name}: reading {} MB...", size >> 20));
     let mem = super::fast_ram::pages(size, false)
         .ok_or_else(|| alloc::format!("there is no room for its {} MB", size >> 20))?;
@@ -334,10 +350,124 @@ fn read_iso(name: &str) -> Result<Option<&'static [u8]>, String> {
                     "iso: {name}: NOT complete, so files on the CD cannot be read"
                 ));
             }
-            Ok(Some(mem))
+            Ok(mem)
         }
         None => Err(String::from("it is no image of a CD (ISO 9660)")),
     }
+}
+
+/// The Kickstart on the CD, for a user who has put only that on the stick. With `iso = no` too,
+/// which is only about starting from the CD. Only the CD's directories and that file are read.
+/// It is written beside the CD as `KICKSTART.ROM`, so that the CD can go once AmigaOS is installed.
+pub fn kickstart_from_iso(cfg: &Config) -> Option<Vec<u8>> {
+    if !cfg.interactive {
+        return None;
+    }
+    let name = cfg.iso.as_deref().unwrap_or(config::ISO);
+    let (found, rom) = match find_on_iso(name) {
+        Ok(found) => found?,
+        Err(why) => {
+            print_line(&alloc::format!(
+                "iso: {name}: NO Kickstart from it, as {why}"
+            ));
+            return None;
+        }
+    };
+    print_line(&alloc::format!(
+        "Kickstart: {}.{} from {name}, where it is {}",
+        found.rev.0,
+        found.rev.1,
+        found.name()
+    ));
+    print_line(&match keep_kickstart(&rom) {
+        Ok(()) => String::from("Kickstart: written to \\KICKSTART.ROM for the next starts"),
+        Err(why) => alloc::format!(
+            "Kickstart: NOT written to \\KICKSTART.ROM, as {why} -- it comes from {name} each time"
+        ),
+    });
+    Some(rom)
+}
+
+/// Say so if the CD has another Kickstart than the one that is used.
+pub fn compare_kickstart(cfg: &Config, used: &[u8]) {
+    let name = cfg.iso.as_deref().unwrap_or(config::ISO);
+    if !cfg.interactive {
+        return;
+    }
+    let (Ok(Some((found, _))), Some(own)) = (find_on_iso(name), machine_core::rom::identify(used))
+    else {
+        return;
+    };
+    if found.rev != own.rev {
+        print_line(&alloc::format!(
+            "Kickstart: \\KICKSTART.ROM is {}.{}, and the one on {name} {}.{}: remove the file to use that",
+            own.rev.0, own.rev.1, found.rev.0, found.rev.1
+        ));
+    }
+}
+
+fn find_on_iso(name: &str) -> Result<Option<(Found, Vec<u8>)>, String> {
+    with_file(name, |mut file, size| {
+        let mut rom = alloc::vec![0; KICKSTART_SIZE];
+        let read = |at: u64, buf: &mut [u8]| {
+            // UEFI takes a position past the end, and the highest number for the end itself.
+            if at >= size as u64 || file.set_position(at).is_err() {
+                return false;
+            }
+            let mut done = 0;
+            while done < buf.len() {
+                match file.read(&mut buf[done..]) {
+                    Ok(n) if n > 0 => done += n,
+                    _ => return false,
+                }
+            }
+            true
+        };
+        let whole = (&mut rom[..]).try_into().expect("it has that size");
+        let found = find_kickstart(read, whole)?;
+        Ok((found, rom))
+    })
+}
+
+/// Written and read again, as a stick can be full or worse. What is wrong is not left there.
+fn keep_kickstart(rom: &[u8]) -> Result<(), String> {
+    let mut sfs = boot::get_image_file_system(boot::image_handle())
+        .map_err(|e| says("the volume cannot be opened", e))?;
+    let mut root = sfs
+        .open_volume()
+        .map_err(|e| says("the volume cannot be opened", e))?;
+    let path = uefi::cstr16!("\\KICKSTART.ROM");
+    // The user's own, if it is one that could not be read, stays.
+    if !matches!(root.open(path, FileMode::Read, FileAttribute::empty()),
+        Err(e) if e.status() == uefi::Status::NOT_FOUND)
+    {
+        return Err(String::from("a file is there that is of no use: remove it"));
+    }
+    let mut file = root
+        .open(path, FileMode::CreateReadWrite, FileAttribute::empty())
+        .map_err(|e| says("the file cannot be made", e))?
+        .into_regular_file()
+        .ok_or("that is a directory")?;
+    let written = (|| {
+        file.write(rom)
+            .map_err(|e| says("it cannot be written", e.to_err_without_payload()))?;
+        file.flush().map_err(|e| says("it cannot be written", e))?;
+        file.set_position(0)
+            .map_err(|e| says("it cannot be read again", e))?;
+        let mut again = alloc::vec![0; rom.len()];
+        let n = file
+            .read(&mut again)
+            .map_err(|e| says("it cannot be read again", e.to_err_without_payload()))?;
+        if n == rom.len() && again == rom {
+            Ok(())
+        } else {
+            Err(String::from("it was not the same when read again"))
+        }
+    })();
+    if written.is_err() && file.delete().is_err() {
+        print_line("Kickstart: a bad \\KICKSTART.ROM is left there: REMOVE IT");
+    }
+    written
 }
 
 fn read_module(fs: &mut uefi::fs::FileSystem, path: &str) -> Result<(String, Vec<u8>), String> {

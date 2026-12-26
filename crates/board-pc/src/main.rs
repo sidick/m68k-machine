@@ -19,6 +19,7 @@ mod pc;
 mod pci;
 mod screen;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -31,8 +32,9 @@ use board_cpu::paced::{self, Host};
 use board_cpu::{Bus, Cpu, Exit, Storage};
 use config::Config;
 use machine_core::block::MemoryCd;
+use machine_core::iso::{find_kickstart, KICKSTART_SIZE};
 use machine_core::pcibridge::Personality;
-use machine_core::{bootmod, fdt, MachineBus, CHIP_RAM_SIZE};
+use machine_core::{bootmod, fdt, rom, MachineBus, CHIP_RAM_SIZE};
 
 /// Started where there is no `KICKSTART.ROM`. Free to give away (`assets/aros/PROVENANCE.md`).
 static AROS_ROM: &[u8] = include_bytes!("../../../assets/aros/aros-amiga-m68k-rom.bin");
@@ -106,17 +108,10 @@ fn run() -> Result<(), &'static str> {
     let mut clock = pc::Clock::new().ok_or("the PC has no clock that runs")?;
     say!("processor clock: {} MHz", clock.hz() / 1_000_000);
 
-    let kickstart = limine::file("KICKSTART.ROM");
-    match kickstart {
-        Some(rom) => say!("KICKSTART.ROM: {} bytes", rom.len()),
-        None => say!("KICKSTART.ROM: not there, so this starts AROS"),
-    }
+    let kickstart = kickstart(&config);
     let modules = modules(&config);
     // As on the UEFI board: a CD of AmigaOS is for a Kickstart.
     let mut iso = kickstart.and_then(|_| iso(&config));
-    if kickstart.is_none() && limine::file(ISO).is_some() {
-        warn!("{ISO}: NOT used, as it needs a KICKSTART.ROM beside it");
-    }
     let mut host = pci::guest_bus(irq::messages(), config.old_cards);
     clock.rest();
 
@@ -175,6 +170,59 @@ fn run() -> Result<(), &'static str> {
 }
 
 /// The CD's image, which the boot loader has read into memory (`docs/hostblk-protocol.md` §4a).
+/// The user's Kickstart, or else the one on the CD. With `iso = no` too, which is only about
+/// starting from the CD. `None` starts AROS.
+fn kickstart(config: &Config) -> Option<&'static [u8]> {
+    let file = limine::file("KICKSTART.ROM");
+    let path = config.iso.unwrap_or(ISO);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let on_cd = limine::file(name).map(|image| {
+        let mut rom = vec![0; KICKSTART_SIZE].into_boxed_slice();
+        let read = |at: u64, buf: &mut [u8]| {
+            let at = usize::try_from(at).unwrap_or(usize::MAX);
+            let from = image.get(at..).and_then(|i| i.get(..buf.len()));
+            from.map(|from| buf.copy_from_slice(from)).is_some()
+        };
+        let whole = (&mut rom[..]).try_into().expect("it has that size");
+        find_kickstart(read, whole).map(|found| (found, rom))
+    });
+    match (file, on_cd) {
+        (Some(rom), on_cd) => {
+            say!("KICKSTART.ROM: {} bytes", rom.len());
+            if let (Some(Ok((found, _))), Some(own)) = (on_cd, rom::identify(rom)) {
+                if found.rev != own.rev {
+                    say!(
+                        "    It is {}.{}, and the one on {name} {}.{}: remove the file to use that",
+                        own.rev.0,
+                        own.rev.1,
+                        found.rev.0,
+                        found.rev.1
+                    );
+                }
+            }
+            Some(rom)
+        }
+        (None, Some(Ok((found, rom)))) => {
+            say!(
+                "KICKSTART.ROM: not there, so it is {} from {name}, {}.{}",
+                found.name(),
+                found.rev.0,
+                found.rev.1
+            );
+            Some(Box::leak(rom))
+        }
+        (None, Some(Err(why))) => {
+            warn!("{name}: NO Kickstart from it, as {why}");
+            say!("KICKSTART.ROM: not there, so this starts AROS");
+            None
+        }
+        (None, None) => {
+            say!("KICKSTART.ROM: not there, so this starts AROS");
+            None
+        }
+    }
+}
+
 fn iso(config: &Config) -> Option<MemoryCd<'static>> {
     let path = config.iso?;
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);

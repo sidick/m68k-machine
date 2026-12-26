@@ -393,7 +393,12 @@ fn main() -> Status {
         }
     }
 
-    boot_guest(load_kickstart(cfg.own_disk), ecam, &cfg);
+    let mut kickstart = load_kickstart(cfg.own_disk);
+    match &kickstart {
+        Some(rom) => interactive::compare_kickstart(&cfg, rom),
+        None => kickstart = interactive::kickstart_from_iso(&cfg),
+    }
+    boot_guest(kickstart, ecam, &cfg);
 
     // Nothing left to do: park the core. The CI/dev harness kills QEMU
     // once it has seen the marker line above rather than waiting for this

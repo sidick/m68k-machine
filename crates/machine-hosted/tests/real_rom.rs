@@ -6187,6 +6187,27 @@ fn aros_68k_is_told_of_fast_ram_without_a_board() {
     }
 }
 
+/// The boards take the A1200's Kickstart from the CD of AmigaOS if there is no other. Of any CD: it
+/// goes by names and the ROM's header.
+#[test]
+#[ignore = "requires a user-supplied AmigaOS CD image on disk; run with --ignored"]
+fn the_amigaos_cd_has_a_kickstart_that_is_found() {
+    use machine_core::iso::{find_kickstart, KICKSTART_SIZE};
+    let cd = fixture("M68K_TEST_ISO", "AmigaOS3.2CD.iso");
+    if !have_fixtures(&[&cd]) {
+        return;
+    }
+    let image = std::fs::read(&cd).unwrap();
+    let mut rom = vec![0; KICKSTART_SIZE];
+    let read = |at: u64, buf: &mut [u8]| {
+        let from = image.get(at as usize..).and_then(|i| i.get(..buf.len()));
+        from.map(|from| buf.copy_from_slice(from)).is_some()
+    };
+    let found = find_kickstart(read, (&mut rom[..]).try_into().unwrap()).unwrap();
+    eprintln!("{} {:?}", found.name(), found.rev);
+    assert!(found.rev.0 >= 47, "{found:?}");
+}
+
 /// `blob` with an `FDT_NOP` before the root's `BEGIN_NODE` and another after
 /// the root's (empty, one-longword) name, header fixed up to match.
 fn with_nops_around_the_root(blob: &[u8]) -> Vec<u8> {

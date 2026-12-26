@@ -4,7 +4,7 @@
 
 `.github/workflows/nightly.yml` makes `m68k-machine-usb.img` (`docs/usb-image.md`) from `main` each night on which it has changed, starts
 it in QEMU, and puts it into the pre-release `nightly`, in place of the last one. Nothing licensed is on it: it starts
-AROS, and AmigaOS once the user has copied `KICKSTART.ROM` and `AMIGA.ISO` to its first partition.
+AROS, and AmigaOS once the user has copied the image of its CD to the first partition as `AMIGA.ISO`.
 
 ## What CI cannot make
 

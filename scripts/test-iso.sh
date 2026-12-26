@@ -10,7 +10,9 @@
 # CASE=nofs: drivers = no, so with nothing to read the CD (q35, and DISK=host). CASE=cut: an ISO that ends too early.
 # Both have to be reported.
 # IMAGE=FILE: a finished public image (docs/nightly-images.md) as a USB stick, to which only the Kickstart and the ISO are
-# copied, as its user would. Settings and drivers are the image's own. CASE=boot only, and DISK= does nothing.
+# copied, as its user would. Settings and drivers are the image's own. CASE=boot and off only, and DISK= does nothing.
+# KICKSTART_ROM=cd, with IMAGE=: only the ISO is copied, and the board has to take the Kickstart from it. From UEFI it also
+# has to leave it on the stick, and the hard disk has to start with that once the ISO is gone.
 # ISO=FILE any bootable one with S/Startup-Sequence. Nothing depends on a certain version.
 # TIMEOUT= seconds. KEEP=DIR for the log. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
@@ -20,7 +22,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 xdf_find
 BOARD="${BOARD:-pc}" CASE="${CASE:-boot}" DISK="${DISK:-guest}" ISO="${ISO:-nondistribution/AmigaOS3.2CD.iso}"
 ROM="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}"
-for f in "$ISO" "$ROM" nondistribution/DRIVERS.ROM nondistribution/m68k-machine.hdf; do
+for f in "$ISO" $([ "$ROM" = cd ] || echo "$ROM") nondistribution/DRIVERS.ROM nondistribution/m68k-machine.hdf; do
     [ -f "$f" ] || { echo "error: $f not found; see the top of $0" >&2; exit 1; }
 done
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-iso.XXXXXX")" QPID=
@@ -69,11 +71,20 @@ esac
 touch "$LOG" "$TMP/M68K.CFG"
 
 if [ -n "${IMAGE:-}" ]; then
-    [ "$CASE" = boot ] || { echo "error: IMAGE= is for CASE=boot" >&2; exit 1; }
-    cp "$IMAGE" "$TMP/pc.img"
-    MTOOLS_SKIP_CHECK=1 mcopy -i "$TMP/pc.img@@1M" "$ROM" ::/KICKSTART.ROM
-    MTOOLS_SKIP_CHECK=1 mcopy -i "$TMP/pc.img@@1M" "$TMP/cd.iso" ::/AMIGA.ISO
+    [ "$CASE" = boot ] || [ "$CASE" = off ] || { echo "error: IMAGE= is for CASE=boot and off" >&2; exit 1; }
+    cat "$IMAGE" >"$TMP/pc.img" # macOS's cp can go on for ever with a file that has holes
+    export MTOOLS_SKIP_CHECK=1
+    [ "$ROM" = cd ] || mcopy -i "$TMP/pc.img@@1M" "$ROM" ::/KICKSTART.ROM
+    mcopy -i "$TMP/pc.img@@1M" "$TMP/cd.iso" ::/AMIGA.ISO
+    if [ "$CASE" = off ]; then
+        mtype -i "$TMP/pc.img@@1M" ::/M68K.CFG >"$TMP/all.cfg"
+        echo "iso = no" >>"$TMP/all.cfg"
+        mcopy -o -i "$TMP/pc.img@@1M" "$TMP/all.cfg" ::/M68K.CFG
+    fi
+elif [ "$ROM" = cd ]; then
+    echo "error: KICKSTART_ROM=cd is for IMAGE=" >&2; exit 1
 fi
+start() {
 if [ "$BOARD" = pc ]; then
     [ -n "${IMAGE:-}" ] || OUT="$TMP/pc.img" HDF=none ISO="$TMP/cd.iso" KICKSTART="$ROM" CONFIG="$TMP/M68K.CFG" \
         LIMINE=yes DRIVERS=nondistribution/DRIVERS.ROM scripts/build-usb-image.sh >/dev/null
@@ -92,7 +103,7 @@ elif [ -n "${IMAGE:-}" ]; then
     more=(-device ahci,id=sata -device ide-hd,drive=boot,bus=sata.0)
     # sata.device finds no disk on QEMU's ARM board (docs/boot-modules.md section 5), nor has that a display.
     [ "${ARCH:-}" != aarch64 ] || more=(-device virtio-blk-pci,drive=boot -device ramfb)
-    ESP_DISK=none BUILD_PROFILE=release E1000E=no ./scripts/run-qemu-q35.sh -m 1024 -device qemu-xhci,id=usb \
+    KICKSTART_ROM= ESP_DISK=none BUILD_PROFILE=release E1000E=no ./scripts/run-qemu-q35.sh -m 1024 -device qemu-xhci,id=usb \
         -drive "file=$TMP/pc.img,if=none,id=stick,format=raw" -device usb-storage,bus=usb.0,drive=stick,bootindex=0 \
         -device usb-kbd,bus=usb.0 -device usb-mouse,bus=usb.0 -drive "file=$HDF,if=none,id=boot,format=raw" \
         "${more[@]}" >"$LOG" 2>&1 &
@@ -106,7 +117,10 @@ else
         -device virtio-blk-pci,drive=boot >"$LOG" 2>&1 &
 fi
 QPID=$!
+}
 fail() { echo "FAIL: $1 ($BOARD, $CASE)" >&2; grep -a "iso\|ISO\|hostblk\|CD\|STOPPED\|PANIC\|error" "$LOG" | cut -c1-160 | tail -20 >&2; exit 1; }
+run() {
+start
 for _ in $(seq "${TIMEOUT:-500}"); do
     ! grep -qa "ISO TEST OVER" "$HDF" || break
     kill -0 "$QPID" 2>/dev/null || break
@@ -116,6 +130,8 @@ done
 sleep 2
 stop
 wait "$QPID" 2>/dev/null || true
+}
+run
 grep -qa "ISO TEST OVER" "$HDF" || fail "nothing started to the end"
 booted="$("$XDFTOOL" -r "$HDF" type booted)"
 [ "$booted" = "$want" ] || fail "it started from the $booted"
@@ -127,5 +143,25 @@ fi
 if [ "$CASE" = nofs ]; then
     grep -qa "CANNOT use the CD" "$LOG" || fail "the board did not say that the CD is of no use"
     grep -qa "the CD is NOT mounted" "$LOG" || fail "the boot ROM did not say so"
+fi
+if [ "$ROM" = cd ]; then
+    grep -qa "Kickstart: [0-9.]* from AMIGA.ISO\|KICKSTART.ROM: not there, so it is .* from AMIGA.ISO" "$LOG" || fail "not the CD's Kickstart"
+    if [ "$BOARD" = q35 ]; then
+        mcopy -i "$TMP/pc.img@@1M" ::/KICKSTART.ROM "$TMP/kept.rom" || fail "no KICKSTART.ROM was left on the stick"
+        # Of the files on the CD it has to be one with that name.
+        same=
+        while read -r name; do
+            ! bsdtar -xOf "$ISO" "$name" | cmp -s - "$TMP/kept.rom" || same="$name"
+        done < <(bsdtar -tf "$ISO" | grep -i "^ROMS\{0,1\}/.*A1200.*\.rom$")
+        [ -n "$same" ] || fail "the KICKSTART.ROM on the stick is not the CD's"
+        mdel -i "$TMP/pc.img@@1M" ::/AMIGA.ISO
+        cp nondistribution/m68k-machine.hdf "$HDF"
+        "$XDFTOOL" "$HDF" delete S/Startup-Sequence + write "$TMP/startup" S/Startup-Sequence >/dev/null
+        : >"$LOG"
+        run
+        grep -qa "ISO TEST OVER" "$HDF" || fail "nothing started without the ISO"
+        grep -qa "KICKSTART.ROM loaded from" "$LOG" || fail "not from the file"
+        echo "$same was left on the stick, and starts the hard disk without the CD"
+    fi
 fi
 echo "ALL PASS: ISO on $BOARD, case $CASE, started from the $booted"
