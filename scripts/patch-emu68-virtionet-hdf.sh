@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Patches an already-built amibake HDF so Emu68's UNMODIFIED
-# virtionet.device (scripts/build-emu68-virtionet.sh) runs against this
+# virtionet.device (scripts/build-amigaports-drivers.sh) runs against this
 # project's pcie.library, and runs our own SANA-II tool VNetTest against
 # it once at boot (docs/pcie-library.md §11, step 6 of issue #18).
 #
@@ -47,7 +47,7 @@ xdf_find
 
 [ -f "$SRC" ] || { echo "error: source image not found: $SRC" >&2; exit 1; }
 [ "$ROM" = 1 ] || [ -f "$LIB_SRC" ] || { echo "error: $LIB_SRC not found; run scripts/build-pcie-library.sh" >&2; exit 1; }
-[ -f "$DEV_SRC" ] || { echo "error: $DEV_SRC not found; run scripts/build-emu68-virtionet.sh" >&2; exit 1; }
+[ -f "$DEV_SRC" ] || { echo "error: $DEV_SRC not found; run scripts/build-amigaports-drivers.sh" >&2; exit 1; }
 [ -f "$TEST_SRC" ] || { echo "error: $TEST_SRC not found; run scripts/build-vnettest.sh" >&2; exit 1; }
 
 echo "==> src: $SRC"

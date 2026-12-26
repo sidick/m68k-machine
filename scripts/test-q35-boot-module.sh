@@ -9,7 +9,7 @@
 # release 2.4.2 (nondistribution/emu68-stack/).
 #
 # NAME=virtioblk.device: the disk is a virtio-blk one, DEVICE_OPTIONS=,vectors=0 (for one) goes to
-# QEMU's device. The driver is virtioblk.device (MPL-2.0), built outside this repository.
+# QEMU's device. The driver is that of AmigaPorts (scripts/build-amigaports-drivers.sh).
 #
 # DISK=one: a PC with one disk. The EFI partition, with the board, the ROM and the driver on
 # it, and the Amiga's partition are both on that. Needs mtools and qemu-img.
@@ -39,7 +39,7 @@ case "$NAME" in
     virtioblk.device) DRIVER="${DRIVER:-nondistribution/emu68/virtioblk.device}" ;;
     *) echo "error: NAME must be sata.device, nvme.device or virtioblk.device" >&2; exit 1 ;;
 esac
-[ "$NAME" != sata.device ] || [ -f "$DRIVER" ] || ./scripts/build-emu68-sata.sh
+[ "$NAME" = nvme.device ] || [ -f "$DRIVER" ] || ./scripts/build-amigaports-drivers.sh "$NAME"
 [ -f "$DRIVER" ] || { echo "error: $DRIVER not found" >&2; exit 1; }
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-q35-boot-module.XXXXXX")"

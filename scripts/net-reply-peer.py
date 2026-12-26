@@ -25,10 +25,11 @@ def main():
             if frame[12:14] != ETHERTYPE:
                 continue
             log.write(f"frame {frame.hex()}\n")
-            # The guest may not be listening yet, and drops what it does not
-            # wait for: say it for a while.
-            for _ in range(20):
-                time.sleep(0.25)
+            # The guest may not be listening yet, and drops what it does not wait for: say it
+            # for a while. Often, as VNetTest listens for a number of turns and not for a
+            # time, and on a fast host those are over in less than 0.25 s.
+            for _ in range(500):
+                time.sleep(0.01)
                 answer = frame[6:12] + SOURCE + ETHERTYPE + REPLY
                 sock.sendto(answer.ljust(60, b"\0"), qemu)
 

@@ -6,7 +6,7 @@
 # resource's functions. It walks the public structures (section 2a)
 # directly, so it checks the layout rather than the calls.
 #
-# Same arrangement as build-emu68-virtionet.sh and build-emu68-sata.sh: a
+# Same arrangement as build-amigaports-drivers.sh: a
 # separate MPL-2.0 work that is only *run* (CLAUDE.md licensing firewall),
 # landing in the git-ignored nondistribution/emu68/ with a PROVENANCE file.
 # Nothing from it is copied into this repository. This one is their own

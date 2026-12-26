@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Patches an already-built amibake HDF so SataProbe (docs/pcie-library.md
 # section 14) runs once at boot, with the UNMODIFIED AmigaPorts sata.device
-# (scripts/build-emu68-sata.sh) installed in Devs:.
+# (scripts/build-amigaports-drivers.sh) installed in Devs:.
 #
 # The image carries NO pcie.library: it arrives from the pcibridge board ROM
 # (boot with --pcibridge=pcie, or the q35 board's Kickstart mode), so this
@@ -27,7 +27,7 @@ PROBE_SRC="$REPO_ROOT/m68k/sataprobe/SataProbe"
 xdf_find
 
 [ -f "$SRC" ] || { echo "error: source image not found: $SRC" >&2; exit 1; }
-[ -f "$SATA_SRC" ] || { echo "error: $SATA_SRC not found; run scripts/build-emu68-sata.sh" >&2; exit 1; }
+[ -f "$SATA_SRC" ] || { echo "error: $SATA_SRC not found; run scripts/build-amigaports-drivers.sh" >&2; exit 1; }
 [ -f "$PROBE_SRC" ] || { echo "error: $PROBE_SRC not found; run scripts/build-sataprobe.sh" >&2; exit 1; }
 
 echo "==> src: $SRC"

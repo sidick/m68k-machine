@@ -170,7 +170,7 @@ fn emu68_virtionet_rom_hd_image() -> String {
 }
 
 /// The unmodified-Emu68-`virtionet.device` image (`docs/pcie-library.md`
-/// §11, step 6 of issue #18): `scripts/build-emu68-virtionet.sh` builds
+/// §11, step 6 of issue #18): `scripts/build-amigaports-drivers.sh` builds
 /// their driver into the git-ignored `nondistribution/emu68/`, and
 /// `scripts/patch-emu68-virtionet-hdf.sh` installs `pcie.library` +
 /// `bcmpcie.library` (ours), `Devs/virtionet.device` (THEIRS) and

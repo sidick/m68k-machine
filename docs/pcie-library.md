@@ -958,7 +958,7 @@ real-ROM evidence, not absence of complaint.
 ## 12a. Step 6 result: Emu68's `virtionet.device` runs unmodified
 
 Emu68's own `virtionet.device`, built from their unmodified source by
-`scripts/build-emu68-virtionet.sh` (their CI keeps artifacts for only two
+`scripts/build-amigaports-drivers.sh` (their CI keeps artifacts for only two
 days and publishes no release, so there is no binary to download), runs on
 real Kickstart 3.2.2 against this library with `--pcibridge=pcie-disk`
 (library from `LIBS:`; the same run from the board ROM is
@@ -1130,7 +1130,7 @@ it is a much longer boot.
 `scripts/test-q35-sata.sh` (by hand: it needs licensed media) then:
 
 1. builds the **unmodified** AmigaPorts `sata.device` (MPL-2.0, from their
-   source, `scripts/build-emu68-sata.sh`; same firewall arrangement as the
+   source, `scripts/build-amigaports-drivers.sh`; same firewall arrangement as the
    virtionet build — fetched to a scratch dir, built to the git-ignored
    `nondistribution/emu68/`, only run; `SATA_DEBUG` on so it narrates);
 2. patches `Devs/sata.device` and `C/SataProbe` into a copy of the boot

@@ -21,7 +21,7 @@ ROM="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-q35-sata.XXXXXX")"
 trap 'rm -rf "$TMP"; pkill -f "qemu-system-.*$TMP" 2>/dev/null || true' EXIT
 
-[ -f nondistribution/emu68/sata.device ] || ./scripts/build-emu68-sata.sh
+[ -f nondistribution/emu68/sata.device ] || ./scripts/build-amigaports-drivers.sh sata.device
 ./scripts/build-sataprobe.sh
 ./scripts/patch-sataprobe-hdf.sh nondistribution/m68k-machine.hdf "$TMP/boot.hdf" >/dev/null
 python3 -I scripts/make-sata-test-img.py make "$TMP/sata.img"

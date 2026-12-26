@@ -10,7 +10,7 @@
 # Needs licensed media and tools CI does not have, so it is run by hand:
 #   a Kickstart ROM ($KICKSTART_ROM, default nondistribution/A1200.47.115.rom),
 #   nondistribution/m68k-machine.hdf (amibake), nondistribution/emu68/virtionet.device
-#   (scripts/build-emu68-virtionet.sh), xdftool, QEMU 7.2 or later, and OVMF.
+#   (scripts/build-amigaports-drivers.sh), xdftool, QEMU 7.2 or later, and OVMF.
 #
 # CARDS=old: take every card for one from before PCI 2.3. It then interrupts by the
 # PC's own lines, not by message (docs/pcie-library.md section 14.7). x86 only.

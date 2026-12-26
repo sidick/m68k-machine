@@ -10,7 +10,7 @@
 # as their CI builds it -- their CMake, inside the same
 # amigadev/crosstools:m68k-amigaos image (it needs the P96 SDK headers and
 # the CPM helpers that image carries, which is why this script, unlike
-# build-emu68-virtionet.sh, does not mirror the build by hand). NOTHING from
+# build-amigaports-drivers.sh, does not mirror the build by hand). NOTHING from
 # their tree is copied into this repository. The result is a separate,
 # MPL-2.0 work that is only *run* (CLAUDE.md licensing firewall). It lands in
 # nondistribution/amigaports/ (git-ignored) with a provenance file and their
