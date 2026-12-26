@@ -27,6 +27,7 @@ if [ ! -x "$LIMINE/limine" ]; then
     tar xf "$TMP/limine.tar.xz" -C "$LIMINE" --strip-components 1
     cc -O2 -o "$LIMINE/limine" "$LIMINE/limine.c"
 fi
+BUILD="${CARGO_TARGET_DIR:-target}"
 cargo build -q --release -p board-pc --target x86_64-unknown-none
 
 cat >"$TMP/limine.conf" <<'END'
@@ -57,7 +58,7 @@ mmd -i "$FAT" ::/EFI ::/EFI/BOOT ::/M68K ::/LICENSES
 mcopy -i "$FAT" "$LIMINE/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$FAT" "$LIMINE/limine-bios.sys" ::/limine-bios.sys
 mcopy -i "$FAT" "$TMP/limine.conf" ::/limine.conf
-mcopy -i "$FAT" target/x86_64-unknown-none/release/board-pc ::/M68K/BOARD-PC
+mcopy -i "$FAT" "$BUILD/x86_64-unknown-none/release/board-pc" ::/M68K/BOARD-PC
 mcopy -i "$FAT" "$KICKSTART" ::/M68K/KICKSTART.ROM
 mcopy -i "$FAT" "$DRIVERS" ::/M68K/DRIVERS.ROM
 mcopy -i "$FAT" "$LIMINE/LICENSE" ::/LICENSES/LIMINE.TXT

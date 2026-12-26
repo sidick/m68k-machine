@@ -72,13 +72,14 @@ fn run() -> Result<(), &'static str> {
     let chip: &'static mut [u8; CHIP_RAM_SIZE] = (ram.below_4g(CHIP_RAM_SIZE))
         .and_then(|mem| mem.try_into().ok())
         .ok_or("there is no room for chip RAM")?;
-    let fast = FAST_RAM_MB
-        .into_iter()
-        .find_map(|mb| ram.same_address(mb << 20));
     if !ram.start_heap(HEAP) {
         return Err("there is no room for the heap");
     }
-    let clock = pc::Clock::new().ok_or("the PC's timer chip does not run")?;
+    // Last, as this one can be smaller.
+    let fast = FAST_RAM_MB
+        .into_iter()
+        .find_map(|mb| ram.same_address(mb << 20));
+    let clock = pc::Clock::new().ok_or("the PC has no clock that runs")?;
     say!("processor clock: {} MHz", clock.hz() / 1_000_000);
 
     let kickstart = limine::file("KICKSTART.ROM").ok_or("there is no KICKSTART.ROM beside it")?;

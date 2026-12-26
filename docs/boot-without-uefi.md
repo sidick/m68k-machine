@@ -35,24 +35,26 @@ code as on the other boards. Its own:
 | | |
 |---|---|
 | Memory (`memory.rs`) | The loader maps RAM and the screen only. The first 4 GiB are added at their own addresses, uncached where there is no RAM. Chip RAM is below 4 GiB, fast RAM at the address the guest has it at too (`docs/pcie-library.md` §15): 256, 128 or 64 MB |
-| Time (`pc.rs`) | The processor's counter, measured against the PC's timer chip |
+| Time (`pc.rs`) | The processor's counter, measured against the PC's timer chip, or against its battery clock where that chip is off |
 | Screen (`screen.rs`) | Straight to the framebuffer, 32 bits per pixel |
 | PCI (`pci.rs`) | All cards are the guest's but the one with the screen. PS/2 too |
 
 **Where cards may be** is known to UEFI, and to ACPI only as a program. Here it is worked out: the gaps of the memory
 map between the end of the low RAM and `0xFEC00000`, without the config space. The guest's library can use one range, so
 it gets the gap that most cards are in, and the log names every card outside it. Memory of a card that firmware
-put above 4 GiB (QEMU's UEFI does that to the USB controller) is moved down, among the others. Only on bus 0.
+put above 4 GiB (QEMU's UEFI does that to the USB controller) is moved down, among the others. Only on bus 0, and not the screen's.
 
 ## 4. What it does not do
 
-- **A PC with no PCI Express** (before about 2005) has no config space in memory, which is the only kind that
-  `pci_ecam` knows. Kickstart starts, and the log says why there are no cards. The old way, by ports `0xCF8` and
-  `0xCFC`, would have to be added.
+- **Older PCs** get their cards, but may lack a driver. Config space is by the ports `0xCF8` and `0xCFC` where there is
+  none in memory below 4 GiB, which is how PCs had it before PCI Express (about 2004). `DRIVERS.ROM` has drivers for SATA in AHCI mode,
+  NVMe, virtio and xHCI: an old PC's IDE disks and its USB 1 and 2 ports have none, so it needs a card
+  with one of those. The processor has to be a 64-bit one.
 - **It says what goes wrong only on the serial port**, which few PCs have today. On a real PC a failure is a
   black screen. This comes first, before a trial on hardware.
 - **No interrupts at all.** Cards are polled, by their own status registers. Cards older than PCI 2.3, which have no
-  such register, lose their interrupts, and message interrupts are not offered. With nothing to wake it, the processor spins when the Amiga
+  such register and are what an old PC is likely to have, lose their interrupts (the UEFI board reads the PC's
+  interrupt lines for them, `pic.rs`, which could be shared), and message interrupts are not offered. With nothing to wake it, the processor spins when the Amiga
   is idle: a laptop would run hot. Both need an interrupt table of our own, for which the UEFI board used firmware's.
 - **A processor exception restarts the PC**, for the same reason.
 - `M68K.CFG` is not read. Disks, USB and PS/2 are always the Amiga's. There is no `hostblk` and no AROS.
@@ -71,7 +73,10 @@ the disk itself (`hostblk`), which is the way in when a driver of the Amiga's do
 on it, Ctrl-Amiga-Amiga restarts, and another command does the same. By hand, SATA from BIOS: Workbench comes with 192 MB
 and with 6 GB of RAM; with 96 MB the board stops and says that there is no room.
 
-| | SATA disks, PS/2 | USB stick, USB disk, USB keyboard | no PCI Express |
-|---|---|---|---|
-| BIOS (SeaBIOS) | yes | yes | says why there are no cards |
-| UEFI (EDK2) | yes | yes | |
+| | SATA disks, PS/2 | USB stick, USB disk, USB keyboard | before PCI Express, with a SATA card | no PCI at all |
+|---|---|---|---|---|
+| BIOS (SeaBIOS) | yes | yes | yes | says why there are no cards |
+| UEFI (EDK2) | yes | yes | | |
+
+Also by hand: a PC with its timer chip off, one with 300 MB, and one whose screen and USB controller are both above 4 GiB,
+with an empty PCI Express port.

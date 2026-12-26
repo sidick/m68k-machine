@@ -6,7 +6,7 @@
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 
-use machine_core::acpi::{find_ecam, PhysRead};
+use machine_core::acpi::{find_ecam, EcamRegion, PhysRead};
 use machine_core::i8042::I8042;
 use machine_core::pci::{AccessWidth, Bdf};
 use machine_core::pci_ecam::{find_room, EcamBackend, MemWindow, Mmio};
@@ -17,8 +17,40 @@ use crate::{pc, say};
 
 pub type Host = EcamBackend<Direct>;
 
-/// Physical memory below 4 GiB, which is mapped to itself (`memory::map_low_4g`).
+/// Physical memory below 4 GiB, which is mapped to itself (`memory::map_low_4g`). And from
+/// [`BY_PORTS`] on, where nothing is, config space as PCs have had it before PCI Express, by
+/// two ports, laid out as PCI Express has it in memory: so the backend need not know.
 pub struct Direct;
+
+const BY_PORTS: u64 = 1 << 40;
+
+/// Point the ports at the register that `addr` stands for, and give the port that has it.
+/// `None` for registers that only PCI Express has.
+fn config_port(addr: u64) -> Option<u16> {
+    let at = (addr - BY_PORTS) as u32;
+    let register = at & 0xFFF;
+    if register >= 0x100 {
+        return None;
+    }
+    let function = (at >> 12) << 8;
+    (pc::PORTS.write)(
+        0xCF8,
+        AccessWidth::W32,
+        1 << 31 | function | register & 0xFC,
+    );
+    Some(0xCFC + (register & 3) as u16)
+}
+
+/// Config space by ports, if this PC has that: the address port then keeps what it is given.
+fn by_ports() -> Option<EcamRegion> {
+    config_port(BY_PORTS)?;
+    ((pc::PORTS.read)(0xCF8, AccessWidth::W32) == 1 << 31).then_some(EcamRegion {
+        base: BY_PORTS,
+        segment: 0,
+        start_bus: 0,
+        end_bus: 0xFF,
+    })
+}
 
 impl PhysRead for Direct {
     fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
@@ -39,6 +71,9 @@ impl PhysRead for Direct {
 
 impl Mmio for Direct {
     fn read(&mut self, addr: u64, width: AccessWidth) -> u32 {
+        if addr >= BY_PORTS {
+            return config_port(addr).map_or(0, |port| (pc::PORTS.read)(port, width));
+        }
         // SAFETY, here and below: aligned, and in the config window or one of `windows`, by the
         // backend's contract. Both are below 4 GiB, and so mapped.
         unsafe {
@@ -51,6 +86,12 @@ impl Mmio for Direct {
     }
 
     fn write(&mut self, addr: u64, width: AccessWidth, value: u32) {
+        if addr >= BY_PORTS {
+            if let Some(port) = config_port(addr) {
+                (pc::PORTS.write)(port, width, value);
+            }
+            return;
+        }
         unsafe {
             match width {
                 AccessWidth::W8 => write_volatile(addr as *mut u8, value as u8),
@@ -179,120 +220,164 @@ fn config_address(host: &Host, b: Bdf) -> u64 {
     region.base + (u64::from(b.bus - region.start_bus) << 20 | function << 12)
 }
 
-/// Move what firmware put above 4 GiB to where the calls of `pcie.library` can name it
-/// (`docs/pcie-library.md` section 7.2), as `board-qemu-q35` does. Only on bus 0: behind a
-/// bridge there is room only for what the bridge passes on.
-fn lower_bars(host: &mut Host, gaps: &[MemWindow]) {
-    let all = functions(host);
+/// Move what firmware put above 4 GiB into `window`, where the guest can have it: the calls of
+/// `pcie.library` have 32 bits for an address (`docs/pcie-library.md` section 7.2). Only on bus 0:
+/// behind a bridge there is room only for what the bridge passes on. What is `kept` for the
+/// host stays, as the picture is there.
+fn lower_bars(host: &mut Host, window: MemWindow, kept: &[Bdf]) {
     let mut taken = Vec::new();
     let mut high = Vec::new();
-    for &b in &all {
+    for b in functions(host) {
         let header = host.host_config_read(b, 0x0E, AccessWidth::W8) & 0x7F;
         if header == 1 {
-            // What it passes on: memory, and memory that may be read ahead. A range that
-            // starts past its end is none.
-            for offset in [0x20, 0x24] {
-                let range = host.host_config_read(b, offset, AccessWidth::W32);
-                let base = u64::from(range & 0xFFF0) << 16;
-                let end = u64::from(range & 0xFFF0_0000) + (1 << 20);
-                let wide = offset == 0x24
-                    && range & 0xF == 1
-                    && host.host_config_read(b, 0x28, AccessWidth::W32) != 0;
-                if base < end && !wide {
-                    taken.push(MemWindow {
-                        base,
-                        len: end - base,
-                    });
-                }
-            }
+            taken.extend(passed_on(host, b));
         }
         if host.host_config_read(b, 0x0B, AccessWidth::W8) == 6 && header == 0 {
             continue; // the PC's own, such as the way to memory: not to be touched
+        }
+        // A ROM that was left on answers too. Nobody needs it now.
+        let rom = if header == 1 { 0x38 } else { 0x30 };
+        let was = host.host_config_read(b, rom, AccessWidth::W32);
+        if was & 1 != 0 {
+            let at = config_address(host, b) + u64::from(rom);
+            Direct.write(at, AccessWidth::W32, was & !1);
         }
         for (bar, base) in memory_bars(host, b) {
             let len = size_of(host, b, bar);
             if base < LOW {
                 taken.push(MemWindow { base, len });
-            } else if b.bus == 0 {
+            } else if b.bus == 0 && !kept.contains(&b) {
                 high.push((b, bar, base, len));
             }
         }
     }
-    // Among the cards that firmware put below: there the PC certainly has PCI. Of a gap in
+    // Among the cards that firmware put there, where the PC certainly has PCI. Of a gap in
     // the memory map alone that is only likely.
-    let lowest = taken.iter().map(|t| t.base).min().unwrap_or(0);
+    let end = window.base + window.len;
+    let inside = taken.iter().map(|t| t.base);
+    let base = inside
+        .filter(|at| (window.base..end).contains(at))
+        .min()
+        .unwrap_or(window.base);
+    let room = MemWindow {
+        base,
+        len: end - base,
+    };
     for (b, bar, from, size) in high {
-        let room = gaps.iter().find_map(|w| {
-            let base = w.base.max(lowest);
-            let len = (w.base + w.len).checked_sub(base)?;
-            find_room(MemWindow { base, len }, &taken, size)
-        });
-        let moved = room.filter(|to| host.move_bar(b, bar, *to as u32));
-        if let Some(base) = moved {
-            say!(
-                "PCI: {:02x}:{:02x}.{}: {size:#x} bytes moved from {from:#x} to {base:#x}",
+        let to = find_room(room, &taken, size);
+        match to.filter(|to| host.move_bar(b, bar, *to as u32)) {
+            Some(base) => {
+                say!(
+                    "PCI: {:02x}:{:02x}.{}: {size:#x} bytes moved from {from:#x} to {base:#x}",
+                    b.bus,
+                    b.device,
+                    b.function
+                );
+                taken.push(MemWindow { base, len: size });
+            }
+            None => say!(
+                "PCI: {:02x}:{:02x}.{}: {size:#x} bytes at {from:#x} could NOT be moved",
                 b.bus,
                 b.device,
                 b.function
-            );
-            taken.push(MemWindow { base, len: size });
+            ),
         }
     }
+    for b in functions(host).into_iter().filter(|b| !kept.contains(b)) {
+        for (_, at) in memory_bars(host, b) {
+            if !(window.base..end).contains(&at) {
+                say!(
+                    "PCI: {:02x}:{:02x}.{}: its memory at {at:#x} is OUT OF THE GUEST'S REACH",
+                    b.bus,
+                    b.device,
+                    b.function
+                );
+            }
+        }
+    }
+}
+
+/// What a bridge passes on, below 4 GiB: memory, and memory that may be read ahead.
+fn passed_on(host: &mut Host, bridge: Bdf) -> Vec<MemWindow> {
+    const DECODES_MEMORY: u32 = 1 << 1;
+    if host.host_config_read(bridge, 4, AccessWidth::W16) & DECODES_MEMORY == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for offset in [0x20, 0x24] {
+        let range = host.host_config_read(bridge, offset, AccessWidth::W32);
+        let base = u64::from(range & 0xFFF0) << 16;
+        let end = u64::from(range & 0xFFF0_0000) + (1 << 20);
+        let high = offset == 0x24
+            && range & 0xF == 1
+            && host.host_config_read(bridge, 0x28, AccessWidth::W32) != 0;
+        // One that starts past its end is none, and one at 0 was never set.
+        if base != 0 && base < end && !high {
+            out.push(MemWindow {
+                base,
+                len: end - base,
+            });
+        }
+    }
+    out
 }
 
 /// The guest can have one range of addresses for its cards: the gap that most of them are in.
 /// Not all gaps as one, as the config space may lie between two, and with it the way to
 /// the card that the host keeps.
-fn window(host: &mut Host, gaps: &[MemWindow]) -> Option<MemWindow> {
-    let within = |w: &MemWindow, at: u64| (w.base..w.base + w.len).contains(&at);
+fn window(host: &mut Host, gaps: &[MemWindow], kept: &[Bdf]) -> Option<MemWindow> {
     let mut bars = Vec::new();
-    for b in functions(host) {
-        bars.extend(memory_bars(host, b).into_iter().map(|(_, at)| (b, at)));
+    for b in functions(host).into_iter().filter(|b| !kept.contains(b)) {
+        bars.extend(memory_bars(host, b).into_iter().map(|(_, at)| at));
     }
-    let count = |w: &MemWindow| bars.iter().filter(|(_, at)| within(w, *at)).count();
+    let count = |w: &MemWindow| {
+        let within = |at: &&u64| (w.base..w.base + w.len).contains(at);
+        bars.iter().filter(within).count()
+    };
     let best = *gaps.iter().max_by_key(|w| count(w))?;
-    say!(
-        "PCI: cards have {:#x} to {:#x}",
-        best.base,
-        best.base + best.len - 1
-    );
-    for (b, at) in bars.iter().filter(|(_, at)| !within(&best, *at)) {
-        say!(
-            "PCI: {:02x}:{:02x}.{}: its memory at {at:#x} is OUT OF THE GUEST'S REACH",
-            b.bus,
-            b.device,
-            b.function
-        );
-    }
+    let last = best.base + best.len - 1;
+    say!("PCI: cards have {:#x} to {last:#x}", best.base);
     Some(best)
 }
 
 /// The bus for the guest. The error says why there is none.
 pub fn guest_bus() -> Result<Host, &'static str> {
-    let rsdp = limine::rsdp().ok_or("there are no ACPI tables")?;
-    let region = find_ecam(&Direct, rsdp).ok_or("ACPI names no PCI Express config space")?;
-    if region
-        .base
-        .checked_add(region.len())
-        .is_none_or(|end| end > LOW)
-    {
-        return Err("its config space is above 4 GiB");
-    }
+    let in_memory = limine::rsdp()
+        .and_then(|rsdp| find_ecam(&Direct, rsdp))
+        .filter(|r| r.base.checked_add(r.len()).is_some_and(|end| end <= LOW));
+    let region = match in_memory {
+        Some(region) => region,
+        None => {
+            say!("PCI: no config space in memory below 4 GiB: by ports, as before PCI Express");
+            by_ports().ok_or("there is no PCI")?
+        }
+    };
     let config = MemWindow {
         base: region.base,
         len: region.len(),
     };
     let mut all = EcamBackend::new(Direct, region, &[]);
     all.confine_guest_below(0);
-    let gaps = gaps(config);
-    lower_bars(&mut all, &gaps);
-    let window = window(&mut all, &gaps).ok_or("there is no room for cards below 4 GiB")?;
+    let kept = display(&mut all);
+    let window =
+        window(&mut all, &gaps(config), &kept).ok_or("there is no room for cards below 4 GiB")?;
+    lower_bars(&mut all, window, &kept);
     let mut host = EcamBackend::new(Direct, region, &[window]);
     if host.functions_truncated() {
         return Err("it does not fit the backend's tables");
     }
     host.confine_guest_below(0);
-    hide_display(&mut host)?;
+    for b in kept {
+        say!(
+            "PCI: {:02x}:{:02x}.{}: the host keeps it, for the screen",
+            b.bus,
+            b.device,
+            b.function
+        );
+        if !host.hide(b) {
+            return Err("the card with the screen could not be hidden");
+        }
+    }
     host.open_bridges(|b, behind, _| {
         say!(
             "PCI: {:02x}:{:02x}.{}: bus {behind:02x} is behind it",
@@ -312,8 +397,8 @@ pub fn guest_bus() -> Result<Host, &'static str> {
     Ok(host)
 }
 
-/// List the guest's functions, and keep the one from it that the screen is on.
-fn hide_display(host: &mut Host) -> Result<(), &'static str> {
+/// List the functions, and find the one that the screen is on.
+fn display(host: &mut Host) -> Vec<Bdf> {
     let screen = limine::framebuffer()
         .zip(limine::direct_map())
         .and_then(|(f, direct)| (f.address as u64).checked_sub(direct));
@@ -337,18 +422,6 @@ fn hide_display(host: &mut Host) -> Result<(), &'static str> {
     // The one with memory that starts closest below the picture. If none has any, one of them
     // has it in a way that is not understood here, and the guest gets none.
     let closest = displays.iter().filter_map(|d| d.1).max();
-    for (b, at) in displays {
-        if at == closest {
-            say!(
-                "PCI: {:02x}:{:02x}.{}: the host keeps it, for the screen",
-                b.bus,
-                b.device,
-                b.function
-            );
-            if !host.hide(b) {
-                return Err("the card with the screen could not be hidden");
-            }
-        }
-    }
-    Ok(())
+    displays.retain(|d| d.1 == closest);
+    displays.into_iter().map(|d| d.0).collect()
 }

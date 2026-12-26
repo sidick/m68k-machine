@@ -6,7 +6,8 @@
 #   scripts/build-pc-image.sh; scripts/test-pc.sh
 #
 # FIRMWARE=bios|uefi. CASE=sata: SATA disks and a PS/2 keyboard. CASE=usb: both disks and the keyboard on xHCI.
-# CASE=old: a PC with no PCI Express (BIOS only), where the board has to say why the guest gets no cards.
+# CASE=old: a PC from before PCI Express (BIOS only), with a SATA card. CASE=none: one with no PCI at all, where the
+# board has to say why the guest gets no cards.
 # KEEP=DIR for the log. TIMEOUT= seconds. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -44,7 +45,9 @@ case "$CASE" in
     sata) args+=(-M q35 -drive "$boot,index=0,media=disk" -drive "$disk,index=1,media=disk") ;;
     usb) args+=(-M q35,i8042=off -device qemu-xhci -device usb-kbd -drive "$boot,if=none,id=b" -drive "$disk,if=none,id=d"
         -device usb-storage,drive=b,bootindex=0 -device usb-storage,drive=d) ;;
-    old) args+=(-M pc -drive "$boot,index=0,media=disk" -drive "$disk,index=1,media=disk") ;;
+    old) args+=(-M pc -device ich9-ahci,id=sata -drive "$boot,index=0,media=disk" -drive "$disk,if=none,id=d"
+        -device ide-hd,drive=d,bus=sata.0) ;;
+    none) args+=(-M isapc -cpu qemu64 -drive "$boot,index=0,media=disk") ;;
     *) echo "error: no CASE=$CASE" >&2; exit 1 ;;
 esac
 touch "$LOG"
@@ -77,8 +80,8 @@ typed() { # a directory for the shell to make
 }
 
 if [ "$FIRMWARE" = bios ]; then await "the start" says "started from BIOS"; else await "the start" says "started from 64-bit UEFI"; fi
-if [ "$CASE" = old ]; then
-    await "the reason" says "PCI: the guest gets NONE, as ACPI names no PCI Express config space"
+if [ "$CASE" = none ]; then
+    await "the reason" says "PCI: the guest gets NONE, as there is no PCI"
     await "Kickstart running all the same" says "progress: frame 500,"
     echo "ALL PASS: board-pc, $FIRMWARE, $CASE"
     exit

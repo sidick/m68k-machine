@@ -99,35 +99,69 @@ macro_rules! say {
     }};
 }
 
-/// The processor's counter, measured against the PC's timer chip.
+/// The processor's counter, measured against a clock of the PC's.
 pub struct Clock {
     hz: u64,
 }
 
 impl Clock {
-    /// `None` if the timer chip does not run, as on some newer PCs.
+    /// `None` if neither the timer chip nor the battery clock runs.
     pub fn new() -> Option<Clock> {
+        let hz = Self::by_timer().or_else(|| {
+            say!("the PC's timer chip does not run: measuring by its battery clock");
+            Self::by_battery_clock()
+        })?;
+        (hz > 100_000_000).then_some(Clock { hz })
+    }
+
+    /// Whether `done` came true. Each look is at a port, which takes about a microsecond on a
+    /// real PC.
+    fn wait(looks: u32, done: impl Fn() -> bool) -> bool {
+        (0..looks).any(|_| done())
+    }
+
+    /// By 50 ms of the timer chip, which some newer PCs have switched off.
+    fn by_timer() -> Option<u64> {
         const CHIP_HZ: u64 = 1_193_182;
-        const TICKS: u16 = 59_659; // 50 ms
+        const TICKS: u16 = 59_659;
         const GATE: u16 = 0x61;
         // Counter 2 once down from TICKS, with the speaker off. Bit 5 tells when it is over.
         let gate = inb(GATE) & !3;
+        let over = || inb(GATE) & 0x20 != 0;
         outb(GATE, gate);
         outb(0x43, 0xB0);
         let [low, high] = TICKS.to_le_bytes();
         outb(0x42, low);
         outb(0x42, high);
-        if inb(GATE) & 0x20 != 0 {
+        if over() {
             return None;
         }
         let start = Self::now();
         outb(GATE, gate | 1);
-        // Each look takes about a microsecond on a real PC, and never less than many cycles.
-        let over = (0..10_000_000).any(|_| inb(GATE) & 0x20 != 0);
+        let came = Self::wait(1_000_000, over);
         let took = Self::now() - start;
         outb(GATE, gate);
-        let hz = took * CHIP_HZ / u64::from(TICKS);
-        (over && hz > 100_000_000).then_some(Clock { hz })
+        came.then_some(took * CHIP_HZ / u64::from(TICKS))
+    }
+
+    /// By one second of the battery clock: from one change of its seconds to the next.
+    fn by_battery_clock() -> Option<u64> {
+        const LOOKS: u32 = 50_000_000;
+        let read = |register| {
+            outb(0x70, register);
+            inb(0x71)
+        };
+        // While it updates itself the seconds may read as anything.
+        let seconds = || {
+            Self::wait(LOOKS, || read(0x0A) & 0x80 == 0);
+            read(0)
+        };
+        let change = || {
+            let old = seconds();
+            Self::wait(LOOKS, || seconds() != old).then(Self::now)
+        };
+        let start = change()?;
+        Some(change()? - start)
     }
 }
 
