@@ -78,11 +78,13 @@ goes with the CD, for an A1200.
 Disks
 -----
 As it comes, with AROS, the stick uses no disk but itself. WITH A KICKSTART AND
-disk = guest THE AMIGA HAS ALL THE COMPUTER'S DISKS that DRIVERS.ROM has a driver
-for. If one of them has AmigaOS, the Amiga may start from that and write to it.
+DRIVERS.ROM THE AMIGA HAS ALL THE COMPUTER'S DISKS that there is a driver for. If one of them has AmigaOS, the Amiga may start from that and write to it.
 It mounts only Amiga partitions by itself, but a program such as HDToolBox can
-overwrite any disk that it is told to. To keep it away from them, take out the
-line disk = guest: the Amiga then has the stick, and the CD if there is one.
+overwrite any disk that it is told to.
+To keep it away from them, take the lines disk = guest and usb = guest out of
+M68K.CFG and add drivers = no. Taking out disk = guest alone does not do it. The
+Amiga then has only the disk on the stick, no AmigaOS CD, and maybe no mouse. The
+sure way is to unplug the disks.
 
 Source, licences
 ----------------
