@@ -108,7 +108,7 @@ If a real ARM workload ever outgrows the interpreter+Cranelift ceiling, Emu68 (M
 | `$000000–$1FFFFF` | Chip RAM, 2 MB | Ordinary RAM; 2 MB matches ECS Agnus ID. |
 | `$A00000–$BFFFFF` | CIA space | Emulated CIA-A (`$BFE001`), CIA-B (`$BFD000`), mirrors as real hardware. |
 | `$C00000–$D7FFFF` | Slow RAM / unused | Open bus (`$FF`). |
-| `$D80000–$DCFFFF` | Reserved/RTC | Open bus; battclock probe fails cleanly. |
+| `$D80000–$DCFFFF` | Reserved/RTC | Open bus; Kickstart then has no `battclock.resource`, and the clock board brings one. |
 | `$DE0000–$DEFFFF` | Gary/Ramsey | Open bus. |
 | `$DFF000–$DFFFFF` | Custom chips | Emulated subset (§7), rest open bus. |
 | `$E00000–$E7FFFF` | Extended ROM | AROS ext ROM when present; else open bus. |
@@ -236,7 +236,7 @@ QEMU's device models are machine-independent: the same virtio-net/input/gpu (and
 | P96 `.card` | linear BAR | virtio-gpu/ramfb | GOP/board FB, PCIe GPU |
 | AHI | doorbell card | host audio | native (low priority) |
 | host-fs bridge | doorbell card | host dir/partition | — |
-| RTC | doorbell card | host clock | — |
+| RTC | doorbell card (built: `clock-protocol.md`) | host clock | — |
 
 virtio-blk is kept as a secondary path for raw host disks and as an extra `pci.library` exercise.
 

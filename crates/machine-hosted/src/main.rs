@@ -8,6 +8,7 @@
 mod blitter_trace;
 mod bus;
 mod cli;
+mod clock;
 mod console;
 mod cpu;
 mod cpu_vp;

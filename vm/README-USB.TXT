@@ -155,6 +155,12 @@ alone does not do it. The Amiga then has only the disk on the stick, no AmigaOS
 CD, and maybe no mouse. On a PC with only a BIOS there is no such setting.
 The sure way is to unplug the disks.
 
+The clock
+---------
+The Amiga has the computer's date and time. If it is some hours off, the computer's
+clock is set to UTC, as Linux does it. SetClock SAVE and the Time preferences set
+the computer's clock.
+
 The other files
 ---------------
 M68K.CFG has the settings, and says what they do. DRIVERS.ROM is the Amiga's

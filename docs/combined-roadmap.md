@@ -138,9 +138,9 @@ Not yet done:
   this machine should do. There so far: a partition of MBR type `0x76`, or of the GPT type in `scripts/build-vm-image.py`, holds a whole Amiga
   disk with its RDB, and the drivers show it as one more disk (`boot-modules.md` §3). To settle: several on one disk, making them from the
   Amiga side, and whether all drivers treat them alike.
-- **An easier installation of AmigaOS** (from the first full one, 2026-12-26, `usb-image.md`; not started). Three things would take the
-  traps away: a small `68040.library` in the board ROM, as Emu68 has one, so that a plain installation starts; the PC's clock for the
-  Amiga, which now believes it is 1978; and `fat95` among the drivers in `DRIVERS.ROM`, so that FAT sticks just appear.
+- **An easier installation of AmigaOS** (from the first full one, 2026-12-26, `usb-image.md`). ~~The date~~: done
+  2026-12-26, `clock-protocol.md`. Open: `fat95` among the drivers in `DRIVERS.ROM`, so that FAT sticks just appear. Not to
+  be done: a `68040.library` of our own. AmigaOS's stays, as on every Amiga with a 68040 (owner's decision, 2026-12-26).
 - **A Linux-host variant of the try-it image** (minimal Linux + `machine-hosted`): waits on `machine-hosted` growing a live frontend. It is also what option B of ADR 0001 would look like, so it is worth more than its size.
 - **Exit:** both platforms usable as KVM guests on real hardware; `pci.library` validated against physical devices; AROS boots.
   - "`pci.library`" now names two libraries. Read it as: `pcie.library` driving at least one physical device through VFIO with an unmodified driver, *and* `prometheus.library` passing the period-card rig. "AROS boots" is already true, and since 2026-12-13 nothing further is owed on it (AROS is not a gate).
@@ -173,7 +173,7 @@ If bare metal, in order of effort and reuse (original list, annotated):
 
 - ~~Host-fs bridge~~ — **done early** (ADR 0004), hosted runner only; bringing it to the UEFI board is open.
 - Cached backing mode (read cache → bounded write-back) and a RAM drive instance, if wanted, on `hostblk`. ~~MIRAGE management-plane UX~~ — dropped with MIRAGE (2026-12-10); a ZuluSCSI emulation is the fallback if in-guest image management is ever needed.
-- AHI, RTC doorbell cards (AHI low priority — audio is not a personal need). On PC hardware AHI
+- AHI, ~~RTC~~ (done 2026-12-26, `clock-protocol.md`) doorbell cards (AHI low priority — audio is not a personal need). On PC hardware AHI
   plays through AmigaPorts' `intelhd.audio` (`docs/sound.md`).
 - **CPU speed:** the plan said "Cranelift trace JIT". The September work replaced that with a measured question — the fork's JIT backend exists behind `machine-hosted`'s `jit` feature and is not enough; the answer is the purpose-built core in `cpu-core-proposal.md`, accepted 2026-12-23; its C3 template JIT replaces this item if the interpreter falls short (see "Speed work").
 - **P96 FakeNativeModes on `rtgboard`**, shrinking the planar renderer to the pre-RTG window; needs the board to grow an 8-bit CLUT format first (`device-ledger.md`, "Capped").

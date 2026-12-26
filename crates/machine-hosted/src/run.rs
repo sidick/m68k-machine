@@ -1251,6 +1251,22 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         Some(dev) => machine_bus.with_hostblk_cd(1, dev),
         None => machine_bus,
     };
+    if matches!(args.clock, Some(crate::clock::ClockArg::Host))
+        && (args.record.is_some() || args.replay.is_some())
+    {
+        return setup_error(
+            console,
+            "--record and --replay need a --clock=SECONDS that is the same each time".into(),
+        );
+    }
+    let mut clock = args.clock.map(crate::clock::HostedClock::new);
+    let machine_bus = match &mut clock {
+        Some(clock) => {
+            console.diag("clock: board attached (docs/clock-protocol.md)");
+            machine_bus.with_clock(clock)
+        }
+        None => machine_bus,
+    };
     // Attached last, once every board above has had its chance to place
     // itself -- `set_device_write_log` never affects placement, but this
     // keeps the "every `.with_*` call happens before anything reads the

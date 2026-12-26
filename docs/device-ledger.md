@@ -209,6 +209,7 @@ from `MachineBus::reset_devices`.
 | `rtgboard` native RTG display board | permanent | — | never; ADR 0002's generic-board tier. Has its P96 `.card` driver. In the hosted runner only: no board attaches it yet |
 | `pcibridge` PCI/ECAM shim | permanent | — | never; ADR 0005 — the machine's real bus surface, growing more load-bearing over time like AUTOCONFIG itself |
 | `dtboard` device-tree card + `devicetree.resource` | permanent | — | never; the machine describing itself to the guest (issue #19). Generated from the live map, so it cannot drift from it |
+| `clock` board + `battclock.resource` | permanent | — | on PCs a 68k driver for the CMOS clock could take its place (`docs/clock-protocol.md` section 4); ARM and the hosted runner need it |
 | virtio-net function + `virtionet.device` | permanent, QEMU/KVM tier | — | never on that tier; ADR 0005 — under KVM this is the production NIC, not a stand-in. On a real PC the Amiga drives the network card itself (`docs/realtek-network.md`, `docs/intel-network.md`) |
 | virtio-blk function (`--virtio-disk`) | permanent, hosted test device | — | never needed on a real PCI bus. Lets `virtioblk.device` and drivers like it run without QEMU (`docs/virtio-disk.md`). `hostblk` stays the default disk |
 

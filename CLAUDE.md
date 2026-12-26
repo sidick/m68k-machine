@@ -62,7 +62,7 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
   `hostblk` (block storage, doorbell + INT2), `pktport` (DosPacket
   transport to host filesystems), `rtgboard` (RTG display), `input`,
   `dtboard` + `fdt.rs` (the machine's own device tree, generated from the
-  live map: `docs/devicetree-resource.md`), `pcibridge` + `pci.rs` (`PciBackend` seam; `VirtioNetStub` and
+  live map: `docs/devicetree-resource.md`), `clock` (the host's date, `docs/clock-protocol.md`), `pcibridge` + `pci.rs` (`PciBackend` seam; `VirtioNetStub` and
   `VirtioBlk` are real virtio device models, `docs/virtio-disk.md`). `pace.rs` keeps device time on the host's clock,
   for the hosted `max` mode and the UEFI board alike. Register-file idiom: one hot byte per
   4-byte-aligned slot, u32s as four big-endian byte lanes; checked
@@ -90,7 +90,7 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
 - `crates/board-pc` — trial: a PC started by the Limine boot loader from BIOS or UEFI, with no
   firmware service left running (`docs/boot-without-uefi.md`).
 - `m68k/` — the guest-side stack (MIT, own LICENSE): DiagArea boot ROMs
-  in vasm (`hostblk-rom`, `input-rom`, `pktport-rom` — read
+  in vasm (`hostblk-rom`, `input-rom`, `pktport-rom`, `clock-rom` — read
   `hostblk-diagrom.s`'s header for the two addressing regimes and the
   vasm `dc.w` no-spaces trap), and gcc-built drivers/libraries
   (`rtgboard-card`, `prometheus-library`, `pcie-library`, `virtionet-device`,

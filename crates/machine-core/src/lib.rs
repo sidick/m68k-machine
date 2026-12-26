@@ -51,6 +51,7 @@ pub mod bootmod;
 pub mod chipset;
 pub mod cia;
 pub mod cirrus;
+pub mod clock;
 pub mod display;
 pub mod dtboard;
 pub mod fastram;
@@ -536,6 +537,9 @@ pub struct MachineBus<'a> {
     dtboard_cpu: &'static str,
     /// AUTOCONFIG chain index `dtboard`'s board landed at.
     dtboard_board: Option<usize>,
+    /// The host's clock, if attached ([`Self::with_clock`]), and its place in the chain.
+    clock: Option<clock::ClockBoard<'a>>,
+    clock_board: Option<usize>,
 
     /// While set, the ROM is mirrored over the bottom of the address
     /// space so the CPU's reset vector fetch from `$000000`/`$000004`
@@ -679,6 +683,8 @@ impl<'a> MachineBus<'a> {
             dtboard: None,
             dtboard_cpu: "68000",
             dtboard_board: None,
+            clock: None,
+            clock_board: None,
             overlay: true,
             pending_clocks: 0,
             // Placeholder, replaced by the `recompute_next_event` call
@@ -990,6 +996,18 @@ impl<'a> MachineBus<'a> {
             "AUTOCONFIG chain full: dtboard cannot be attached"
         );
         idx
+    }
+
+    /// Attach the board that gives the guest the date and time (`docs/clock-protocol.md`).
+    /// After the others, so that they keep their places.
+    pub fn with_clock(mut self, source: &'a mut dyn clock::TimeSource) -> Self {
+        self.clock_board = self.autoconfig.add_board(clock::ClockBoard::board_spec());
+        assert!(
+            self.clock_board.is_some(),
+            "AUTOCONFIG chain full: the clock cannot be attached"
+        );
+        self.clock = Some(clock::ClockBoard::new(source));
+        self
     }
 
     /// The attached `dtboard` card, for host-side checks.
@@ -1323,6 +1341,9 @@ impl<'a> MachineBus<'a> {
             card.reset();
         }
         if let Some(card) = &mut self.dtboard {
+            card.reset();
+        }
+        if let Some(card) = &mut self.clock {
             card.reset();
         }
         self.autoconfig.reset();
@@ -1982,6 +2003,11 @@ impl<'a> MachineBus<'a> {
                     Some(dev) => dev.read(offset),
                     None => OPEN_BUS_BYTE,
                 }
+            } else if Some(idx) == self.clock_board {
+                match &mut self.clock {
+                    Some(dev) => dev.read(offset),
+                    None => OPEN_BUS_BYTE,
+                }
             } else if Some(idx) == self.pcibridge_board {
                 match &mut self.pcibridge {
                     // No interrupt check needed here even though this card
@@ -2389,6 +2415,10 @@ impl<'a> MachineBus<'a> {
                 };
                 if rang {
                     self.refresh_device_tree();
+                }
+            } else if Some(idx) == self.clock_board {
+                if let Some(dev) = &mut self.clock {
+                    dev.write(offset, value);
                 }
             } else if Some(idx) == self.pcibridge_board {
                 if let Some(dev) = &mut self.pcibridge {
@@ -4324,6 +4354,40 @@ mod tests {
     }
 
     /// `docs/warm-reset.md`: what RESET takes back, and what it leaves.
+    #[test]
+    fn the_clock_board_is_read_and_set_through_the_bus() {
+        struct Source(u32);
+        impl clock::TimeSource for Source {
+            fn now(&mut self) -> Option<u32> {
+                Some(self.0)
+            }
+            fn set(&mut self, time: u32) {
+                self.0 = time;
+            }
+        }
+        let mut ram = boxed_chip_ram();
+        let rom = [0u8; ROM_WINDOW_SIZE];
+        let mut source = Source(0x1234_5678);
+        let mut bus = new_bus(&mut ram, &rom).with_clock(&mut source);
+        for base in [0x4000_0000, 0x5000_0000] {
+            configure_zorro_iii(&mut bus, base);
+            let read = |bus: &mut MachineBus, at| {
+                u32::from_be_bytes([0, 1, 2, 3].map(|i| bus.read_byte(base + at + i)))
+            };
+            assert_eq!(read(&mut bus, clock::reg::MAGIC), clock::MAGIC);
+            assert_eq!(
+                read(&mut bus, clock::reg::TIME),
+                0x1234_5678 + (base >> 28) - 4
+            );
+            for (i, byte) in 0x1234_5679u32.to_be_bytes().into_iter().enumerate() {
+                bus.write_byte(base + clock::reg::TIME + i as u32, byte);
+            }
+            assert_eq!(read(&mut bus, clock::reg::TIME), 0x1234_5679);
+            // The time is the host's, so it goes on over a reset.
+            bus.reset_devices();
+        }
+    }
+
     #[test]
     fn reset_offers_every_board_again_and_keeps_ram_and_time() {
         let mut ram = boxed_chip_ram();

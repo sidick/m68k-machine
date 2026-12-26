@@ -25,6 +25,7 @@
 
 extern crate alloc;
 
+mod clock;
 mod fast_ram;
 mod interactive;
 mod irq;
@@ -44,6 +45,7 @@ use core::fmt::Write;
 use board_cpu::paced::{self, Host};
 use board_cpu::{Bus, Cpu, Exit, Storage};
 use core::ptr::addr_of_mut;
+use machine_core::clock::TimeSource;
 use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::render::Renderer;
 use machine_core::{MachineBus, CHIP_RAM_SIZE, ROM_WINDOW_SIZE};
@@ -1056,6 +1058,16 @@ fn boot_guest(
     if cfg.interactive {
         machine_bus = machine_bus.with_input();
         print_line("input: native input card attached");
+    }
+
+    // Not in the CI boot, which is the same every time.
+    let mut firmware_clock = clock::FirmwareClock;
+    if cfg.interactive {
+        if TimeSource::now(&mut firmware_clock).is_none() {
+            print_line("clock: the firmware has NO date for the Amiga");
+        }
+        machine_bus = machine_bus.with_clock(&mut firmware_clock);
+        print_line("clock: board attached");
     }
 
     let mut bus = Bus::new(machine_bus);
