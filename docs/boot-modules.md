@@ -76,7 +76,8 @@ disk = guest
 - A disk must have an RDB, or a partition with one: MBR type `0x76`, or GPT type
   `3F82EEBC-87C9-4097-8165-89D6540557C0`. The try-it VM image has the latter.
 
-**Hosted runner:** `--pcibridge=pcie --boot-module FILE`. It has no SATA controller.
+**Hosted runner:** `--pcibridge=pcie --boot-module FILE`. It has no SATA controller, but it has virtio
+disks: `--virtio-disk FILE`, for `virtioblk.device` (`docs/virtio-disk.md`).
 
 ## 4. Evidence
 
@@ -95,6 +96,8 @@ disk = guest
   files. `NAME=virtioblk.device`: the same on virtio disks.
 - `kickstart_3_2_2_a1200_board_rom_starts_drivers_before_dos` (hosted, real ROM): two real
   drivers start, and damaged files are refused.
+- `kickstart_3_2_2_a1200_boots_from_a_virtio_disk` (hosted, real ROM): boots from a virtio disk of the
+  hosted runner, with `virtioblk.device` from the ROM.
 - CI has none of this, for want of the Kickstart ROM, but for the store's unit tests.
 
 ## 5. Known limits

@@ -210,6 +210,7 @@ from `MachineBus::reset_devices`.
 | `pcibridge` PCI/ECAM shim | permanent | — | never; ADR 0005 — the machine's real bus surface, growing more load-bearing over time like AUTOCONFIG itself |
 | `dtboard` device-tree card + `devicetree.resource` | permanent | — | never; the machine describing itself to the guest (issue #19). Generated from the live map, so it cannot drift from it |
 | virtio-net function + `virtionet.device` | permanent, QEMU/KVM tier | — | never on that tier; ADR 0005 — under KVM this is the production NIC, not a stand-in. Bare-metal is ADR 0001's open question, not this one's |
+| virtio-blk function (`--virtio-disk`) | permanent, hosted test device | — | never needed on a real PCI bus. Lets `virtioblk.device` and drivers like it run without QEMU (`docs/virtio-disk.md`). `hostblk` stays the default disk |
 
 ### Permanent
 
