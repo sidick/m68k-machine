@@ -114,7 +114,8 @@ Values are big-endian cells exactly as in the blob. Revision 1 of ours
 
 ## 3. Delivery: the `dtboard` card
 
-A tiny Zorro III AUTOCONFIG board (manufacturer `0x07DB`, **product 8**),
+Since 2026-12-26 at `0x10000` of the system board (`docs/system-board.md`); offsets below count from there. Before, a
+Zorro III board of its own (manufacturer `0x07DB`, product 8),
 the same shape as `pcibridge`'s ROM-carrying personality and for the same
 reason: the guest code travels with the device, nothing is installed on a
 disk, and the board ROM is the one place a ROM-resident resource can come from

@@ -195,7 +195,7 @@ Staged: (1) host/firmware-initialised linear framebuffer — any GPU the firmwar
 
 ## 9. Virtual Zorro III cards
 
-Per the DiagArea convention (§6.3): one board per function, one DiagArea module each, independently versionable and disable-able from host config; interrupts shared on INT2/INT6; manufacturer number from the Aminet expansion ID list, product IDs per card type. Where an open m68k driver already exists, present its register map (e.g. LIDE-compatible IDE for `lide.device`) instead of inventing one. Non-block cards (AHI, host-fs, RTC) use a minimal doorbell + descriptor protocol; block storage uses MIRAGE (§10.3).
+*(Since 2026-12-26 the small functions share one, `system-board.md`.)* Per the DiagArea convention (§6.3): one board per function, one DiagArea module each, independently versionable and disable-able from host config; interrupts shared on INT2/INT6; manufacturer number from the Aminet expansion ID list, product IDs per card type. Where an open m68k driver already exists, present its register map (e.g. LIDE-compatible IDE for `lide.device`) instead of inventing one. Non-block cards (AHI, host-fs, RTC) use a minimal doorbell + descriptor protocol; block storage uses MIRAGE (§10.3).
 
 ## 10. `pci.library`, virtio, and storage
 

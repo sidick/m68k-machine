@@ -61,6 +61,7 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
   to RTG, not here), Zorro III AUTOCONFIG (`autoconfig.rs`), fast RAM,
   `hostblk` (block storage, doorbell + INT2), `pktport` (DosPacket
   transport to host filesystems), `rtgboard` (RTG display), `input`,
+  `sysboard.rs` (one board for `input`, `dtboard` and `clock`: `docs/system-board.md`),
   `dtboard` + `fdt.rs` (the machine's own device tree, generated from the
   live map: `docs/devicetree-resource.md`), `clock` (the host's date, `docs/clock-protocol.md`), `pcibridge` + `pci.rs` (`PciBackend` seam; `VirtioNetStub` and
   `VirtioBlk` are real virtio device models, `docs/virtio-disk.md`). `pace.rs` keeps device time on the host's clock,
@@ -90,7 +91,7 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
 - `crates/board-pc` — trial: a PC started by the Limine boot loader from BIOS or UEFI, with no
   firmware service left running (`docs/boot-without-uefi.md`).
 - `m68k/` — the guest-side stack (MIT, own LICENSE): DiagArea boot ROMs
-  in vasm (`hostblk-rom`, `input-rom`, `pktport-rom`, `clock-rom` — read
+  in vasm (`hostblk-rom`, `input-rom`, `pktport-rom`, `clock-rom`, `system-rom` — read
   `hostblk-diagrom.s`'s header for the two addressing regimes and the
   vasm `dc.w` no-spaces trap), and gcc-built drivers/libraries
   (`rtgboard-card`, `prometheus-library`, `pcie-library`, `virtionet-device`,

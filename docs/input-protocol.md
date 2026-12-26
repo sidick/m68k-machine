@@ -27,7 +27,8 @@ about how `input.device` injection actually behaves, cited throughout
 
 ## 1. Identity
 
-One Zorro III AUTOCONFIG board:
+Since 2026-12-26 it is at `0x20000` of the system board (`docs/system-board.md`), and the offsets in this document count from there.
+Its driver did not change. Before, it was a Zorro III board of its own:
 
 | Field | Value |
 |---|---|

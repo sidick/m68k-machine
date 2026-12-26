@@ -1,4 +1,4 @@
-//! `dtboard` -- the Zorro III card that hands the guest the machine's
+//! `dtboard` -- the part of the system board ([`crate::sysboard`]) that hands the guest the machine's
 //! description as a flattened device tree (`docs/devicetree-resource.md`,
 //! GitHub issue #19).
 //!
@@ -38,14 +38,6 @@
 //! simply regenerated), and the blob window never serves a byte past the
 //! length of the tree actually generated.
 
-use crate::autoconfig::{BoardSpec, ERTF_DIAGVALID, ERT_ZORROIII};
-
-/// Manufacturer shared by every card of this machine.
-pub const MANUFACTURER: u16 = 0x07DB;
-/// This card's product number: `hostblk` 1, `fastram` 2, `input` 3,
-/// `rtgboard` 4, `pktport` 5, `pcibridge` 6 and 7.
-pub const PRODUCT: u8 = 8;
-
 /// The value [`reg::VERSION`] reports.
 pub const PROTOCOL_VERSION: u32 = 1;
 /// `'DTRE'`.
@@ -62,14 +54,6 @@ pub const ROM_BASE: u32 = 0x1000;
 pub const BLOB_OFFSET: u32 = 0x8000;
 /// Most blob bytes the window can serve.
 pub const BLOB_MAX: usize = 0x8000;
-
-/// A 16 MB Zorro III window (extended-table code 0), like every other
-/// Zorro III card here: the registers, ROM and blob live in its first
-/// 64 KB and the rest reads `0`.
-pub const WINDOW_BYTES: u32 = 0x0100_0000;
-
-const ERFF_ZORRO_III: u8 = 1 << 4;
-const ERFF_EXTENDED: u8 = 1 << 5;
 
 /// Register offsets.
 pub mod reg {
@@ -144,20 +128,6 @@ impl<'a> Dtboard<'a> {
     /// Whether this card serves a host-supplied tree rather than generating.
     pub fn is_fixed(&self) -> bool {
         self.fixed_len != 0
-    }
-
-    /// The AUTOCONFIG identity.
-    pub fn board_spec() -> BoardSpec {
-        BoardSpec {
-            // extended-table code 0 == 16 MB, with a board ROM
-            board_type: ERT_ZORROIII | ERTF_DIAGVALID,
-            product: PRODUCT,
-            flags: ERFF_ZORRO_III | ERFF_EXTENDED,
-            manufacturer: MANUFACTURER,
-            serial: 0,
-            init_diag_vec: ROM_BASE as u16,
-            size_bytes: WINDOW_BYTES,
-        }
     }
 
     /// Read a byte of the window.
@@ -257,28 +227,6 @@ mod tests {
             unannounced: None,
             pci: None,
             i8042: None,
-        }
-    }
-
-    #[test]
-    fn identity_is_a_zorro_iii_board_with_a_diagarea() {
-        let s = Dtboard::board_spec();
-        assert_eq!(s.manufacturer, 0x07DB);
-        assert_eq!(s.product, PRODUCT);
-        assert_eq!(s.board_type & 0xC0, ERT_ZORROIII);
-        assert_ne!(s.board_type & ERTF_DIAGVALID, 0);
-        assert_eq!(s.init_diag_vec as u32, ROM_BASE);
-        for other in [
-            crate::mirage::PRODUCT,
-            crate::hostblk::PRODUCT,
-            crate::fastram::PRODUCT,
-            crate::input::PRODUCT,
-            crate::rtgboard::PRODUCT,
-            crate::pktport::PRODUCT,
-            crate::pcibridge::PRODUCT,
-            crate::pcibridge::PRODUCT_PCIE,
-        ] {
-            assert_ne!(PRODUCT, other, "product numbers must stay distinct");
         }
     }
 

@@ -1067,7 +1067,7 @@ fn boot_guest(
             print_line("clock: the firmware has NO date for the Amiga");
         }
         machine_bus = machine_bus.with_clock(&mut firmware_clock);
-        print_line("clock: board attached");
+        print_line("clock: attached");
     }
 
     let mut bus = Bus::new(machine_bus);

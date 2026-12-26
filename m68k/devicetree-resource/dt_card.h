@@ -11,12 +11,14 @@
 #define DT_CARD_H
 
 #define DTBOARD_MANUFACTURER 0x07DB
-#define DTBOARD_PRODUCT      8
+#define DTBOARD_PRODUCT      10       /* the system board (docs/system-board.md) ... */
+#define DTBOARD_AT           0x10000UL /* ... and where on it the registers below are */
+#define DTBOARD_SIZE         0x10000UL
 
 #define DTB_MAGIC        0x00 /* RO: 'DTRE' */
 #define DTB_VERSION      0x04 /* RO: 1 */
 #define DTB_FDT_LEN      0x08 /* RO: blob length in bytes (0 until latched) */
-#define DTB_FDT_OFFSET   0x0C /* RO: blob offset within the board */
+#define DTB_FDT_OFFSET   0x0C /* RO: blob offset, from MAGIC */
 #define DTB_LATCH        0x10 /* WO: a write covering the low-order byte (any
                           * 32-bit store) snapshots the live machine */
 #define DTB_STATUS       0x14 /* RO: DTB_ST_* of the last latch */

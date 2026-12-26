@@ -36,12 +36,12 @@
 #define SysBase (*(struct ExecBase **)4UL)
 
 #define DT_VERSION  1
-#define DT_REVISION 2
+#define DT_REVISION 3
 #define DT_PRIORITY 100
 
 static const char name_dt[] = "devicetree.resource";
 static const char id_dt[] =
-    "$VER: devicetree.resource 1.2 (25.12.2026) m68k-machine\r\n";
+    "$VER: devicetree.resource 1.3 (26.12.2026) m68k-machine\r\n";
 static const char exp_name[] = "expansion.library";
 static const char null_str[] = "(null)";
 static const char mem_name[] = "Fast Memory";
@@ -560,13 +560,13 @@ static struct Library *init_resident(APTR seglist REG(a0),
     }
     CloseLibrary(ExpansionBase);
     if (!found) {
-        dbg("devicetree.resource: init: no unclaimed dtboard (manufacturer "
+        dbg("devicetree.resource: init: no unclaimed system board (manufacturer "
             "$%lx product %ld)\n",
             (ULONG)DTBOARD_MANUFACTURER, (LONG)DTBOARD_PRODUCT);
         return NULL;
     }
-    regs = (volatile UBYTE *)found->cd_BoardAddr;
-    board_size = found->cd_BoardSize ? found->cd_BoardSize : 0x10000UL;
+    regs = (volatile UBYTE *)found->cd_BoardAddr + DTBOARD_AT;
+    board_size = DTBOARD_SIZE;
 
 #define GIVE_BACK_AND_FAIL(msg, ...)                                         \
     do {                                                                     \

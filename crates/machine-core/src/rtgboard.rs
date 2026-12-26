@@ -899,7 +899,7 @@ mod tests {
         assert_ne!(spec.product, crate::mirage::PRODUCT);
         assert_ne!(spec.product, crate::hostblk::PRODUCT);
         assert_ne!(spec.product, crate::fastram::PRODUCT);
-        assert_ne!(spec.product, crate::input::PRODUCT);
+        assert_ne!(spec.product, crate::sysboard::PRODUCT);
         assert_eq!(spec.size_bytes, WINDOW_BYTES);
         assert_eq!(
             spec.init_diag_vec, 0,

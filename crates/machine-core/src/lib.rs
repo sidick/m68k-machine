@@ -71,6 +71,7 @@ pub mod pktport;
 pub mod render;
 pub mod rom;
 pub mod rtgboard;
+pub mod sysboard;
 
 use autoconfig::AutoConfig;
 use blitter::Blitter;
@@ -486,10 +487,6 @@ pub struct MachineBus<'a> {
     /// [`Self::hostblk`]/[`Self::mirage`]/[`Self::graphics`] already
     /// give (device ledger, "Not built -- decided native-first").
     input: Option<NativeInput>,
-    /// AUTOCONFIG chain index the input card's single board landed at,
-    /// once [`Self::with_input`] has registered it -- the same seam
-    /// shape as [`Self::mirage_board`]/[`Self::hostblk_board`].
-    input_board: Option<usize>,
 
     /// The `pktport` DosPacket transport card (ADR 0004, [`pktport`]),
     /// when the board layer has attached one via [`Self::with_pktport`].
@@ -535,11 +532,11 @@ pub struct MachineBus<'a> {
     /// model text its tree names.
     dtboard: Option<dtboard::Dtboard<'a>>,
     dtboard_cpu: &'static str,
-    /// AUTOCONFIG chain index `dtboard`'s board landed at.
-    dtboard_board: Option<usize>,
-    /// The host's clock, if attached ([`Self::with_clock`]), and its place in the chain.
+    /// The host's clock, if attached ([`Self::with_clock`]).
     clock: Option<clock::ClockBoard<'a>>,
-    clock_board: Option<usize>,
+    /// Chain index of the board that `input`, `dtboard` and `clock` share ([`sysboard`]):
+    /// there as soon as one of them is.
+    system_board: Option<usize>,
 
     /// While set, the ROM is mirrored over the bottom of the address
     /// space so the CPU's reset vector fetch from `$000000`/`$000004`
@@ -672,7 +669,6 @@ impl<'a> MachineBus<'a> {
             hostblk: None,
             hostblk_board: None,
             input: None,
-            input_board: None,
             pktport: None,
             pktport_board: None,
             rtg: None,
@@ -682,9 +678,8 @@ impl<'a> MachineBus<'a> {
             pcibridge_window: None,
             dtboard: None,
             dtboard_cpu: "68000",
-            dtboard_board: None,
             clock: None,
-            clock_board: None,
+            system_board: None,
             overlay: true,
             pending_clocks: 0,
             // Placeholder, replaced by the `recompute_next_event` call
@@ -921,7 +916,7 @@ impl<'a> MachineBus<'a> {
     /// do.
     pub fn with_input(mut self) -> Self {
         if self.input.is_none() {
-            self.input_board = self.autoconfig.add_board(NativeInput::board_spec());
+            self.need_system_board();
             self.input = Some(NativeInput::new());
         }
         self
@@ -971,7 +966,7 @@ impl<'a> MachineBus<'a> {
     /// the memory map as it is then (never constants): see
     /// [`Self::refresh_device_tree`].
     pub fn with_dtboard(mut self, blob: &'a mut [u8], cpu: &'static str) -> Self {
-        self.dtboard_board = Self::register_dtboard(&mut self.autoconfig);
+        self.need_system_board();
         self.dtboard = Some(dtboard::Dtboard::new(blob));
         self.dtboard_cpu = cpu;
         self
@@ -981,31 +976,102 @@ impl<'a> MachineBus<'a> {
     /// generated tree (`--dtboard-blob`): see
     /// [`dtboard::Dtboard::with_fixed_tree`].
     pub fn with_dtboard_fixed(mut self, blob: &'a mut [u8], len: usize) -> Self {
-        self.dtboard_board = Self::register_dtboard(&mut self.autoconfig);
+        self.need_system_board();
         self.dtboard = Some(dtboard::Dtboard::with_fixed_tree(blob, len));
         self
     }
 
-    /// Put the card on the AUTOCONFIG chain. A full chain is a board-layer
-    /// construction bug (a card nothing can address would report as
+    /// Put the system board on the AUTOCONFIG chain, unless it is there. A full chain is a
+    /// board-layer construction bug (a card nothing can address would report as
     /// attached and silently never answer), so it is refused loudly.
-    fn register_dtboard(autoconfig: &mut AutoConfig) -> Option<usize> {
-        let idx = autoconfig.add_board(dtboard::Dtboard::board_spec());
-        assert!(
-            idx.is_some(),
-            "AUTOCONFIG chain full: dtboard cannot be attached"
-        );
-        idx
+    fn need_system_board(&mut self) {
+        if self.system_board.is_none() {
+            self.system_board = self.autoconfig.add_board(sysboard::board_spec());
+            assert!(
+                self.system_board.is_some(),
+                "AUTOCONFIG chain full: the system board cannot be attached"
+            );
+        }
     }
 
-    /// Attach the board that gives the guest the date and time (`docs/clock-protocol.md`).
-    /// After the others, so that they keep their places.
+    /// Where AUTOCONFIG placed the system board, once the guest has configured it.
+    pub fn system_board_base(&self) -> Option<u32> {
+        self.autoconfig
+            .placement(self.system_board?)
+            .map(|p| p.base)
+    }
+
+    /// The bits of [`sysboard::reg::FUNCTIONS`].
+    fn system_functions(&self) -> u32 {
+        use sysboard::Function::*;
+        [
+            (DeviceTree, self.dtboard.is_some()),
+            (Input, self.input.is_some()),
+            (Clock, self.clock.is_some()),
+        ]
+        .into_iter()
+        .filter(|&(_, there)| there)
+        .fold(0, |bits, (f, _)| bits | f.bit())
+    }
+
+    /// Where a function's registers are, if it is attached and the board has its place.
+    fn system_function_base(&self, f: sysboard::Function) -> Option<u32> {
+        let there = self.system_functions() & f.bit() != 0;
+        Some(self.system_board_base().filter(|_| there)? + f.offset())
+    }
+
+    fn read_system(&mut self, offset: u32) -> u8 {
+        use sysboard::Function::*;
+        match sysboard::Function::at(offset) {
+            None => sysboard::read(offset, self.system_functions()),
+            Some((DeviceTree, at)) => self.dtboard.as_ref().map_or(0, |dev| dev.read(at)),
+            Some((Clock, at)) => self.clock.as_mut().map_or(0, |dev| dev.read(at)),
+            Some((Input, at)) => {
+                let Some(dev) = &self.input else { return 0 };
+                let value = dev.read(at);
+                // The host pushes events without a bus access, so a read may be the first to
+                // see that there is an interrupt.
+                if dev.irq_pending() {
+                    self.chipset.raise_int(chipset::intbit::PORTS);
+                }
+                value
+            }
+        }
+    }
+
+    fn write_system(&mut self, offset: u32, value: u8) {
+        use sysboard::Function::*;
+        match sysboard::Function::at(offset) {
+            None => {}
+            Some((DeviceTree, at)) => {
+                let rang = self.dtboard.as_mut().is_some_and(|dev| {
+                    dev.write(at, value);
+                    dev.take_latch()
+                });
+                if rang {
+                    self.refresh_device_tree();
+                }
+            }
+            Some((Clock, at)) => {
+                if let Some(dev) = &mut self.clock {
+                    dev.write(at, value);
+                }
+            }
+            Some((Input, at)) => {
+                if let Some(dev) = &mut self.input {
+                    dev.write(at, value);
+                    // `EVENT_ADVANCE`, `INT_STATUS` and `INT_ENABLE` can change the answer.
+                    if dev.irq_pending() {
+                        self.chipset.raise_int(chipset::intbit::PORTS);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Give the guest the date and time (`docs/clock-protocol.md`).
     pub fn with_clock(mut self, source: &'a mut dyn clock::TimeSource) -> Self {
-        self.clock_board = self.autoconfig.add_board(clock::ClockBoard::board_spec());
-        assert!(
-            self.clock_board.is_some(),
-            "AUTOCONFIG chain full: the clock cannot be attached"
-        );
+        self.need_system_board();
         self.clock = Some(clock::ClockBoard::new(source));
         self
     }
@@ -1018,9 +1084,7 @@ impl<'a> MachineBus<'a> {
     /// Where AUTOCONFIG placed the `dtboard` window, once the guest has
     /// configured it.
     pub fn dtboard_board_base(&self) -> Option<u32> {
-        self.autoconfig
-            .placement(self.dtboard_board?)
-            .map(|p| p.base)
+        self.system_function_base(sysboard::Function::DeviceTree)
     }
 
     /// Describe this machine as it is *now*: RAM from the real backing
@@ -1243,7 +1307,7 @@ impl<'a> MachineBus<'a> {
     /// [`Self::with_input`] was called or before the guest has configured
     /// it. See [`Self::hostblk_board_base`], the same shape.
     pub fn input_board_base(&self) -> Option<u32> {
-        self.autoconfig.placement(self.input_board?).map(|p| p.base)
+        self.system_function_base(sysboard::Function::Input)
     }
 
     /// Borrow the attached `pktport` card, if [`Self::with_pktport`] was
@@ -1953,29 +2017,8 @@ impl<'a> MachineBus<'a> {
                     // consistency, not because this arm needs it.
                     None => OPEN_BUS_BYTE,
                 }
-            } else if Some(idx) == self.input_board {
-                match &self.input {
-                    Some(dev) => {
-                        let value = dev.read(offset);
-                        // No register read here currently mutates state
-                        // (module docs: `EVENT_TYPE`/`EVENT_CODE`/etc. are
-                        // pure head-of-queue queries, and the queue only
-                        // ever drains via `EVENT_ADVANCE`, a write) -- but
-                        // checked anyway, mirroring `hostblk`'s own read
-                        // arm, which makes the identical choice for the
-                        // identical reason: a device whose interrupt could
-                        // ever change state on a read (the now-retired
-                        // Gayle IDE interface's per-sector refill) that
-                        // *doesn't* check here is how an interrupt goes
-                        // silently missing and a multi-request pipeline
-                        // stalls until an unrelated interrupt rescues it.
-                        if dev.irq_pending() {
-                            self.chipset.raise_int(chipset::intbit::PORTS);
-                        }
-                        value
-                    }
-                    None => OPEN_BUS_BYTE,
-                }
+            } else if Some(idx) == self.system_board {
+                self.read_system(offset)
             } else if Some(idx) == self.pktport_board {
                 match &self.pktport {
                     // `pktport::Pktport::read` never asserts an interrupt as a
@@ -1993,18 +2036,6 @@ impl<'a> MachineBus<'a> {
                     // "no asynchronous boundary to defer across": mode
                     // programming is synchronous and this board never
                     // asserts INT2 at all.
-                    Some(dev) => dev.read(offset),
-                    None => OPEN_BUS_BYTE,
-                }
-            } else if Some(idx) == self.dtboard_board {
-                match &self.dtboard {
-                    // Pure queries only (module docs): no interrupt, no
-                    // state changed by a read.
-                    Some(dev) => dev.read(offset),
-                    None => OPEN_BUS_BYTE,
-                }
-            } else if Some(idx) == self.clock_board {
-                match &mut self.clock {
                     Some(dev) => dev.read(offset),
                     None => OPEN_BUS_BYTE,
                 }
@@ -2373,19 +2404,8 @@ impl<'a> MachineBus<'a> {
                         self.chipset.raise_int(chipset::intbit::PORTS);
                     }
                 }
-            } else if Some(idx) == self.input_board {
-                if let Some(dev) = &mut self.input {
-                    dev.write(offset, value);
-                    // `EVENT_ADVANCE`/`INT_STATUS`/`INT_ENABLE` are exactly
-                    // the registers that can change `irq_pending()`'s
-                    // answer, so this check is load-bearing here (unlike
-                    // `hostblk`'s doorbell arm above, kept only for future-
-                    // proofing) -- see `input` module docs, "Interrupt
-                    // model".
-                    if dev.irq_pending() {
-                        self.chipset.raise_int(chipset::intbit::PORTS);
-                    }
-                }
+            } else if Some(idx) == self.system_board {
+                self.write_system(offset, value);
             } else if Some(idx) == self.pktport_board {
                 if let Some(dev) = &mut self.pktport {
                     dev.write(offset, value);
@@ -2404,21 +2424,6 @@ impl<'a> MachineBus<'a> {
                     dev.write(offset, value);
                     // No interrupt check here -- see `read_byte`'s matching
                     // arm above.
-                }
-            } else if Some(idx) == self.dtboard_board {
-                let rang = match &mut self.dtboard {
-                    Some(dev) => {
-                        dev.write(offset, value);
-                        dev.take_latch()
-                    }
-                    None => false,
-                };
-                if rang {
-                    self.refresh_device_tree();
-                }
-            } else if Some(idx) == self.clock_board {
-                if let Some(dev) = &mut self.clock {
-                    dev.write(offset, value);
                 }
             } else if Some(idx) == self.pcibridge_board {
                 if let Some(dev) = &mut self.pcibridge {
@@ -3786,6 +3791,30 @@ mod tests {
     }
 
     #[test]
+    fn small_functions_share_one_board_and_answer_only_if_attached() {
+        let mut ram = boxed_chip_ram();
+        let rom = [0u8; ROM_WINDOW_SIZE];
+        let mut blob = vec![0u8; fdt::MACHINE_TREE_MAX];
+        let mut bus = new_bus(&mut ram, &rom)
+            .with_input()
+            .with_dtboard(&mut blob, "68040");
+        configure_zorro_iii(&mut bus, 0x4000_0000);
+        assert!(bus.autoconfig.is_done(), "one board for the two");
+        assert_eq!(bus.read_long(0x4000_0000), sysboard::MAGIC);
+        assert_eq!(bus.read_long(0x4000_0008), 0b011);
+        assert_eq!(bus.read_long(0x4001_0000), dtboard::MAGIC);
+        assert_eq!(bus.read_long(0x4003_0000), 0, "no clock");
+        assert_eq!(bus.read_long(0x4004_0000), 0, "nothing past the last");
+        assert_eq!(bus.input_board_base(), Some(0x4002_0000));
+        // Each has its own registers, and the board's own cannot be written.
+        bus.write_long(0x4001_0000 + dtboard::reg::LATCH, 1);
+        assert_eq!(bus.read_long(0x4001_0000 + dtboard::reg::STATUS), 1);
+        bus.write_long(0x4000_0008, 0);
+        bus.write_long(0x4003_0008, 1);
+        assert_eq!(bus.read_long(0x4000_0008), 0b011);
+    }
+
+    #[test]
     fn a_board_placed_over_fast_ram_without_one_takes_it_away() {
         let mut ram = boxed_chip_ram();
         let rom = vec![0u8; ROM_WINDOW_SIZE];
@@ -3804,7 +3833,8 @@ mod tests {
             autoconfig::AUTOCONFIG_BASE + autoconfig::ec::Z3_BASEADDRESS + 1,
             0,
         );
-        assert_eq!(bus.dtboard_board_base(), Some(0x4000_0000));
+        assert_eq!(bus.system_board_base(), Some(0x4000_0000));
+        assert_eq!(bus.dtboard_board_base(), Some(0x4001_0000));
         assert_eq!(bus.fast_ram_clash(), Some(0x4000_0000));
         assert!(!bus.fast_ram_may_go());
         assert_eq!(bus.fast_ram_window(), None);
@@ -4007,7 +4037,7 @@ mod tests {
         let rom = [0u8; ROM_WINDOW_SIZE];
         let bus = new_bus(&mut ram, &rom);
 
-        assert_eq!(bus.input_board, None);
+        assert_eq!(bus.system_board, None);
         assert!(bus.input().is_none());
         assert_eq!(bus.autoconfig.board_at(0x4000_0000), None);
     }
@@ -4024,11 +4054,11 @@ mod tests {
         assert!(bus.hostblk().is_some());
         assert!(bus.input().is_some());
         assert_eq!(bus.hostblk_board, Some(0));
-        assert_eq!(bus.input_board, Some(1));
+        assert_eq!(bus.system_board, Some(1));
         assert_eq!(
             bus.autoconfig.read(autoconfig::AUTOCONFIG_BASE + 4) >> 4,
-            !input::PRODUCT >> 4,
-            "input's own product number, not hostblk's, answers at chain index 1"
+            !sysboard::PRODUCT >> 4,
+            "the system board's product number, not hostblk's, answers at chain index 1"
         );
     }
 
@@ -4047,7 +4077,8 @@ mod tests {
         let mut bus = new_bus(&mut ram, &rom).with_input();
         let base = 0x4000_0000u32;
         configure_zorro_iii(&mut bus, base);
-        assert_eq!(bus.autoconfig.placement(0).map(|p| p.base), Some(base));
+        let base = bus.input_board_base().unwrap();
+        assert_eq!(base, 0x4002_0000);
 
         let read_u32 = |bus: &mut MachineBus, off: u32| {
             u32::from_be_bytes([
@@ -4081,6 +4112,7 @@ mod tests {
         let mut bus = new_bus(&mut ram, &rom).with_input();
         let base = 0x4000_0000u32;
         configure_zorro_iii(&mut bus, base);
+        let base = bus.input_board_base().unwrap();
 
         bus.write_byte(base + input::reg::INT_ENABLE + 3, 1);
         let ports = 1u16 << chipset::intbit::PORTS;
@@ -4142,12 +4174,12 @@ mod tests {
 
         assert!(bus.input().is_some());
         assert!(bus.rtgboard().is_some());
-        assert_eq!(bus.input_board, Some(0));
+        assert_eq!(bus.system_board, Some(0));
         assert_eq!(bus.rtg_board, Some(1));
         assert_eq!(
             bus.autoconfig.read(autoconfig::AUTOCONFIG_BASE + 4) >> 4,
-            !input::PRODUCT >> 4,
-            "input's own product number, not rtgboard's, answers at chain index 0"
+            !sysboard::PRODUCT >> 4,
+            "the system board's product number, not rtgboard's, answers at chain index 0"
         );
     }
 
@@ -4353,9 +4385,8 @@ mod tests {
         );
     }
 
-    /// `docs/warm-reset.md`: what RESET takes back, and what it leaves.
     #[test]
-    fn the_clock_board_is_read_and_set_through_the_bus() {
+    fn the_clock_is_read_and_set_through_the_bus() {
         struct Source(u32);
         impl clock::TimeSource for Source {
             fn now(&mut self) -> Option<u32> {
@@ -4369,15 +4400,16 @@ mod tests {
         let rom = [0u8; ROM_WINDOW_SIZE];
         let mut source = Source(0x1234_5678);
         let mut bus = new_bus(&mut ram, &rom).with_clock(&mut source);
-        for base in [0x4000_0000, 0x5000_0000] {
-            configure_zorro_iii(&mut bus, base);
+        for board in [0x4000_0000, 0x5000_0000] {
+            configure_zorro_iii(&mut bus, board);
+            let base = board + sysboard::Function::Clock.offset();
             let read = |bus: &mut MachineBus, at| {
                 u32::from_be_bytes([0, 1, 2, 3].map(|i| bus.read_byte(base + at + i)))
             };
             assert_eq!(read(&mut bus, clock::reg::MAGIC), clock::MAGIC);
             assert_eq!(
                 read(&mut bus, clock::reg::TIME),
-                0x1234_5678 + (base >> 28) - 4
+                0x1234_5678 + (board >> 28) - 4
             );
             for (i, byte) in 0x1234_5679u32.to_be_bytes().into_iter().enumerate() {
                 bus.write_byte(base + clock::reg::TIME + i as u32, byte);
@@ -4388,6 +4420,7 @@ mod tests {
         }
     }
 
+    /// `docs/warm-reset.md`: what RESET takes back, and what it leaves.
     #[test]
     fn reset_offers_every_board_again_and_keeps_ram_and_time() {
         let mut ram = boxed_chip_ram();
@@ -4425,7 +4458,10 @@ mod tests {
         bus.write_byte(0x100, 0x12);
         bus.write_byte(ram_at + 0x1234, 0xAB);
         bus.write_word(0x00DF_F09A, 0xC008); // INTENA: master and PORTS
-        bus.write_byte(input_at + input::reg::INT_ENABLE + 3, 1);
+        bus.write_byte(
+            bus.input_board_base().unwrap() + input::reg::INT_ENABLE + 3,
+            1,
+        );
         bus.write_byte(bridge_at + pcibridge::reg::INTX_ENABLE + 3, 1);
         bus.tick(ONE_LINE_CLOCKS * 400);
         let frames = bus.frames();
@@ -4447,7 +4483,7 @@ mod tests {
             configure_zorro_iii(&mut bus, base);
         }
         assert_eq!(bus.read_byte(0x7000_1234), 0xAB, "RAM keeps its contents");
-        assert_eq!(bus.read_byte(0x4000_0000 + input::reg::INT_ENABLE + 3), 0);
+        assert_eq!(bus.read_byte(0x4002_0000 + input::reg::INT_ENABLE + 3), 0);
         assert_eq!(
             bus.read_byte(0x5000_0000 + pcibridge::reg::INTX_ENABLE + 3),
             0
@@ -5332,9 +5368,7 @@ mod tests {
     }
 
     /// Every device this bus can host, attached and configured at once
-    /// (exactly [`autoconfig::MAX_BOARDS`] boards -- `with_graphics_zorro_iii`
-    /// rather than the two-board Zorro II Graffity variant, to leave room
-    /// for `pcibridge` alongside it), walking the whole 32-bit address map
+    /// (`with_graphics_zorro_iii` stands for both Graffity variants), walking the whole 32-bit address map
     /// in 4 KB steps plus every fixed region boundary this bus decodes
     /// against. `read_word`/`read_long` must agree with [`read_word_ref`]/
     /// [`read_long_ref`] everywhere -- the fast path in front of the

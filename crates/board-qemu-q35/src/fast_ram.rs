@@ -64,8 +64,8 @@ const SAME_ADDRESS_FLOOR_MB: u32 = 64;
 /// Only a preference: `MachineBus` looks where the boards really went.
 const BOARDS_FROM: u64 = 0x4000_0000;
 
-/// What the boards can take from there on: as many as the chain holds, of 16 MB each.
-const BOARDS_ROOM: u64 = (machine_core::autoconfig::MAX_BOARDS as u64) << 24;
+/// What the boards can take from there on.
+const BOARDS_ROOM: u64 = machine_core::autoconfig::ROOM_FOR_BOARDS;
 
 /// Outcome of [`allocate`]: the memory (if any), and how it compares to
 /// what was asked for -- both worth reporting, per this module's doc
