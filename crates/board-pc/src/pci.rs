@@ -13,7 +13,7 @@ use machine_core::pci_ecam::{find_room, EcamBackend, HostLines, MemWindow, Mmio}
 
 use crate::limine::{self, Region};
 use crate::memory::LOW;
-use crate::{irq, pc, say};
+use crate::{irq, pc, say, warn};
 
 pub type Host = EcamBackend<Direct>;
 
@@ -385,6 +385,14 @@ pub fn guest_bus(messages: irq::Messages, old_cards: bool) -> Result<Host, &'sta
             b.function
         );
     });
+    let lines = board_cpu::pic::lines();
+    let old_cards = match &lines {
+        Err(why) if old_cards => {
+            warn!("PCI: interrupts = lines is NOT done, as {why}");
+            false
+        }
+        _ => old_cards,
+    };
     match messages {
         // Cards that old have none.
         Ok(_) if old_cards => say!("PCI: no MSI or MSI-X, as every card is to be an old one"),
@@ -394,7 +402,7 @@ pub fn guest_bus(messages: irq::Messages, old_cards: bool) -> Result<Host, &'sta
         }
         Err(why) => say!("PCI: no MSI or MSI-X, as {why}"),
     }
-    watch_lines(&mut host, old_cards);
+    watch_lines(&mut host, lines, old_cards);
     host.set_ports(pc::PORTS, |_, _, _| ());
     match I8042::new(pc::PORTS) {
         Some(controller) => {
@@ -407,8 +415,8 @@ pub fn guest_bus(messages: irq::Messages, old_cards: bool) -> Result<Host, &'sta
 }
 
 /// Watch the PC's interrupt lines for cards older than PCI 2.3, which show in no other way.
-fn watch_lines(host: &mut Host, old_cards: bool) {
-    let (lines, why) = match board_cpu::pic::lines() {
+fn watch_lines(host: &mut Host, lines: Result<HostLines, &'static str>, old_cards: bool) {
+    let (lines, why) = match lines {
         Ok(lines) => (lines, "firmware names no usable line"),
         Err(why) => {
             let none = HostLines {
@@ -428,11 +436,9 @@ fn watch_lines(host: &mut Host, old_cards: bool) {
                 b.device,
                 b.function
             ),
-            None => say!(
+            None => warn!(
                 "PCI: {:02x}:{:02x}.{}: an older card, and its interrupts are LOST, as {why}",
-                b.bus,
-                b.device,
-                b.function
+                b.bus, b.device, b.function
             ),
         },
     );

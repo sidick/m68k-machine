@@ -34,7 +34,7 @@ code as on the other boards. Its own:
 
 | | |
 |---|---|
-| Memory (`memory.rs`) | The loader maps RAM and the screen only. The first 4 GiB are added at their own addresses, uncached where there is no RAM. Chip RAM is below 4 GiB, fast RAM at the address the guest has it at too (`docs/pcie-library.md` §15): 256, 128 or 64 MB |
+| Memory (`memory.rs`) | The loader maps RAM and the screen only. The first 4 GiB are added at their own addresses, uncached where there is no RAM. Chip RAM is below 4 GiB, fast RAM at the address the guest has it at too (`docs/pcie-library.md` §15): 256, 128 or 64 MB. If no such address is free, it is a Zorro board, from anywhere below 4 GiB |
 | Time (`pc.rs`) | The processor's counter, measured against the PC's timer chip, or against its battery clock where that chip is off |
 | Screen (`screen.rs`) | Straight to the framebuffer, 32 bits per pixel |
 | Log (`console.rs`) | On the serial port and, until the Amiga has the screen, there too. What the guest will have to do without stays for 10 seconds. If the board stops, for whatever reason, the last lines come back with the reason |

@@ -44,11 +44,7 @@ impl Config {
                 "module" => c.modules.push(value),
                 "interrupts" if is("lines") => c.old_cards = true,
                 "interrupts" if is("best") => c.old_cards = false,
-                "fast_ram" if is("board") => {
-                    // Their drivers do not translate addresses (docs/pcie-library.md section 15).
-                    warn!("    the Amiga cannot use USB or NVMe with this");
-                    c.ram_board = true;
-                }
+                "fast_ram" if is("board") => c.ram_board = true,
                 "fast_ram" if is("same") || is("same-address") => c.ram_board = false,
                 // As it always is.
                 "interactive" if flag(value) == Some(true) => {}

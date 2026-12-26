@@ -85,15 +85,23 @@ fn run() -> Result<(), &'static str> {
         return Err("there is no room for the heap");
     }
     // Last, as this one can be smaller.
-    let fast = FAST_RAM_MB
-        .into_iter()
-        .find_map(|mb| ram.same_address(mb << 20));
+    let config = Config::load();
+    let same = (!config.ram_board)
+        .then(|| {
+            let mut sizes = FAST_RAM_MB.into_iter();
+            sizes.find_map(|mb| ram.same_address(mb << 20))
+        })
+        .flatten();
+    let fast = same.map(|(base, mem)| (Some(base), mem)).or_else(|| {
+        let mut sizes = FAST_RAM_MB.into_iter();
+        let mem = sizes.find_map(|mb| ram.below_4g((mb << 20) as usize))?;
+        Some((None, mem))
+    });
     let mut clock = pc::Clock::new().ok_or("the PC has no clock that runs")?;
     say!("processor clock: {} MHz", clock.hz() / 1_000_000);
 
     let kickstart = limine::file("KICKSTART.ROM").ok_or("there is no KICKSTART.ROM beside it")?;
     say!("KICKSTART.ROM: {} bytes", kickstart.len());
-    let config = Config::load();
     let modules = modules(&config);
     let mut host = pci::guest_bus(irq::messages(), config.old_cards);
     clock.rest();
@@ -101,18 +109,20 @@ fn run() -> Result<(), &'static str> {
     let mut tree = vec![0; fdt::MACHINE_TREE_MAX];
     let mut machine = MachineBus::new(chip, kickstart);
     match fast {
-        Some((_, mem)) if config.ram_board => {
+        Some((None, mem)) => {
             say!("fast RAM: {} MB as a Zorro board", mem.len() >> 20);
+            // Their drivers do not translate addresses (docs/pcie-library.md section 15).
+            warn!("    the Amiga cannot use USB or NVMe with this");
             machine = machine.with_fast_ram(mem);
         }
-        Some((base, mem)) => {
+        Some((Some(base), mem)) => {
             say!(
                 "fast RAM: {} MB at {base:#x}, the guest's address for it too",
                 mem.len() >> 20
             );
             machine = machine.with_fast_ram_at(mem, base);
         }
-        None => warn!("fast RAM: NONE, as no 64 MB are free where the guest could have them"),
+        None => warn!("fast RAM: NONE, as no 64 MB are free below 4 GiB"),
     }
     machine = machine.with_dtboard(&mut tree, "68040");
     match &mut host {
