@@ -6584,3 +6584,45 @@ fn kickstart_3_2_2_a1200_devicetree_resource_fails_closed_on_hostile_trees() {
         mismatches.join("\n")
     );
 }
+
+/// AmigaOS takes the date from the clock board, and can set the clock. Without the board
+/// Kickstart has no `battclock.resource`, and `SetClock` fails.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM and the plain Workbench HDF on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_takes_the_date_from_the_clock_board() {
+    let rom = kickstart_a1200();
+    let boot = |label: &str, clock: &[&str]| {
+        let hd =
+            std::env::temp_dir().join(format!("m68k-clock-{}-{label}.hdf", std::process::id()));
+        std::fs::copy(hd_image(), &hd).unwrap();
+        let script = hd.with_extension("txt");
+        std::fs::write(
+            &script,
+            "FailAt 30\nSetClock LOAD\nDate >SYS:date1\nDate 25-Dec-31 12:34:56\nSetClock SAVE\n\
+             Date 01-Jan-80 00:00:00\nSetClock LOAD\nDate >SYS:date2\n",
+        )
+        .unwrap();
+        let hd = hd.to_str().unwrap();
+        let done = Command::new(find_xdftool())
+            .args([hd, "delete", "S/Startup-Sequence", "+", "write"])
+            .args([script.to_str().unwrap(), "S/Startup-Sequence"])
+            .status()
+            .expect("xdftool runs");
+        assert!(done.success());
+        let mut args = vec!["--rom", &rom, "--hostblk", hd, "--hostblk-writable"];
+        args.extend(["--cpu-speed", "fixed", "--max-frames", "1000"]);
+        args.extend(clock);
+        let (status, stdout) = run(&args).unwrap();
+        eprintln!("{label}: {status:?}\n{stdout}");
+        let dates = ["date1", "date2"].map(|name| xdftool_read(hd, name));
+        std::fs::remove_file(hd).unwrap();
+        std::fs::remove_file(&script).unwrap();
+        dates
+    };
+    let [read, set] = boot("with", &["--clock=1545862029"]);
+    assert!(read.contains("26-Dec-26 22:07:"), "the host's: {read}");
+    assert!(set.contains("25-Dec-31 12:34:5"), "the guest's: {set}");
+    let [read, set] = boot("without", &[]);
+    assert!(read.contains("01-Jan-78 00:00:"), "none: {read}");
+    assert!(set.contains("01-Jan-80 00:00:"), "none: {set}");
+}

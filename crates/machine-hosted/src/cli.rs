@@ -501,6 +501,15 @@ pub struct Args {
     #[arg(long)]
     pub dtboard: bool,
 
+    /// Attach the clock board, whose ROM has a `battclock.resource`, so that AmigaOS
+    /// knows the date (`docs/clock-protocol.md`). `host`, the default, is this computer's
+    /// time; the guest can set its own but not the computer's. A number is seconds since
+    /// 1 January 1978, and that clock stands still, so each run is the same: `--record`
+    /// and `--replay` need that.
+    #[arg(long, value_name = "host|SECONDS", num_args = 0..=1, require_equals = true,
+          default_missing_value = "host")]
+    pub clock: Option<crate::clock::ClockArg>,
+
     /// With `--dtboard`: serve the device tree in this `.dtb` file verbatim
     /// instead of generating the machine's. The guest validates it like any
     /// other and refuses to register `devicetree.resource` if it is

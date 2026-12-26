@@ -4,10 +4,12 @@ use core::arch::{asm, x86_64::_rdtsc};
 use core::fmt;
 
 use board_cpu::paced::Host;
+use machine_core::clock::{self, Date, TimeSource};
 use machine_core::pci::AccessWidth;
 use machine_core::pci_ecam::HostPorts;
 
 use crate::irq::Sleeper;
+use crate::say;
 
 pub fn inb(port: u16) -> u8 {
     (PORTS.read)(port, AccessWidth::W8) as u8
@@ -15,6 +17,32 @@ pub fn inb(port: u16) -> u8 {
 
 pub fn outb(port: u16, value: u8) {
     (PORTS.write)(port, AccessWidth::W8, value.into());
+}
+
+fn cmos_read(register: u8) -> u8 {
+    outb(0x70, register);
+    inb(0x71)
+}
+
+/// The PC's clock with a battery, for the guest's clock board (`docs/clock-protocol.md`).
+pub struct BatteryClock;
+
+impl TimeSource for BatteryClock {
+    fn now(&mut self) -> Option<u32> {
+        clock::pc::now(cmos_read)?.to_amiga()
+    }
+
+    fn set(&mut self, time: u32) {
+        let Some(date) = Date::for_a_computer(time) else {
+            say!("clock: NOT set, as the Amiga's date is not from 2000 to 2077");
+            return;
+        };
+        clock::pc::set(date, cmos_read, |register, value| {
+            outb(0x70, register);
+            outb(0x71, value);
+        });
+        say!("clock: set by the Amiga");
+    }
 }
 
 /// For the guest too, which gets those of its own cards (`machine_core::pci_ecam`, "Port I/O").
@@ -172,10 +200,7 @@ impl Clock {
     /// By one second of the battery clock: from one change of its seconds to the next.
     fn by_battery_clock() -> Option<u64> {
         const LOOKS: u32 = 50_000_000;
-        let read = |register| {
-            outb(0x70, register);
-            inb(0x71)
-        };
+        let read = cmos_read;
         // While it updates itself, for 2 ms, the seconds may read as anything.
         let updating = || read(0x0A) & 0x80 != 0;
         let change = || {

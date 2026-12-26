@@ -32,6 +32,7 @@ use board_cpu::paced::{self, Host};
 use board_cpu::{Bus, Cpu, Exit, Storage};
 use config::Config;
 use machine_core::block::MemoryCd;
+use machine_core::clock::TimeSource;
 use machine_core::iso::{find_kickstart, KICKSTART_SIZE};
 use machine_core::pcibridge::Personality;
 use machine_core::{bootmod, fdt, rom, MachineBus, CHIP_RAM_SIZE};
@@ -153,6 +154,11 @@ fn run() -> Result<(), &'static str> {
         }
         machine = machine.with_hostblk_cd(1, cd);
     }
+    let mut battery_clock = pc::BatteryClock;
+    if battery_clock.now().is_none() {
+        warn!("clock: NO date for the Amiga, as the PC's battery clock has none");
+    }
+    machine = machine.with_clock(&mut battery_clock);
     let mut bus = Bus::new(machine);
     // SAFETY: the only use, and no other processor runs.
     let mut cpu = Cpu::new(unsafe { &mut *addr_of_mut!(CPU_STORAGE) });

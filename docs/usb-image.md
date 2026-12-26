@@ -77,8 +77,8 @@ disk, UEFI on ARM64 in QEMU, with mouse and keyboard only. The result starts fro
   installer does not install one: that is its fourth choice, "Install CPU Support Libraries". Started from the CD
   it does not find the installation (it names the partition `""`), and "No" leads to the choice. Tried after a
   restart from the CD, not in the same session as the installation.
-- **The clock says 1 January 1978,** and all installed files get that date: the machine has no clock that
-  Kickstart knows.
+- The clock said 1 January 1978, and all installed files got that date. Since then the Amiga has the computer's
+  date (`clock-protocol.md`).
 - **FAT partitions are not shown,** though AmigaOS 3.2 has `L:CrossDOSFileSystem`: that needs a mount entry
   (`usbscsi.device`, unit 0, DosType `0x4D534800` showed this stick's first partition; the README uses it once, to
   bring `fat95` over). With `fat95` 3.18 (LGPL,
