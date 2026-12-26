@@ -135,6 +135,8 @@ another USB stick. AmigaOS does not show them until it has fat95 in L:. Once:
        Echo >>RAM:UZ0 "DosType=0x4D534800"
        Mount RAM:UZ0
        Copy UZ0:fat95 L:
+   If AmigaOS is on a USB disk itself, the stick may have another number. If
+   the copy fails, restart and do this again with Unit=1 in place of Unit=0.
 3. Restart. This stick is now the disk M68K:, and others appear when they are
    plugged in.
 
