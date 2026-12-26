@@ -31,6 +31,7 @@ The backup GPT is where the image ends, and not at the end of a bigger stick. ED
 
 The stick's `M68K.CFG` has `disk_from = own`: the host serves only the Amiga disk on the stick itself. Without it a whole Amiga
 disk in the computer would be taken first, as is meant for the VM image, and written to. `disk_from = any` allows that.
+With `own`, `KICKSTART.ROM` is looked for only on the stick as well, and not on other FAT volumes.
 
 With `disk = guest` the Amiga has all the disks its drivers find, and Kickstart starts from the partition with the
 highest boot priority, on whichever disk; the boot menu (both mouse buttons held) chooses another.

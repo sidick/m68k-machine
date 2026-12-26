@@ -93,7 +93,7 @@ disk = guest
   So a PC with one disk works. If the board can tell that no driver will start (no
   Kickstart, no PCI, `pci = prometheus`, no module, or one that could not be read), or that
   the guest did not get the controller that the Amiga disk is on, it serves the disk after
-  all and says so. The same goes for a disk on a USB controller older than xHCI. **When the driver file is damaged, or is not for that controller, nothing
+  all and says so. A disk on a USB controller older than xHCI it serves as well, and the guest has the others. **When the driver file is damaged, or is not for that controller, nothing
   boots:** `sata.device` with a disk on NVMe or USB, say. The log has where the disk is.
 - `module` without `disk = guest` starts drivers for what the host does not use.
 - A disk must have an RDB, or a partition with one: MBR type `0x76`, or GPT type

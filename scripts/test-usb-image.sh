@@ -83,7 +83,7 @@ for arch in ${ONLY:-x86_64 aarch64}; do
             grep -qa "a set of .* modules" "$LOG" || fail "$arch: DRIVERS.ROM was not taken"
             grep -qa "boot.modules: xhci.device: started" "$LOG" || fail "$arch: its drivers were not started"
             if [ "${CASE:-}" = ehci ]; then
-                grep -qa "disk = guest: NOT done, as the disk is on a USB controller older" "$LOG" || fail "$arch: disk"
+                grep -qa "disk = guest: NOT done for that disk, as it is on a USB" "$LOG" || fail "$arch: disk"
                 grep -qa "usb = guest: not for" "$LOG" || fail "$arch: the keyboard's controller was not kept"
                 grep -qa "hostblk: unit 0 attached" "$LOG" || fail "$arch: the host did not serve the disk"
             else

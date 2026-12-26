@@ -394,7 +394,7 @@ fn main() -> Status {
         }
     }
 
-    boot_guest(load_kickstart(), ecam, &cfg);
+    boot_guest(load_kickstart(cfg.own_disk), ecam, &cfg);
 
     // Nothing left to do: park the core. The CI/dev harness kills QEMU
     // once it has seen the marker line above rather than waiting for this
@@ -433,7 +433,9 @@ static AROS_EXT_ROM: &[u8] = include_bytes!("../../../assets/aros/aros-amiga-m68
 /// file the operator supplied (`scripts/run-qemu-q35-kickstart.sh` stages
 /// one). With no such file the board boots its embedded AROS exactly as
 /// before, which is what public CI runs.
-fn load_kickstart() -> Option<Vec<u8>> {
+///
+/// With `own_only` (`disk_from = own`) a ROM elsewhere is not for this board, and not looked at.
+fn load_kickstart(own_only: bool) -> Option<Vec<u8>> {
     use uefi::fs::FileSystem;
     use uefi::proto::media::fs::SimpleFileSystem;
     // The board's own ESP first, then any other FAT volume UEFI mounted:
@@ -446,7 +448,8 @@ fn load_kickstart() -> Option<Vec<u8>> {
     if let Some(v) = own {
         volumes.push(v);
     }
-    if let Ok(handles) = boot::find_handles::<SimpleFileSystem>() {
+    let others = (!own_only).then(boot::find_handles::<SimpleFileSystem>);
+    if let Some(Ok(handles)) = others {
         for h in handles {
             if let Ok(v) = boot::open_protocol_exclusive::<SimpleFileSystem>(h) {
                 volumes.push(v);
@@ -751,22 +754,26 @@ fn boot_guest(
     // Storage: scan every EFI_BLOCK_IO_PROTOCOL handle for the one
     // positively carrying an Amiga Rigid Disk Block, and report exactly
     // what was checked either way (`storage` module doc comment).
-    let mut rdb_scan = storage::find_rdb_disk(cfg.own_disk);
+    let own_disk = cfg.own_disk.then(|| pci::own_disk().unwrap_or_default());
+    let mut rdb_scan = storage::find_rdb_disk(own_disk.as_deref());
     for line in &rdb_scan.log {
         print_line(line);
     }
     // Which one it is, for after the hand-over. With none, there is none to serve either.
-    let disk = rdb_scan.handle;
+    let mut disk = rdb_scan.handle;
+    let mut keep_disk = false;
     if let (true, Some(h), Some(host)) = (guest_disk, disk, ecam.as_mut()) {
         if let Some((_, false)) = pci::usb_controller_behind(host, h) {
             print_line(
-                "disk = guest: NOT done, as the disk is on a USB controller older than xHCI, \
-                 which the guest has no driver for -- the host serves the disk",
+                "disk = guest: NOT done for that disk, as it is on a USB controller older than \
+                 xHCI, which the guest has no driver for -- the host serves it",
             );
-            guest_disk = false;
+            // The other controllers are the guest's all the same, the ESP's among them.
+            keep_disk = true;
+            disk = None;
         }
     }
-    if guest_disk {
+    if guest_disk && !keep_disk {
         rdb_scan.device = None;
         rdb_scan.handle = None;
         print_line(&match disk {
@@ -899,7 +906,14 @@ fn boot_guest(
                 print_line(&format!(
                     "disk = guest: NOT done, as {why} -- the host serves the disk"
                 ));
-                rdb_scan = storage::find_rdb_disk(cfg.own_disk);
+                // Firmware may find what is on USB only some time after it has the controller again.
+                for wait in 0..=10 {
+                    rdb_scan = storage::find_rdb_disk(own_disk.as_deref());
+                    if rdb_scan.device.is_some() || disk.is_none() || wait == 10 {
+                        break;
+                    }
+                    boot::stall(core::time::Duration::from_millis(500));
+                }
                 for line in &rdb_scan.log {
                     print_line(line);
                 }

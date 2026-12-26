@@ -272,12 +272,13 @@ pub struct RdbScan {
 /// caller boots on with no drive attached rather than serving
 /// something arbitrary.
 ///
-/// With `own_only` (`disk_from = own`) the only candidates are partitions of the disk the board
-/// itself was started from, so that a USB stick leaves the disks of the PC alone.
-pub fn find_rdb_disk(own_only: bool) -> RdbScan {
+/// With `only_on` (`disk_from = own`) the only candidates are partitions of the disk with that
+/// device path, `pci::own_disk`'s, so that a USB stick leaves the disks of the PC alone. An empty
+/// path is that of no disk. The caller asks for it once: after the hand-over firmware may have
+/// made new handles, and the one the board was started from be gone.
+pub fn find_rdb_disk(only_on: Option<&[u8]>) -> RdbScan {
     let mut log = Vec::new();
-    let own = if own_only { pci::own_disk() } else { None };
-    if own_only && own.is_none() {
+    if only_on.is_some_and(<[u8]>::is_empty) {
         log.push(String::from(
             "storage: disk_from = own, but firmware does not say which disk that is",
         ));
@@ -300,7 +301,9 @@ pub fn find_rdb_disk(own_only: bool) -> RdbScan {
 
     let mut partition_candidate: Option<(EfiBlockDevice, Handle)> = None;
     for (index, handle) in handles.into_iter().enumerate() {
-        if own_only && (own.is_none() || pci::disk_of_partition(handle) != own) {
+        if only_on.is_some_and(|own| {
+            own.is_empty() || pci::disk_of_partition(handle).as_deref() != Some(own)
+        }) {
             log.push(format!(
                 "storage: handle {index}: not a partition of the disk the board was started \
                  from -- left alone (disk_from = own)"
