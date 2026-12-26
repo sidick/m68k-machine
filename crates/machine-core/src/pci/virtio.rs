@@ -525,9 +525,16 @@ impl<const QUEUES: usize> Transport<QUEUES> {
 
     /// Fail this poll closed: the narratable posture this file's brief
     /// asks for, in place of this platform's usual silent-failure norm
-    /// (module docs on [`Self`]). Idempotent -- setting the bit twice is
-    /// harmless.
+    /// (module docs on [`Self`]). A running driver is told, once, with a
+    /// configuration change interrupt (section 2.1.2): it may be asleep until
+    /// a request ends that never will.
     pub(super) fn fail_closed(&mut self) {
+        if self.running() {
+            match &mut self.msix {
+                Some(msix) if msix.enabled => msix.raise(self.config_vector),
+                _ => self.isr_status |= 0x2,
+            }
+        }
         self.device_status |= status_bits::DEVICE_NEEDS_RESET;
     }
 
@@ -843,9 +850,8 @@ impl<const QUEUES: usize> Transport<QUEUES> {
     }
 
     /// Mark a used buffer added to queue `qidx`: the message the driver chose
-    /// for it with MSI-X on, else ISR bit 0, which is also exactly
-    /// [`super::PciDevice::intx_level`]'s condition -- see this device's doc
-    /// comment on `INTx`.
+    /// for it with MSI-X on, else ISR bit 0, which holds INTx
+    /// until the driver reads the ISR status.
     pub(super) fn raise_used_irq(&mut self, qidx: usize) {
         match &mut self.msix {
             Some(msix) if msix.enabled => msix.raise(self.queue_vectors[qidx]),
@@ -1083,7 +1089,7 @@ impl<const QUEUES: usize> Transport<QUEUES> {
     }
 
     pub(super) fn intx_level(&self) -> bool {
-        self.isr_status & 0x1 != 0 && !self.msix.as_ref().is_some_and(|m| m.enabled)
+        self.isr_status != 0 && !self.msix.as_ref().is_some_and(|m| m.enabled)
     }
 
     pub(super) fn take_message(&mut self) -> Option<(u64, u32)> {

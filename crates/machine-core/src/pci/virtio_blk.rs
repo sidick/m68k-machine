@@ -536,7 +536,12 @@ mod tests {
         blk.tick(ram);
         if status(&mut blk) & status_bits::DEVICE_NEEDS_RESET != 0 {
             assert_eq!(ram.used_idx(), 0);
+            assert!(blk.intx_level(), "the driver is told");
+            assert_eq!(blk.bar_read(0, 0x2000, AccessWidth::W8), 2);
             assert!(!blk.intx_level());
+            ring(&mut blk);
+            blk.tick(ram);
+            assert!(!blk.intx_level(), "once");
             return None;
         }
         assert_eq!(ram.used_idx(), 1);
@@ -814,6 +819,17 @@ mod tests {
         ring(&mut blk);
         blk.tick(&mut ram);
         assert_eq!(blk.take_message(), Some((target.address, target.data + 3)));
+        assert_eq!(blk.take_message(), None);
+        assert!(!blk.intx_level());
+        // A configuration change has a vector of its own.
+        blk.bar_write(1, 16, AccessWidth::W32, target.address as u32);
+        blk.bar_write(1, 24, AccessWidth::W32, target.data + 4);
+        blk.bar_write(1, 28, AccessWidth::W32, 0);
+        common(&mut blk, common_off::MSIX_CONFIG, AccessWidth::W16, 1);
+        queue(&mut ram, 1, request::FLUSH, 0, &[(HEADER, 16, 0)]);
+        ring(&mut blk);
+        blk.tick(&mut ram);
+        assert_eq!(blk.take_message(), Some((target.address, target.data + 4)));
         assert_eq!(blk.take_message(), None);
         assert!(!blk.intx_level());
         // The third entry is not there.

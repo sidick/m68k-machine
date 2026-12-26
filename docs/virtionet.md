@@ -36,7 +36,7 @@ its BAR0 registers live rather than answering all-ones.
 |---|---|---|
 | `0x0000..0x1000` | `COMMON_CFG` | feature negotiation, `device_status`, per-queue registers — `struct virtio_pci_common_cfg`, virtio 1.x §4.1.4.3, hand-encoded field by field |
 | `0x1000..0x2000` | `NOTIFY` | write-only, content ignored, any in-range offset accepted; reads `0` |
-| `0x2000..0x3000` | `ISR` | byte `0` is the read-to-clear ISR status; everything else reads `0` |
+| `0x2000..0x3000` | `ISR` | byte `0` is the read-to-clear ISR status: bit 0 a used buffer, bit 1 a configuration change, which here only means `DEVICE_NEEDS_RESET`; everything else reads `0` |
 | `0x3000..0x4000` | `DEVICE_CFG` | bytes `0..6` are the MAC (below); everything else reads `0`, writes discarded |
 
 **Notify is a no-op, honestly.** A real virtio device usually treats a

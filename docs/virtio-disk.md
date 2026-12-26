@@ -48,7 +48,8 @@ section 2).
 
 **Hostile input.** A request for sectors that are not there, of a length that is no number of
 sectors, or a write to a read-only disk ends with `IOERR`. A chain that is no request sets
-`DEVICE_NEEDS_RESET`, and nothing more happens until the driver resets the device: no whole header,
+`DEVICE_NEEDS_RESET` with a configuration change interrupt (section 2.1.2), and nothing more
+happens until the driver resets the device: no whole header,
 no status byte, writable before readable, a loop, an indirect descriptor, an address outside RAM,
 or more buffers than the queue holds. The whole chain is checked before any of it is used, and a
 read that goes over its own descriptors ends.
