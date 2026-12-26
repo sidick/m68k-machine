@@ -54,7 +54,7 @@ and more are in its `--help`, and `docs/screenshots.md` and `docs/serial-debuggi
 
 | Script | Makes |
 |---|---|
-| `scripts/build-vm-image.sh` | A disk for QEMU that starts AROS, or your Kickstart and AmigaOS from a folder (`docs/vm-image.md`) |
+| `scripts/build-vm-image.sh` | A disk for QEMU that starts AROS, or your Kickstart from its `dropin` folder with your Amiga disk (`AMIGA_HDF=`, `docs/vm-image.md`) |
 | `scripts/build-usb-image.sh` | A stick for PCs and ARM machines with UEFI (`docs/usb-image.md`) |
 | `scripts/build-pc-image.sh` | A stick for PCs with UEFI or only a BIOS, with your Kickstart and Amiga disk (`docs/boot-without-uefi.md`) |
 | `scripts/build-driver-rom.sh` | `DRIVERS.ROM`, the set of Amiga drivers that goes on such a stick |
