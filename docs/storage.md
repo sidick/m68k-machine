@@ -91,6 +91,7 @@ media:
 
 ```
 ~/src/amibake/.venv/bin/amibake build tools/amibake/m68k-machine.toml
+scripts/name-hdf.sh     # the volume is LiveWorkbench, and not SYS, which is an assign
 ```
 
 `tools/amibake/m68k-machine.toml`'s machine block mirrors what this

@@ -123,14 +123,20 @@ its `fse_PatchFlags` ask for. `DRIVERS.ROM` starts with one, [ODFileSystem](http
 
 - **Order matters.** Kickstart starts its own modules by priority, `FileSystem.resource` well before any disk driver. Boards' ROMs
   come later, at `romboot` (-40), one board after the other, and `rt_Pri` counts for nothing (traced, 3.2). So with a CD
-  the bridge's board, which starts `DRIVERS.ROM`, has to be on the chain before this one. `--iso` sees to that.
-- **Without a file system there is no `CD0:`.** DOS would take its own for the node, which crashed when tried.
-- **A hard disk whose volume is named `SYS`** breaks the CD's startup-sequence: `SYS:` then is that disk. The test image
-  `m68k-machine.hdf` has that name. Any other will do.
+  the bridge's board, which starts `DRIVERS.ROM`, has to be on the chain before this one. `--iso` and both PC boards see to that.
+- **Without a file system there is no `CD0:`**, and the boot ROM says so on the serial port. DOS would take its own for the node, which crashed when tried.
 
 **Evidence:** `kickstart_3_2_2_a1200_boots_from_an_iso`, also with a CD that is not bootable: from the CD with a hard disk there, and a file of 880 KB copied to it is
 the same. By hand: the ISOs of AmigaOS 3.2 and 3.3, each with the A1200 Kickstart on it, come to "Welcome to the
-Amiga Preinstallation Environment". Not tried: installing from it to the end. The PC boards cannot take an ISO yet.
+Amiga Preinstallation Environment". Not tried: installing from it to the end.
+
+**On the PC boards** (`board-qemu-q35` in interactive mode with a Kickstart, `board-pc`) the CD is `AMIGA.ISO` beside `M68K.CFG`,
+or what `iso = NAME` there says; `iso = no` leaves it alone, as after the installation. All of it is read into memory before the guest
+starts (`block::MemoryCd`), as the stick may be the guest's then: some 78 MB for those of AmigaOS, from anywhere in RAM. It is unit 1,
+also with `disk = guest`, where it is the card's only one. The image only has to be marked as ISO 9660: which release it is, or a
+checksum, is never looked at. One that is shorter than its volume is reported (a copy that did not fit). The stick images have a first
+partition of 256 MB, so that one can be added. `scripts/test-iso.sh` boots from one and copies a file to a hard disk: 3.2 from BIOS on `board-pc` and on the
+UEFI board (x86-64 and ARM), 3.3 (before its release) from UEFI on `board-pc`, all in QEMU.
 
 ## 5. Result delivery: the completion queue is the only source of truth
 
