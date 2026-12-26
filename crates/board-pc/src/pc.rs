@@ -7,6 +7,8 @@ use board_cpu::paced::Host;
 use machine_core::pci::AccessWidth;
 use machine_core::pci_ecam::HostPorts;
 
+use crate::irq::Sleeper;
+
 pub fn inb(port: u16) -> u8 {
     (PORTS.read)(port, AccessWidth::W8) as u8
 }
@@ -53,38 +55,38 @@ pub const PORTS: HostPorts = HostPorts {
     },
 };
 
-/// COM1, at 115200 baud.
-pub struct Serial;
+/// COM1.
+const COM1: u16 = 0x3F8;
 
-impl Serial {
-    const PORT: u16 = 0x3F8;
-
-    pub fn set_up() {
-        // No interrupts; the divisor, 1; 8 bits, no parity, one stop bit; the FIFO; DTR and RTS.
-        for (register, value) in [(1, 0), (3, 0x80), (0, 1), (1, 0), (3, 3), (2, 7), (4, 3)] {
-            outb(Self::PORT + register, value);
-        }
-    }
-
-    pub fn put(byte: u8) {
-        // A PC without one reads all ones, which is "ready". One that never gets ready must
-        // not stop the machine.
-        for _ in 0..100_000 {
-            if inb(Self::PORT + 5) & 0x20 != 0 {
-                break;
-            }
-        }
-        outb(Self::PORT, byte);
+/// 115200 baud, 8 bits, no parity.
+pub fn set_up_serial() {
+    // No interrupts; the divisor, 1; 8 bits, no parity, one stop bit; the FIFO; DTR and RTS.
+    for (register, value) in [(1, 0), (3, 0x80), (0, 1), (1, 0), (3, 3), (2, 7), (4, 3)] {
+        outb(COM1 + register, value);
     }
 }
+
+pub fn serial(byte: u8) {
+    // A PC without one reads all ones, which is "ready". One that never gets ready must not
+    // stop the machine.
+    for _ in 0..100_000 {
+        if inb(COM1 + 5) & 0x20 != 0 {
+            break;
+        }
+    }
+    outb(COM1, byte);
+}
+
+/// The serial port alone, for what would soon be all there is in the log.
+pub struct Serial;
 
 impl fmt::Write for Serial {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for byte in s.bytes() {
             if byte == b'\n' {
-                Self::put(b'\r');
+                serial(b'\r');
             }
-            Self::put(byte);
+            serial(byte);
         }
         Ok(())
     }
@@ -95,13 +97,23 @@ impl fmt::Write for Serial {
 macro_rules! say {
     ($($what:tt)*) => {{
         use core::fmt::Write;
-        let _ = writeln!($crate::pc::Serial, $($what)*);
+        let _ = writeln!($crate::console::Log, $($what)*);
+    }};
+}
+
+/// One that the user gets the time to read.
+#[macro_export]
+macro_rules! warn {
+    ($($what:tt)*) => {{
+        $crate::console::warn();
+        $crate::say!($($what)*);
     }};
 }
 
 /// The processor's counter, measured against a clock of the PC's.
 pub struct Clock {
     hz: u64,
+    sleeper: Option<Sleeper>,
 }
 
 impl Clock {
@@ -113,7 +125,18 @@ impl Clock {
             say!("the PC's timer chip does not run: measuring by its battery clock");
             Self::by_battery_clock().filter(sane)
         })?;
-        Some(Clock { hz })
+        Some(Clock { hz, sleeper: None })
+    }
+
+    /// Halt the processor when there is nothing to do. After `irq::messages`.
+    pub fn rest(&mut self) {
+        match Sleeper::new(Self::now, self.hz) {
+            Ok((sleeper, late)) => {
+                say!("idle halts the processor (wakes {late} us late)");
+                self.sleeper = Some(sleeper);
+            }
+            Err(why) => say!("idle spins, as {why}"),
+        }
     }
 
     /// Whether `done` came true. Each look is at a port, which takes about a microsecond on a
@@ -177,8 +200,10 @@ impl Host for Clock {
         self.hz
     }
 
-    /// No interrupts yet, so nothing to halt the processor for.
     fn wait_until(&mut self, deadline: u64) {
+        if let Some(sleeper) = &self.sleeper {
+            return sleeper.sleep(deadline);
+        }
         while Self::now() < deadline {
             core::hint::spin_loop();
         }

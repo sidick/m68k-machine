@@ -166,6 +166,39 @@ pub struct Framebuffer {
     pub blue: (u8, u8),
 }
 
+impl Framebuffer {
+    /// Whether pixels are 0x00RRGGBB, as the renderer has them and nearly every PC.
+    pub fn usable(&self) -> bool {
+        self.bpp == 32 && (self.red.1, self.green.1, self.blue.1) == (16, 8, 0)
+    }
+
+    fn at(&self, x: usize, y: usize, count: usize) -> *mut u32 {
+        assert!(x + count <= self.width as usize && y < self.height as usize);
+        // SAFETY: within the framebuffer, by the assertion.
+        unsafe { self.address.add(y * self.pitch as usize + x * 4) }.cast()
+    }
+
+    /// Some pixels of a line.
+    pub fn put(&self, x: usize, y: usize, line: &[u32]) {
+        let at = self.at(x, y, line.len());
+        // SAFETY: so many pixels are there.
+        unsafe { core::ptr::copy_nonoverlapping(line.as_ptr(), at, line.len()) };
+    }
+
+    /// The same colour for `count` pixels of a line, or for those of them that there are.
+    pub fn fill(&self, x: usize, y: usize, count: usize, colour: u32) {
+        let count = count.min((self.width as usize).saturating_sub(x));
+        if count == 0 || y >= self.height as usize {
+            return;
+        }
+        let at = self.at(x, y, count);
+        for n in 0..count {
+            // SAFETY: as above.
+            unsafe { at.add(n).write_volatile(colour) };
+        }
+    }
+}
+
 /// `struct limine_file`, as far as it is used.
 #[repr(C)]
 struct File {

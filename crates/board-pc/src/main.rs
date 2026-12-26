@@ -10,6 +10,8 @@
 
 extern crate alloc;
 
+mod console;
+mod irq;
 mod limine;
 mod memory;
 mod pc;
@@ -20,6 +22,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::asm;
+use core::fmt::Write;
 use core::ptr::addr_of_mut;
 
 use board_cpu::paced::{self, Host};
@@ -35,9 +38,12 @@ static mut CPU_STORAGE: Storage = Storage::new();
 
 #[no_mangle]
 extern "C" fn _start() -> ! {
-    pc::Serial::set_up();
+    pc::set_up_serial();
+    irq::catch_exceptions();
+    console::show();
     say!("m68k Machine -- board-pc");
     if let Err(why) = run() {
+        console::show();
         say!("BOARD-PC: STOPPED, as {why}");
     }
     stop()
@@ -52,6 +58,7 @@ fn stop() -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    console::show();
     say!("BOARD-PC: PANIC: {info}");
     stop()
 }
@@ -79,13 +86,14 @@ fn run() -> Result<(), &'static str> {
     let fast = FAST_RAM_MB
         .into_iter()
         .find_map(|mb| ram.same_address(mb << 20));
-    let clock = pc::Clock::new().ok_or("the PC has no clock that runs")?;
+    let mut clock = pc::Clock::new().ok_or("the PC has no clock that runs")?;
     say!("processor clock: {} MHz", clock.hz() / 1_000_000);
 
     let kickstart = limine::file("KICKSTART.ROM").ok_or("there is no KICKSTART.ROM beside it")?;
     say!("KICKSTART.ROM: {} bytes", kickstart.len());
     let modules = modules();
     let mut host = pci::guest_bus();
+    clock.rest();
 
     let mut tree = vec![0; fdt::MACHINE_TREE_MAX];
     let mut machine = MachineBus::new(chip, kickstart);
@@ -97,7 +105,7 @@ fn run() -> Result<(), &'static str> {
             );
             machine = machine.with_fast_ram_at(mem, base);
         }
-        None => say!("fast RAM: NONE, as no 64 MB are free where the guest could have them"),
+        None => warn!("fast RAM: NONE, as no 64 MB are free where the guest could have them"),
     }
     machine = machine.with_dtboard(&mut tree, "68040");
     match &mut host {
@@ -107,13 +115,20 @@ fn run() -> Result<(), &'static str> {
                 machine = machine.with_boot_modules(&modules);
             }
         }
-        Err(why) => say!("PCI: the guest gets NONE, as {why}: no disk, keyboard or mouse"),
+        Err(why) => warn!("PCI: the guest gets NONE, as {why}: no disk, keyboard or mouse"),
     }
     let mut bus = Bus::new(machine);
     // SAFETY: the only use, and no other processor runs.
     let mut cpu = Cpu::new(unsafe { &mut *addr_of_mut!(CPU_STORAGE) });
     cpu.reset(&mut bus);
     say!("BOARD-PC: starting the guest on {}", Cpu::NAME);
+    if console::warned() {
+        say!("(in 10 seconds, so that you can read this)");
+        let until = pc::Clock::now() + 10 * clock.hz();
+        while pc::Clock::now() < until {
+            clock.wait_until(until);
+        }
+    }
     run_guest(&mut cpu, &mut bus, clock);
     Err("the guest halted")
 }
@@ -121,18 +136,18 @@ fn run() -> Result<(), &'static str> {
 /// `DRIVERS.ROM` in the form that the bridge's ROM starts them from.
 fn modules() -> Vec<u8> {
     let Some(set) = limine::file("DRIVERS.ROM") else {
-        say!("DRIVERS.ROM: NOT there, so the guest has no driver for anything of the PC's");
+        warn!("DRIVERS.ROM: NOT there, so the guest has no driver for anything of the PC's");
         return Vec::new();
     };
     let files: Vec<(&str, &[u8])> = match bootmod::files(set) {
         Some(files) => files.collect(),
         None => {
-            say!("DRIVERS.ROM: NOT used, as it is a damaged set");
+            warn!("DRIVERS.ROM: NOT used, as it is a damaged set");
             return Vec::new();
         }
     };
     let Some(size) = bootmod::size(&files) else {
-        say!("DRIVERS.ROM: NOT used, as it is too big for the store");
+        warn!("DRIVERS.ROM: NOT used, as it is too big for the store");
         return Vec::new();
     };
     let mut store = vec![0; size];
@@ -175,8 +190,13 @@ fn run_guest(cpu: &mut Cpu, bus: &mut Bus, mut clock: pc::Clock) {
         }
         if frame >= told + PROGRESS_FRAMES {
             told = frame;
-            say!(
-                "progress: frame {frame}, PC {:#010x}, instr {instructions}",
+            let bridge = bus.0.pcibridge_mut();
+            let (messages, lines) =
+                bridge.map_or((0, 0), |b| (b.messages_seen(), b.line_interrupts()));
+            let _ = writeln!(
+                pc::Serial,
+                "progress: frame {frame}, PC {:#010x}, instr {instructions}, interrupts: {messages} by \
+                 message, {lines} by line",
                 cpu.pc()
             );
         }

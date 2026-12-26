@@ -29,7 +29,6 @@ mod fast_ram;
 mod interactive;
 mod irq;
 mod pci;
-mod pic;
 mod present;
 mod sleep;
 mod storage;

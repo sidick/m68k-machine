@@ -1410,7 +1410,7 @@ acknowledges as well when the sender has paused for 20 ms (its release notes).
 
 ### 14.7 Cards older than PCI 2.3, on x86
 
-**Built 2026-12-25** (`board-qemu-q35/src/pic.rs`, `EcamBackend::set_lines`). The bits that
+**Built 2026-12-25** (now `board-cpu/src/pic.rs``, `EcamBackend::set_lines`). The bits that
 §14 polls for INTx came with PCI 2.3. An older card pulls its line and says nothing
 in config space, so its interrupts were lost without a word. That is most cards from the
 Amiga's own time.
