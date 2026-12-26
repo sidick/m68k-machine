@@ -15,6 +15,7 @@
 # (scripts/build-amigaports-drivers.sh), SanaConform ($SANACONFORM, default
 # ~/src/sana2loop/build/SanaConform), xdftool, QEMU, OVMF.
 #
+# SANASTRESS= another SanaStress than the one built with the driver, which is beside it.
 # ARCH=aarch64 for the ARM board. PINGS=600. TIMEOUT=400. CARDS=old: as if the card were from
 # before PCI 2.3 (docs/pcie-library.md section 14.7), x86 only.
 set -euo pipefail
@@ -26,10 +27,11 @@ cd "$SCRIPT_DIR/.."
 xdf_find
 
 DRIVER="${1:-nondistribution/emu68/realteknet.device}" CARD="${2:-rtl8139}"
-INFO="${3:-nondistribution/emu68/RealtekNetInfo}" STRESS=nondistribution/emu68/SanaStress
+INFO="${3:-nondistribution/emu68/RealtekNetInfo}"
 CONFORM="${SANACONFORM:-$HOME/src/sana2loop/build/SanaConform}"
 ROM="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}" PINGS="${PINGS:-600}"
 NAME="${DRIVER##*/}"
+STRESS="${SANASTRESS:-$(dirname "$DRIVER")/SanaStress-${NAME%.device}}" # the driver's own
 for f in "$ROM" nondistribution/m68k-machine.hdf "$DRIVER" "$INFO" "$STRESS" "$CONFORM"; do
     [ -f "$f" ] || { echo "error: $f not found; see the top of $0" >&2; exit 1; }
 done

@@ -8,7 +8,8 @@ RTL8111.
 
 ## 1. Running it
 
-- `scripts/build-amigaports-drivers.sh realteknet.device` builds the driver, `RealtekNetInfo` and `SanaStress`.
+- `scripts/build-amigaports-drivers.sh realteknet.device` builds the driver, `RealtekNetInfo` and
+  `SanaStress-realteknet`.
 - `scripts/test-q35-sana.sh`: the driver alone. It pings, restarts the Amiga with the card
   receiving, and then twice sends 600 pings of 1 to 1472 bytes, offline and online again after
   every 150, with the driver unloaded in between. Then sana2loop's SanaConform. Takes other

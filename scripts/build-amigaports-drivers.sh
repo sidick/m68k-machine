@@ -8,9 +8,9 @@
 #   intelhd.audio      Intel HDA sound     docs/sound.md; needs AHI. With its mode file, INTELHD,
 #                      and its test programs, IntelHdTone and IntelHdInfo
 #   realteknet.device  Realtek network     docs/realtek-network.md. With its programs,
-#                      RealtekNetInfo and SanaStress
+#                      RealtekNetInfo and SanaStress-realteknet
 #   intelgigabit.device  Intel network     docs/intel-network.md. With IntelGigabitInfo and
-#                      SanaStress
+#                      SanaStress-intelgigabit
 #
 #   scripts/build-amigaports-drivers.sh [NAME[@REF]...]     (default: all)
 #
@@ -209,12 +209,13 @@ build_intelhd_extras() {
 }
 
 build_network_extras() { # name info-program
-    local src="$WORK/$1"
+    local src="$WORK/$1" stress="SanaStress-${1%.device}" # each repository has one
     local options=(-Os -m68040 -Wall -Wextra ${DEFINES[@]+"${DEFINES[@]}"}
         -I"$src/include/private" -I"$GEN" -I"$WORK/pcie.library/include")
     "$CC" "${options[@]}" "$src"/src/{info,hardware,devices}.c -o "$OUT_DIR/$2"
-    "$CC" "${options[@]}" "$src/tests/sanastress.c" -o "$OUT_DIR/SanaStress"
-    echo "built $OUT_DIR/$2 and SanaStress"
+    "$CC" "${options[@]}" "$src/tests/sanastress.c" -o "$OUT_DIR/$stress"
+    echo "with it:  $2 and $stress, from the same commit" >>"$OUT_DIR/${1%.device}-PROVENANCE.txt"
+    echo "built $OUT_DIR/$2 and $stress"
 }
 
 for arg in "$@"; do

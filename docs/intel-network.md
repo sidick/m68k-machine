@@ -7,7 +7,7 @@ tried here on a real one. Its own README reports an I219 in a laptop, under Emu6
 ## 1. Running it
 
 - `scripts/build-amigaports-drivers.sh intelgigabit.device` builds the driver, `IntelGigabitInfo` and
-  `SanaStress`.
+  `SanaStress-intelgigabit`.
 - `scripts/test-q35-sana.sh nondistribution/emu68/intelgigabit.device CARD nondistribution/emu68/IntelGigabitInfo`,
   and `CARD=CARD scripts/test-q35-prismnet.sh` with TCP/IP. `CARD` is `e1000`, `e1000e` or `igb`.
   `docs/realtek-network.md` section 1 says what the two do.
