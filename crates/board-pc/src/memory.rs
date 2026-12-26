@@ -84,6 +84,8 @@ impl Ram {
         Some(unsafe { core::slice::from_raw_parts_mut(base as *mut u8, size as usize) })
     }
 
+    /// Memory for chip RAM, or for fast RAM as a board. Cards have to reach it, by the address
+    /// that it has here.
     pub fn below_4g(&mut self, size: usize) -> Option<&'static mut [u8]> {
         self.low(size as u64, PAGE, 0..LOW)
     }

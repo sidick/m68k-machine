@@ -28,6 +28,7 @@ use alloc::vec::Vec;
 #[cfg(target_arch = "x86_64")]
 use core::time::Duration;
 
+use board_cpu::config;
 use board_cpu::paced::Host;
 use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::input::button;
@@ -112,18 +113,9 @@ impl Config {
             return cfg;
         };
         let mut use_set = true;
-        for line in text.lines() {
-            let line = line.split('#').next().unwrap_or("").trim();
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            let (k, v) = (k.trim(), v.trim());
+        for (k, v) in config::settings(text) {
             let v = v.to_ascii_lowercase();
-            let flag = match v.as_str() {
-                "yes" | "true" | "1" | "on" => Some(true),
-                "no" | "false" | "0" | "off" => Some(false),
-                _ => None,
-            };
+            let flag = config::flag(&v);
             match (k, v.as_str(), flag) {
                 ("interactive", _, Some(f)) => cfg.interactive = f,
                 ("disk", "writable" | "rw", _) => {

@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+mod config;
 mod console;
 mod irq;
 mod limine;
@@ -27,6 +28,7 @@ use core::ptr::addr_of_mut;
 
 use board_cpu::paced::{self, Host};
 use board_cpu::{Bus, Cpu, Exit, Storage};
+use config::Config;
 use machine_core::pcibridge::Personality;
 use machine_core::{bootmod, fdt, MachineBus, CHIP_RAM_SIZE};
 
@@ -83,29 +85,44 @@ fn run() -> Result<(), &'static str> {
         return Err("there is no room for the heap");
     }
     // Last, as this one can be smaller.
-    let fast = FAST_RAM_MB
-        .into_iter()
-        .find_map(|mb| ram.same_address(mb << 20));
+    let config = Config::load();
+    let same = (!config.ram_board)
+        .then(|| {
+            let mut sizes = FAST_RAM_MB.into_iter();
+            sizes.find_map(|mb| ram.same_address(mb << 20))
+        })
+        .flatten();
+    let fast = same.map(|(base, mem)| (Some(base), mem)).or_else(|| {
+        let mut sizes = FAST_RAM_MB.into_iter();
+        let mem = sizes.find_map(|mb| ram.below_4g((mb << 20) as usize))?;
+        Some((None, mem))
+    });
     let mut clock = pc::Clock::new().ok_or("the PC has no clock that runs")?;
     say!("processor clock: {} MHz", clock.hz() / 1_000_000);
 
     let kickstart = limine::file("KICKSTART.ROM").ok_or("there is no KICKSTART.ROM beside it")?;
     say!("KICKSTART.ROM: {} bytes", kickstart.len());
-    let modules = modules();
-    let mut host = pci::guest_bus(irq::messages());
+    let modules = modules(&config);
+    let mut host = pci::guest_bus(irq::messages(), config.old_cards);
     clock.rest();
 
     let mut tree = vec![0; fdt::MACHINE_TREE_MAX];
     let mut machine = MachineBus::new(chip, kickstart);
     match fast {
-        Some((base, mem)) => {
+        Some((None, mem)) => {
+            say!("fast RAM: {} MB as a Zorro board", mem.len() >> 20);
+            // Their drivers do not translate addresses (docs/pcie-library.md section 15).
+            warn!("    the Amiga cannot use USB or NVMe with this");
+            machine = machine.with_fast_ram(mem);
+        }
+        Some((Some(base), mem)) => {
             say!(
                 "fast RAM: {} MB at {base:#x}, the guest's address for it too",
                 mem.len() >> 20
             );
             machine = machine.with_fast_ram_at(mem, base);
         }
-        None => warn!("fast RAM: NONE, as no 64 MB are free where the guest could have them"),
+        None => warn!("fast RAM: NONE, as no 64 MB are free below 4 GiB"),
     }
     machine = machine.with_dtboard(&mut tree, "68040");
     match &mut host {
@@ -133,26 +150,51 @@ fn run() -> Result<(), &'static str> {
     Err("the guest halted")
 }
 
-/// `DRIVERS.ROM` in the form that the bridge's ROM starts them from.
-fn modules() -> Vec<u8> {
-    let Some(set) = limine::file("DRIVERS.ROM") else {
-        warn!("DRIVERS.ROM: NOT there, so the guest has no driver for anything of the PC's");
-        return Vec::new();
+/// The guest's drivers, in the form that the bridge's ROM starts them from.
+fn modules(config: &Config) -> Vec<u8> {
+    let mut files: Vec<(&str, &[u8])> = Vec::new();
+    // The later of two with one name takes the place of the earlier.
+    let mut add = |name: &'static str, data: &'static [u8]| match files
+        .iter_mut()
+        .find(|f| f.0.eq_ignore_ascii_case(name))
+    {
+        Some(old) => *old = (name, data),
+        None => files.push((name, data)),
     };
-    let files: Vec<(&str, &[u8])> = match bootmod::files(set) {
-        Some(files) => files.collect(),
-        None => {
-            warn!("DRIVERS.ROM: NOT used, as it is a damaged set");
-            return Vec::new();
+    let set = config.drivers.then_some("DRIVERS.ROM");
+    for path in set.into_iter().chain(config.modules.iter().copied()) {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let Some(data) = limine::file(name) else {
+            warn!("{name}: NOT there");
+            if set != Some(path) {
+                say!("    (limine.conf needs a line for it: module_path: boot():/{name})");
+            }
+            continue;
+        };
+        if !bootmod::is_set(data) && set != Some(path) {
+            say!("{name}: {} bytes", data.len());
+            add(name, data);
+        } else if let Some(set) = bootmod::files(data) {
+            let mut count = 0;
+            for (name, data) in set {
+                add(name, data);
+                count += 1;
+            }
+            say!("{name}: {count} modules, {} bytes", data.len());
+        } else {
+            warn!("{name}: NOT used, as it is a damaged set");
         }
-    };
+    }
+    if files.is_empty() {
+        warn!("The Amiga has NO driver for anything of the PC's");
+        return Vec::new();
+    }
     let Some(size) = bootmod::size(&files) else {
-        warn!("DRIVERS.ROM: NOT used, as it is too big for the store");
+        warn!("The drivers are NOT started, as they are too big for the store");
         return Vec::new();
     };
     let mut store = vec![0; size];
     bootmod::build(&files, &mut store);
-    say!("DRIVERS.ROM: {} modules, {} bytes", files.len(), set.len());
     store
 }
 

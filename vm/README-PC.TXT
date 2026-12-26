@@ -1,0 +1,42 @@
+m68k-machine -- stick for PCs, BIOS and UEFI (a trial)
+======================================================
+
+A chipset-less Amiga that starts from a USB stick, with nothing below it. For
+PCs with a 64-bit Intel or AMD processor, with UEFI or only a BIOS.
+
+THIS STICK HAS YOUR KICKSTART AND YOUR AMIGA DISK. DO NOT GIVE IT TO ANYONE.
+
+It has only been run in virtual machines so far.
+
+Write it to a stick (EVERYTHING ON THAT IS LOST)
+------------------------------------------------
+Linux:   sudo dd if=m68k-machine-pc-private.img of=/dev/sdX bs=4M conv=fsync
+macOS:   diskutil list
+         diskutil unmountDisk /dev/diskN
+         sudo dd if=m68k-machine-pc-private.img of=/dev/rdiskN bs=4m
+
+Start it
+--------
+* Turn off Secure Boot in the PC's settings: these files are not signed.
+* Choose the stick in the PC's boot menu (often F12, F11, F8 or Esc).
+* The PC writes what it finds on the screen, and then the Amiga starts. If it
+  stops with text on the screen, a photo of that says why.
+
+What the Amiga needs from the PC
+--------------------------------
+Its own drivers run everything: SATA disks (AHCI), NVMe, USB 3 (xHCI), PS/2.
+There is none for IDE disks nor for USB 1 and 2 controllers. The stick has to be
+on a USB 3 (xHCI) controller for the Amiga to find its disk on it.
+
+THE AMIGA CAN REACH THE PC'S OWN DISKS. It starts from the Amiga partition with
+the highest boot priority, on whichever disk; hold both mouse buttons at the
+start for the boot menu. It mounts only Amiga partitions by itself, but a
+program such as HDToolBox can overwrite any disk that it is told to.
+
+The files
+---------
+The first partition is an ordinary FAT one. KICKSTART.ROM, DRIVERS.ROM and
+M68K.CFG (the settings) there can be replaced.
+
+https://github.com/sidick/m68k-machine (MIT OR Apache-2.0). The boot loader is
+Limine; its licences are in LICENSES.
