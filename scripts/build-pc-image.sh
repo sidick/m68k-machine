@@ -10,18 +10,26 @@
 # ISO=FILE        an AmigaOS CD to start from (AMIGA.ISO on the stick, docs/hostblk-protocol.md section 4a)
 # CONFIG=FILE     instead of vm/M68K-PC.CFG
 # OUT=FILE        another name for the image
+# PARTS=DIR       instead of the first four: the image that is for everybody, target/pc/m68k-machine-pc.img, with the
+#                 drivers of scripts/build-nightly-parts.sh or fetch-nightly-parts.sh, and no Kickstart or Amiga disk
 #
 # Limine (BSD-2-Clause) is fetched once, as its authors built it, into target/pc. Needs mtools and a C compiler.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION=12.12.0 SHA256=112c67884dcd7c9d3c2305fa039776915ac1bd7d3eb971cb3e744ebb9218ad30
+if [ -n "${PARTS:-}" ]; then
+    [ -z "${KICKSTART:-}${DRIVERS:-}${HDF:-}${ISO:-}" ] || { echo "error: PARTS= goes with none of the others" >&2; exit 1; }
+    [ -s "$PARTS/DRIVERS-LICENSES.TXT" ] || { echo "error: $PARTS/DRIVERS-LICENSES.TXT not found" >&2; exit 1; }
+    KICKSTART=/dev/null DRIVERS="$PARTS/DRIVERS.ROM" HDF=none OUT="${OUT:-target/pc/m68k-machine-pc.img}"
+fi
 KICKSTART="${KICKSTART:-nondistribution/A1200.47.115.rom}" DRIVERS="${DRIVERS:-nondistribution/DRIVERS.ROM}"
 HDF="${HDF:-nondistribution/m68k-machine.hdf}" CONFIG="${CONFIG:-vm/M68K-PC.CFG}"
 [ "$HDF" != none ] || HDF=/dev/null
 [ "$HDF" = /dev/null ] || head -c 8192 "$HDF" | LC_ALL=C grep -qa RDSK || { echo "error: $HDF is no Amiga disk with an RDB" >&2; exit 1; }
-for f in "$KICKSTART" "$DRIVERS" "$CONFIG" ${ISO:+"$ISO"}; do
+for f in "$DRIVERS" "$CONFIG" ${ISO:+"$ISO"}; do
     [ -f "$f" ] || { echo "error: $f not found" >&2; exit 1; }
 done
+[ -n "${PARTS:-}" ] || [ -f "$KICKSTART" ] || { echo "error: $KICKSTART not found" >&2; exit 1; }
 OUT="${OUT:-target/pc/m68k-machine-pc-private.img}" LIMINE="target/pc/limine-$VERSION"
 mkdir -p target/pc
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/pc-image.XXXXXX")"; trap 'rm -rf "$TMP"' EXIT
@@ -77,10 +85,16 @@ mcopy -i "$FAT" "$LIMINE/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$FAT" "$LIMINE/limine-bios.sys" ::/limine-bios.sys
 mcopy -i "$FAT" "$TMP/limine.conf" ::/limine.conf
 mcopy -i "$FAT" "$BUILD/x86_64-unknown-none/release/board-pc" ::/BOARD-PC
-mcopy -i "$FAT" "$KICKSTART" ::/KICKSTART.ROM
+if [ -n "${PARTS:-}" ]; then
+    mcopy -i "$FAT" "$PARTS/DRIVERS-LICENSES.TXT" ::/LICENSES/DRIVERS.TXT
+else
+    mcopy -i "$FAT" "$KICKSTART" ::/KICKSTART.ROM
+fi
 mcopy -i "$FAT" "$DRIVERS" ::/DRIVERS.ROM
 mcopy -i "$FAT" "$CONFIG" ::/M68K.CFG
 [ -z "${ISO:-}" ] || mcopy -i "$FAT" "$ISO" ::/AMIGA.ISO
+printf 'm68k-machine %s, %s\n' "$(git describe --always --dirty)" "$(git log -1 --format=%cs)" >"$TMP/VERSION.TXT"
+mcopy -i "$FAT" "$TMP/VERSION.TXT" ::/VERSION.TXT
 mcopy -i "$FAT" vm/README-PC.TXT ::/README.TXT
 mcopy -i "$FAT" LICENSE-MIT ::/LICENSES/MIT.TXT
 mcopy -i "$FAT" LICENSE-APACHE ::/LICENSES/APACHE.TXT

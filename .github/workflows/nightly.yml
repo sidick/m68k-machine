@@ -1,0 +1,137 @@
+name: Nightly images
+
+# The stick images for everybody, as the pre-release "nightly": docs/nightly-images.md.
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+  # Without publishing, for changes to how the images are made.
+  pull_request:
+    paths:
+      - .github/workflows/nightly.yml
+      - vm/**
+      - scripts/build-pc-image.sh
+      - scripts/build-usb-image.sh
+      - scripts/build-vm-image.py
+      - scripts/fetch-nightly-parts.sh
+      - scripts/test-public-images.sh
+      - tools/is-aros-desktop.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      changed: ${{ steps.changed.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Nothing new, nothing to do; by hand it always builds.
+      - name: Compare with the last nightly
+        id: changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The notes are written after the images are all there, so they name what is.
+          notes="$(gh release view nightly -R "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)"
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [[ "$notes" == *"$GITHUB_SHA"* ]]; then
+            echo "changed=no" >>"$GITHUB_OUTPUT"
+            echo "main is still at $GITHUB_SHA: no new images" >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "changed=yes" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Sync toolchain from rust-toolchain.toml
+        if: steps.changed.outputs.changed == 'yes'
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.changed.outputs.changed == 'yes'
+
+      - name: Install QEMU, its firmware and mtools
+        if: steps.changed.outputs.changed == 'yes'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf qemu-system-arm qemu-efi-aarch64 qemu-utils mtools
+
+      - name: Build the images
+        if: steps.changed.outputs.changed == 'yes'
+        run: |
+          scripts/fetch-nightly-parts.sh
+          PARTS=target/nightly-parts scripts/build-usb-image.sh
+          PARTS=target/nightly-parts scripts/build-pc-image.sh
+
+      - name: Start each of them
+        if: steps.changed.outputs.changed == 'yes'
+        run: KEEP=nightly-logs scripts/test-public-images.sh
+
+      - name: Pack
+        if: steps.changed.outputs.changed == 'yes'
+        run: |
+          mkdir images
+          xz -T0 -c target/usb/m68k-machine-usb.img >images/m68k-machine-usb.img.xz
+          xz -T0 -c target/pc/m68k-machine-pc.img >images/m68k-machine-pc.img.xz
+          cp vm/README-USB.TXT vm/README-PC.TXT images/
+          cd images
+          sha256sum -- * >SHA256SUMS
+
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.changed.outputs.changed == 'yes'
+        with:
+          name: nightly-logs
+          path: nightly-logs
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v7
+        if: steps.changed.outputs.changed == 'yes'
+        with:
+          name: images
+          path: images
+          retention-days: 14
+
+  publish:
+    needs: build
+    # Only what is on main.
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.changed == 'yes'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: images
+          path: images
+
+      - name: Replace the pre-release
+        run: |
+          cat >notes.md <<END
+          Built from $GITHUB_SHA on $(date -u +%Y-%m-%d). Replaced whenever \`main\` has changed. **Only ever run in virtual machines so far:
+          expect surprises on a real PC, and please report them** with the build that VERSION.TXT on the stick names.
+
+          | | Starts on | What to do |
+          |---|---|---|
+          | \`m68k-machine-usb.img.xz\` | PCs and ARM machines with UEFI | Starts AROS as it is. For AmigaOS copy your \`KICKSTART.ROM\` and the CD as \`AMIGA.ISO\` to its first partition |
+          | \`m68k-machine-pc.img.xz\` | 64-bit PCs, with a BIOS or UEFI | Needs your \`KICKSTART.ROM\` on its first partition; \`AMIGA.ISO\` as above |
+
+          Unpack, then write to a stick, which loses everything on it. **Read the README of the image first:** with a Kickstart, the Amiga
+          can reach the computer's own disks. Kickstart and AmigaOS are licensed and not included. The licences of what is
+          included, and where its source is, are in LICENSES on each image.
+          END
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release upload nightly images/* --clobber
+            gh release edit nightly --prerelease --title "Nightly images" --notes-file notes.md
+            # GitHub may refuse this to a workflow if the commit changes a workflow. The notes say which commit it is.
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true >/dev/null ||
+              echo "::warning::the tag nightly still names an older commit"
+          else
+            gh release create nightly images/* --prerelease --target "$GITHUB_SHA" --title "Nightly images" --notes-file notes.md
+          fi

@@ -9,6 +9,8 @@
 # CASE=boot. CASE=off: iso = no. CASE=bad: a file that is no ISO. With both the hard disk has to start.
 # CASE=nofs: drivers = no, so with nothing to read the CD (q35, and DISK=host). CASE=cut: an ISO that ends too early.
 # Both have to be reported.
+# IMAGE=FILE: a finished public image (docs/nightly-images.md) as a USB stick, to which only the Kickstart and the ISO are
+# copied, as its user would. Settings and drivers are the image's own. CASE=boot only, and DISK= does nothing.
 # ISO=FILE any bootable one with S/Startup-Sequence. Nothing depends on a certain version.
 # TIMEOUT= seconds. KEEP=DIR for the log. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
@@ -66,8 +68,14 @@ case "$CASE" in
 esac
 touch "$LOG" "$TMP/M68K.CFG"
 
+if [ -n "${IMAGE:-}" ]; then
+    [ "$CASE" = boot ] || { echo "error: IMAGE= is for CASE=boot" >&2; exit 1; }
+    cp "$IMAGE" "$TMP/pc.img"
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$TMP/pc.img@@1M" "$ROM" ::/KICKSTART.ROM
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$TMP/pc.img@@1M" "$TMP/cd.iso" ::/AMIGA.ISO
+fi
 if [ "$BOARD" = pc ]; then
-    OUT="$TMP/pc.img" HDF=none ISO="$TMP/cd.iso" KICKSTART="$ROM" CONFIG="$TMP/M68K.CFG" scripts/build-pc-image.sh >/dev/null
+    [ -n "${IMAGE:-}" ] || OUT="$TMP/pc.img" HDF=none ISO="$TMP/cd.iso" KICKSTART="$ROM" CONFIG="$TMP/M68K.CFG" scripts/build-pc-image.sh >/dev/null
     args=()
     if [ "${FIRMWARE:-bios}" = uefi ]; then
         code="${OVMF_CODE:-}"
@@ -79,6 +87,14 @@ if [ "$BOARD" = pc ]; then
     qemu-system-x86_64 -M q35 -m 1024 -display none -vga std -serial "file:$LOG" -device qemu-xhci \
         -drive "file=$TMP/pc.img,format=raw,if=none,id=b" -device usb-storage,drive=b,bootindex=0 \
         -drive "file=$HDF,format=raw,index=1,media=disk" ${args[@]+"${args[@]}"} 2>"$TMP/qemu.log" &
+elif [ -n "${IMAGE:-}" ]; then
+    more=(-device ahci,id=sata -device ide-hd,drive=boot,bus=sata.0)
+    # sata.device finds no disk on QEMU's ARM board (docs/boot-modules.md section 5), nor has that a display.
+    [ "${ARCH:-}" != aarch64 ] || more=(-device virtio-blk-pci,drive=boot -device ramfb)
+    ESP_DISK=none BUILD_PROFILE=release E1000E=no ./scripts/run-qemu-q35.sh -m 1024 -device qemu-xhci,id=usb \
+        -drive "file=$TMP/pc.img,if=none,id=stick,format=raw" -device usb-storage,bus=usb.0,drive=stick,bootindex=0 \
+        -device usb-kbd,bus=usb.0 -device usb-mouse,bus=usb.0 -drive "file=$HDF,if=none,id=boot,format=raw" \
+        "${more[@]}" >"$LOG" 2>&1 &
 else
     { cat vm/M68K.CFG "$TMP/M68K.CFG"; echo "pci = pcie"; [ "$DISK" != guest ] || echo "disk = guest"; } >"$TMP/all.cfg"
     mkdir "$TMP/files"

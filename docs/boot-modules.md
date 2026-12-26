@@ -171,10 +171,10 @@ PC yet. "Boots": from the board ROM, with Kickstart on the driver's disk.
 
 | Driver | Licence | Version | x86 | ARM |
 |---|---|---|---|---|
-| `sata.device` (AmigaPorts) | MPL-2.0 | `cf04345` | boots | runs from `DEVS:`; from the ROM it finds no disk (section 5) |
+| `sata.device` (AmigaPorts) | MPL-2.0 | release 1.0.0 (and `cf04345`, the same but for a type cast) | boots | runs from `DEVS:`; from the ROM it finds no disk (section 5) |
 | `virtioblk.device` (AmigaPorts) | MPL-2.0 | `057c14c` | boots | boots |
 | `nvme.device` (rondoval) | GPL-2.0 | 1.10 | boots | boots |
-| `virtionet.device` (AmigaPorts) | MPL-2.0 | `7a72d7c` | runs | runs |
+| `virtionet.device` (AmigaPorts) | MPL-2.0 | `e9acaeb` | runs | runs |
 | `virtiogfx.card` (AmigaPorts) | MPL-2.0 | `506cd5c` | runs | runs |
 | `intelhd.audio` (AmigaPorts) | MPL-2.0 | `589dc59` | plays with two fixes (`docs/sound.md`) | the same |
 | `realteknet.device` (AmigaPorts) | MPL-2.0 | `c49e1e6` | runs, on an RTL8139 (`docs/realtek-network.md`) | the same |

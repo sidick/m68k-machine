@@ -69,4 +69,4 @@ with `disk_from = any`.
 - The AROS image: seen on Wanderer's desktop on both (`SHOT=`, see the script).
 - A finished image, opened on macOS: it is mounted by itself, and the board takes a Kickstart and
   `DRIVERS.ROM` that were copied there.
-- CI does not build it.
+- CI builds the public one each night: `docs/nightly-images.md`.
