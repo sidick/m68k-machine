@@ -56,7 +56,14 @@ for case in "$@"; do
                 [ -n "$code" ] || [ ! -f "$f" ] || code="$f"
             done
             [ -n "$code" ] || { echo "error: no 32-bit OVMF found; set OVMF32_CODE" >&2; exit 1; }
-            fw=(-drive "if=pflash,format=raw,readonly=on,file=$code") started="started from 32-bit UEFI"
+            fw=(-drive "if=pflash,format=raw,readonly=on,file=$code")
+            # Debian's needs its variables in flash, and the processor's system management mode.
+            vars="${code/_CODE/_VARS}" vars="${vars/.secboot/}"
+            if [ "$vars" != "$code" ] && [ -f "$vars" ]; then
+                cp "$vars" "$TMP/vars.fd"
+                fw+=(-drive "if=pflash,format=raw,file=$TMP/vars.fd" -machine smm=on -global driver=cfi.pflash01,property=secure,value=on)
+            fi
+            started="started from 32-bit UEFI"
         fi
         qemu-system-x86_64 -M q35,i8042=off -m 1024 -display none -vga std -serial "file:$LOG" -device qemu-xhci,id=usb \
             "${usb[@]}" ${fw[@]+"${fw[@]}"} &

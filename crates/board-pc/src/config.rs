@@ -39,9 +39,13 @@ impl Config {
             warn!("M68K.CFG: NOT used, as it is no text");
             return c;
         };
+        let mut disk = "guest";
         for (key, value) in settings(text) {
             say!("M68K.CFG: {key} = {value}");
             let is = |word: &str| value.eq_ignore_ascii_case(word);
+            if key == "disk" {
+                disk = value;
+            }
             match key {
                 "drivers" if flag(value).is_some() => c.drivers = flag(value) == Some(true),
                 "module" => c.modules.push(value),
@@ -52,21 +56,15 @@ impl Config {
                 "fast_ram" if is("same") || is("same-address") => c.ram_board = false,
                 // As it always is.
                 "interactive" if flag(value) == Some(true) => {}
-                "disk" | "usb" | "ps2" if is("guest") => {}
+                "usb" | "ps2" if is("guest") => {}
                 "pci" if is("pcie") => {}
-                // One stick starts both boards, with one file. These say what the UEFI board does with
-                // a disk that it serves itself, and there it is the same: not with `disk = guest`.
-                "disk"
-                    if ["writable", "rw", "read-only", "readonly", "ro"]
-                        .into_iter()
-                        .any(is) =>
-                {
-                    say!("    only for a start from UEFI: here the Amiga has the disks itself");
-                }
+                // One stick starts both boards, with one file. The UEFI board goes by the last line for
+                // a disk, so that is the one to answer, below.
+                "disk" => {}
                 "disk_from" if is("own") || is("any") => {
                     say!("    only for a start from UEFI: the Amiga chooses, by the partitions' boot priority");
                 }
-                "disk" | "usb" | "ps2" => {
+                "usb" | "ps2" => {
                     warn!("    NOT done: this board can only give it to the Amiga ({key} = guest)");
                 }
                 // It has no ROM, which is where all of the guest's drivers start from.
@@ -78,6 +76,11 @@ impl Config {
                 }
                 _ => warn!("    NOT done: there is no such setting"),
             }
+        }
+        if !disk.eq_ignore_ascii_case("guest") {
+            warn!(
+                "M68K.CFG: disk = {disk}: NOT done, the Amiga has ALL DISKS and can write to them"
+            );
         }
         c
     }

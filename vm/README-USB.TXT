@@ -39,6 +39,9 @@ Start it
 
 What the Amiga needs from the computer
 --------------------------------------
+In this file "only a BIOS" also means a 64-bit PC whose UEFI is a 32-bit one, as
+some small tablets have: it starts in the same way.
+
 Its own drivers run everything: SATA disks (AHCI), NVMe, USB 3 (xHCI). There is
 none for IDE disks nor for USB 1 and 2 controllers. So have the stick, the keyboard and
 the mouse on a computer with USB 3. A PS/2 keyboard and mouse work on a PC that starts from its BIOS.
