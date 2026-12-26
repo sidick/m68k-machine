@@ -34,6 +34,8 @@ mkdir -p target/usb
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/usb-image.XXXXXX")"; trap 'rm -rf "$TMP"' EXIT
 
 cp "${CONFIG:-vm/M68K.CFG}" "$TMP/M68K.CFG"
+[ -n "${CONFIG:-}" ] || printf '%s\n' "# disk_from = own: use only the Amiga disk on this stick; any: one in the computer first." \
+    "disk_from = own" >>"$TMP/M68K.CFG"
 if [ -n "${KICKSTART:-}" ] && [ -n "${DRIVERS:-}" ] && [ -z "${CONFIG:-}" ]; then
     printf '%s\n' "# The Amiga drives USB and the disks itself, with DRIVERS.ROM." "usb = guest" "disk = guest" >>"$TMP/M68K.CFG"
 fi

@@ -751,12 +751,21 @@ fn boot_guest(
     // Storage: scan every EFI_BLOCK_IO_PROTOCOL handle for the one
     // positively carrying an Amiga Rigid Disk Block, and report exactly
     // what was checked either way (`storage` module doc comment).
-    let mut rdb_scan = storage::find_rdb_disk();
+    let mut rdb_scan = storage::find_rdb_disk(cfg.own_disk);
     for line in &rdb_scan.log {
         print_line(line);
     }
     // Which one it is, for after the hand-over. With none, there is none to serve either.
     let disk = rdb_scan.handle;
+    if let (true, Some(h), Some(host)) = (guest_disk, disk, ecam.as_mut()) {
+        if let Some((_, false)) = pci::usb_controller_behind(host, h) {
+            print_line(
+                "disk = guest: NOT done, as the disk is on a USB controller older than xHCI, \
+                 which the guest has no driver for -- the host serves the disk",
+            );
+            guest_disk = false;
+        }
+    }
     if guest_disk {
         rdb_scan.device = None;
         rdb_scan.handle = None;
@@ -809,7 +818,15 @@ fn boot_guest(
             ] {
                 for h in handles.unwrap_or_default() {
                     match pci::usb_controller_behind(host, h) {
-                        Some(bdf) if cfg.guest_usb => usb.push(bdf),
+                        Some((bdf, true)) if cfg.guest_usb => usb.push(bdf),
+                        Some((bdf, false)) if cfg.guest_usb => {
+                            print_line(&format!(
+                                "usb = guest: not for {:02x}:{:02x}.{}, which is no xHCI -- the host \
+                                 keeps it for its keyboard or pointer",
+                                bdf.bus, bdf.device, bdf.function
+                            ));
+                            in_use.push(h);
+                        }
                         _ => in_use.push(h),
                     }
                 }
@@ -882,7 +899,7 @@ fn boot_guest(
                 print_line(&format!(
                     "disk = guest: NOT done, as {why} -- the host serves the disk"
                 ));
-                rdb_scan = storage::find_rdb_disk();
+                rdb_scan = storage::find_rdb_disk(cfg.own_disk);
                 for line in &rdb_scan.log {
                     print_line(line);
                 }

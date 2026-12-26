@@ -36,7 +36,8 @@ firmware here, and not every firmware has a driver for a mouse; the one in QEMU
 has none. Without a mouse there is little to do in AROS but look: firmware does
 not pass on the Windows keys either, which would be the Amiga keys. With a
 Kickstart, DRIVERS.ROM and an AmigaOS disk the Amiga drives USB itself, and the
-mouse works.
+mouse works, if the computer has USB 3 (xHCI). On older USB controllers the
+firmware stays in charge.
 
 Bring your own Kickstart and AmigaOS
 ------------------------------------
@@ -53,12 +54,17 @@ system can open:
       disk = guest
 
 KICKSTART.ROM ALONE IS NOT ENOUGH: it does not start from the AROS disk in
-the second partition. It needs an AmigaOS disk. That is a disk with an RDB of
-its own in the same computer, which always wins over the stick's; or have it on
-the stick, by building the image with it (scripts/build-usb-image.sh).
+the second partition. It needs an AmigaOS disk (one with an RDB). Have it on the
+stick, by building the image with it (scripts/build-usb-image.sh). Or, for one
+in the same computer, set disk_from = any in M68K.CFG: that disk is then used
+instead of the stick's, AND WRITTEN TO.
 
-THE AMIGA CAN REACH THE COMPUTER'S OWN DISKS once it has drivers for them,
-with DRIVERS.ROM. It mounts only Amiga partitions by itself, but a program
+With disk = guest it is Kickstart that chooses, from all the disks it has drivers
+for: the partition with the highest boot priority wins. Hold both mouse buttons
+at the start for the boot menu.
+
+As it comes, the stick uses no disk but itself. THE AMIGA CAN REACH THE
+COMPUTER'S OWN DISKS once it has drivers for them, with DRIVERS.ROM. It mounts only Amiga partitions by itself, but a program
 such as HDToolBox can overwrite any disk that it is told to.
 
 Source, licences

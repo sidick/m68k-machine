@@ -27,6 +27,14 @@ the first thing to try: leave `--visible` out of `scripts/build-usb-image.sh`.
 
 The backup GPT is where the image ends, and not at the end of a bigger stick. EDK2 does not mind.
 
+## The disks of the computer
+
+The stick's `M68K.CFG` has `disk_from = own`: the host serves only the Amiga disk on the stick itself. Without it a whole Amiga
+disk in the computer would be taken first, as is meant for the VM image, and written to. `disk_from = any` allows that.
+
+With `disk = guest` the Amiga has all the disks its drivers find, and Kickstart starts from the partition with the
+highest boot priority, on whichever disk; the boot menu (both mouse buttons held) chooses another.
+
 ## The mouse on the AROS stick
 
 AROS has the keyboard and mouse from firmware (`interactive.rs`). QEMU's EDK2 has no driver for a USB mouse, so there **only
@@ -42,16 +50,21 @@ KICKSTART=… HDF=… DRIVERS=nondistribution/DRIVERS.ROM scripts/build-usb-imag
 
 makes `m68k-machine-usb-private.img`, which has licensed files and is for its owner only. With both a Kickstart and
 the drivers its `M68K.CFG` has `usb = guest` and `disk = guest`, so the Amiga drives the stick, the keyboard and the mouse
-itself (`docs/usb.md` section 2). Both are needed: the stick is on the USB controller, which the host would otherwise keep.
+itself (`docs/usb.md` section 2). On a USB controller older than xHCI, for which there is no driver, the host keeps
+the stick and firmware's keyboard (`docs/usb.md`), and there may be no mouse. Both settings are needed: the stick is on the USB controller, which the host would otherwise keep.
 `CONFIG=` is for another choice.
 
 Kickstart and `DRIVERS.ROM` can also be copied to the first partition of a finished stick. Kickstart does not start from the
-AROS disk, though: the screen stays dark. It needs an AmigaOS disk.
+AROS disk, though: the screen stays dark. It needs an AmigaOS disk: on the stick, or in the computer
+with `disk_from = any`.
 
 ## Evidence
 
 - `scripts/test-usb-image.sh`: a private image is the only disk to boot from, on USB, on a stick bigger than the image.
   Kickstart starts on x86 and then on ARM from the same file, starts the drivers, and writes to the stick with its own USB driver.
+- `CASE=other`: with an Amiga disk of the computer's own, the stick's is used and the other has not changed by a byte. With
+  `disk_from = any` instead the case fails, as it should. `CASE=ehci`: from a USB 2.0 controller the host serves the disk.
+  Both on x86 and ARM.
 - The AROS image: seen on Wanderer's desktop on both (`SHOT=`, see the script).
 - A finished image, opened on macOS: it is mounted by itself, and the board takes a Kickstart and
   `DRIVERS.ROM` that were copied there.
