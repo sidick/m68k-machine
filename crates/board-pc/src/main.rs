@@ -169,12 +169,11 @@ fn run() -> Result<(), &'static str> {
     Err("the guest halted")
 }
 
-/// The CD's image, which the boot loader has read into memory (`docs/hostblk-protocol.md` §4a).
 /// The user's Kickstart, or else the one on the CD. With `iso = no` too, which is only about
 /// starting from the CD. `None` starts AROS.
 fn kickstart(config: &Config) -> Option<&'static [u8]> {
     let file = limine::file("KICKSTART.ROM");
-    let path = config.iso.unwrap_or(ISO);
+    let path = config.cd;
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let on_cd = limine::file(name).map(|image| {
         let mut rom = vec![0; KICKSTART_SIZE].into_boxed_slice();
@@ -186,6 +185,14 @@ fn kickstart(config: &Config) -> Option<&'static [u8]> {
         let whole = (&mut rom[..]).try_into().expect("it has that size");
         find_kickstart(read, whole).map(|found| (found, rom))
     });
+    // One that is no ROM at all, as after a copy that was cut off, does not keep the CD's out.
+    let file = match (file, &on_cd) {
+        (Some(rom), Some(Ok(_))) if rom::identify(rom).is_none() => {
+            warn!("KICKSTART.ROM: NOT used, as it is no Kickstart: remove it");
+            None
+        }
+        _ => file,
+    };
     match (file, on_cd) {
         (Some(rom), on_cd) => {
             say!("KICKSTART.ROM: {} bytes", rom.len());
@@ -204,7 +211,7 @@ fn kickstart(config: &Config) -> Option<&'static [u8]> {
         }
         (None, Some(Ok((found, rom)))) => {
             say!(
-                "KICKSTART.ROM: not there, so it is {} from {name}, {}.{}",
+                "KICKSTART.ROM: it is {} from {name}, {}.{}",
                 found.name(),
                 found.rev.0,
                 found.rev.1
@@ -217,19 +224,22 @@ fn kickstart(config: &Config) -> Option<&'static [u8]> {
             None
         }
         (None, None) => {
+            if name != ISO {
+                not_there(name);
+            }
             say!("KICKSTART.ROM: not there, so this starts AROS");
             None
         }
     }
 }
 
+/// The CD's image, which the boot loader has read into memory (`docs/hostblk-protocol.md` §4a).
 fn iso(config: &Config) -> Option<MemoryCd<'static>> {
     let path = config.iso?;
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let Some(data) = limine::file(name) else {
         if name != ISO {
-            warn!("{name}: NOT there");
-            say!("    (limine.conf needs a line for it: module_path: boot():/{name})");
+            not_there(name);
         }
         return None;
     };
@@ -244,6 +254,12 @@ fn iso(config: &Config) -> Option<MemoryCd<'static>> {
         None => warn!("{name}: NOT used, as it is no image of a CD (ISO 9660)"),
     }
     cd
+}
+
+/// For a file that only the settings name.
+fn not_there(name: &str) {
+    warn!("{name}: NOT there");
+    say!("    (limine.conf needs a line for it: module_path: boot():/{name})");
 }
 
 /// The guest's drivers, in the form that the bridge's ROM starts them from.
@@ -261,9 +277,10 @@ fn modules(config: &Config) -> Vec<u8> {
     for path in set.into_iter().chain(config.modules.iter().copied()) {
         let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
         let Some(data) = limine::file(name) else {
-            warn!("{name}: NOT there");
-            if set != Some(path) {
-                say!("    (limine.conf needs a line for it: module_path: boot():/{name})");
+            if set == Some(path) {
+                warn!("{name}: NOT there");
+            } else {
+                not_there(name);
             }
             continue;
         };

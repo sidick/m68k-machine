@@ -85,6 +85,8 @@ pub struct Config {
     /// `iso = NAME`: the image of a CD on the ESP. [`config::ISO`] without that line,
     /// `None` with `iso = no`.
     pub iso: Option<String>,
+    /// The last one named, also with `iso = no` after it: the Kickstart can still come from it.
+    pub cd: String,
 }
 
 impl Config {
@@ -119,6 +121,7 @@ impl Config {
         };
         let mut use_set = true;
         cfg.iso = Some(String::from(config::ISO));
+        cfg.cd = String::from(config::ISO);
         for (k, v) in config::settings(text) {
             let v = v.to_ascii_lowercase();
             let flag = config::flag(&v);
@@ -130,7 +133,12 @@ impl Config {
                 ("disk", "guest", _) => cfg.guest_disk = true,
                 ("module", path, _) => cfg.add_module(&mut fs, path, false),
                 ("drivers", _, Some(f)) => use_set = f,
-                ("iso", name, _) => cfg.iso = config::iso(name).map(String::from),
+                ("iso", name, _) => {
+                    cfg.iso = config::iso(name).map(String::from);
+                    if let Some(name) = &cfg.iso {
+                        cfg.cd = name.clone();
+                    }
+                }
                 ("disk", "read-only" | "readonly" | "ro", _) => {
                     (cfg.disk_writable, cfg.guest_disk) = (false, false);
                 }
@@ -363,9 +371,15 @@ pub fn kickstart_from_iso(cfg: &Config) -> Option<Vec<u8>> {
     if !cfg.interactive {
         return None;
     }
-    let name = cfg.iso.as_deref().unwrap_or(config::ISO);
+    let name = cfg.cd.as_str();
     let (found, rom) = match find_on_iso(name) {
-        Ok(found) => found?,
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            if name != config::ISO {
+                print_line(&alloc::format!("iso: {name}: NOT there"));
+            }
+            return None;
+        }
         Err(why) => {
             print_line(&alloc::format!(
                 "iso: {name}: NO Kickstart from it, as {why}"
@@ -390,7 +404,7 @@ pub fn kickstart_from_iso(cfg: &Config) -> Option<Vec<u8>> {
 
 /// Say so if the CD has another Kickstart than the one that is used.
 pub fn compare_kickstart(cfg: &Config, used: &[u8]) {
-    let name = cfg.iso.as_deref().unwrap_or(config::ISO);
+    let name = cfg.cd.as_str();
     if !cfg.interactive {
         return;
     }
@@ -429,7 +443,9 @@ fn find_on_iso(name: &str) -> Result<Option<(Found, Vec<u8>)>, String> {
     })
 }
 
-/// Written and read again, as a stick can be full or worse. What is wrong is not left there.
+/// Written and read again, as a stick can be full or worse. What is wrong is not left there. The
+/// ROM's header comes last: a file that was cut off by a reset has none, and is not taken for a
+/// Kickstart.
 fn keep_kickstart(rom: &[u8]) -> Result<(), String> {
     let mut sfs = boot::get_image_file_system(boot::image_handle())
         .map_err(|e| says("the volume cannot be opened", e))?;
@@ -449,9 +465,14 @@ fn keep_kickstart(rom: &[u8]) -> Result<(), String> {
         .into_regular_file()
         .ok_or("that is a directory")?;
     let written = (|| {
-        file.write(rom)
-            .map_err(|e| says("it cannot be written", e.to_err_without_payload()))?;
-        file.flush().map_err(|e| says("it cannot be written", e))?;
+        let (header, body) = rom.split_at(512);
+        for (at, data) in [(0, &[0; 512][..]), (512, body), (0, header)] {
+            file.set_position(at)
+                .map_err(|e| says("it cannot be written", e))?;
+            file.write(data)
+                .map_err(|e| says("it cannot be written", e.to_err_without_payload()))?;
+            file.flush().map_err(|e| says("it cannot be written", e))?;
+        }
         file.set_position(0)
             .map_err(|e| says("it cannot be read again", e))?;
         let mut again = alloc::vec![0; rom.len()];

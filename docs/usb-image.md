@@ -43,9 +43,10 @@ A `KICKSTART.ROM` on the first partition goes first. Without one both boards tak
 about starting from the CD. `machine_core::iso` finds it by what it is: a file of 512 KB in a directory `ROM` or `ROMS`,
 with "A1200" in its name, a Kickstart's header and a sum that is right; the newest, if there are more. No checksum of a CD and no
 list of versions, as users' CDs differ (owner, 2026-12-26). On the CD of 3.2 that is `ROM/kicka1200.rom` (47.96), on
-the 3.3 one here `ROMs/A1200.48.43.rom`. If there is none, the board says so and starts AROS.
+the 3.3 one here `ROMs/A1200.48.43.rom`. If there is none, the board says so and starts AROS. The image can have another name (`iso = NAME`), which an `iso = no` below it does not change.
 
-The UEFI board writes it to the stick as `KICKSTART.ROM`, reads it again, and removes it if that is not the same. It never writes over a
+The UEFI board writes it to the stick as `KICKSTART.ROM`, the header last, reads it again, and removes it if that is not the same. A file
+without a ROM's header, as one that a reset has cut off, is not used if the CD has a Kickstart. It never writes over a
 file that is there. `board-pc` has no file system to write with, and takes it from the CD each time, so there `AMIGA.ISO` has
 to stay. If the CD has another version than the file, the log says so and the file is used.
 

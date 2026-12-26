@@ -395,6 +395,11 @@ fn main() -> Status {
 
     let mut kickstart = load_kickstart(cfg.own_disk);
     match &kickstart {
+        // No ROM at all, as after a copy that was cut off. It does not keep the CD's out.
+        Some(rom) if machine_core::rom::identify(rom).is_none() => {
+            print_line("Kickstart: \\KICKSTART.ROM is NOT a Kickstart");
+            kickstart = interactive::kickstart_from_iso(&cfg).or(kickstart);
+        }
         Some(rom) => interactive::compare_kickstart(&cfg, rom),
         None => kickstart = interactive::kickstart_from_iso(&cfg),
     }

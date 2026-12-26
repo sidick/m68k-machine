@@ -20,6 +20,8 @@ pub struct Config {
     pub ram_board: bool,
     /// `iso = NAME`, or `no`: the image of a CD.
     pub iso: Option<&'static str>,
+    /// The last one named, also with `iso = no` after it: the Kickstart can still come from it.
+    pub cd: &'static str,
 }
 
 impl Config {
@@ -30,6 +32,7 @@ impl Config {
             old_cards: false,
             ram_board: false,
             iso: Some(ISO),
+            cd: ISO,
         };
         let Some(file) = limine::file("M68K.CFG") else {
             say!("M68K.CFG: not there, so all is as it comes");
@@ -50,7 +53,10 @@ impl Config {
             match key {
                 "drivers" if flag(value).is_some() => c.drivers = flag(value) == Some(true),
                 "module" => c.modules.push(value),
-                "iso" => c.iso = iso(value),
+                "iso" => {
+                    c.iso = iso(value);
+                    c.cd = c.iso.unwrap_or(c.cd);
+                }
                 "interrupts" if is("lines") => c.old_cards = true,
                 "interrupts" if is("best") => c.old_cards = false,
                 "fast_ram" if is("board") => c.ram_board = true,

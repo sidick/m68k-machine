@@ -145,7 +145,7 @@ if [ "$CASE" = nofs ]; then
     grep -qa "the CD is NOT mounted" "$LOG" || fail "the boot ROM did not say so"
 fi
 if [ "$ROM" = cd ]; then
-    grep -qa "Kickstart: [0-9.]* from AMIGA.ISO\|KICKSTART.ROM: not there, so it is .* from AMIGA.ISO" "$LOG" || fail "not the CD's Kickstart"
+    grep -qa "Kickstart: [0-9.]* from AMIGA.ISO\|KICKSTART.ROM: it is .* from AMIGA.ISO" "$LOG" || fail "not the CD's Kickstart"
     if [ "$BOARD" = q35 ]; then
         mcopy -i "$TMP/pc.img@@1M" ::/KICKSTART.ROM "$TMP/kept.rom" || fail "no KICKSTART.ROM was left on the stick"
         # Of the files on the CD it has to be one with that name.
