@@ -107,11 +107,13 @@ pub struct Clock {
 impl Clock {
     /// `None` if neither the timer chip nor the battery clock runs.
     pub fn new() -> Option<Clock> {
-        let hz = Self::by_timer().or_else(|| {
+        // No 64-bit processor is slower: less is a clock that does not keep time.
+        let sane = |hz: &u64| *hz > 100_000_000;
+        let hz = Self::by_timer().filter(sane).or_else(|| {
             say!("the PC's timer chip does not run: measuring by its battery clock");
-            Self::by_battery_clock()
+            Self::by_battery_clock().filter(sane)
         })?;
-        (hz > 100_000_000).then_some(Clock { hz })
+        Some(Clock { hz })
     }
 
     /// Whether `done` came true. Each look is at a port, which takes about a microsecond on a
@@ -151,14 +153,14 @@ impl Clock {
             outb(0x70, register);
             inb(0x71)
         };
-        // While it updates itself the seconds may read as anything.
-        let seconds = || {
-            Self::wait(LOOKS, || read(0x0A) & 0x80 == 0);
-            read(0)
-        };
+        // While it updates itself, for 2 ms, the seconds may read as anything.
+        let updating = || read(0x0A) & 0x80 != 0;
         let change = || {
-            let old = seconds();
-            Self::wait(LOOKS, || seconds() != old).then(Self::now)
+            if !Self::wait(1_000_000, || !updating()) {
+                return None;
+            }
+            let old = read(0);
+            Self::wait(LOOKS, || !updating() && read(0) != old).then(Self::now)
         };
         let start = change()?;
         Some(change()? - start)

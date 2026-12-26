@@ -297,12 +297,9 @@ fn lower_bars(host: &mut Host, window: MemWindow, kept: &[Bdf]) {
     }
 }
 
-/// What a bridge passes on, below 4 GiB: memory, and memory that may be read ahead.
+/// What a bridge passes on, below 4 GiB: memory, and memory that may be read ahead. Also if it
+/// is off, as `open_bridges` turns it on.
 fn passed_on(host: &mut Host, bridge: Bdf) -> Vec<MemWindow> {
-    const DECODES_MEMORY: u32 = 1 << 1;
-    if host.host_config_read(bridge, 4, AccessWidth::W16) & DECODES_MEMORY == 0 {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     for offset in [0x20, 0x24] {
         let range = host.host_config_read(bridge, offset, AccessWidth::W32);
@@ -322,7 +319,8 @@ fn passed_on(host: &mut Host, bridge: Bdf) -> Vec<MemWindow> {
     out
 }
 
-/// The guest can have one range of addresses for its cards: the gap that most of them are in.
+/// The guest can have one range of addresses for its cards: the gap that most of them are in,
+/// or the largest if firmware put none below 4 GiB.
 /// Not all gaps as one, as the config space may lie between two, and with it the way to
 /// the card that the host keeps.
 fn window(host: &mut Host, gaps: &[MemWindow], kept: &[Bdf]) -> Option<MemWindow> {
@@ -334,7 +332,7 @@ fn window(host: &mut Host, gaps: &[MemWindow], kept: &[Bdf]) -> Option<MemWindow
         let within = |at: &&u64| (w.base..w.base + w.len).contains(at);
         bars.iter().filter(within).count()
     };
-    let best = *gaps.iter().max_by_key(|w| count(w))?;
+    let best = *gaps.iter().max_by_key(|w| (count(w), w.len))?;
     let last = best.base + best.len - 1;
     say!("PCI: cards have {:#x} to {last:#x}", best.base);
     Some(best)
