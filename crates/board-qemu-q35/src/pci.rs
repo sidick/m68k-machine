@@ -668,7 +668,8 @@ pub fn give_ps2(host: &mut EcamHost) -> Result<(), &'static str> {
     let ports = host_ports().ok_or("this host has no such controller")?;
     // Not only those that are a keyboard or a pointer: one may be the child of the device that
     // the driver is on, and stopping it on the child stops nothing.
-    let mut handles = boot::find_handles::<DevicePath>().unwrap_or_default();
+    let mut handles =
+        boot::find_handles::<DevicePath>().map_err(|_| "firmware will not list its devices")?;
     handles.retain(|&h| is_ps2(h));
     let let_go = handles
         .iter()
