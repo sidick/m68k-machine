@@ -68,7 +68,8 @@ pub struct Config {
     /// pointers is the guest's, for a USB stack of its own (docs/usb.md).
     pub guest_usb: bool,
     /// `module = \SATA.DEVICE`, once for each: 68k drivers on the ESP, name and contents,
-    /// that the PCI bridge's ROM starts before DOS (docs/boot-modules.md).
+    /// that the PCI bridge's ROM starts before DOS (docs/boot-modules.md). Those of the set
+    /// `\DRIVERS.ROM` come first, if it is there; `drivers = no` leaves it alone.
     pub modules: Vec<(String, Vec<u8>)>,
     /// One that was asked for could not be read.
     pub module_missing: bool,
@@ -104,6 +105,7 @@ impl Config {
             print_line("M68K.CFG: not UTF-8 text -- defaults");
             return cfg;
         };
+        let mut use_set = true;
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
             let Some((k, v)) = line.split_once('=') else {
@@ -122,21 +124,8 @@ impl Config {
                     (cfg.disk_writable, cfg.guest_disk) = (true, false);
                 }
                 ("disk", "guest", _) => cfg.guest_disk = true,
-                ("module", path, _) => match read_module(&mut fs, path) {
-                    Ok(module) => {
-                        print_line(&alloc::format!(
-                            "M68K.CFG: module {path:?}: {} bytes",
-                            module.1.len()
-                        ));
-                        cfg.modules.push(module);
-                    }
-                    Err(why) => {
-                        print_line(&alloc::format!(
-                            "M68K.CFG: module {path:?} NOT loaded: {why}"
-                        ));
-                        cfg.module_missing = true;
-                    }
-                },
+                ("module", path, _) => cfg.add_module(&mut fs, path),
+                ("drivers", _, Some(f)) => use_set = f,
                 ("disk", "read-only" | "readonly" | "ro", _) => {
                     (cfg.disk_writable, cfg.guest_disk) = (false, false);
                 }
@@ -148,11 +137,13 @@ impl Config {
                 ("pci", "pcie", _) => cfg.prometheus = false,
                 ("fast_ram", "board", _) => cfg.ram_board = true,
                 ("fast_ram", "same" | "same-address", _) => cfg.ram_board = false,
-                ("interactive" | "disk" | "usb" | "interrupts" | "pci" | "fast_ram", _, _) => {
-                    print_line(&alloc::format!(
-                        "M68K.CFG: {k} = {v:?} not understood -- ignored"
-                    ))
-                }
+                (
+                    "interactive" | "disk" | "drivers" | "usb" | "interrupts" | "pci" | "fast_ram",
+                    _,
+                    _,
+                ) => print_line(&alloc::format!(
+                    "M68K.CFG: {k} = {v:?} not understood -- ignored"
+                )),
                 _ => print_line(&alloc::format!("M68K.CFG: unknown key {k:?} ignored")),
             }
         }
@@ -161,6 +152,19 @@ impl Config {
             print_line("M68K.CFG: disk = guest and module need interactive = yes -- ignored");
             cfg.guest_disk = false;
             cfg.modules.clear();
+        }
+        if cfg.interactive && !cfg.prometheus && use_set {
+            match fs.try_exists(uefi::cstr16!("\\DRIVERS.ROM")) {
+                Ok(false) => {}
+                // What the configuration names comes after the set, or in place of its own.
+                _ => {
+                    let named = core::mem::take(&mut cfg.modules);
+                    cfg.add_module(&mut fs, "\\DRIVERS.ROM");
+                    for module in named {
+                        cfg.put_module(module);
+                    }
+                }
+            }
         }
         print_line(&alloc::format!(
             "M68K.CFG: interactive {}, disk {}{}{}{}{}",
@@ -194,6 +198,46 @@ impl Config {
             }
         ));
         cfg
+    }
+
+    /// A driver, or a set of them.
+    fn add_module(&mut self, fs: &mut uefi::fs::FileSystem, path: &str) {
+        use machine_core::bootmod;
+        let why = match read_module(fs, path) {
+            Ok((name, data)) if !bootmod::is_set(&data) => {
+                let size = data.len();
+                print_line(&alloc::format!("M68K.CFG: module {path:?}: {size} bytes"));
+                return self.put_module((name, data));
+            }
+            Ok((_, data)) => match bootmod::files(&data) {
+                Some(files) => {
+                    let mut count = 0;
+                    for (name, data) in files {
+                        self.put_module((String::from(name), data.to_vec()));
+                        count += 1;
+                    }
+                    let size = data.len();
+                    print_line(&alloc::format!(
+                        "M68K.CFG: {path:?}: a set of {count} modules, {size} bytes"
+                    ));
+                    return;
+                }
+                None => String::from("it is a damaged set"),
+            },
+            Err(why) => why,
+        };
+        print_line(&alloc::format!(
+            "M68K.CFG: module {path:?} NOT loaded: {why}"
+        ));
+        self.module_missing = true;
+    }
+
+    /// The later of two with one name takes the place of the earlier.
+    fn put_module(&mut self, module: (String, Vec<u8>)) {
+        match (self.modules.iter_mut()).find(|m| m.0.eq_ignore_ascii_case(&module.0)) {
+            Some(old) => *old = module,
+            None => self.modules.push(module),
+        }
     }
 }
 

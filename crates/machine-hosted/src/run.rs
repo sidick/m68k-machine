@@ -466,13 +466,19 @@ fn load_boot_modules(args: &Args) -> Result<Vec<u8>, String> {
     for path in &args.boot_module {
         let data =
             std::fs::read(path).map_err(|e| format!("--boot-module {}: {e}", path.display()))?;
+        if bootmod::is_set(&data) {
+            let set = bootmod::files(&data)
+                .ok_or_else(|| format!("--boot-module {}: damaged", path.display()))?;
+            files.extend(set.map(|(name, data)| (name.to_owned(), data.to_vec())));
+            continue;
+        }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         files.push((name.into_owned(), data));
     }
     let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (&**n, &**d)).collect();
     let size = bootmod::size(&files).ok_or_else(|| {
-        let (most, room) = (bootmod::MAX, bootmod::BYTES >> 20);
-        format!("--boot-module: more than {most} files, or more than {room} MB")
+        let room = bootmod::BYTES >> 20;
+        format!("--boot-module: more than {room} MB")
     })?;
     let mut store = vec![0; size];
     bootmod::build(&files, &mut store);

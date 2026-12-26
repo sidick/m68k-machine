@@ -721,7 +721,7 @@ fn boot_guest(
             store
         }
         None => {
-            print_line("boot modules: NONE started, as they are too many or too big");
+            print_line("boot modules: NONE started, as they are too big for the store");
             Vec::new()
         }
     };
