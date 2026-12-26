@@ -544,8 +544,8 @@ pub struct Args {
     pub virtio_disk_writable: bool,
 
     /// Put a 68k driver on the PCI bridge's board, whose ROM starts it before DOS
-    /// (`docs/boot-modules.md`): a file as it would be in `DEVS:`. Repeat it for more; they
-    /// start in this order. Needs `--pcibridge=pcie`.
+    /// (`docs/boot-modules.md`): a file as it would be in `DEVS:`, or a set of them
+    /// that `scripts/build-driver-rom.sh` made. Repeat it for more; they start in this order. Needs `--pcibridge=pcie`.
     #[arg(long, value_name = "FILE", requires = "pcibridge")]
     pub boot_module: Vec<PathBuf>,
 

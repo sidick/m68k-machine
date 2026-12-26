@@ -49,13 +49,34 @@ At `0x100000` in the bridge's window, up to `0x400000`, read-only, big-endian. O
 | Offset | Contents |
 |---|---|
 | 0 | `"BMOD"` |
-| 4 | number of files, 16 at most |
+| 4 | number of files; only the size of the store limits it |
 | 8 + 40 × n | offset of file n from the store's start (u32), size (u32), name (32 bytes, ends with 0) |
+
+The same format is that of a file with a set of drivers (section 3).
 
 `crates/machine-core/src/bootmod.rs` makes it, `m68k/boot-modules/boot_modules.h` has the
 guest's half, and a unit test compares the numbers.
 
 ## 3. Using it
+
+**All drivers in one file.** `scripts/build-driver-rom.sh` builds `nondistribution/DRIVERS.ROM` from the
+drivers that are known to start from here: `sata`, `virtioblk` and `nvme.device`, `virtionet`, `realteknet`
+and `intelgigabit.device`, and Neptune with `xhci.device` (`docs/usb.md`). It is about 700 KB.
+
+- As `\DRIVERS.ROM` on the EFI partition, the UEFI board takes it by itself in interactive mode, with a
+  Kickstart and `pci = pcie`. `drivers = no` in `M68K.CFG` leaves it alone.
+- **It gives nothing away.** What the guest gets is still for `disk = guest` and `usb = guest` to say; a driver
+  whose hardware is not there finds none.
+- A `module` line adds to it. One with the name of a driver in the set takes its place, such as a newer version.
+  A `module` can also be another set.
+- A network driver is then there to be opened by its name, without a file on the disk. Tried with SanaStress, not with
+  a TCP/IP stack.
+- `virtiogfx.card` and `intelhd.audio` are not in it: Picasso96 and AHI load theirs from the disk.
+- **`sata.device` costs 5 seconds of each start for every SATA controller** that the guest gets with five empty ports, as
+  QEMU's have: it waits a second for each, one after the other. The rest of the set costs nothing that can be
+  seen, but for the 2 seconds of USB when there is a controller.
+- The drivers are not ours, and under the GPL and MPL-2.0. `DRIVERS-PROVENANCE.txt` beside the file says what is
+  from where. The file is built, and not in this repository or a release of it.
 
 **UEFI board**, in `M68K.CFG`, with the files on the EFI partition:
 
@@ -65,7 +86,7 @@ module = \sata.device
 disk = guest
 ```
 
-- `module` can be there more than once. `sata.device` is not ours (MPL-2.0) and not in
+- `module` can be there more than once, as often as the store has room for (3 MB). `sata.device` is not ours (MPL-2.0) and not in
   this repository: `scripts/build-amigaports-drivers.sh` builds it, and `virtioblk.device`.
 - `disk = guest`: the host serves no disk. It also gives away the
   controller that it started from, as the board, the ROM and the drivers are in memory by then.
@@ -78,7 +99,7 @@ disk = guest
 - A disk must have an RDB, or a partition with one: MBR type `0x76`, or GPT type
   `3F82EEBC-87C9-4097-8165-89D6540557C0`. The try-it VM image has the latter.
 
-**Hosted runner:** `--pcibridge=pcie --boot-module FILE`. It has no SATA controller, but it has virtio
+**Hosted runner:** `--pcibridge=pcie --boot-module FILE`, also with a set. It has no SATA controller, but it has virtio
 disks: `--virtio-disk FILE`, for `virtioblk.device` (`docs/virtio-disk.md`).
 
 ## 4. Evidence
@@ -93,6 +114,10 @@ disks: `--virtio-disk FILE`, for `virtioblk.device` (`docs/virtio-disk.md`).
   INTx) and ARM (INTx). [The driver](https://github.com/AmigaPorts/virtioblk.device) was written for
   this and is at AmigaPorts, under MPL-2.0: its disk half is from their `sata.device`, its virtio half
   from their `virtionet.device`. Nothing of it is in this repository.
+- `scripts/test-q35-driver-rom.sh`: the whole set at once, x86 and ARM. Disks on virtio (booted from), SATA (not
+  on ARM), NVMe and USB each copy a file; pings go through a virtio, a Realtek and an Intel network card; no
+  driver is on the Amiga's disk, and all of it works again after a restart. `CASE=plain` has none of that hardware,
+  `CASE=off` is `drivers = no`, and with `CASE=damaged` and `CASE=empty` the host serves the disk instead.
 - `scripts/test-q35-usb-boot.sh`: eight modules, Neptune and `xhci.device`, and the Amiga boots from a USB
   stick (`docs/usb.md` section 2).
 - `scripts/test-q35-blank-disk.sh`: a second SATA disk with nothing on it. AmiPart, run on the
@@ -129,12 +154,11 @@ Nothing here is decided.
 | SATA | `hostblk` over UEFI | `sata.device`, this document | slower than `hostblk` for small transfers; the ARM limit above |
 | NVMe | `hostblk` over UEFI | `nvme.device` 1.10 of rondoval's `emu68-driver-stack` boots in QEMU, x86 and ARM | real hardware not tried; it needs fast RAM at its own address (`pcie-library.md` §15) |
 | Virtio disk | `hostblk` over UEFI | `virtioblk.device` boots in QEMU, x86 and ARM | file reads 2 to 3 times slower than with `hostblk` (`scripts/bench-q35-disk.sh`, ARM), writes from level to 3 times slower; virtual machines only |
-| Network | already the guest's | `virtionet.device` and others | nothing; could start from here too |
+| Network | already the guest's | `virtionet.device`, `realteknet.device`, `intelgigabit.device`, from here too | nothing |
 | Keyboard, mouse | `input` card, from UEFI or virtio-input | Neptune with `xhci.device`, `usb = guest` (`docs/usb.md`): runs in QEMU, x86 and ARM, also from here: boot menu, and booting from a USB stick | real hardware not tried |
 | Display | `rtgboard` and the chipset display on UEFI's GOP | `virtiogfx.card` in QEMU | the chipset display of early boot has no card of its own to go to |
 
-Finding drivers by themselves (all files in a directory of the EFI partition, or by PCI id)
-would be the next step for the user. A driver that fails leaves no way back but the
+Choosing drivers by PCI id, and not starting the others, would save the memory (about 700 KB). A driver that fails leaves no way back but the
 other `M68K.CFG`; a fall-back to `hostblk` cannot be automatic, once the disk is given away.
 
 ## 7. Drivers tried

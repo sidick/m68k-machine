@@ -288,7 +288,11 @@ static APTR mod_init(void)
     if (board) {
         store = (const UBYTE *)board->cd_BoardAddr + BOOTMOD_STORE;
         count = ((const ULONG *)store)[0] == BOOTMOD_MAGIC ? ((const ULONG *)store)[1] : 0;
-        for (i = 0; i < count && i < BOOTMOD_MAX; i++) {
+        if (count > (BOOTMOD_STORE_BYTES - 8) / sizeof(struct BootModEntry)) {
+            say("boot.modules: NONE started: the host's table is wrong\n");
+            count = 0;
+        }
+        for (i = 0; i < count; i++) {
             const struct BootModEntry *e = (const struct BootModEntry *)(store + 8) + i;
             struct File f = {0};
             char name[BOOTMOD_NAME];

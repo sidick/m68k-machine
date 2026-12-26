@@ -6,7 +6,6 @@
 #define BOOTMOD_STORE       0x100000UL   /* from the board's address */
 #define BOOTMOD_STORE_BYTES 0x300000UL
 #define BOOTMOD_MAGIC       0x424D4F44UL /* "BMOD", then a count, then the entries */
-#define BOOTMOD_MAX         16
 #define BOOTMOD_NAME        32           /* with the 0 at the end */
 #define BOOTMOD_MAX_IMAGE   0x1000000UL  /* loaded; a limit for damaged files */
 

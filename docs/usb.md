@@ -48,7 +48,8 @@ module = \xhci.device
 module = \usbromstart
 ```
 
-`scripts/build-usb.sh` puts the files into `nondistribution/usb/boot/`; copy them to the EFI partition.
+`scripts/build-usb.sh` puts the files into `nondistribution/usb/boot/`; copy them to the EFI partition. Or have
+them all in one file, with no `module` lines: `DRIVERS.ROM` (`docs/boot-modules.md` section 3).
 
 - **Keyboard and mouse work from the boot menu on,** with nothing installed on the Amiga's disk. Hold both
   mouse buttons at start for the menu. When it is left, Kickstart restarts by itself, once.
