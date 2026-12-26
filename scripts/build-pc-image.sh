@@ -7,6 +7,7 @@
 # KICKSTART=FILE  (default nondistribution/A1200.47.115.rom)
 # DRIVERS=FILE    (default nondistribution/DRIVERS.ROM, scripts/build-driver-rom.sh)
 # HDF=FILE        your Amiga disk, a whole one with an RDB (default nondistribution/m68k-machine.hdf); none: without
+# ISO=FILE        an AmigaOS CD to start from (AMIGA.ISO on the stick, docs/hostblk-protocol.md section 4a)
 # CONFIG=FILE     instead of vm/M68K-PC.CFG
 # OUT=FILE        another name for the image
 #
@@ -18,7 +19,7 @@ KICKSTART="${KICKSTART:-nondistribution/A1200.47.115.rom}" DRIVERS="${DRIVERS:-n
 HDF="${HDF:-nondistribution/m68k-machine.hdf}" CONFIG="${CONFIG:-vm/M68K-PC.CFG}"
 [ "$HDF" != none ] || HDF=/dev/null
 [ "$HDF" = /dev/null ] || head -c 8192 "$HDF" | LC_ALL=C grep -qa RDSK || { echo "error: $HDF is no Amiga disk with an RDB" >&2; exit 1; }
-for f in "$KICKSTART" "$DRIVERS" "$CONFIG"; do
+for f in "$KICKSTART" "$DRIVERS" "$CONFIG" ${ISO:+"$ISO"}; do
     [ -f "$f" ] || { echo "error: $f not found" >&2; exit 1; }
 done
 OUT="${OUT:-target/pc/m68k-machine-pc-private.img}" LIMINE="target/pc/limine-$VERSION"
@@ -47,6 +48,7 @@ END
 # An MBR, which UEFI takes too. FAT32 from 1 MiB on, marked active for the BIOSes that ask for that, and behind
 # it the Amiga disk, in a partition of the type that the Amiga's drivers look for (docs/boot-modules.md section 3).
 MB=64
+[ -z "${ISO:-}" ] || MB=$((MB + ($(wc -c <"$ISO") >> 20) + 1))
 rm -f "$OUT"
 python3 -I - "$OUT" $MB "$HDF" <<'END'
 import shutil, struct, sys
@@ -77,6 +79,7 @@ mcopy -i "$FAT" "$BUILD/x86_64-unknown-none/release/board-pc" ::/BOARD-PC
 mcopy -i "$FAT" "$KICKSTART" ::/KICKSTART.ROM
 mcopy -i "$FAT" "$DRIVERS" ::/DRIVERS.ROM
 mcopy -i "$FAT" "$CONFIG" ::/M68K.CFG
+[ -z "${ISO:-}" ] || mcopy -i "$FAT" "$ISO" ::/AMIGA.ISO
 mcopy -i "$FAT" vm/README-PC.TXT ::/README.TXT
 mcopy -i "$FAT" LICENSE-MIT ::/LICENSES/MIT.TXT
 mcopy -i "$FAT" LICENSE-APACHE ::/LICENSES/APACHE.TXT

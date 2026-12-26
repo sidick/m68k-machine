@@ -9,19 +9,20 @@
 #   KICKSTART=FILE  your Kickstart ROM, started instead of AROS
 #   HDF=FILE        your AmigaOS disk (a whole disk with an RDB) instead of AROS's
 #   DRIVERS=FILE    nondistribution/DRIVERS.ROM (scripts/build-driver-rom.sh)
+#   ISO=FILE        an AmigaOS CD to start from (AMIGA.ISO on the stick; needs KICKSTART and DRIVERS)
 #   CONFIG=FILE     instead of vm/M68K.CFG
 #
 # With KICKSTART and DRIVERS, and no CONFIG, the Amiga gets USB and the disks (usb = guest, disk = guest):
 # that is what makes a USB mouse work, as firmware may have no driver for one.
 #
-# With any of the first three the result is target/usb/m68k-machine-usb-private.img.
+# With any of the first four the result is target/usb/m68k-machine-usb-private.img.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 TREE="${1:-nondistribution/aros/aros}"
 PY="${AMIBAKE_PY:-$HOME/src/amibake/.venv/bin/python}"
 OUT=target/usb/m68k-machine-usb.img
 extra=()
-for var in KICKSTART HDF DRIVERS; do
+for var in KICKSTART HDF DRIVERS ISO; do
     file="${!var:-}"
     [ -n "$file" ] || continue
     [ -f "$file" ] || { echo "error: $var: $file not found" >&2; exit 1; }
@@ -29,6 +30,7 @@ for var in KICKSTART HDF DRIVERS; do
 done
 [ -z "${KICKSTART:-}" ] || extra+=(--extra "KICKSTART.ROM=$KICKSTART")
 [ -z "${DRIVERS:-}" ] || extra+=(--extra "DRIVERS.ROM=$DRIVERS")
+[ -z "${ISO:-}" ] || extra+=(--extra "AMIGA.ISO=$ISO" --esp-mib $((64 + ($(wc -c <"$ISO") >> 20) + 1)))
 [ -n "${HDF:-}" ] || [ -d "$TREE" ] || { echo "error: AROS tree $TREE not found" >&2; exit 1; }
 mkdir -p target/usb
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/usb-image.XXXXXX")"; trap 'rm -rf "$TMP"' EXIT

@@ -26,9 +26,11 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::ptr::addr_of_mut;
 
+use board_cpu::config::ISO;
 use board_cpu::paced::{self, Host};
 use board_cpu::{Bus, Cpu, Exit, Storage};
 use config::Config;
+use machine_core::block::MemoryCd;
 use machine_core::pcibridge::Personality;
 use machine_core::{bootmod, fdt, MachineBus, CHIP_RAM_SIZE};
 
@@ -103,6 +105,7 @@ fn run() -> Result<(), &'static str> {
     let kickstart = limine::file("KICKSTART.ROM").ok_or("there is no KICKSTART.ROM beside it")?;
     say!("KICKSTART.ROM: {} bytes", kickstart.len());
     let modules = modules(&config);
+    let mut iso = iso(&config);
     let mut host = pci::guest_bus(irq::messages(), config.old_cards);
     clock.rest();
 
@@ -134,6 +137,10 @@ fn run() -> Result<(), &'static str> {
         }
         Err(why) => warn!("PCI: the guest gets NONE, as {why}: no disk, keyboard or mouse"),
     }
+    if let Some(cd) = &mut iso {
+        // After the bridge, whose ROM starts the CD's file system.
+        machine = machine.with_hostblk_cd(1, cd);
+    }
     let mut bus = Bus::new(machine);
     // SAFETY: the only use, and no other processor runs.
     let mut cpu = Cpu::new(unsafe { &mut *addr_of_mut!(CPU_STORAGE) });
@@ -148,6 +155,25 @@ fn run() -> Result<(), &'static str> {
     }
     run_guest(&mut cpu, &mut bus, clock);
     Err("the guest halted")
+}
+
+/// The CD's image, which the boot loader has read into memory (`docs/hostblk-protocol.md` §4a).
+fn iso(config: &Config) -> Option<MemoryCd<'static>> {
+    let path = config.iso?;
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let Some(data) = limine::file(name) else {
+        if name != ISO {
+            warn!("{name}: NOT there");
+            say!("    (limine.conf needs a line for it: module_path: boot():/{name})");
+        }
+        return None;
+    };
+    let cd = MemoryCd::new(data);
+    match cd {
+        Some(_) => say!("{name}: a CD of {} MB", data.len() >> 20),
+        None => warn!("{name}: NOT used, as it is no image of a CD (ISO 9660)"),
+    }
+    cd
 }
 
 /// The guest's drivers, in the form that the bridge's ROM starts them from.

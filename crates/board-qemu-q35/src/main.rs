@@ -712,6 +712,14 @@ fn boot_guest(
     let fast_ram = fast_ram::allocate(kickstart.is_some() && !cfg.ram_board);
     print_line(&fast_ram.describe());
 
+    // After those two, for which it matters where they are.
+    let iso = if kickstart.is_some() {
+        interactive::load_iso(cfg)
+    } else {
+        None
+    };
+    let mut cd = iso.and_then(machine_core::block::MemoryCd::new);
+
     let files: Vec<(&str, &[u8])> = (cfg.modules.iter())
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
@@ -957,20 +965,30 @@ fn boot_guest(
             None => machine_bus.with_fast_ram(mem),
         };
     }
-    if let Some(device) = rdb_scan.device.as_mut() {
+    // With a CD the card goes after the bridge's, whose ROM starts the CD's file system
+    // (docs/hostblk-protocol.md section 4a).
+    let device = rdb_scan.device.as_mut();
+    let (first, last) = if cd.is_some() {
+        (None, device)
+    } else {
+        (device, None)
+    };
+    if last.is_none() && first.is_none() {
+        print_line("hostblk: no drive attached");
+    }
+    let attached = if cfg.disk_writable {
+        "hostblk: unit 0 attached (writable, per M68K.CFG)"
+    } else {
+        "hostblk: unit 0 attached (read-only)"
+    };
+    if let Some(device) = first {
         // Write-protected: this board has no CLI to opt in the way
         // `machine-hosted --hostblk-writable` does, and the disk here
         // was found by scanning rather than named by the operator, so
         // the safer default carries over unchanged (`docs/storage.md`'s
         // `--hostblk` read-only-by-default reasoning).
         machine_bus = machine_bus.with_hostblk(0, device, !cfg.disk_writable);
-        print_line(if cfg.disk_writable {
-            "hostblk: unit 0 attached (writable, per M68K.CFG)"
-        } else {
-            "hostblk: unit 0 attached (read-only)"
-        });
-    } else {
-        print_line("hostblk: no drive attached");
+        print_line(attached);
     }
 
     // The pcibridge, in its ROM-carrying pcie personality, on the real ECAM
@@ -1007,6 +1025,14 @@ fn boot_guest(
             }
             None => print_line("pcibridge: no ECAM bus found -- guest has no PCI"),
         }
+    }
+    if let Some(device) = last {
+        machine_bus = machine_bus.with_hostblk(0, device, !cfg.disk_writable);
+        print_line(attached);
+    }
+    if let Some(cd) = cd.as_mut() {
+        machine_bus = machine_bus.with_hostblk_cd(1, cd);
+        print_line("hostblk: unit 1 attached (the CD)");
     }
 
     if cfg.interactive {

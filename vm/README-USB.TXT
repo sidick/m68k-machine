@@ -63,6 +63,17 @@ With disk = guest it is Kickstart that chooses, from all the disks it has driver
 for: the partition with the highest boot priority wins. Hold both mouse buttons
 at the start for the boot menu.
 
+Install AmigaOS from its CD
+---------------------------
+Copy the CD's image (an ISO file) to the first partition, next to KICKSTART.ROM
+and DRIVERS.ROM,
+with the name AMIGA.ISO. The Amiga then starts from it, before any hard disk.
+All of it is read into memory first, which can take a while on a slow stick.
+When AmigaOS is installed, delete the file, or put "iso = no" into M68K.CFG.
+It needs DRIVERS.ROM and "interactive = yes". The Kickstart has to be one that goes with the CD, for an A1200.
+
+Disks
+-----
 As it comes, the stick uses no disk but itself. THE AMIGA CAN REACH THE
 COMPUTER'S OWN DISKS once it has drivers for them, with DRIVERS.ROM. It mounts only Amiga partitions by itself, but a program
 such as HDToolBox can overwrite any disk that it is told to.

@@ -40,7 +40,7 @@ struct InternalModule {
 struct ModuleRequest {
     request: Request<Modules>,
     count: u64,
-    modules: *const [*const InternalModule; 3],
+    modules: *const [*const InternalModule; 4],
 }
 
 // SAFETY: written by the loader before anything of ours runs, and only read after.
@@ -63,11 +63,12 @@ const fn module(path: &'static CStr) -> InternalModule {
 static KICKSTART: InternalModule = module(c"KICKSTART.ROM");
 static DRIVERS: InternalModule = module(c"DRIVERS.ROM");
 static CONFIG: InternalModule = module(c"M68K.CFG");
+static ISO: InternalModule = module(c"AMIGA.ISO");
 #[repr(transparent)]
-struct List([*const InternalModule; 3]);
+struct List([*const InternalModule; 4]);
 // SAFETY: as above.
 unsafe impl Sync for List {}
-static LIST: List = List([&KICKSTART, &DRIVERS, &CONFIG]);
+static LIST: List = List([&KICKSTART, &DRIVERS, &CONFIG, &ISO]);
 
 #[used]
 static mut REVISION: [u64; 3] = [0xf956_2b2d_5c95_a6c8, 0x6a7b_3849_4453_6bdc, 6];
@@ -99,7 +100,7 @@ static mut MODULES: ModuleRequest = ModuleRequest {
         revision: 1,
         response: null(),
     },
-    count: 3,
+    count: 4,
     modules: &LIST.0,
 };
 

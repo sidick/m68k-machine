@@ -80,6 +80,9 @@ pub struct Config {
     pub modules: Vec<(String, Vec<u8>)>,
     /// One that was asked for could not be read.
     pub module_missing: bool,
+    /// `iso = NAME`: the image of a CD on the ESP. [`config::ISO`] without that line,
+    /// `None` with `iso = no`.
+    pub iso: Option<String>,
 }
 
 impl Config {
@@ -113,6 +116,7 @@ impl Config {
             return cfg;
         };
         let mut use_set = true;
+        cfg.iso = Some(String::from(config::ISO));
         for (k, v) in config::settings(text) {
             let v = v.to_ascii_lowercase();
             let flag = config::flag(&v);
@@ -124,6 +128,7 @@ impl Config {
                 ("disk", "guest", _) => cfg.guest_disk = true,
                 ("module", path, _) => cfg.add_module(&mut fs, path, false),
                 ("drivers", _, Some(f)) => use_set = f,
+                ("iso", name, _) => cfg.iso = config::iso(name).map(String::from),
                 ("disk", "read-only" | "readonly" | "ro", _) => {
                     (cfg.disk_writable, cfg.guest_disk) = (false, false);
                 }
@@ -155,6 +160,9 @@ impl Config {
             print_line("M68K.CFG: disk = guest and module need interactive = yes -- ignored");
             cfg.guest_disk = false;
             cfg.modules.clear();
+        }
+        if !cfg.interactive {
+            cfg.iso = None;
         }
         if cfg.interactive && !cfg.prometheus && use_set {
             match fs.try_exists(uefi::cstr16!("\\DRIVERS.ROM")) {
@@ -251,6 +259,77 @@ impl Config {
             Some(old) => *old = module,
             None => self.modules.push(module),
         }
+    }
+}
+
+/// The CD's image that the settings name, in memory: the disk it is on may be the guest's later.
+/// Straight into pages of its own, as it is big.
+pub fn load_iso(cfg: &Config) -> Option<&'static [u8]> {
+    let name = cfg.iso.as_deref()?;
+    match read_iso(name) {
+        Ok(Some(data)) => {
+            print_line(&alloc::format!(
+                "iso: {name}: a CD of {} MB",
+                data.len() >> 20
+            ));
+            Some(data)
+        }
+        // Nobody asked for it.
+        Ok(None) if name == config::ISO => None,
+        Ok(None) => {
+            print_line(&alloc::format!("iso: {name}: NOT there"));
+            None
+        }
+        Err(why) => {
+            print_line(&alloc::format!("iso: {name}: NOT used, as {why}"));
+            None
+        }
+    }
+}
+
+fn read_iso(name: &str) -> Result<Option<&'static [u8]>, String> {
+    use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode};
+    use uefi::Status;
+    let says = |what: &str, e: uefi::Error| alloc::format!("{what} ({:?})", e.status());
+    let path = uefi::CString16::try_from(name.replace('/', "\\").as_str())
+        .map_err(|e| alloc::format!("that is no file name ({e:?})"))?;
+    let mut sfs = boot::get_image_file_system(boot::image_handle())
+        .map_err(|e| says("the volume cannot be opened", e))?;
+    let mut root = sfs
+        .open_volume()
+        .map_err(|e| says("the volume cannot be opened", e))?;
+    let file = match root.open(&path, FileMode::Read, FileAttribute::empty()) {
+        Ok(file) => file,
+        Err(e) if e.status() == Status::NOT_FOUND => return Ok(None),
+        Err(e) => return Err(says("it cannot be opened", e)),
+    };
+    let mut file = file
+        .into_regular_file()
+        .ok_or_else(|| String::from("it is a directory"))?;
+    let info = file
+        .get_boxed_info::<FileInfo>()
+        .map_err(|e| says("its size cannot be read", e))?;
+    let size = info.file_size() as usize;
+    if size == 0 {
+        return Err(String::from("it is empty"));
+    }
+    print_line(&alloc::format!("iso: {name}: reading {} MB...", size >> 20));
+    let mem = super::fast_ram::pages(size, false)
+        .ok_or_else(|| alloc::format!("there is no room for its {} MB", size >> 20))?;
+    let mem = &mut mem[..size];
+    let mut at = 0;
+    while at < size {
+        // Some firmware fails with much at once.
+        let end = size.min(at + (1 << 20));
+        match file.read(&mut mem[at..end]) {
+            Ok(0) => return Err(String::from("it ends too early")),
+            Ok(n) => at += n,
+            Err(e) => return Err(says("it cannot be read", e)),
+        }
+    }
+    match machine_core::block::MemoryCd::new(mem) {
+        Some(_) => Ok(Some(mem)),
+        None => Err(String::from("it is no image of a CD (ISO 9660)")),
     }
 }
 

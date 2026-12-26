@@ -33,6 +33,14 @@ the highest boot priority, on whichever disk; hold both mouse buttons at the
 start for the boot menu. It mounts only Amiga partitions by itself, but a
 program such as HDToolBox can overwrite any disk that it is told to.
 
+Install AmigaOS from its CD
+---------------------------
+Copy the CD's image (an ISO file) to the first partition, next to KICKSTART.ROM,
+with the name AMIGA.ISO. The Amiga then starts from it, before any hard disk.
+All of it is read into memory first, which can take a while on a slow stick.
+When AmigaOS is installed, delete the file, or put "iso = no" into M68K.CFG.
+The Kickstart has to be one that goes with the CD, for an A1200.
+
 The files
 ---------
 The first partition is an ordinary FAT one. KICKSTART.ROM, DRIVERS.ROM and
