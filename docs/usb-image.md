@@ -14,7 +14,7 @@ the user: how to write it to a stick, how to start it, what it does not run on.
 ## One image for all
 
 The owner's wish (2026-12-26): one image, and the same thing to see and do on every computer. It starts AROS as it is, and AmigaOS once
-`KICKSTART.ROM` and `AMIGA.ISO` have been copied to the first partition.
+the image of its CD has been copied to the first partition as `AMIGA.ISO`.
 
 | Computer | Starts | Which is |
 |---|---|---|
@@ -36,6 +36,19 @@ Not covered, by choice (owner, 2026-12-26): ARM boards without UEFI. Secure Boot
 An MBR: old BIOSes know nothing else, and UEFI takes it. The first partition is FAT32, marked active, which every system
 opens, so the user can add files. It has room for a CD's image. The second has type `0x76`, by which the Amiga's drivers find an RDB
 disk in it (`docs/boot-modules.md` section 3). The UEFI board finds it by its `RDSK`.
+
+## The Kickstart
+
+A `KICKSTART.ROM` on the first partition goes first. Without one both boards take it from `AMIGA.ISO`, also with `iso = no`, which is only
+about starting from the CD. `machine_core::iso` finds it by what it is: a file of 512 KB in a directory `ROM` or `ROMS`,
+with "A1200" in its name, a Kickstart's header and a sum that is right; the newest, if there are more. No checksum of a CD and no
+list of versions, as users' CDs differ (owner, 2026-12-26). On the CD of 3.2 that is `ROM/kicka1200.rom` (47.96), on
+the 3.3 one here `ROMs/A1200.48.43.rom`. If there is none, the board says so and starts AROS. The image can have another name (`iso = NAME`), which an `iso = no` below it does not change.
+
+The UEFI board writes it to the stick as `KICKSTART.ROM`, the header last, reads it again, and removes it if that is not the same. A file
+without a ROM's header, as one that a reset has cut off, is not used if the CD has a Kickstart. It never writes over a
+file that is there. `board-pc` has no file system to write with, and takes it from the CD each time, so there `AMIGA.ISO` has
+to stay. If the CD has another version than the file, the log says so and the file is used.
 
 ## The disks of the computer
 
@@ -59,5 +72,5 @@ Kickstart does not start from the AROS disk: the screen stays dark. It needs the
   `CASE=other`: with an Amiga disk of the computer's own and no drivers, the stick's is used and the other has not changed by a byte. With
   `disk_from = any` instead the case fails, as it should. `CASE=ehci`: from a USB 2.0 controller the host serves the disk.
 - `scripts/test-pc.sh`: the same from a BIOS, and more (`docs/boot-without-uefi.md`).
-- `IMAGE=FILE scripts/test-iso.sh`: a Kickstart and the AmigaOS CD copied to the public image.
+- `IMAGE=FILE scripts/test-iso.sh`: a Kickstart and the AmigaOS CD copied to the public image. With `KICKSTART_ROM=cd` only the CD.
 - CI builds the public one each night: `docs/nightly-images.md`.

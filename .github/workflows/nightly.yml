@@ -114,7 +114,7 @@ jobs:
           expect surprises on a real PC, and please report them** with the build that VERSION.TXT on the stick names.
 
           \`m68k-machine-usb.img.xz\` is one stick for 64-bit PCs, with UEFI or only a BIOS, and for ARM machines with UEFI. It starts AROS
-          as it is. For AmigaOS copy your \`KICKSTART.ROM\` and the CD as \`AMIGA.ISO\` to its first partition.
+          as it is. For AmigaOS copy the image of your CD to its first partition, as \`AMIGA.ISO\`.
 
           Unpack, then write to a stick, which loses everything on it. **Read README-USB.TXT first: the Amiga
           can reach the computer's own disks.** Kickstart and AmigaOS are licensed and not included. The licences of what is

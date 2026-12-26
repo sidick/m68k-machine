@@ -2,8 +2,8 @@ m68k-machine -- USB stick image
 ===============================
 
 A chipset-less Amiga that starts from a USB stick, without an operating
-system below it. It starts AROS as it is, and AmigaOS with your own Kickstart
-and CD. The same stick is for all of these:
+system below it. It starts AROS as it is, and AmigaOS with the image of
+your own CD. The same stick is for all of these:
 
 * PCs with a 64-bit Intel or AMD processor, with UEFI or only a BIOS
 * 64-bit ARM machines with UEFI firmware. Few boards have that; one that
@@ -49,25 +49,41 @@ the mouse on a computer with USB 3. A PS/2 keyboard and mouse work on a PC that 
 With older USB controllers a computer with UEFI still starts from the stick and
 has a keyboard, but maybe no mouse. A PC with only a BIOS then finds no disk.
 
-Bring your own Kickstart and AmigaOS
-------------------------------------
-Kickstart and AmigaOS are licensed (Cloanto, Hyperion) and are not on this
-image. The stick's first partition is an ordinary FAT one, which every
-system can open. Copy these there, with these names:
+Start AmigaOS from your own CD
+------------------------------
+AmigaOS and Kickstart are licensed (Hyperion, Cloanto) and are not on this
+image. You need the image of an AmigaOS 3.2 or 3.3 CD (an ISO file):
 
-* KICKSTART.ROM   your Kickstart, for an A1200. It is started instead of AROS.
-* AMIGA.ISO       the image of your AmigaOS CD. The Amiga starts from it, before any
-                  hard disk. The Kickstart has to be one that goes with the CD.
+1. Open the stick's first partition. It is an ordinary FAT one, which every
+   system can open.
+2. Copy the CD's image there, with the name AMIGA.ISO.
 
-All of the CD is read into memory first, which can take a while on a slow
-stick. When AmigaOS is installed, delete AMIGA.ISO, or put "iso = no" into
-M68K.CFG.
+That is all. The Amiga then starts from the CD, before any hard disk, with the
+Kickstart for the A1200 that is on the CD. All of the CD is read into memory
+first, which can take a while on a slow stick.
 
-KICKSTART.ROM ALONE IS NOT ENOUGH: it does not start from the AROS disk in
-the second partition. It needs the CD, or a disk with AmigaOS in the computer.
+When AmigaOS is installed, put "iso = no" into M68K.CFG. The Amiga then starts
+from the hard disk, still with the Kickstart from AMIGA.ISO, so leave that there.
 
-A STICK WITH YOUR KICKSTART OR YOUR AMIGA DISK ON IT IS YOURS ONLY. DO NOT
-GIVE IT TO ANYONE.
+To have another Kickstart, copy it there as KICKSTART.ROM: that goes first. It
+has to be one for an A1200, and one that goes with the CD. A computer with UEFI
+makes this file by itself, from the CD, at the first start. AMIGA.ISO can be
+deleted once it is there. DELETE KICKSTART.ROM IF YOU CHANGE TO ANOTHER CD, or
+the old one stays in use.
+
+A Kickstart does not start from the AROS disk in the second partition. It needs
+the CD, or a disk with AmigaOS in the computer.
+
+A STICK WITH YOUR CD, KICKSTART OR AMIGA DISK ON IT IS YOURS ONLY. DO NOT GIVE
+IT TO ANYONE.
+
+Floppy disks
+------------
+There is no floppy drive here, but AmigaOS 3.2 and later can use the image of a
+floppy (an ADF file) as a disk by itself. With the file in reach of the Amiga,
+in a Shell:   DAControl LOAD name.adf
+A way to bring ADF files over is a second USB stick: AmigaOS 3.2 has a file
+system for the FAT ones that PCs use. (Not tried on this machine yet.)
 
 Disks
 -----

@@ -59,6 +59,7 @@ pub mod graffity;
 pub mod hostblk;
 pub mod i8042;
 pub mod input;
+pub mod iso;
 pub mod mirage;
 pub mod msi;
 pub mod pace;

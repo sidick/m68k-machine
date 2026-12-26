@@ -37,7 +37,7 @@ for USB 1 and 2 controllers; Secure Boot; ARM boards without UEFI firmware.
 
 **A USB stick** that starts on 64-bit PCs, with UEFI or only a BIOS, and on ARM machines with UEFI is built each night: the
 [pre-release `nightly`](https://github.com/sidick/m68k-machine/releases/tag/nightly). It starts AROS as it is, and AmigaOS with
-your own Kickstart and CD. Read its README first: the Amiga can reach the computer's own disks.
+the image of your own CD. Read its README first: the Amiga can reach the computer's own disks.
 
 For building you need Rust (`rust-toolchain.toml` has the
 version and the targets). QEMU runs the results.

@@ -128,7 +128,7 @@ its `fse_PatchFlags` ask for. `DRIVERS.ROM` starts with one, [ODFileSystem](http
 the same. By hand: the ISOs of AmigaOS 3.2 and 3.3, each with the A1200 Kickstart on it, come to "Welcome to the
 Amiga Preinstallation Environment". Not tried: installing from it to the end.
 
-**On the PC boards** (`board-qemu-q35` in interactive mode with a Kickstart, `board-pc`) the CD is `AMIGA.ISO` beside `M68K.CFG`,
+**On the PC boards** (`board-qemu-q35` in interactive mode, `board-pc`; with a Kickstart, which can be the CD's own: `docs/usb-image.md`) the CD is `AMIGA.ISO` beside `M68K.CFG`,
 or what `iso = NAME` there says; `iso = no` leaves it alone, as after the installation. All of it is read into memory before the guest
 starts (`block::MemoryCd`), as the stick may be the guest's then: some 78 MB for those of AmigaOS, from anywhere in RAM. It is unit 1,
 also with `disk = guest`, where it is the card's only one. The image only has to be marked as ISO 9660: which release it is, or a
