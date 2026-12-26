@@ -328,6 +328,10 @@ platform question.
 
 ## Decision triggers
 
+*(What was to decide it, as written before the decision of 2026-12-23. The fork is only a backup since
+`m68k-vp` is the default core. USB, NVMe, SATA and network have drivers on the Amiga side now,
+`docs/boot-modules.md`, so the last point needs none of the host's.)*
+
 - Phase 4 exit: interpreter throughput on RK3588 under the chosen host.
 - Whether `no_std` support lands upstream in `m68k` — **not yet
   resolved**: the project carries its own fork (rev-pinned, not

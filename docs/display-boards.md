@@ -4,6 +4,8 @@
 what `board-qemu-virt` (aarch64, QEMU `virt`) and `board-qemu-q35` (x86-64
 UEFI, QEMU `q35`) now do to get AROS's boot screen onto a real framebuffer,
 how each was verified, and what was found already broken along the way.
+It is the record of that bring-up: since then the UEFI board's interactive mode shows every frame
+(`docs/vm-image.md`), and `board-pc` has a display of its own (`docs/boot-without-uefi.md`).
 Companion to `docs/screenshots.md`, which covers the same renderer's output
 captured by the hosted runner rather than a bare-metal board.
 

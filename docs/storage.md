@@ -96,7 +96,8 @@ scripts/name-hdf.sh     # the volume is LiveWorkbench, and not SYS, which is an 
 
 `tools/amibake/m68k-machine.toml`'s machine block mirrors what this
 machine actually presents to the guest — 68040 with FPU, 2 MB chip RAM,
-256 MB fast RAM by default (proposal §13), no RTG — and includes the
+256 MB fast RAM by default (proposal §13), RTG by Picasso96 on the Graffity
+board — and includes the
 `mmulibs` package so `68040.library` is present (without it, a stock
 3.2.2 Startup-Sequence nags every boot about a missing CPU support
 library on a machine that reports a 68040). It emits both an `hdf` (what
@@ -106,13 +107,9 @@ oracle for comparison.
 
 **Licensing: this image contains licensed AmigaOS 3.2.2 and is treated
 exactly like the Kickstart ROM this project already depends on** — never
-committed to this repo, never redistributed. `.gitignore` does not
-currently exclude an amibake output directory — it only covers
-`target/`, `*.swp` and `.DS_Store`. Build amibake's output somewhere
-outside this repo (a scratch directory, not a path under this checkout)
-rather than relying on `.gitignore` to catch it if built in-tree; this
-is worth a follow-up `.gitignore` entry if amibake output is ever built
-inside the repo as a matter of course. Anyone reproducing this needs
+committed to this repo, never redistributed. `.gitignore` excludes
+`*.hdf`, `tools/amibake/out/`, amibake's cache and everything in `nondistribution/`
+but its README. Anyone reproducing this needs
 their own licensed AmigaOS 3.2.2 media and their own amibake checkout;
 the tests in `crates/machine-hosted/tests/real_rom.rs` that exercise it
 skip cleanly (print a message, assert nothing) when the image is not
@@ -319,8 +316,10 @@ larger frame budget still only reached the same DiagArea-registration
 point before parking, matching the hosted runner's own less
 reliable outcome at higher frame counts). "The board finds the disk
 and hands it to `hostblk`, and `hostblk`'s driver runs and registers
-from the board's DiagArea" is the real, verified result; a completed
-boot from it is not yet.
+from the board's DiagArea" is the real, verified result of that run.
+
+*Since then (2026-12-10):* complete boots from it are routine, in interactive mode: AROS to its
+desktop from the VM image, and Kickstart 3.2.2 to Workbench (`docs/vm-image.md`).
 
 ### Block size: our constraint, not an Amiga one
 
@@ -428,8 +427,9 @@ screenshot and the `hostblk` slot state are the evidence to trust.
 
 ## Booting AROS from an AROS-built image
 
-Pairing AROS with AROS's own userland is the right idea and does not yet
-work, for a reason worth writing down before anyone repeats the
+Pairing AROS with AROS's own userland works since 2026-12-10, with an image that
+`scripts/make-aros-image.py` makes (the end of this section). With amibake's own image it
+does not, for a reason worth writing down before anyone repeats the
 afternoon that found it.
 
 `tools/amibake/aros.toml` builds the `aros68k` base -- an AROS nightly's

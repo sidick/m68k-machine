@@ -1,6 +1,6 @@
 # devicetree.resource — the machine's description, for guests that ask
 
-**Status:** implemented in the hosted runner (2026-12-09, issue #19); see §7
+**Status:** implemented in the hosted runner (2026-12-09, issue #19), and on the UEFI board and `board-pc` for a Kickstart; see §7
 for what is proven and what is not. Written *before* the implementation, as
 the licensing firewall requires: Emu68's `devicetree.resource` is MPL-2.0, so
 the ABI facts below were recorded here in our own words and the code is

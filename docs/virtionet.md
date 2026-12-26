@@ -9,6 +9,9 @@ register. The guest side is a SANA-II driver, `virtionet.device`
 (`m68k/vnettest/`), both real 68k code built against
 `LIBS:prometheus.library`'s public API only.
 
+Since 2026-12-25 it also drives QEMU's own virtio-net card on the UEFI board, with PrismNet's TCP/IP
+on top (§7). `DRIVERS.ROM` has AmigaPorts' `virtionet.device`, over `pcie.library`, and not this one.
+
 **Context:** `docs/adr-0005-networking-virtio-behind-pci-library.md`
 (the decision and staging this executes — sequencing item 3);
 `docs/pcibridge-protocol.md` (the shim this function's BAR0 lives

@@ -20,8 +20,8 @@ of our own.
 
 Taken one at a time, each of those choices was right. Taken together
 they drift toward writing an Amiga emulator, which is not what this
-project is for. `machine-core` is around 13,450 lines, of which roughly
-10,400 are device emulation — about 7,700 emulating Amiga silicon and
+project is for. When this was written (September 2026), `machine-core` was around 13,450 lines, of which roughly
+10,400 were device emulation — about 7,700 emulating Amiga silicon and
 about 2,700 emulating a 1990s PC graphics chip.
 
 The problem was never that we built them. It is that nothing recorded
@@ -206,11 +206,16 @@ from `MachineBus::reset_devices`.
 | Cirrus CL-GD542x | **bring-up** | generic virtual board (ADR 0002) | demoted to compatibility tier, not removed |
 | Graffity Z2/Z3 | **bring-up** | as Cirrus | as Cirrus |
 | `input` native input card | permanent | — | never; the machine's own keyboard/mouse path |
-| `rtgboard` native RTG display board | permanent | — | never; ADR 0002's generic-board tier. P96 `.card` driver landed, first light verified — see below |
+| `rtgboard` native RTG display board | permanent | — | never; ADR 0002's generic-board tier. Has its P96 `.card` driver. In the hosted runner only: no board attaches it yet |
 | `pcibridge` PCI/ECAM shim | permanent | — | never; ADR 0005 — the machine's real bus surface, growing more load-bearing over time like AUTOCONFIG itself |
 | `dtboard` device-tree card + `devicetree.resource` | permanent | — | never; the machine describing itself to the guest (issue #19). Generated from the live map, so it cannot drift from it |
-| virtio-net function + `virtionet.device` | permanent, QEMU/KVM tier | — | never on that tier; ADR 0005 — under KVM this is the production NIC, not a stand-in. Bare-metal is ADR 0001's open question, not this one's |
+| virtio-net function + `virtionet.device` | permanent, QEMU/KVM tier | — | never on that tier; ADR 0005 — under KVM this is the production NIC, not a stand-in. On a real PC the Amiga drives the network card itself (`docs/realtek-network.md`, `docs/intel-network.md`) |
 | virtio-blk function (`--virtio-disk`) | permanent, hosted test device | — | never needed on a real PCI bus. Lets `virtioblk.device` and drivers like it run without QEMU (`docs/virtio-disk.md`). `hostblk` stays the default disk |
+
+**What the Amiga drives itself has no row.** With `disk = guest`, `usb = guest` and `ps2 = guest` on the UEFI board, and always
+on `board-pc`, the PC's own hardware is behind `pcibridge`, with 68k drivers from the board ROM
+(`docs/boot-modules.md`). No device of ours is between them. The owner's direction is to lean that way,
+and to keep `hostblk` and `input` as options.
 
 ### Permanent
 
@@ -292,8 +297,9 @@ queues and their overflow/backpressure rules, the `machine-hosted
 device and RDB mounter (`m68k/hostblk-rom/`) that boot AmigaOS 3.2.2
 and AROS unassisted. devsoak passes against it (`docs/hostblk-soak.md`).
 
-**Packet-transport card + host-side filesystems** — ADR 0004, not yet
-built. The layer above `hostblk`: a doorbell card carrying DosPackets,
+**Packet-transport card + host-side filesystems** — ADR 0004, built:
+`pktport` (`docs/pktport-protocol.md`), in the hosted runner only, and measured at 2 to 7 times the speed of
+FFS on the guest (`docs/pktport-measurement.md`). The layer above `hostblk`: a doorbell card carrying DosPackets,
 so the *filesystem* runs as host code while the guest runs only a thin
 handler stub. Exists because the Copperline measurements showed the
 remaining 4x between a host-speed block device and a host-speed volume
@@ -513,11 +519,10 @@ newer cards taken for old ones; not on ARM yet.
 
 **Second personality (2026-12-09, host half of `docs/pcie-library.md`
 step 2).** The same card can present as AUTOCONFIG product `7`
-(`--pcibridge=pcie`) for the planned `pcie.library`; product `6`
+(`--pcibridge=pcie`) for `pcie.library`; product `6`
 (`prometheus.library`) stays the hosted runner's default. One
 personality per machine. PCIe extended config space (`0x100..0x1000`) now
-reads as present-but-empty. The guest library itself is not built yet
-(`pcie.library`: issue #18). Step 3 landed the same day:
+reads as present-but-empty. The guest library (`pcie.library`: issue #18), step 3, landed the same day:
 `m68k/pcie-library/` (`pcie.library` + `bcmpcie.library`, ROM-safe, built
 with the AmigaDev 16.2 GCC) and `PCIEProbe`; proven by
 `kickstart_3_2_2_a1200_configures_the_pcie_personality_as_product_7`

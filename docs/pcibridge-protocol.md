@@ -10,8 +10,11 @@ document now also covers stage 2's own host-side landing**: the `INTx`
 registers (`INTX_STATUS`/`INTX_ENABLE`/`INTX_TEST`, §4/§8) and sized
 (word/long) aperture accesses (§5), both of which `docs/pci-library.md`'s
 stage-2 library programs. The register contract below is what that
-library programs; treat changes to it as breaking a published driver ABI
-even though the library is only now being written against it.
+library programs; treat changes to it as breaking a published driver ABI.
+
+Since then `pcie.library` programs it too, as product 7 with a board ROM (§1, `docs/pcie-library.md`), and the UEFI
+board and `board-pc` put it in front of the PC's real bus, with messages (§8a), port I/O (§5b) and
+the PS/2 ports.
 
 **Context:** `docs/adr-0005-networking-virtio-behind-pci-library.md` (the
 decision and staging this executes — read it first);
