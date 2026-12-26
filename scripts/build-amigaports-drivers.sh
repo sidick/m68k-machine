@@ -5,8 +5,10 @@
 #   sata.device        AHCI disks          docs/pcie-library.md section 14, docs/boot-modules.md
 #   virtionet.device   virtio network      docs/pcie-library.md section 11
 #   virtioblk.device   virtio disks        docs/boot-modules.md
+#   intelhd.audio      Intel HDA sound     docs/sound.md; needs AHI. With its mode file, INTELHD,
+#                      and its test programs, IntelHdTone and IntelHdInfo
 #
-#   scripts/build-amigaports-drivers.sh [NAME[@REF]...]     (default: all three)
+#   scripts/build-amigaports-drivers.sh [NAME[@REF]...]     (default: all)
 #
 # docs/boot-modules.md section 7 says what each was tested with. virtiogfx.card needs the
 # Picasso96 headers and has a script of its own, build-virtiogfx-card.sh.
@@ -23,18 +25,23 @@
 #
 # DEBUG=0 leaves out the drivers' own log on exec's raw serial output (sata, virtioblk),
 # which is how a run on this machine is verified and not assumed.
+# FROM= where the drivers' repositories are, for one with changes that are not theirs yet: an
+# address or a directory (default https://github.com/AmigaPorts). Say which commit with @REF, as
+# the pinned one is without the changes. What is not committed there is not built.
 # PCIE_REF= another pcie.library, whose SFD file the bindings are made from.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="$REPO_ROOT/nondistribution/emu68"
 DEBUG="${DEBUG:-1}"
+AMIGAPORTS=https://github.com/AmigaPorts
+FROM="${FROM:-$AMIGAPORTS}"
 PCIE_REF="${PCIE_REF:-e325a48f98fe7bcb9018254059ee275082890f8b}"
 
 # Pinned (CLAUDE.md: by rev, never branch): the commits proven on this machine.
 # SOURCES are in link order; end.c marks the end of a module and has to be last.
 select_driver() {
-    DEBUG_FLAGS=() SMALL=() SHIM=no STRIP=(-s) NOT_BUILT=
+    DEBUG_FLAGS=() SMALL=() SHIM=no STRIP=(-s) NOT_BUILT= CPU=-m68040 INCLUDES=include/private
     case "$1" in
         sata.device)
             REF=cf04345e9c87300dbb601ff0e4cc9586635e9f23
@@ -54,6 +61,11 @@ select_driver() {
             SOURCES="main init beginio unit_task transport hardware queue io scsi partition rdb_reader memory container rdb hunk end"
             OPTIMIZE=(-O2)
             [ "$DEBUG" != 1 ] || DEBUG_FLAGS=(-DVIRTIOBLK_DEBUG) ;;
+        intelhd.audio)
+            REF=589dc59
+            SOURCES="main exclusion playback hda_controller hda_codec"
+            OPTIMIZE=(-Os)
+            CPU=-m68020 INCLUDES=include/internal ;;
         *) echo "error: no driver $1; see the list at the top of $0" >&2; exit 1 ;;
     esac
 }
@@ -64,19 +76,25 @@ for tool in "$CC" "$SFDC"; do
     [ -x "$tool" ] || { echo "error: $tool not found; set \$M68K_CC / \$SFDC" >&2; exit 1; }
 done
 
-[ $# -gt 0 ] || set -- sata.device virtionet.device virtioblk.device
-for arg in "$@"; do select_driver "${arg%%@*}"; done
+[ $# -gt 0 ] || set -- sata.device virtionet.device virtioblk.device intelhd.audio
+for arg in "$@"; do
+    select_driver "${arg%%@*}"
+    [ "$FROM" = "$AMIGAPORTS" ] || [[ "$arg" == *@?* ]] || {
+        echo "error: with FROM=, say which commit or branch: $arg@REF" >&2
+        exit 1
+    }
+done
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/build-amigaports.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
-clone() { # repository ref
-    git clone -q "https://github.com/AmigaPorts/$1.git" "$WORK/$1"
+clone() { # repository ref from
+    git clone -q "$3/$1" "$WORK/$1"
     git -C "$WORK/$1" checkout -q "$2"
 }
 
 # Client bindings, from the library's own SFD.
-clone pcie.library "$PCIE_REF"
+clone pcie.library "$PCIE_REF" "$AMIGAPORTS"
 PCIE_COMMIT="$(git -C "$WORK/pcie.library" rev-parse HEAD)"
 GEN="$WORK/gen"
 mkdir -p "$GEN/proto" "$GEN/inline" "$GEN/clib" "$OUT_DIR"
@@ -100,7 +118,7 @@ SHIM
 
 build() { # name ref
     local name="$1" src="$WORK/$1" obj="$WORK/$1.obj" commit version f
-    clone "$name" "$2"
+    clone "$name" "$2" "$FROM"
     commit="$(git -C "$src" rev-parse HEAD)"
     version="$(sed -n 's/^project(.*VERSION \([0-9]*\.[0-9]*\)).*/\1/p' "$src/CMakeLists.txt" | head -1)"
     [ -n "$version" ] || { echo "error: $name: no version in its CMakeLists.txt" >&2; exit 1; }
@@ -114,8 +132,8 @@ build() { # name ref
         exit 1
     }
 
-    local common=(-m68040 -fomit-frame-pointer -ffreestanding -fno-builtin -fno-common
-        -Wall -Wextra -noixemul -I"$src/include/private" -I"$GEN" -I"$WORK/pcie.library/include"
+    local common=($CPU -fomit-frame-pointer -ffreestanding -fno-builtin -fno-common
+        -Wall -Wextra -noixemul -I"$src/$INCLUDES" -I"$GEN" -I"$WORK/pcie.library/include"
         "${DEBUG_FLAGS[@]}"
         "-DVERSION_STRING=\"\$VER: $name $version ($(date +%-d.%-m.%Y)) AmigaPorts $name ${commit:0:7}\""
         -DLIBRARY_VERSION="${version%%.*}" -DLIBRARY_REVISION="${version##*.}" "-DLIBRARY_NAME=\"$name\"")
@@ -127,6 +145,8 @@ build() { # name ref
         case "$f" in
             # BeginIO() is called with these registers in use.
             beginio) options+=(-fcall-saved-d1 -fcall-saved-a0 -fcall-saved-a1) ;;
+            # AHI's rule for its Disable and Enable vectors.
+            exclusion) options+=(-fcall-saved-d0 -fcall-saved-d1 -fcall-saved-a0 -fcall-saved-a1) ;;
             # Or GCC turns the loops of memset() and memcpy() into calls to themselves.
             memory) options+=(-fno-tree-loop-distribute-patterns) ;;
         esac
@@ -149,14 +169,27 @@ build() { # name ref
     mv "$obj/$name" "$OUT_DIR/$name"
     cat >"$OUT_DIR/${name%.*}-PROVENANCE.txt" <<PROV
 $name built $(date -u +%Y-%m-%dT%H:%M:%SZ) by scripts/build-amigaports-drivers.sh
-source:   https://github.com/AmigaPorts/$name @ $commit (MPL-2.0)
+source:   $FROM/$name @ $commit (MPL-2.0)
 bindings: generated by sfdc from https://github.com/AmigaPorts/pcie.library @ $PCIE_COMMIT (MPL-2.0)
 compiler: $("$CC" --version | head -1)
 options:  ${DEBUG_FLAGS[*]:-none}$([ "$SHIM" = no ] || echo "; plus a locally written memcpy (not their code)")
-This is an UNMODIFIED build of their source, run as a separate work against
+This is an UNMODIFIED build of that source, run as a separate work against
 this project's own pcie.library; no file from it is part of this repository.
 PROV
     echo "built $OUT_DIR/$name ($(wc -c <"$OUT_DIR/$name" | tr -d ' ') bytes) from ${commit:0:7}"
+}
+
+# The mode file AHI reads, and the test programs, which their build leaves out by default.
+build_intelhd_extras() {
+    local src="$WORK/intelhd.audio" obj="$WORK/intelhd.audio.obj"
+    local include=(-I"$src/include/internal" -I"$GEN" -I"$WORK/pcie.library/include")
+    "$CC" -m68020 -ffreestanding -Wall -Wextra -c "$src/audio_modes/mode.c" -o "$obj/mode.o"
+    "$(dirname "$CC")/m68k-amigaos-objcopy" -O binary --only-section=.data "$obj/mode.o" "$OUT_DIR/INTELHD"
+    [ "$(head -c 4 "$OUT_DIR/INTELHD")" = FORM ] || { echo "error: INTELHD is no IFF file" >&2; exit 1; }
+    "$CC" -m68020 -mcrt=clib2 -Os -Wall -Wextra "$src/tests/tone.c" -o "$OUT_DIR/IntelHdTone"
+    "$CC" -m68020 -mcrt=nix20 -Os -Wall -Wextra -DINTELHD_DIAGNOSTIC "${include[@]}" \
+        "$src"/tests/controller_test.c "$src"/src/hda_controller.c "$src"/src/hda_codec.c -o "$OUT_DIR/IntelHdInfo"
+    echo "built $OUT_DIR/INTELHD, IntelHdTone and IntelHdInfo"
 }
 
 for arg in "$@"; do
@@ -164,4 +197,5 @@ for arg in "$@"; do
     select_driver "$name"
     [ "$arg" = "$name" ] || REF="${arg#*@}"
     build "$name" "$REF"
+    [ "$name" != intelhd.audio ] || build_intelhd_extras
 done

@@ -135,7 +135,7 @@ other `M68K.CFG`; a fall-back to `hostblk` cannot be automatic, once the disk is
 
 ## 7. Drivers tried
 
-All unmodified, over this project's `pcie.library`, on the UEFI board in QEMU. None on a real
+All but `intelhd.audio` unmodified, over this project's `pcie.library`, on the UEFI board in QEMU. None on a real
 PC yet. "Boots": from the board ROM, with Kickstart on the driver's disk.
 
 | Driver | Licence | Version | x86 | ARM |
@@ -145,6 +145,7 @@ PC yet. "Boots": from the board ROM, with Kickstart on the driver's disk.
 | `nvme.device` (rondoval) | GPL-2.0 | 1.10 | boots | boots |
 | `virtionet.device` (AmigaPorts) | MPL-2.0 | `7a72d7c` | runs | runs |
 | `virtiogfx.card` (AmigaPorts) | MPL-2.0 | `506cd5c` | runs | runs |
+| `intelhd.audio` (AmigaPorts) | MPL-2.0 | `589dc59` | plays with two fixes (`docs/sound.md`) | the same |
 
 `scripts/build-amigaports-drivers.sh` and `build-virtiogfx-card.sh` build AmigaPorts' ones at these
 commits. Drivers for `prometheus.library` are in `docs/pci-library.md`.
@@ -154,6 +155,6 @@ commits. Drivers for `prometheus.library` are in `docs/pci-library.md`.
 pins a commit of each driver next to the `pcie.library` that it goes with. It is no list of what
 works here, though: it calls itself work in progress, much of it is for the PiStorm alone, and
 its drivers have been tested on Emu68. Not tried here, with a card that QEMU has or may have:
-`intelgigabit.device` (`e1000`, `e1000e`, `igb`), `realteknet.device` (`rtl8139`), `hdaudio.audio` and
-`intelhd.audio` (`intel-hda`), and `xhci.device` with the Neptune USB stack (GPL-2.0). For real
-hardware only: `intelgfx.card`, `nvidia.card`, `matrox.card`, `bcm5720.device`.
+`intelgigabit.device` (`e1000`, `e1000e`, `igb`), `realteknet.device` (`rtl8139`), and `xhci.device` with
+the Neptune USB stack (GPL-2.0). For real hardware only: `intelgfx.card`, `nvidia.card`,
+`matrox.card`, `bcm5720.device`, `hdaudio.audio`.
