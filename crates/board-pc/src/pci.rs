@@ -9,11 +9,14 @@ use core::ptr::{read_volatile, write_volatile};
 use machine_core::acpi::{find_ecam, EcamRegion, PhysRead};
 use machine_core::i8042::I8042;
 use machine_core::pci::{AccessWidth, Bdf};
-use machine_core::pci_ecam::{find_room, EcamBackend, MemWindow, Mmio};
+use machine_core::pci_ecam::{find_room, EcamBackend, HostLines, MemWindow, Mmio};
 
 use crate::limine::{self, Region};
 use crate::memory::LOW;
-use crate::{pc, say};
+use crate::{irq, pc, say};
+
+/// For a test: take every card for one older than PCI 2.3.
+const OLD_CARDS: bool = cfg!(feature = "old-cards");
 
 pub type Host = EcamBackend<Direct>;
 
@@ -339,7 +342,7 @@ fn window(host: &mut Host, gaps: &[MemWindow], kept: &[Bdf]) -> Option<MemWindow
 }
 
 /// The bus for the guest. The error says why there is none.
-pub fn guest_bus() -> Result<Host, &'static str> {
+pub fn guest_bus(messages: irq::Messages) -> Result<Host, &'static str> {
     let in_memory = limine::rsdp()
         .and_then(|rsdp| find_ecam(&Direct, rsdp))
         .filter(|r| r.base.checked_add(r.len()).is_some_and(|end| end <= LOW));
@@ -384,6 +387,16 @@ pub fn guest_bus() -> Result<Host, &'static str> {
             b.function
         );
     });
+    match messages {
+        // Cards that old have none.
+        Ok(_) if OLD_CARDS => say!("PCI: no MSI or MSI-X, as every card is to be an old one"),
+        Ok((target, take)) => {
+            host.set_messages(target, take);
+            say!("PCI: cards may send MSI and MSI-X");
+        }
+        Err(why) => say!("PCI: no MSI or MSI-X, as {why}"),
+    }
+    watch_lines(&mut host);
     host.set_ports(pc::PORTS, |_, _, _| ());
     match I8042::new(pc::PORTS) {
         Some(controller) => {
@@ -393,6 +406,38 @@ pub fn guest_bus() -> Result<Host, &'static str> {
         None => say!("PS/2: no controller answers at ports 0x60 and 0x64"),
     }
     Ok(host)
+}
+
+/// Watch the PC's interrupt lines for cards older than PCI 2.3, which show in no other way.
+fn watch_lines(host: &mut Host) {
+    let (lines, why) = match board_cpu::pic::lines() {
+        Ok(lines) => (lines, "firmware names no usable line"),
+        Err(why) => {
+            let none = HostLines {
+                levels: || 0,
+                line_of: |_, _, _| None,
+            };
+            (none, why)
+        }
+    };
+    host.set_lines(
+        lines,
+        |_| OLD_CARDS,
+        |b, line| match line {
+            Some(line) => say!(
+                "PCI: {:02x}:{:02x}.{}: an older card, its interrupts come by line {line}",
+                b.bus,
+                b.device,
+                b.function
+            ),
+            None => say!(
+                "PCI: {:02x}:{:02x}.{}: an older card, and its interrupts are LOST, as {why}",
+                b.bus,
+                b.device,
+                b.function
+            ),
+        },
+    );
 }
 
 /// List the functions, and find the one that the screen is on.

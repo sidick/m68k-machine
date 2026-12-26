@@ -7,8 +7,7 @@ use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::render::Renderer;
 use machine_core::MachineBus;
 
-use crate::limine;
-use crate::say;
+use crate::{console, limine, say};
 
 pub struct Screen {
     fb: &'static limine::Framebuffer,
@@ -23,8 +22,7 @@ impl Screen {
             say!("display: the boot loader found none");
             return None;
         };
-        // The renderer's 0x00RRGGBB, which is what nearly every PC has.
-        if fb.bpp != 32 || (fb.red.1, fb.green.1, fb.blue.1) != (16, 8, 0) {
+        if !fb.usable() {
             say!(
                 "display: NOT used, as its {} bits per pixel are in another order",
                 fb.bpp
@@ -41,18 +39,9 @@ impl Screen {
             line: vec![0; (MAX_WIDTH * factor).min(width)],
             factor,
         };
-        let black = vec![0; width];
-        (0..height).for_each(|y| screen.put(0, y, &black));
+        console::hide();
+        (0..height).for_each(|y| fb.fill(0, y, width, 0));
         Some(screen)
-    }
-
-    fn put(&self, x: usize, y: usize, line: &[u32]) {
-        assert!(x + line.len() <= self.fb.width as usize && y < self.fb.height as usize);
-        // SAFETY: within the framebuffer, by the assertion.
-        unsafe {
-            let at = self.fb.address.add(y * self.fb.pitch as usize + x * 4);
-            core::ptr::copy_nonoverlapping(line.as_ptr().cast::<u8>(), at, line.len() * 4);
-        }
     }
 
     pub fn show(&mut self, bus: &MachineBus) {
@@ -70,7 +59,7 @@ impl Screen {
                 group.fill(*pixel);
             }
             for y in n * self.factor..((n + 1) * self.factor).min(lines) {
-                self.put(left, top + y, &line);
+                self.fb.put(left, top + y, &line);
             }
         }
         self.line = line;

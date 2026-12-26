@@ -8,6 +8,7 @@
 # FIRMWARE=bios|uefi. CASE=sata: SATA disks and a PS/2 keyboard. CASE=usb: both disks and the keyboard on xHCI.
 # CASE=old: a PC from before PCI Express (BIOS only), with a SATA card. CASE=none: one with no PCI at all, where the
 # board has to say why the guest gets no cards.
+# LINES_ONLY=1 for an image built with FEATURES=old-cards: the interrupts have to come by the PC's lines.
 # KEEP=DIR for the log. TIMEOUT= seconds. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -92,4 +93,9 @@ python3 tools/qmp.py "$SOCKET" 'json:{"execute":"input-send-event","arguments":{
     sleep:0.3 'json:{"execute":"input-send-event","arguments":{"events":[{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"ctrl"}}},{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"meta_l"}}},{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"meta_r"}}}]}}' >/dev/null
 await "the shell after a restart" on_disk second
 await "a typed command after the restart" typed b
+if [ -n "${LINES_ONLY:-}" ]; then
+    says ", [1-9][0-9]* by line" || fail "no interrupt came by the PC's lines"
+elif [ "$CASE" = usb ]; then
+    says "interrupts: [1-9]" || fail "no interrupt came by message"
+fi
 echo "ALL PASS: board-pc, $FIRMWARE, $CASE"

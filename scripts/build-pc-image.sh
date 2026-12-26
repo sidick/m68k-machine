@@ -7,6 +7,8 @@
 # KICKSTART=FILE  (default nondistribution/A1200.47.115.rom)
 # DRIVERS=FILE    (default nondistribution/DRIVERS.ROM, scripts/build-driver-rom.sh)
 #
+# FEATURES=old-cards  for a test: every PCI card's interrupts by the PC's lines, as if it were an old one
+#
 # Limine (BSD-2-Clause) is fetched once, as its authors built it, into target/pc. Needs mtools and a C compiler.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -28,7 +30,7 @@ if [ ! -x "$LIMINE/limine" ]; then
     cc -O2 -o "$LIMINE/limine" "$LIMINE/limine.c"
 fi
 BUILD="${CARGO_TARGET_DIR:-target}"
-cargo build -q --release -p board-pc --target x86_64-unknown-none
+cargo build -q --release -p board-pc --target x86_64-unknown-none --features "${FEATURES:-}"
 
 cat >"$TMP/limine.conf" <<'END'
 timeout: 0

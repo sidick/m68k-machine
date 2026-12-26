@@ -786,7 +786,7 @@ pub fn guest_bus(old_cards: bool) -> Option<EcamHost> {
 /// for those that `as_old` picks.
 fn watch_lines(host: &mut EcamHost, as_old: impl Fn(Bdf) -> bool) {
     // Without lines there may still be functions that need them, and the log has to say so.
-    let (lines, why) = match super::pic::lines() {
+    let (lines, why) = match board_cpu::pic::lines() {
         Ok(lines) => (lines, "firmware names no usable line"),
         Err(why) => {
             let none = HostLines {

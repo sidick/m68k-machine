@@ -30,7 +30,6 @@ mod x86 {
 
     use machine_core::pci::Bdf;
     use machine_core::pci_ecam::HostLines;
-    use uefi::boot::{self, Tpl};
 
     /// The two controllers' command ports; the port after each has the masks. Inputs 0 to 7
     /// are the first one's.
@@ -85,9 +84,10 @@ mod x86 {
     /// Forget what the inputs caught so far. Setting up unmasks them all for a moment.
     /// `false` if nothing answers.
     fn set_up() -> bool {
-        // SAFETY: dropped at the end of this function, and nothing here calls firmware. It
-        // turns the processor's interrupts off.
-        let _off = unsafe { boot::raise_tpl(Tpl::HIGH_LEVEL) };
+        let flags: u64;
+        // SAFETY: the processor's interrupts are off until the end of this function, which
+        // is short, and then as they were.
+        unsafe { asm!("pushfq", "pop {}", "cli", out(reg) flags) };
         for (n, command) in COMMAND.into_iter().enumerate() {
             write(command, SET_UP);
             for step in [VECTORS[n], CASCADE[n], MODE_8086] {
@@ -95,10 +95,13 @@ mod x86 {
             }
         }
         // Masks of two kinds, as ports with nothing behind them always read the same.
-        [0xA5, 0xFF].into_iter().all(|mask| {
+        let answers = [0xA5, 0xFF].into_iter().all(|mask| {
             COMMAND.iter().for_each(|command| write(command + 1, mask));
             masked() == u16::from_le_bytes([mask; 2])
-        })
+        });
+        // SAFETY: the flags from above.
+        unsafe { asm!("push {}", "popfq", in(reg) flags) };
+        answers
     }
 
     fn line_of(_: Bdf, _: u8, register: u8) -> Option<u8> {

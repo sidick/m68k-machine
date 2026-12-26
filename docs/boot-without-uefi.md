@@ -29,7 +29,7 @@ which is much of what the UEFI board's `pci.rs` does.
 
 ## 3. The board
 
-`crates/board-pc`, for `x86_64-unknown-none`, about 1200 lines. The machine, the CPU, the PCI bridge and the pacing are the same
+`crates/board-pc`, for `x86_64-unknown-none`, about 1900 lines. The machine, the CPU, the PCI bridge and the pacing are the same
 code as on the other boards. Its own:
 
 | | |
@@ -37,6 +37,8 @@ code as on the other boards. Its own:
 | Memory (`memory.rs`) | The loader maps RAM and the screen only. The first 4 GiB are added at their own addresses, uncached where there is no RAM. Chip RAM is below 4 GiB, fast RAM at the address the guest has it at too (`docs/pcie-library.md` §15): 256, 128 or 64 MB |
 | Time (`pc.rs`) | The processor's counter, measured against the PC's timer chip, or against its battery clock where that chip is off |
 | Screen (`screen.rs`) | Straight to the framebuffer, 32 bits per pixel |
+| Log (`console.rs`) | On the serial port and, until the Amiga has the screen, there too. What the guest will have to do without stays for 10 seconds. If the board stops, for whatever reason, the last lines come back with the reason |
+| Interrupts (`irq.rs`) | A table of our own. A processor exception is reported and stops the board. MSI and MSI-X from cards, 32 vectors. The local APIC's timer ends a halt, so the processor rests while the Amiga does |
 | PCI (`pci.rs`) | All cards are the guest's but the one with the screen. PS/2 too |
 
 **Where cards may be** is known to UEFI, and to ACPI only as a program. Here it is worked out: the gaps of the memory
@@ -50,28 +52,36 @@ put above 4 GiB (QEMU's UEFI does that to the USB controller) is moved down, amo
   none in memory below 4 GiB, which is how PCs had it before PCI Express (about 2004). `DRIVERS.ROM` has drivers for SATA in AHCI mode,
   NVMe, virtio and xHCI: an old PC's IDE disks and its USB 1 and 2 ports have none, so it needs a card
   with one of those. The processor has to be a 64-bit one.
-- **It says what goes wrong only on the serial port**, which few PCs have today. On a real PC a failure is a
-  black screen. This comes first, before a trial on hardware.
-- **No interrupts at all.** Cards are polled, by their own status registers. Cards older than PCI 2.3, which have no
-  such register and are what an old PC is likely to have, lose their interrupts (the UEFI board reads the PC's
-  interrupt lines for them, `pic.rs`, which could be shared), and message interrupts are not offered. With nothing to wake it, the processor spins when the Amiga
-  is idle: a laptop would run hot. Both need an interrupt table of our own, for which the UEFI board used firmware's.
-- **A processor exception restarts the PC**, for the same reason.
+- Nothing is said on the screen if there is no framebuffer of 32 bits per pixel, or before the loader starts the board.
+- An exception that comes from a full stack restarts the PC, as there is no second stack to report it on.
 - `M68K.CFG` is not read. Disks, USB and PS/2 are always the Amiga's. There is no `hostblk` and no AROS.
 - ARM64: Limine starts there too, from UEFI only. Port I/O, the PC's timer and the page tables are x86's here.
 - The target has no floating-point registers enabled. `m68k-vp` computes in software anyway. Speed was not measured.
 
-## 5. Whether to go on
+## 5. Interrupts
 
-It could replace the UEFI application on PCs one day: one image for old and new PCs, nothing left running underneath, and
-interrupts of our own. What speaks against it for now is section 4, and that the UEFI board can also serve
+As on the UEFI board, nothing is used that was not first seen to work: the processor sends itself every message vector,
+and the timer has to end sleeps of a raster line no more than 200 µs late. Otherwise the log says why cards get no messages, or
+why the board spins. It also spins on a processor that does not promise (CPUID) that its timer and its counter go on in
+a halt, as older ones may not: that cannot be tried, only believed. QEMU emulating a PC on macOS is too late, by its own timers; on Linux it is 48 µs late, and takes about 60%
+of a processor with the Amiga idle, instead of all of it.
+
+Cards older than PCI 2.3 show an interrupt only on the PC's lines. `board_cpu::pic` reads those for both boards now (it was
+`board-qemu-q35`'s `pic.rs`). `FEATURES=old-cards scripts/build-pc-image.sh` takes every card for such a one, and
+`LINES_ONLY=1 scripts/test-pc.sh` then wants the interrupts to have come that way.
+
+## 6. Whether to go on
+
+It could replace the UEFI application on PCs one day: one image for old and new PCs, and nothing left
+running underneath. What speaks against it for now is section 4, and that the UEFI board can also serve
 the disk itself (`hostblk`), which is the way in when a driver of the Amiga's does not know the PC's controller.
 
-## 6. Checked
+## 7. Checked
 
 `scripts/test-pc.sh`, in QEMU 1 GB: Kickstart 47.115 starts from the Amiga's disk, a typed command makes a directory
 on it, Ctrl-Amiga-Amiga restarts, and another command does the same. By hand, SATA from BIOS: Workbench comes with 192 MB
-and with 6 GB of RAM; with 96 MB the board stops and says that there is no room.
+and with 6 GB of RAM; with 96 MB it starts after 10 seconds without fast RAM, having said so. A fault put into the
+board for a test was reported on the screen.
 
 | | SATA disks, PS/2 | USB stick, USB disk, USB keyboard | before PCI Express, with a SATA card | no PCI at all |
 |---|---|---|---|---|
