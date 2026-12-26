@@ -1259,7 +1259,7 @@ virtio input devices it reads. `pci::hand_over` now splits the bus:
   device path and `EFI_PCI_IO_PROTOCOL.GetLocation`): the disk, the ESP,
   the GOP it presents on, and every console-input, pointer and serial
   handle (UEFI input is interactive mode's fallback, e.g. a USB keyboard
-  behind an xHCI); and every virtio input device (`1af4:1052`). These are
+  behind an xHCI; not with `usb = guest`, `docs/usb.md`); and every virtio input device (`1af4:1052`). These are
   **hidden** with
   `EcamBackend::hide`: its config space reads all-ones to the guest, its
   config writes are dropped and counted, it is not polled for INTx. The

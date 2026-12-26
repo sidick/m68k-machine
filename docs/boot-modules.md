@@ -126,7 +126,7 @@ Nothing here is decided.
 | NVMe | `hostblk` over UEFI | `nvme.device` 1.10 of rondoval's `emu68-driver-stack` boots in QEMU, x86 and ARM | real hardware not tried; it needs fast RAM at its own address (`pcie-library.md` §15) |
 | Virtio disk | `hostblk` over UEFI | `virtioblk.device` boots in QEMU, x86 and ARM | file reads 2 to 3 times slower than with `hostblk` (`scripts/bench-q35-disk.sh`, ARM), writes from level to 3 times slower; virtual machines only |
 | Network | already the guest's | `virtionet.device` and others | nothing; could start from here too |
-| Keyboard, mouse | `input` card, from UEFI or virtio-input | a USB stack (Poseidon) with an xHCI driver | large; needed before the host can give up USB |
+| Keyboard, mouse | `input` card, from UEFI or virtio-input | Neptune with `xhci.device`, `usb = guest` (`docs/usb.md`): runs in QEMU, x86 and ARM | no keyboard before the stack has started; real hardware not tried |
 | Display | `rtgboard` and the chipset display on UEFI's GOP | `virtiogfx.card` in QEMU | the chipset display of early boot has no card of its own to go to |
 
 Finding drivers by themselves (all files in a directory of the EFI partition, or by PCI id)
@@ -135,7 +135,7 @@ other `M68K.CFG`; a fall-back to `hostblk` cannot be automatic, once the disk is
 
 ## 7. Drivers tried
 
-All but `intelhd.audio` unmodified, over this project's `pcie.library`, on the UEFI board in QEMU. None on a real
+All but `intelhd.audio` and `xhci.device` unmodified, over this project's `pcie.library`, on the UEFI board in QEMU. None on a real
 PC yet. "Boots": from the board ROM, with Kickstart on the driver's disk.
 
 | Driver | Licence | Version | x86 | ARM |
@@ -148,14 +148,14 @@ PC yet. "Boots": from the board ROM, with Kickstart on the driver's disk.
 | `intelhd.audio` (AmigaPorts) | MPL-2.0 | `589dc59` | plays with two fixes (`docs/sound.md`) | the same |
 | `realteknet.device` (AmigaPorts) | MPL-2.0 | `c49e1e6` | runs, on an RTL8139 (`docs/realtek-network.md`) | the same |
 | `intelgigabit.device` (AmigaPorts) | MPL-2.0 | `6629239` | runs, on `e1000`, `e1000e` and `igb` (`docs/intel-network.md`) | the same |
+| `xhci.device` (AmigaPorts, rondoval), with Neptune 6.5 | GPL | `ea7ddee`, changed | runs, on `qemu-xhci` and `nec-usb-xhci` (`docs/usb.md`) | the same |
 
 `scripts/build-amigaports-drivers.sh` and `build-virtiogfx-card.sh` build AmigaPorts' ones at these
-commits. Drivers for `prometheus.library` are in `docs/pci-library.md`.
+commits, `build-usb.sh` the USB one. Drivers for `prometheus.library` are in `docs/pci-library.md`.
 
 **Where to look for more:** the submodules of
 [x86ume-tools](https://github.com/AmigaPorts/x86ume-tools), the tools of Emu68's PC version. It
 pins a commit of each driver next to the `pcie.library` that it goes with. It is no list of what
 works here, though: it calls itself work in progress, much of it is for the PiStorm alone, and
-its drivers have been tested on Emu68. Not tried here, with a card that QEMU has:
-`xhci.device` with the Neptune USB stack (GPL-2.0). For real hardware only: `intelgfx.card`, `nvidia.card`,
+its drivers have been tested on Emu68. For real hardware only, so not tried here: `intelgfx.card`, `nvidia.card`,
 `matrox.card`, `bcm5720.device`, `hdaudio.audio`.
