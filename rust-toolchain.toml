@@ -7,4 +7,5 @@ components = ["rustfmt", "clippy"]
 # layer.
 # aarch64-unknown-uefi: the same UEFI board retargeted to ARM (ADR 0001,
 # docs/pcie-library.md 14.2).
-targets = ["aarch64-unknown-none", "x86_64-unknown-uefi", "aarch64-unknown-uefi"]
+# x86_64-unknown-none: a PC with no firmware services left (docs/boot-without-uefi.md).
+targets = ["aarch64-unknown-none", "x86_64-unknown-uefi", "aarch64-unknown-uefi", "x86_64-unknown-none"]

@@ -1,0 +1,150 @@
+//! The parts of a PC that the board itself uses: ports, the serial port, and the time.
+
+use core::arch::{asm, x86_64::_rdtsc};
+use core::fmt;
+
+use board_cpu::paced::Host;
+use machine_core::pci::AccessWidth;
+use machine_core::pci_ecam::HostPorts;
+
+pub fn inb(port: u16) -> u8 {
+    (PORTS.read)(port, AccessWidth::W8) as u8
+}
+
+pub fn outb(port: u16, value: u8) {
+    (PORTS.write)(port, AccessWidth::W8, value.into());
+}
+
+/// For the guest too, which gets those of its own cards (`machine_core::pci_ecam`, "Port I/O").
+pub const PORTS: HostPorts = HostPorts {
+    // SAFETY, of both: port instructions touch no memory of ours. Not `nomem`, as a write may
+    // start a transfer from memory that was written just before.
+    read: |port, width| unsafe {
+        let value: u32;
+        match width {
+            AccessWidth::W8 => {
+                let v: u8;
+                asm!("in al, dx", out("al") v, in("dx") port, options(nostack, preserves_flags));
+                value = v.into();
+            }
+            AccessWidth::W16 => {
+                let v: u16;
+                asm!("in ax, dx", out("ax") v, in("dx") port, options(nostack, preserves_flags));
+                value = v.into();
+            }
+            AccessWidth::W32 => {
+                asm!("in eax, dx", out("eax") value, in("dx") port, options(nostack, preserves_flags));
+            }
+        }
+        value
+    },
+    write: |port, width, value| unsafe {
+        match width {
+            AccessWidth::W8 => {
+                asm!("out dx, al", in("dx") port, in("al") value as u8, options(nostack, preserves_flags));
+            }
+            AccessWidth::W16 => {
+                asm!("out dx, ax", in("dx") port, in("ax") value as u16, options(nostack, preserves_flags));
+            }
+            AccessWidth::W32 => {
+                asm!("out dx, eax", in("dx") port, in("eax") value, options(nostack, preserves_flags));
+            }
+        }
+    },
+};
+
+/// COM1, at 115200 baud.
+pub struct Serial;
+
+impl Serial {
+    const PORT: u16 = 0x3F8;
+
+    pub fn set_up() {
+        // No interrupts; the divisor, 1; 8 bits, no parity, one stop bit; the FIFO; DTR and RTS.
+        for (register, value) in [(1, 0), (3, 0x80), (0, 1), (1, 0), (3, 3), (2, 7), (4, 3)] {
+            outb(Self::PORT + register, value);
+        }
+    }
+
+    pub fn put(byte: u8) {
+        // A PC without one reads all ones, which is "ready". One that never gets ready must
+        // not stop the machine.
+        for _ in 0..100_000 {
+            if inb(Self::PORT + 5) & 0x20 != 0 {
+                break;
+            }
+        }
+        outb(Self::PORT, byte);
+    }
+}
+
+impl fmt::Write for Serial {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for byte in s.bytes() {
+            if byte == b'\n' {
+                Self::put(b'\r');
+            }
+            Self::put(byte);
+        }
+        Ok(())
+    }
+}
+
+/// One line for the log.
+#[macro_export]
+macro_rules! say {
+    ($($what:tt)*) => {{
+        use core::fmt::Write;
+        let _ = writeln!($crate::pc::Serial, $($what)*);
+    }};
+}
+
+/// The processor's counter, measured against the PC's timer chip.
+pub struct Clock {
+    hz: u64,
+}
+
+impl Clock {
+    /// `None` if the timer chip does not run, as on some newer PCs.
+    pub fn new() -> Option<Clock> {
+        const CHIP_HZ: u64 = 1_193_182;
+        const TICKS: u16 = 59_659; // 50 ms
+        const GATE: u16 = 0x61;
+        // Counter 2 once down from TICKS, with the speaker off. Bit 5 tells when it is over.
+        let gate = inb(GATE) & !3;
+        outb(GATE, gate);
+        outb(0x43, 0xB0);
+        let [low, high] = TICKS.to_le_bytes();
+        outb(0x42, low);
+        outb(0x42, high);
+        if inb(GATE) & 0x20 != 0 {
+            return None;
+        }
+        let start = Self::now();
+        outb(GATE, gate | 1);
+        // Each look takes about a microsecond on a real PC, and never less than many cycles.
+        let over = (0..10_000_000).any(|_| inb(GATE) & 0x20 != 0);
+        let took = Self::now() - start;
+        outb(GATE, gate);
+        let hz = took * CHIP_HZ / u64::from(TICKS);
+        (over && hz > 100_000_000).then_some(Clock { hz })
+    }
+}
+
+impl Host for Clock {
+    fn now() -> u64 {
+        // SAFETY: no preconditions.
+        unsafe { _rdtsc() }
+    }
+
+    fn hz(&self) -> u64 {
+        self.hz
+    }
+
+    /// No interrupts yet, so nothing to halt the processor for.
+    fn wait_until(&mut self, deadline: u64) {
+        while Self::now() < deadline {
+            core::hint::spin_loop();
+        }
+    }
+}

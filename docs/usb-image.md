@@ -16,7 +16,7 @@ UEFI firmware starts `EFI/BOOT/BOOTX64.EFI` on 64-bit PCs and `EFI/BOOT/BOOTAA64
 stick, and share everything else: the Amiga side is the same 68k code.
 
 Not covered, by choice (owner, 2026-12-26): ARM boards without UEFI. Not covered yet: PCs with only a BIOS, which may
-have an image of their own (`docs/combined-roadmap.md`, Phase 5). 32-bit UEFI and Secure Boot are not covered either.
+have an image of their own: there is a trial, `docs/boot-without-uefi.md`. 32-bit UEFI and Secure Boot are not covered either.
 
 ## The first partition's type
 

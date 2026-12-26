@@ -1,0 +1,23 @@
+[package]
+name = "board-pc"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "x86-64 PC board layer without firmware services, started by a Limine-protocol boot loader from BIOS or UEFI (trial)"
+publish = false
+
+# Bare metal, with its own panic handler: build it with
+#   cargo build -p board-pc --target x86_64-unknown-none
+# See docs/boot-without-uefi.md, and board-qemu-virt's Cargo.toml on why there is no test harness.
+[[bin]]
+name = "board-pc"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+machine-core = { path = "../machine-core" }
+board-cpu = { path = "../board-cpu" }
+
+[lints.clippy]
+all = "warn"

@@ -49,6 +49,9 @@ jobs:
       - name: cargo clippy -p board-qemu-q35 (x86_64-unknown-uefi)
         run: cargo clippy -p board-qemu-q35 --target x86_64-unknown-uefi -- -D warnings
 
+      - name: cargo clippy -p board-pc (x86_64-unknown-none)
+        run: cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
+
       - name: cargo clippy -p board-qemu-q35 (aarch64-unknown-uefi)
         run: cargo clippy -p board-qemu-q35 --target aarch64-unknown-uefi -- -D warnings
 
