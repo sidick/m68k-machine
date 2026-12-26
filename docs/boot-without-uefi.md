@@ -7,7 +7,7 @@ real PC. `board-qemu-q35`, the UEFI application, is untouched and stays the boar
 ```sh
 scripts/build-driver-rom.sh    # nondistribution/DRIVERS.ROM, if it is not there
 scripts/build-pc-image.sh      # target/pc/m68k-machine-pc-private.img: has your Kickstart, not to be given away
-FIRMWARE=bios CASE=usb scripts/test-pc.sh
+FIRMWARE=bios CASE=stick scripts/test-pc.sh
 ```
 
 ## 1. Why
@@ -29,7 +29,7 @@ which is much of what the UEFI board's `pci.rs` does.
 
 ## 3. The board
 
-`crates/board-pc`, for `x86_64-unknown-none`, about 1900 lines. The machine, the CPU, the PCI bridge and the pacing are the same
+`crates/board-pc`, for `x86_64-unknown-none`, about 2000 lines. The machine, the CPU, the PCI bridge and the pacing are the same
 code as on the other boards. Its own:
 
 | | |
@@ -54,11 +54,29 @@ put above 4 GiB (QEMU's UEFI does that to the USB controller) is moved down, amo
   with one of those. The processor has to be a 64-bit one.
 - Nothing is said on the screen if there is no framebuffer of 32 bits per pixel, or before the loader starts the board.
 - An exception that comes from a full stack restarts the PC, as there is no second stack to report it on.
-- `M68K.CFG` is not read. Disks, USB and PS/2 are always the Amiga's. There is no `hostblk` and no AROS.
+- Disks, USB and PS/2 are always the Amiga's. There is no `hostblk` and no AROS. `M68K.CFG` (section 5) cannot change that.
 - ARM64: Limine starts there too, from UEFI only. Port I/O, the PC's timer and the page tables are x86's here.
 - The target has no floating-point registers enabled. `m68k-vp` computes in software anyway. Speed was not measured.
 
-## 5. Interrupts
+## 5. The stick and its settings
+
+`scripts/build-pc-image.sh` makes one image with everything: a FAT partition (loader, board, `KICKSTART.ROM`, `DRIVERS.ROM`,
+`M68K.CFG`, a README) and the Amiga disk (`HDF=`) in a partition of type `0x76`, where the Amiga's own USB driver finds it. The
+partition table is an MBR, for old BIOSes; UEFI takes it too. The stick has to be on an xHCI controller.
+
+`M68K.CFG` is written as for the UEFI board, and read by the same code (`board_cpu::config`):
+
+| Setting | |
+|---|---|
+| `drivers = no` | `DRIVERS.ROM` is left alone |
+| `module = NAME` | One more driver or set, or another in place of one with that name. `limine.conf` needs a `module_path` line for it: the loader reads the files, and the board has no file system |
+| `interrupts = lines` | Every card is taken for one older than PCI 2.3 |
+| `fast_ram = board` | A Zorro board. `xhci.device` and `nvme.device` do not work with that (`docs/pcie-library.md` §15), so not from the stick |
+
+`interactive = yes`, `disk = guest`, `usb = guest`, `ps2 = guest` and `pci = pcie` are how it always is. Anything else is named
+on the screen as not done, which holds the start for 10 seconds.
+
+## 6. Interrupts
 
 As on the UEFI board, nothing is used that was not first seen to work: the processor sends itself every message vector,
 and the timer has to end sleeps of a raster line no more than 200 µs late. Otherwise the log says why cards get no messages, or
@@ -67,18 +85,18 @@ a halt, as older ones may not: that cannot be tried, only believed. QEMU emulati
 of a processor with the Amiga idle, instead of all of it.
 
 Cards older than PCI 2.3 show an interrupt only on the PC's lines. `board_cpu::pic` reads those for both boards now (it was
-`board-qemu-q35`'s `pic.rs`). `FEATURES=old-cards scripts/build-pc-image.sh` takes every card for such a one, and
-`LINES_ONLY=1 scripts/test-pc.sh` then wants the interrupts to have come that way.
+`board-qemu-q35`'s `pic.rs`). `interrupts = lines` takes every card for such a one, and
+`SETTINGS='interrupts = lines' scripts/test-pc.sh` wants the interrupts to have come that way.
 
-## 6. Whether to go on
+## 7. Whether to go on
 
 It could replace the UEFI application on PCs one day: one image for old and new PCs, and nothing left
 running underneath. What speaks against it for now is section 4, and that the UEFI board can also serve
 the disk itself (`hostblk`), which is the way in when a driver of the Amiga's does not know the PC's controller.
 
-## 7. Checked
+## 8. Checked
 
-`scripts/test-pc.sh`, in QEMU 1 GB: Kickstart 47.115 starts from the Amiga's disk, a typed command makes a directory
+`scripts/test-pc.sh`, in QEMU 1 GB, from one USB stick (`CASE=stick`) and with the Amiga disk elsewhere: Kickstart 47.115 starts from the Amiga's disk, a typed command makes a directory
 on it, Ctrl-Amiga-Amiga restarts, and another command does the same. By hand, SATA from BIOS: Workbench comes with 192 MB
 and with 6 GB of RAM; with 96 MB it starts after 10 seconds without fast RAM, having said so. A fault put into the
 board for a test was reported on the screen.

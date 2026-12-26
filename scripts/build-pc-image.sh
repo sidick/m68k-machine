@@ -1,23 +1,27 @@
 #!/usr/bin/env bash
-# Builds an image that starts board-pc from BIOS and from UEFI (trial, docs/boot-without-uefi.md):
-# target/pc/m68k-machine-pc-private.img. It holds your Kickstart: do not give it to anyone.
+# Builds a USB stick that starts board-pc from BIOS and from UEFI, with an Amiga disk on it (trial,
+# docs/boot-without-uefi.md): target/pc/m68k-machine-pc-private.img. It holds your Kickstart: do not give it to anyone.
 #
 #   scripts/build-pc-image.sh
 #
 # KICKSTART=FILE  (default nondistribution/A1200.47.115.rom)
 # DRIVERS=FILE    (default nondistribution/DRIVERS.ROM, scripts/build-driver-rom.sh)
-#
-# FEATURES=old-cards  for a test: every PCI card's interrupts by the PC's lines, as if it were an old one
+# HDF=FILE        your Amiga disk, a whole one with an RDB (default nondistribution/m68k-machine.hdf); none: without
+# CONFIG=FILE     instead of vm/M68K-PC.CFG
+# OUT=FILE        another name for the image
 #
 # Limine (BSD-2-Clause) is fetched once, as its authors built it, into target/pc. Needs mtools and a C compiler.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION=12.12.0 SHA256=112c67884dcd7c9d3c2305fa039776915ac1bd7d3eb971cb3e744ebb9218ad30
 KICKSTART="${KICKSTART:-nondistribution/A1200.47.115.rom}" DRIVERS="${DRIVERS:-nondistribution/DRIVERS.ROM}"
-for f in "$KICKSTART" "$DRIVERS"; do
+HDF="${HDF:-nondistribution/m68k-machine.hdf}" CONFIG="${CONFIG:-vm/M68K-PC.CFG}"
+[ "$HDF" != none ] || HDF=/dev/null
+[ "$HDF" = /dev/null ] || head -c 8192 "$HDF" | LC_ALL=C grep -qa RDSK || { echo "error: $HDF is no Amiga disk with an RDB" >&2; exit 1; }
+for f in "$KICKSTART" "$DRIVERS" "$CONFIG"; do
     [ -f "$f" ] || { echo "error: $f not found" >&2; exit 1; }
 done
-OUT=target/pc/m68k-machine-pc-private.img LIMINE="target/pc/limine-$VERSION"
+OUT="${OUT:-target/pc/m68k-machine-pc-private.img}" LIMINE="target/pc/limine-$VERSION"
 mkdir -p target/pc
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/pc-image.XXXXXX")"; trap 'rm -rf "$TMP"' EXIT
 
@@ -30,7 +34,7 @@ if [ ! -x "$LIMINE/limine" ]; then
     cc -O2 -o "$LIMINE/limine" "$LIMINE/limine.c"
 fi
 BUILD="${CARGO_TARGET_DIR:-target}"
-cargo build -q --release -p board-pc --target x86_64-unknown-none --features "${FEATURES:-}"
+cargo build -q --release -p board-pc --target x86_64-unknown-none
 
 cat >"$TMP/limine.conf" <<'END'
 timeout: 0
@@ -38,31 +42,44 @@ serial: yes
 
 /m68k Machine
     protocol: limine
-    path: boot():/M68K/BOARD-PC
+    path: boot():/BOARD-PC
 END
-# One FAT32 partition from 1 MiB on, marked active for the BIOSes that ask for that. UEFI takes it from an MBR too.
+# An MBR, which UEFI takes too. FAT32 from 1 MiB on, marked active for the BIOSes that ask for that, and behind
+# it the Amiga disk, in a partition of the type that the Amiga's drivers look for (docs/boot-modules.md section 3).
 MB=64
 rm -f "$OUT"
-python3 -I - "$OUT" $MB <<'END'
-import struct, sys
-size = int(sys.argv[2]) << 11
-mbr = bytearray(512)
-mbr[446:462] = struct.pack("<B3sB3sII", 0x80, b"\xfe\xff\xff", 0x0C, b"\xfe\xff\xff", 2048, size - 2048)
-mbr[510:] = b"\x55\xaa"
-with open(sys.argv[1], "wb") as f:
-    f.write(mbr)
-    f.truncate(size << 9)
+python3 -I - "$OUT" $MB "$HDF" <<'END'
+import shutil, struct, sys
+out, fat, amiga = sys.argv[1], int(sys.argv[2]) << 11, sys.argv[3]
+def entry(active, kind, first, count):
+    return struct.pack("<B3sB3sII", active, b"\xfe\xff\xff", kind, b"\xfe\xff\xff", first, count)
+with open(out, "wb") as f, open(amiga, "rb") as disk:
+    f.truncate(fat << 9)
+    f.seek(fat << 9)
+    shutil.copyfileobj(disk, f)
+    count = -(-(f.tell() - (fat << 9)) // 512)
+    f.truncate((fat + count) << 9)
+    f.seek(446)
+    f.write(entry(0x80, 0x0C, 2048, fat - 2048))
+    if count:
+        f.write(entry(0, 0x76, fat, count))
+    f.seek(510)
+    f.write(b"\x55\xaa")
 END
 export MTOOLS_SKIP_CHECK=1
 FAT="$OUT@@1M"
 mformat -i "$FAT" -F -v M68K -T $(((MB - 1) * 2048)) -h 255 -s 63 ::
-mmd -i "$FAT" ::/EFI ::/EFI/BOOT ::/M68K ::/LICENSES
+mmd -i "$FAT" ::/EFI ::/EFI/BOOT ::/LICENSES
 mcopy -i "$FAT" "$LIMINE/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$FAT" "$LIMINE/limine-bios.sys" ::/limine-bios.sys
 mcopy -i "$FAT" "$TMP/limine.conf" ::/limine.conf
-mcopy -i "$FAT" "$BUILD/x86_64-unknown-none/release/board-pc" ::/M68K/BOARD-PC
-mcopy -i "$FAT" "$KICKSTART" ::/M68K/KICKSTART.ROM
-mcopy -i "$FAT" "$DRIVERS" ::/M68K/DRIVERS.ROM
+mcopy -i "$FAT" "$BUILD/x86_64-unknown-none/release/board-pc" ::/BOARD-PC
+mcopy -i "$FAT" "$KICKSTART" ::/KICKSTART.ROM
+mcopy -i "$FAT" "$DRIVERS" ::/DRIVERS.ROM
+mcopy -i "$FAT" "$CONFIG" ::/M68K.CFG
+mcopy -i "$FAT" vm/README-PC.TXT ::/README.TXT
+mcopy -i "$FAT" LICENSE-MIT ::/LICENSES/MIT.TXT
+mcopy -i "$FAT" LICENSE-APACHE ::/LICENSES/APACHE.TXT
 mcopy -i "$FAT" "$LIMINE/LICENSE" ::/LICENSES/LIMINE.TXT
 mcopy -i "$FAT" "$LIMINE/3RDPARTY.md" ::/LICENSES/LIMINE-3RDPARTY.TXT
 "$LIMINE/limine" bios-install "$OUT" 2>"$TMP/install.log" || { cat "$TMP/install.log" >&2; exit 1; }

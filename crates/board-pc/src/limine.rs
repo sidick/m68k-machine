@@ -40,7 +40,7 @@ struct InternalModule {
 struct ModuleRequest {
     request: Request<Modules>,
     count: u64,
-    modules: *const [*const InternalModule; 2],
+    modules: *const [*const InternalModule; 3],
 }
 
 // SAFETY: written by the loader before anything of ours runs, and only read after.
@@ -62,11 +62,12 @@ const fn module(path: &'static CStr) -> InternalModule {
 }
 static KICKSTART: InternalModule = module(c"KICKSTART.ROM");
 static DRIVERS: InternalModule = module(c"DRIVERS.ROM");
+static CONFIG: InternalModule = module(c"M68K.CFG");
 #[repr(transparent)]
-struct List([*const InternalModule; 2]);
+struct List([*const InternalModule; 3]);
 // SAFETY: as above.
 unsafe impl Sync for List {}
-static LIST: List = List([&KICKSTART, &DRIVERS]);
+static LIST: List = List([&KICKSTART, &DRIVERS, &CONFIG]);
 
 #[used]
 static mut REVISION: [u64; 3] = [0xf956_2b2d_5c95_a6c8, 0x6a7b_3849_4453_6bdc, 6];
@@ -98,7 +99,7 @@ static mut MODULES: ModuleRequest = ModuleRequest {
         revision: 1,
         response: null(),
     },
-    count: 2,
+    count: 3,
     modules: &LIST.0,
 };
 
@@ -256,7 +257,8 @@ pub fn firmware() -> &'static str {
     }
 }
 
-/// A file that the loader has read for us, by its name in upper case.
+/// A file that the loader has read for us, by its name: those of [`LIST`], which are beside the
+/// board's own, and any that `limine.conf` has a `module_path` for.
 pub fn file(name: &str) -> Option<&'static [u8]> {
     // SAFETY: the request comes first in it.
     let all = answer(unsafe { addr_of!(MODULES.request) })?;

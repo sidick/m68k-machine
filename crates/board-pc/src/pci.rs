@@ -15,9 +15,6 @@ use crate::limine::{self, Region};
 use crate::memory::LOW;
 use crate::{irq, pc, say};
 
-/// For a test: take every card for one older than PCI 2.3.
-const OLD_CARDS: bool = cfg!(feature = "old-cards");
-
 pub type Host = EcamBackend<Direct>;
 
 /// Physical memory below 4 GiB, which is mapped to itself (`memory::map_low_4g`). And from
@@ -341,8 +338,9 @@ fn window(host: &mut Host, gaps: &[MemWindow], kept: &[Bdf]) -> Option<MemWindow
     Some(best)
 }
 
-/// The bus for the guest. The error says why there is none.
-pub fn guest_bus(messages: irq::Messages) -> Result<Host, &'static str> {
+/// The bus for the guest. The error says why there is none. `old_cards` takes every card for one
+/// older than PCI 2.3.
+pub fn guest_bus(messages: irq::Messages, old_cards: bool) -> Result<Host, &'static str> {
     let in_memory = limine::rsdp()
         .and_then(|rsdp| find_ecam(&Direct, rsdp))
         .filter(|r| r.base.checked_add(r.len()).is_some_and(|end| end <= LOW));
@@ -389,14 +387,14 @@ pub fn guest_bus(messages: irq::Messages) -> Result<Host, &'static str> {
     });
     match messages {
         // Cards that old have none.
-        Ok(_) if OLD_CARDS => say!("PCI: no MSI or MSI-X, as every card is to be an old one"),
+        Ok(_) if old_cards => say!("PCI: no MSI or MSI-X, as every card is to be an old one"),
         Ok((target, take)) => {
             host.set_messages(target, take);
             say!("PCI: cards may send MSI and MSI-X");
         }
         Err(why) => say!("PCI: no MSI or MSI-X, as {why}"),
     }
-    watch_lines(&mut host);
+    watch_lines(&mut host, old_cards);
     host.set_ports(pc::PORTS, |_, _, _| ());
     match I8042::new(pc::PORTS) {
         Some(controller) => {
@@ -409,7 +407,7 @@ pub fn guest_bus(messages: irq::Messages) -> Result<Host, &'static str> {
 }
 
 /// Watch the PC's interrupt lines for cards older than PCI 2.3, which show in no other way.
-fn watch_lines(host: &mut Host) {
+fn watch_lines(host: &mut Host, old_cards: bool) {
     let (lines, why) = match board_cpu::pic::lines() {
         Ok(lines) => (lines, "firmware names no usable line"),
         Err(why) => {
@@ -422,7 +420,7 @@ fn watch_lines(host: &mut Host) {
     };
     host.set_lines(
         lines,
-        |_| OLD_CARDS,
+        |_| old_cards,
         |b, line| match line {
             Some(line) => say!(
                 "PCI: {:02x}:{:02x}.{}: an older card, its interrupts come by line {line}",

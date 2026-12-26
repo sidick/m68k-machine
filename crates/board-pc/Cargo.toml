@@ -19,9 +19,5 @@ bench = false
 machine-core = { path = "../machine-core" }
 board-cpu = { path = "../board-cpu" }
 
-[features]
-# For a test: take every card for one older than PCI 2.3, as `interrupts = lines` does on the UEFI board.
-old-cards = []
-
 [lints.clippy]
 all = "warn"

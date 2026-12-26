@@ -480,3 +480,18 @@ fn a_fast_interrupt_leaves_time_for_the_program() {
     assert!(ran.d[2] > 500, "{} interrupts", ran.d[2]);
     assert!(ran.d[0] > 400 * ran.d[2], "{} {}", ran.d[0], ran.d[2]);
 }
+
+#[test]
+fn settings_are_read_as_written() {
+    use crate::config::{flag, settings};
+    let text = "# a = b\r\n disk = Guest # c = d\r\nnonsense\n\nmodule = \\A=B.DEVICE\nusb=";
+    let all: std::vec::Vec<_> = settings(text).collect();
+    assert_eq!(
+        all,
+        [("disk", "Guest"), ("module", "\\A=B.DEVICE"), ("usb", "")]
+    );
+    assert_eq!(
+        ["YES", "on", "0", "Off", "maybe", ""].map(flag),
+        [Some(true), Some(true), Some(false), Some(false), None, None]
+    );
+}

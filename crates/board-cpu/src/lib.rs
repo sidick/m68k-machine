@@ -5,13 +5,14 @@
 //! board's run loop does not know which it has. (`machine-hosted` has its own,
 //! larger seam, chosen at run time: `docs/cpu-core-trait.md`.)
 //!
-//! What else the boards have in common is here too: the run loop's pace ([`paced`]), and a PC's
-//! interrupt lines ([`pic`]).
+//! What else the boards have in common is here too: the run loop's pace ([`paced`]), a PC's
+//! interrupt lines ([`pic`]), and how their settings are written ([`config`]).
 #![no_std]
 
 use machine_core::pace::{tells_time, Pace};
 use machine_core::MachineBus;
 
+pub mod config;
 pub mod m68k_rs;
 pub mod paced;
 pub mod pic;
