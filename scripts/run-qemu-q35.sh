@@ -142,6 +142,9 @@ else
 fi
 # edu and e1000e below interrupt when told to: the board's interrupt checks
 # (INTx, MSI, MSI-X). No ROM, or firmware would try to boot from the network.
+# E1000E=no leaves the latter out, for a test of a guest driver that would take it for its own.
+irq_nic=(-device e1000e,romfile=)
+[[ "${E1000E:-}" != no ]] || irq_nic=()
 display=(-display none)
 if [[ -n "${VNC:-}" ]]; then
     . "$repo_root/vm/vnc.sh"
@@ -161,5 +164,5 @@ exec "${machine[@]}" \
     "${sata_blockdev[@]}" \
     -device ide-hd,drive=sata0,bus=sata1.0 \
     -device edu \
-    -device e1000e,romfile= \
+    ${irq_nic[@]+"${irq_nic[@]}"} \
     "$@"

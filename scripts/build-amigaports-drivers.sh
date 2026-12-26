@@ -9,6 +9,8 @@
 #                      and its test programs, IntelHdTone and IntelHdInfo
 #   realteknet.device  Realtek network     docs/realtek-network.md. With its programs,
 #                      RealtekNetInfo and SanaStress
+#   intelgigabit.device  Intel network     docs/intel-network.md. With IntelGigabitInfo and
+#                      SanaStress
 #
 #   scripts/build-amigaports-drivers.sh [NAME[@REF]...]     (default: all)
 #
@@ -75,6 +77,11 @@ select_driver() {
             SOURCES="main beginio pcie transport rtl8139 rings reset unit sana stats counters hardware devices"
             OPTIMIZE=(-Os)
             NOT_BUILT=info ;; # a command, RealtekNetInfo
+        intelgigabit.device)
+            REF=6629239
+            SOURCES="main beginio pcie transport reset unit sana stats hardware devices"
+            OPTIMIZE=(-Os)
+            NOT_BUILT=info ;; # a command, IntelGigabitInfo
         *) echo "error: no driver $1; see the list at the top of $0" >&2; exit 1 ;;
     esac
 }
@@ -85,7 +92,7 @@ for tool in "$CC" "$SFDC"; do
     [ -x "$tool" ] || { echo "error: $tool not found; set \$M68K_CC / \$SFDC" >&2; exit 1; }
 done
 
-[ $# -gt 0 ] || set -- sata.device virtionet.device virtioblk.device intelhd.audio realteknet.device
+[ $# -gt 0 ] || set -- sata.device virtionet.device virtioblk.device intelhd.audio realteknet.device intelgigabit.device
 for arg in "$@"; do
     select_driver "${arg%%@*}"
     [ "$FROM" = "$AMIGAPORTS" ] || [[ "$arg" == *@?* ]] || {
@@ -201,13 +208,13 @@ build_intelhd_extras() {
     echo "built $OUT_DIR/INTELHD, IntelHdTone and IntelHdInfo"
 }
 
-build_realteknet_extras() {
-    local src="$WORK/realteknet.device"
+build_network_extras() { # name info-program
+    local src="$WORK/$1"
     local options=(-Os -m68040 -Wall -Wextra ${DEFINES[@]+"${DEFINES[@]}"}
         -I"$src/include/private" -I"$GEN" -I"$WORK/pcie.library/include")
-    "$CC" "${options[@]}" "$src"/src/{info,hardware,devices}.c -o "$OUT_DIR/RealtekNetInfo"
+    "$CC" "${options[@]}" "$src"/src/{info,hardware,devices}.c -o "$OUT_DIR/$2"
     "$CC" "${options[@]}" "$src/tests/sanastress.c" -o "$OUT_DIR/SanaStress"
-    echo "built $OUT_DIR/RealtekNetInfo and SanaStress"
+    echo "built $OUT_DIR/$2 and SanaStress"
 }
 
 for arg in "$@"; do
@@ -217,6 +224,7 @@ for arg in "$@"; do
     build "$name" "$REF"
     case "$name" in
         intelhd.audio) build_intelhd_extras ;;
-        realteknet.device) build_realteknet_extras ;;
+        realteknet.device) build_network_extras "$name" RealtekNetInfo ;;
+        intelgigabit.device) build_network_extras "$name" IntelGigabitInfo ;;
     esac
 done

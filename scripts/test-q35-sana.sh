@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A SANA-II driver for a PCI network card on the UEFI board, without a TCP/IP stack
-# (docs/realtek-network.md): SanaStress of AmigaPorts' drivers pings QEMU's gateway with frames of all
+# (docs/realtek-network.md, docs/intel-network.md): SanaStress of AmigaPorts' drivers pings QEMU's gateway with frames of all
 # sizes and goes offline and online between them, unloads the driver and starts again. Before
 # that it restarts the Amiga with the card receiving, which has to be harmless. Then
 # sana2loop's SanaConform asks the driver everything the standard has. test-q35-prismnet.sh is
@@ -8,6 +8,7 @@
 #
 #   test-q35-sana.sh [DRIVER_FILE [QEMU_CARD [INFO_PROGRAM]]]
 #   default: nondistribution/emu68/realteknet.device rtl8139 nondistribution/emu68/RealtekNetInfo
+#   e1000, e1000e and igb are for nondistribution/emu68/intelgigabit.device and IntelGigabitInfo
 #
 # Needs licensed media and tools CI does not have, so it is run by hand: a Kickstart ROM
 # ($KICKSTART_ROM), nondistribution/m68k-machine.hdf, nondistribution/emu68/
@@ -68,7 +69,7 @@ LOG="$TMP/serial.log"
 cp vm/M68K.CFG "$TMP/M68K.CFG"
 echo "pci = pcie" >>"$TMP/M68K.CFG"
 [ "${CARDS:-}" != old ] || echo "interrupts = lines" >>"$TMP/M68K.CFG"
-M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" BUILD_PROFILE=release ./scripts/run-qemu-q35.sh \
+M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" BUILD_PROFILE=release E1000E=no ./scripts/run-qemu-q35.sh \
     -drive "file=$HDF,if=none,id=boot,format=raw" -device virtio-blk-pci,drive=boot \
     -netdev user,id=net -device "$CARD,netdev=net,romfile=" >"$LOG" 2>&1 &
 QPID=$!
