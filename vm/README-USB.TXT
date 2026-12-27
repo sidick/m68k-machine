@@ -140,6 +140,16 @@ By itself it mounts Amiga partitions and, on USB and NVMe disks, FAT ones: a
 PC's data partition with FAT has an icon, and what you delete there is gone.
 NTFS, Linux and macOS partitions are not mounted.
 
+An Amiga disk can also be in a partition beside a PC's systems. Make the
+partition on the PC, in free space: in an MBR of type 76 (hexadecimal), in a
+GPT of type 3F82EEBC-87C9-4097-8165-89D6540557C0. Then partition it with
+HDToolBox as above, but with these names:
+    nvmevd.device      NVMe
+    usbscsivd.device   USB
+    sata.device        SATA: not the whole disk, but the one after it
+Look at the size first. SAVING TO THE WHOLE DISK DESTROYS THE PC'S PARTITION
+TABLE, and nothing stops HDToolBox from doing that.
+
 To keep it away from them on a computer with UEFI, take the lines usb = guest and
 disk = guest out of M68K.CFG and add drivers = no. Taking out disk = guest
 alone does not do it. The Amiga then has only the disk on the stick, no AmigaOS
