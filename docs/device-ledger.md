@@ -641,16 +641,13 @@ remembered):* the eventual direction is **P96 FakeNativeModes on the
 `rtgboard` card in place of the emulated native display path** — native
 screenmodes redirected onto RTG the way P96 forces on a DraCo, shrinking
 the planar renderer's role to the pre-RTG window (boot screens, ROMWack)
-that runs before any driver could load. What that requires, and why it
-is deferred: the fabricated native modes are palette-based, so the board
-must first grow an 8-bit CLUT format (palette registers, a protocol
-`VERSION` bump, present-path palette expansion, `SetColorArray` becoming
-real in the driver) — the palette-expansion bug class ADR 0002
-deliberately avoided, taken on knowingly when this lands. Until then
-`fake-native-modes` stays disabled on rtgboard images
-(`scripts/patch-rtgboard-hdf.sh`'s inactive tooltype + generated
-`ScreenMode.prefs`), and native-mode software renders through the
-planar path as today.
+that runs before any driver could load. **Built 2026-12-27** in the hosted runner: the board has an
+8-bit palette format, the driver offers it, and images made by
+`scripts/patch-rtgboard-hdf.sh` have `FakeNativeModes` on
+(`docs/native-screens.md`; `scripts/test-rtgboard-native-screens.sh`). The
+protocol `VERSION` stayed, as the catalog says whether there is a palette.
+Programs that use the chips themselves still need the planar path, which is
+not shown while an RTG mode is set.
 
 ### Bring-up
 

@@ -30,17 +30,13 @@ situation (an unregistered/masqueraded BoardType needing a working
 settings file). RSHD active=1/last_selected=2 and MIHD OpenCount=0/
 Active=1 come from that same file.
 
-ONE MODE ONLY: unlike amirfb (multiple resolutions, 8-bit CLUT + 16-bit
-per resolution), this board has no palette hardware by design (docs/
-rtgboard-protocol.md §11 -- ADR 0002 favours direct-colour formats over
-CLUT to avoid the palette-expansion bug class this project already lived
-through once). So there is exactly one MODES entry, 16-bit only, and the
-multi-depth machinery below is kept (in case a second mode/format is ever
-justified) but fed a single (16,) depth tuple.
+ONE SIZE ONLY, with 8 bits (a palette, for native screens through
+FakeNativeModes, docs/native-screens.md) and with 16. A board without a
+palette in its catalog has a driver that does not offer 8 bits.
 
 COUPLING WARNING (docs/rtgboard-driver-scope.md §4): the one mode this
 file describes must exactly match:
-  1. this MODES table (640x480, depth 16 -> RGBFB_R5G6B5),
+  1. this MODES table (640x480, depth 8 -> RGBFB_CLUT, 16 -> RGBFB_R5G6B5),
   2. the host's `--rtgboard WIDTHxHEIGHT` flag (currently 640x480), and
   3. the driver's own blessed/hardcoded mode in m68k/rtgboard-card/
      rtgboard_card.c (RGB_565, 640x480).
@@ -113,10 +109,7 @@ def anno(text):
 # --rtgboard flag, and rtgboard_card.c's own hardcoded mode must all
 # agree, or the board's COMMIT register refuses the mode at activation.
 #
-# depths is kept as a tuple (amirfb's multi-depth-per-resolution
-# machinery below iterates it and builds one MIHD per entry) but holds
-# only 16 here -- no 8-bit/CLUT entry, because this board has no palette
-# hardware by design (docs/rtgboard-protocol.md §11). DisplayID
+# DisplayID
 # 0x60001000 is arbitrary but namespaced the same way amirfb's bases are
 # (0x6000_1000 family); nothing else claims it on this machine.
 #
@@ -128,7 +121,7 @@ def anno(text):
 # ResolvePixelClock/GetPixelClock vectors (once written) never disagree.
 MODES = (
     # (width, height, depths, display_id)
-    (640, 480, (16,), 0x60001000),
+    (640, 480, (8, 16), 0x60001000),
 )
 
 

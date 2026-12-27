@@ -1,6 +1,6 @@
 # Native screens beside a graphics card's
 
-**Status:** research and experiments of 2026-12-27; nothing built. What is from reading only is marked so.
+**Status:** research and experiments of 2026-12-27; built since: the palette of `rtgboard` (at the end). What is from reading only is marked so.
 
 ## The problem
 
@@ -27,7 +27,7 @@ These drivers stay as their authors made them.
 | | Covers | Does not |
 |---|---|---|
 | **The board draws again** while a native screen is in front | all that the chipset renderer can draw | only `intelgfx.card` leaves it a picture to draw on |
-| **`FakeNativeModes`** of Picasso96: native modes become modes of the card | programs that use the system's calls | programs that use the chips themselves. The modes have a palette: `intelgfx.card` and `virtiogfx.card` have no 8-bit mode, and on `rtgboard`, which has none either, it went wrong (`rtgboard-protocol.md` §10) |
+| **`FakeNativeModes`** of Picasso96: native modes become modes of the card | programs that use the system's calls | programs that use the chips themselves. The modes have a palette: `intelgfx.card` and `virtiogfx.card` have no 8-bit mode, and on `rtgboard`, which had none either, it went wrong until it got one |
 | **A mode promoter** such as ModePro | the same programs, one by one or all | the same. Tools of 1995 to 2001; ModePro 4.67 works on 3.2 (below). ModePro may be passed on only as its whole archive |
 | **No native modes to choose**: no such monitor drivers, Workbench's mode set | choosing one by mistake | PAL and NTSC are in the ROM and stay |
 
@@ -41,7 +41,7 @@ colour bars and asked Picasso96 for `P96BD_MonitorSwitch`; the pictures are QEMU
 | `virtiogfx.card` | nothing: the display is off. Workbench comes back when the screen closes |
 | the same, `FakeNativeModes=Yes` | the same: no native mode is replaced, at 1280x800 or at 640x480. Not known why |
 | the same, ModePro 4.67 | **the screen, in the right colours**, on the card's 32-bit mode |
-| `rtgboard`, `FakeNativeModes=Yes` | the screen, in false greens and doubled: the board has no palette and shows pen numbers as RGB565 |
+| `rtgboard`, `FakeNativeModes=Yes` | the screen, in false greens and doubled: the board had no palette and showed pen numbers as RGB565 |
 | emulated Graffity, `FakeNativeModes=Yes` | **the screen, in the right colours**, on the 8-bit mode |
 
 - `P96BD_MonitorSwitch` was right each time: 0 with a native screen in front, 1 before and after. With modes replaced or promoted it stays 1.
@@ -56,9 +56,18 @@ colour bars and asked Picasso96 for `P96BD_MonitorSwitch`; the pictures are QEMU
 
 1. Images with an RTG driver have its mode set for Workbench and no native monitor drivers, as `patch-virtiogfx-hdf.sh` does.
 2. With a driver that has no palette mode, ModePro with a rule for all screens. It is the user's to install: it may be passed on only whole.
-3. **An 8-bit palette mode for `rtgboard`**, then `FakeNativeModes` on it. The board is ours, so the host can turn pens into colours on any
-   display, changes after drawing included. It is the direction `device-ledger.md` has recorded since September, and Graffity shows that the
-   present Picasso96 does its part.
+3. On `rtgboard`, `FakeNativeModes`, with the palette mode it has now (below).
 4. For `intelgfx.card` the board draws again while a native screen is in front, which alone covers programs that use the chips. A small program of
    ours would pass `P96BD_MonitorSwitch` on. The board has to know where firmware's picture is from before the claim. This waits for a real card.
 5. For `matrox.card` and `nvidia.card`, `FakeNativeModes` where they have a palette mode (from reading, not tried).
+
+## `rtgboard`'s palette
+
+Built 2026-12-27 (`docs/rtgboard-protocol.md` §6 and §10): the board takes pen numbers and 256 colours, and the host applies the colours when it
+draws. `scripts/patch-rtgboard-hdf.sh` turns `FakeNativeModes` on. `scripts/test-rtgboard-native-screens.sh` opens the same four screens, all of
+which are seen in the right colours, changes after drawing included; the interlaced one, higher than the display, scrolls.
+
+- Only the hosted runner has `rtgboard`. The UEFI board does not attach it yet, so on a PC nothing changes.
+- Still not scaled: a 320x256 screen has the top left corner of 640x480.
+- Programs that use the chips or the bitplanes themselves are not helped.
+- Not tried: real old programs, the mouse pointer on such a screen, dragging it, and HAM or half-brite colours.

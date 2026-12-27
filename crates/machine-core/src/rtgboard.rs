@@ -18,10 +18,10 @@
 //! P96 simply draws straight into this board's VRAM with the CPU. So
 //! unlike `cirrus.rs` (a BitBLT engine, a RAMDAC, monitor-switch quirks —
 //! modelled because Picasso96 ships a driver for that specific silicon),
-//! this board carries no blitter, no palette hardware beyond nothing at
-//! all, and no acceleration hooks. It needs exactly two things: VRAM the
-//! guest CPU can write pixels into directly, and a way to tell the driver
-//! what modes exist and to let it choose one.
+//! this board carries no blitter and no acceleration hooks. It needs VRAM the
+//! guest CPU can write pixels into directly, a way to tell the driver
+//! what modes exist and to let it choose one, and, for [`format::CLUT_8`],
+//! the 256 colours at [`reg::PALETTE`], which the host applies when it draws.
 //!
 //! # Mode advertisement: a borrowed catalog, not a negotiation
 //!
@@ -48,8 +48,8 @@
 //!   is exactly one mode" instead of a richer list this host cannot
 //!   deliver on.
 //!
-//! `machine-hosted`'s `--rtgboard WxHxFORMAT` flag (see that crate) picks
-//! the second shape: one requested mode becomes a one-entry catalog,
+//! `machine-hosted`'s `--rtgboard WxH` flag (see that crate) picks
+//! the second shape: one size, in the requested format and in [`format::CLUT_8`],
 //! matching what this project's own Phase 5 hardware will actually be
 //! able to offer.
 //!
@@ -107,8 +107,8 @@
 //!   refuses a stride too short to hold the row it claims to describe).
 //!   Checked with [`u32::checked_mul`] so a hostile width/format pair
 //!   cannot overflow into passing.
-//! - **Framebuffer past the end of VRAM.** `fb_offset + height * stride`
-//!   must fit within the attached VRAM's actual length ([`u32::
+//! - **Framebuffer past the end of VRAM.** `fb_offset + (height - 1) * stride`
+//!   and one row of pixels must fit within the attached VRAM's actual length ([`u32::
 //!   checked_mul`]/[`checked_add`] throughout, never a bare
 //!   multiply/add) — "a framebuffer offset past the end of VRAM" from
 //!   the brief's own list, and the same "ask the real backing store,
@@ -210,6 +210,8 @@ pub mod format {
     /// 32 bits per pixel, byte order low-to-high address = B,G,R,pad —
     /// UEFI `PixelBlueGreenRedReserved8BitPerColor` (module docs).
     pub const BGRX_8888: u8 = 2;
+    /// 8 bits per pixel: an index into the 256 colours at [`super::reg::PALETTE`].
+    pub const CLUT_8: u8 = 3;
     /// "No such mode" / "no mode applied" sentinel — never a real format.
     pub const INVALID: u8 = 0xFF;
 
@@ -220,6 +222,7 @@ pub mod format {
     /// never guesses at an unknown value).
     pub fn bytes_per_pixel(format: u8) -> Option<u32> {
         match format {
+            CLUT_8 => Some(1),
             RGB_565 => Some(2),
             RGBX_8888 | BGRX_8888 => Some(4),
             _ => None,
@@ -300,6 +303,10 @@ pub mod reg {
     pub const VRAM_BYTES: u32 = 0x44;
     /// Protocol version; `1` for `docs/rtgboard-protocol.md`. Read-only.
     pub const VERSION: u32 = 0x48;
+    /// 256 colours for [`super::format::CLUT_8`], each a u32 `$00RRGGBB`. Read/write, in
+    /// effect at once, kept across [`COMMIT`]. Only of use where the catalog has a
+    /// `CLUT_8` mode, which is how a driver knows that the board has a palette.
+    pub const PALETTE: u32 = 0x400;
 }
 
 /// [`reg::STATUS`] bit values.
@@ -337,6 +344,7 @@ pub struct RtgBoard<'a> {
 
     status: u8,
     current: Option<AppliedMode>,
+    palette: [u32; 256],
 }
 
 impl<'a> RtgBoard<'a> {
@@ -357,6 +365,7 @@ impl<'a> RtgBoard<'a> {
             set_fb_offset: 0,
             status: 0,
             current: None,
+            palette: [0; 256],
         }
     }
 
@@ -370,6 +379,7 @@ impl<'a> RtgBoard<'a> {
         self.set_fb_offset = 0;
         self.status = 0;
         self.current = None;
+        self.palette = [0; 256];
     }
 
     /// The `BoardSpec` this card registers on the AUTOCONFIG chain: one
@@ -395,6 +405,11 @@ impl<'a> RtgBoard<'a> {
     /// Graffity::vram`] offers for the emulated-silicon path.
     pub fn vram(&self) -> &[u8] {
         self.vram
+    }
+
+    /// The colours of [`format::CLUT_8`], `$00RRGGBB` each.
+    pub fn palette(&self) -> &[u32; 256] {
+        &self.palette
     }
 
     /// The currently applied mode, as `(width, height, format, stride,
@@ -439,7 +454,7 @@ impl<'a> RtgBoard<'a> {
     }
 
     /// `true` iff `stride` holds at least one whole row of `width` pixels
-    /// at `format`, and `fb_offset + height * stride` fits within
+    /// at `format`, and the last row's pixels end within
     /// `vram_len` — every arithmetic step through `checked_*` so a
     /// hostile combination can only ever fail closed, never wrap into
     /// looking valid (module docs).
@@ -460,13 +475,14 @@ impl<'a> RtgBoard<'a> {
         if stride < row_bytes {
             return false;
         }
-        let Some(span) = height.checked_mul(stride) else {
-            return false;
-        };
-        let Some(end) = fb_offset.checked_add(span) else {
-            return false;
-        };
-        end <= vram_len
+        // To the end of the last row's pixels, not of its stride: the picture can be the right
+        // hand part of a wider bitmap at the end of VRAM.
+        let end = height
+            .saturating_sub(1)
+            .checked_mul(stride)
+            .and_then(|rows| rows.checked_add(row_bytes))
+            .and_then(|span| fb_offset.checked_add(span));
+        end.is_some_and(|end| end <= vram_len)
     }
 
     /// Read a byte of the register file, offset from this board's
@@ -530,6 +546,10 @@ impl<'a> RtgBoard<'a> {
                 byte_of(self.vram.len() as u32, o - reg::VRAM_BYTES)
             }
             o if in_slot(o, reg::VERSION) => byte_of(PROTOCOL_VERSION, o - reg::VERSION),
+            o if in_palette(o) => {
+                let at = o - reg::PALETTE;
+                byte_of(self.palette[at as usize / 4], at % 4)
+            }
             o if (VRAM_BASE..VRAM_BASE.saturating_add(self.vram.len() as u32)).contains(&o) => {
                 self.vram[(o - VRAM_BASE) as usize]
             }
@@ -569,6 +589,12 @@ impl<'a> RtgBoard<'a> {
                 self.status &= !value;
             }
             o if in_slot(o, reg::STATUS) => {}
+            o if in_palette(o) => {
+                let at = o - reg::PALETTE;
+                if !at.is_multiple_of(4) {
+                    set_byte_of(&mut self.palette[at as usize / 4], at % 4, value);
+                }
+            }
             o if (VRAM_BASE..VRAM_BASE.saturating_add(self.vram.len() as u32)).contains(&o) => {
                 self.vram[(o - VRAM_BASE) as usize] = value;
             }
@@ -584,6 +610,11 @@ impl<'a> RtgBoard<'a> {
     fn catalog_entry(&self) -> Option<&ModeDescriptor> {
         self.catalog.get(self.mode_index as usize)
     }
+}
+
+/// Whether `offset` is one of the 256 colours.
+fn in_palette(offset: u32) -> bool {
+    (reg::PALETTE..reg::PALETTE + 256 * 4).contains(&offset)
 }
 
 /// Whether `offset` falls in the 4-byte-aligned slot starting at `base`.
@@ -810,6 +841,21 @@ mod tests {
     // ---- hostile input: framebuffer past the end of VRAM -------------------
 
     #[test]
+    fn the_right_hand_part_of_a_wider_bitmap_at_the_end_of_vram_is_accepted() {
+        let modes = [ModeDescriptor {
+            width: 16,
+            height: 4,
+            format: format::CLUT_8,
+        }];
+        let mut vram = [0u8; 4 * 24];
+        let mut dev = RtgBoard::new(&mut vram, &modes);
+        stage_and_commit(&mut dev, 16, 4, format::CLUT_8, 24, 8);
+        assert_eq!(dev.read(reg::STATUS + 3), status::APPLIED);
+        stage_and_commit(&mut dev, 16, 4, format::CLUT_8, 24, 9);
+        assert_eq!(dev.read(reg::STATUS + 3), status::REJECTED);
+    }
+
+    #[test]
     fn a_framebuffer_offset_past_the_end_of_vram_is_rejected_cleanly() {
         let mut vram = [0u8; 640 * 480 * 4]; // exactly one frame, no room to spare
         let mut dev = RtgBoard::new(&mut vram, MODES);
@@ -890,6 +936,28 @@ mod tests {
     }
 
     // ---- AUTOCONFIG identity -------------------------------------------------
+
+    #[test]
+    fn the_palette_keeps_colours_across_a_commit_and_not_across_a_reset() {
+        let modes = [ModeDescriptor {
+            width: 16,
+            height: 4,
+            format: format::CLUT_8,
+        }];
+        let mut vram = [0u8; 64];
+        let mut dev = RtgBoard::new(&mut vram, &modes);
+        write_u32(&mut dev, reg::PALETTE, 0xFF11_2233);
+        write_u32(&mut dev, reg::PALETTE + 255 * 4, 0x00AA_BBCC);
+        stage_and_commit(&mut dev, 16, 4, format::CLUT_8, 16, 0);
+        assert_eq!(dev.read(reg::STATUS + 3), status::APPLIED);
+        assert_eq!(dev.palette()[0], 0x0011_2233, "the top byte is no colour");
+        assert_eq!(read_u32(&dev, reg::PALETTE + 255 * 4), 0x00AA_BBCC);
+        assert_eq!(dev.palette()[1..255], [0; 254]);
+        write_u32(&mut dev, reg::PALETTE + 256 * 4, 0xFFFF_FFFF);
+        assert_eq!(read_u32(&dev, reg::PALETTE + 256 * 4), 0, "past the end");
+        dev.reset();
+        assert_eq!(dev.palette(), &[0; 256]);
+    }
 
     #[test]
     fn board_spec_carries_a_distinct_product_and_no_diagarea_yet() {

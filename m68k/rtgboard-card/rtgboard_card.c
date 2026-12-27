@@ -63,10 +63,10 @@ struct ExpansionBase *ExpansionBase;
 /* ---- identity ------------------------------------------------------------ */
 
 const char LibName[] = "rtgboard.card";
-static const char LibIdString[] = "$VER: rtgboard.card 0.2 (15.09.2026)\r\n";
+static const char LibIdString[] = "$VER: rtgboard.card 0.3 (27.12.2026)\r\n";
 
 #define LIBVERSION  0
-#define LIBREVISION 2
+#define LIBREVISION 3
 
 /* ---- register accessors (design note A) -----------------------------------
  * volatile accessors over bi->RegisterBase -- see the file-top comment for
@@ -94,15 +94,12 @@ static inline void rtg_reg_write8(struct BoardInfo *bi, ULONG off, UBYTE val)
     *(volatile UBYTE *)(bi->RegisterBase + off + 3) = val;
 }
 
-/* Shared by SetGC (stages the board's own SET_STRIDE) and
- * CalculateBytesPerRow (answers P96's own bytes-per-row query) -- one
- * formula, so the two can never disagree about this board's one real
- * format's row size. docs/rtgboard-protocol.md SS5 warns stride is not
- * generally derivable from width alone; for RTG_FMT_RGB_565 specifically
- * it simply is (2 bytes/pixel, no padding this driver ever requests). */
-static UWORD rtg_row_bytes_565(UWORD width)
+/* Shared by SetGC/SetPanning (the board's SET_STRIDE) and
+ * CalculateBytesPerRow (P96's own query), so that they agree. This driver
+ * never asks for padding. */
+static UWORD rtg_row_bytes(UWORD width, BOOL clut)
 {
-    return (UWORD)(width * 2);
+    return clut ? width : (UWORD)(width * 2);
 }
 
 /* CalculateBytesPerRow's ModeInfo/height parameters exist from P96 3.3.1+
@@ -228,15 +225,19 @@ static BOOL RtgSetSwitch(struct BoardInfo *bi __asm("a0"),
     return TRUE;
 }
 
-/* No palette/DAC hardware by design (docs/rtgboard-protocol.md SS11) --
- * this board only ever advertises RGBFF_R5G6B5 (direct colour), never
- * RGBFF_CLUT, so these are never meaningfully called; kept as real, empty
- * stubs anyway (never leave a driver-owned vector NULL). */
+/* bi->CLUT is P96's; its components have bi->BitsPerCannon (8) bits. */
 static void RtgSetColorArray(struct BoardInfo *bi __asm("a0"),
                              UWORD start __asm("d0"),
                              UWORD count __asm("d1"))
 {
-    (void)bi; (void)start; (void)count;
+    ULONG i, end = (ULONG)start + count;
+
+    if (!(bi->RGBFormats & RGBFF_CLUT))
+        return;
+    for (i = start; i < end && i < 256; i++)
+        rtg_reg_write32(bi, RTG_REG_PALETTE + 4 * i,
+                        ((ULONG)bi->CLUT[i].Red << 16) |
+                        ((ULONG)bi->CLUT[i].Green << 8) | bi->CLUT[i].Blue);
 }
 
 static void RtgSetDAC(struct BoardInfo *bi __asm("a0"),
@@ -260,17 +261,19 @@ static void RtgSetGC(struct BoardInfo *bi __asm("a0"),
 {
     ULONG stride;
     UBYTE status;
+    BOOL clut;
 
     (void)border;
 
     if (!mi || mi->Width == 0 || mi->Height == 0)
         return;
 
-    stride = rtg_row_bytes_565(mi->Width);
+    clut = mi->Depth <= 8;
+    stride = rtg_row_bytes(mi->Width, clut);
 
     rtg_reg_write32(bi, RTG_REG_SET_WIDTH, mi->Width);
     rtg_reg_write32(bi, RTG_REG_SET_HEIGHT, mi->Height);
-    rtg_reg_write8(bi, RTG_REG_SET_FORMAT, RTG_FMT_RGB_565);
+    rtg_reg_write8(bi, RTG_REG_SET_FORMAT, clut ? RTG_FMT_CLUT_8 : RTG_FMT_RGB_565);
     rtg_reg_write32(bi, RTG_REG_SET_STRIDE, stride);
     rtg_reg_write32(bi, RTG_REG_SET_FB_OFFSET,
                     rtg_reg_read32(bi, RTG_REG_CUR_FB_OFFSET));
@@ -280,10 +283,10 @@ static void RtgSetGC(struct BoardInfo *bi __asm("a0"),
 
     if (status & RTG_STATUS_APPLIED)
         KPrintF((CONST_STRPTR)"rtgboard: SetGC %ldx%ld committed: "
-                "APPLIED\n", (LONG)mi->Width, (LONG)mi->Height);
+                "APPLIED, depth %ld\n", (LONG)mi->Width, (LONG)mi->Height, (LONG)mi->Depth);
     else
         KPrintF((CONST_STRPTR)"rtgboard: SetGC %ldx%ld committed: "
-                "REJECTED\n", (LONG)mi->Width, (LONG)mi->Height);
+                "REJECTED, depth %ld\n", (LONG)mi->Width, (LONG)mi->Height, (LONG)mi->Depth);
 
     rtg_reg_write8(bi, RTG_REG_STATUS, 0xFF);
 }
@@ -300,8 +303,8 @@ static void RtgSetGC(struct BoardInfo *bi __asm("a0"),
  * unused here for the same reason amirfb leaves it unused.
  *
  * Design note D: no driver-side shadow of the current mode -- CUR_WIDTH/
- * HEIGHT/FORMAT/STRIDE are read fresh from the board and re-committed
- * with the new offset. Valid only because SetGC precedes SetPanning
+ * HEIGHT/FORMAT are read fresh from the board and re-committed
+ * with the bitmap's stride and the new offset. Valid only because SetGC precedes SetPanning
  * within one activation (amirfb confirmed this live, 2026-08-11) -- if
  * CUR_FORMAT reads RTG_FMT_INVALID (nothing has ever been committed),
  * there is nothing to re-commit against, so just store the offset and
@@ -315,11 +318,11 @@ static void RtgSetPanning(struct BoardInfo *bi __asm("a0"),
                           RGBFTYPE format __asm("d7"))
 {
     UBYTE cur_format;
-    ULONG cur_width, cur_height, cur_stride;
-    ULONG offset, frame_bytes;
+    ULONG offset, stride;
     UBYTE status;
+    BOOL clut;
 
-    (void)max_x; (void)width; (void)format;
+    (void)max_x; (void)format;
 
     /* Documented driver obligation: copy d1/d2 into bi->XOffset/YOffset,
      * or sprite positioning breaks (p96-driver-development skill,
@@ -352,30 +355,24 @@ static void RtgSetPanning(struct BoardInfo *bi __asm("a0"),
         return;
     }
     offset = (ULONG)(memory - bi->MemoryBase);
-    if (offset >= bi->MemorySize) {
-        KPrintF((CONST_STRPTR)"rtgboard: SetPanning: bitmap offset 0x%lx "
-                "is outside this board's %ld-byte VRAM -- not "
-                "committing\n", offset, (LONG)bi->MemorySize);
+    if (offset >= bi->MemorySize || xoffset < 0 || yoffset < 0) {
+        KPrintF((CONST_STRPTR)"rtgboard: SetPanning: bitmap offset 0x%lx, "
+                "x %ld, y %ld is outside this board's %ld-byte VRAM -- not "
+                "committing\n", offset, (LONG)xoffset, (LONG)yoffset,
+                (LONG)bi->MemorySize);
         return;
     }
 
-    cur_width  = rtg_reg_read32(bi, RTG_REG_CUR_WIDTH);
-    cur_height = rtg_reg_read32(bi, RTG_REG_CUR_HEIGHT);
-    cur_stride = rtg_reg_read32(bi, RTG_REG_CUR_STRIDE);
-    frame_bytes = cur_height * cur_stride;
+    /* The bitmap can be larger than the mode: `width` is the bitmap's, and
+     * so is the stride. COMMIT checks that the picture is within VRAM. */
+    clut = cur_format == RTG_FMT_CLUT_8;
+    stride = rtg_row_bytes(width, clut);
+    offset += (ULONG)yoffset * stride + rtg_row_bytes((UWORD)xoffset, clut);
 
-    if (frame_bytes > bi->MemorySize - offset) {
-        KPrintF((CONST_STRPTR)"rtgboard: SetPanning: bitmap at offset "
-                "0x%lx (%ld bytes) runs past this board's %ld-byte VRAM "
-                "-- not committing\n",
-                offset, (LONG)frame_bytes, (LONG)bi->MemorySize);
-        return;
-    }
-
-    rtg_reg_write32(bi, RTG_REG_SET_WIDTH, cur_width);
-    rtg_reg_write32(bi, RTG_REG_SET_HEIGHT, cur_height);
+    rtg_reg_write32(bi, RTG_REG_SET_WIDTH, rtg_reg_read32(bi, RTG_REG_CUR_WIDTH));
+    rtg_reg_write32(bi, RTG_REG_SET_HEIGHT, rtg_reg_read32(bi, RTG_REG_CUR_HEIGHT));
     rtg_reg_write8(bi, RTG_REG_SET_FORMAT, cur_format);
-    rtg_reg_write32(bi, RTG_REG_SET_STRIDE, cur_stride);
+    rtg_reg_write32(bi, RTG_REG_SET_STRIDE, stride);
     rtg_reg_write32(bi, RTG_REG_SET_FB_OFFSET, offset);
 
     rtg_reg_write8(bi, RTG_REG_COMMIT, 1);
@@ -395,46 +392,19 @@ static void RtgSetPanning(struct BoardInfo *bi __asm("a0"),
  * width", CalculateBytesPerRow is a driver's own formula, never assumed
  * width*bpp by the board) -- real logic, not a stub.
  *
- * Version-gated oversized-displayable-bitmap refusal, exactly like
- * amirfb's issue-#64 logic: this board cannot pan (design note D has no
- * panning concept beyond a single re-committed offset), so a virtual
- * desktop/autoscroll bitmap bigger than its mode would need SetPanning to
- * scroll within it -- and this board's own COMMIT (docs/rtgboard-
- * protocol.md SS7 check 1) refuses any (width, height, format) that isn't
- * an exact catalog entry anyway, so such a bitmap could never actually be
- * displayed. Refusing it here, at allocation time, fails the open
- * cleanly instead of letting P96 build a bitmap this board will only
- * reject later. Gated on bi->CardData[0] (rtg.library's lib_Version,
- * captured in InitCard) the same way amirfb gates its own copy of this
- * logic -- see RTG_VERSION_CBPR_HAS_MODEINFO's own comment above. */
+ * A bitmap larger than its mode is welcome, as SetPanning can show any part
+ * of it. P96 needs that for FakeNativeModes: it asks for 640x481 for a low
+ * resolution screen on the 640x480 mode, and an interlaced PAL screen has
+ * 512 lines. Refused, the screen opens outside the card and is not seen. */
 static UWORD RtgCalculateBytesPerRow(struct BoardInfo *bi __asm("a0"),
                                      UWORD width __asm("d0"),
                                      UWORD height_331 __asm("d1"),
                                      struct ModeInfo *mi __asm("a1"),
                                      RGBFTYPE format __asm("d7"))
 {
-    if (bi->CardData[0] >= RTG_VERSION_CBPR_HAS_MODEINFO && mi) {
-        if (width > mi->Width || height_331 > mi->Height) {
-            KPrintF((CONST_STRPTR)"rtgboard: CalculateBytesPerRow: "
-                    "refusing oversized displayable bitmap %ldx%ld on "
-                    "%ldx%ld mode (virtual desktop unsupported -- this "
-                    "board's COMMIT would refuse it anyway)\n",
-                    (LONG)width, (LONG)height_331,
-                    (LONG)mi->Width, (LONG)mi->Height);
-            return 0;
-        }
-    }
+    (void)bi; (void)height_331; (void)mi;
 
-    /* Switch on format for robustness (amirfb does the same): this board
-     * only ever advertises RGBFF_R5G6B5, so RGBFB_CLUT is never actually
-     * requested, but a wrong answer here breaks geometry silently if P96
-     * ever asks anyway. */
-    switch (format) {
-    case RGBFB_CLUT:
-        return width;
-    default:
-        return rtg_row_bytes_565(width);
-    }
+    return rtg_row_bytes(width, format == RGBFB_CLUT);
 }
 
 /* No alignment requirement (BIF_NEEDSALIGNMENT is not set) -- identity. */
@@ -447,8 +417,7 @@ static APTR RtgCalculateMemory(struct BoardInfo *bi __asm("a0"),
     return memory;
 }
 
-/* One format, no real hardware mode-mixing constraint -- always report
- * the same RGBFormats this board advertises everywhere else. */
+/* The formats can be mixed in memory as they come. */
 static ULONG RtgGetCompatibleFormats(struct BoardInfo *bi __asm("a0"),
                                      RGBFTYPE format __asm("d7"))
 {
@@ -652,7 +621,7 @@ static void RtgSetSplitPosition(struct BoardInfo *bi __asm("a0"),
 }
 
 /* Only meaningful for boards that switch VRAM access mode per format;
- * this board has exactly one format and one allocation pool to reinit. */
+ * this board has one access mode and one allocation pool. */
 static void RtgReInitMemory(struct BoardInfo *bi __asm("a0"),
                            RGBFTYPE format __asm("d7"))
 {
@@ -672,11 +641,26 @@ static APTR RtgAllocCardMemAbs(struct BoardInfo *bi __asm("a0"),
 
 /* ---- InitCard ----------------------------------------------------------- */
 
+static BOOL has_clut_mode(struct BoardInfo *bi)
+{
+    ULONG i, count = rtg_reg_read32(bi, RTG_REG_MODE_COUNT);
+
+    for (i = 0; i < count && i < 256; i++) { /* MODE_INDEX is a byte */
+        rtg_reg_write8(bi, RTG_REG_MODE_INDEX, (UBYTE)i);
+        if (rtg_reg_read8(bi, RTG_REG_MODE_FORMAT) == RTG_FMT_CLUT_8 &&
+            rtg_reg_read32(bi, RTG_REG_MODE_WIDTH) == RTG_BLESSED_WIDTH &&
+            rtg_reg_read32(bi, RTG_REG_MODE_HEIGHT) == RTG_BLESSED_HEIGHT)
+            return TRUE;
+    }
+    return FALSE;
+}
+
 static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
                      STRPTR *toolTypes __asm("a1"),
                      struct CardBase *base __asm("a6"))
 {
     int i;
+    BOOL clut;
     UWORD rtg_version = 0;
 
     (void)toolTypes;
@@ -738,11 +722,11 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
     bi->ChipFlags     = 0;
     bi->CardFlags     = 0;
 
-    /* One blessed mode, one format: RGB_565 (RGBFB_R5G6B5). No CLUT (this
-     * board has no palette registers, docs/rtgboard-protocol.md SS11), no
+    /* RGB_565, and CLUT if the board's catalog has a mode with a palette. No
      * 32bpp yet. */
-    bi->RGBFormats     = RGBFF_R5G6B5;
-    bi->SoftSpriteFlags = RGBFF_R5G6B5;
+    clut = has_clut_mode(bi);
+    bi->RGBFormats      = RGBFF_R5G6B5 | (clut ? RGBFF_CLUT : 0);
+    bi->SoftSpriteFlags = bi->RGBFormats;
 
     for (i = 0; i < MAXMODES; i++) {
         bi->MaxHorValue[i]      = 0;
@@ -756,20 +740,20 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
      * which must exceed the displayable MaxHorResolution/MaxVerResolution
      * -- a nominal ~5% overhead for sync/blanking, not a real CRTC total
      * since this board has no real CRTC (amirfb's own reasoning, same
-     * +40/+28 nominal figures). Only HICOLOR is populated: the one
-     * blessed mode is 16bpp, nothing else is supported. */
-    bi->MaxHorValue[HICOLOR]      = RTG_BLESSED_WIDTH + 40;
-    bi->MaxVerValue[HICOLOR]      = RTG_BLESSED_HEIGHT + 28;
-    bi->MaxHorResolution[HICOLOR] = RTG_BLESSED_WIDTH;
-    bi->MaxVerResolution[HICOLOR] = RTG_BLESSED_HEIGHT;
-    bi->PixelClockCount[HICOLOR]  = 1;
+     * +40/+28 nominal figures). */
+    for (i = clut ? CHUNKY : HICOLOR; i <= HICOLOR; i++) {
+        bi->MaxHorValue[i]      = RTG_BLESSED_WIDTH + 40;
+        bi->MaxVerValue[i]      = RTG_BLESSED_HEIGHT + 28;
+        bi->MaxHorResolution[i] = RTG_BLESSED_WIDTH;
+        bi->MaxVerResolution[i] = RTG_BLESSED_HEIGHT;
+        bi->PixelClockCount[i]  = 1;
+    }
 
-    /* Bound so Picasso96Mode can't generate a mode this board doesn't
-     * support (amirfb issue #45/#48: left unset, these default to
-     * 4096x4096 and a "create all the modes" tool then generates a huge,
-     * useless settings file). */
-    bi->MaxBMWidth  = RTG_BLESSED_WIDTH;
-    bi->MaxBMHeight = RTG_BLESSED_HEIGHT;
+    /* The largest bitmap: SetPanning shows a part of one larger than the
+     * mode. Left unset it is 4096x4096, and a "create all the modes" tool
+     * then makes a huge settings file (amirfb issue #45/#48). */
+    bi->MaxBMWidth  = RTG_MAX_BITMAP;
+    bi->MaxBMHeight = RTG_MAX_BITMAP;
 
     bi->MaxMemorySize = bi->MemorySize;
     bi->MaxChunkSize  = bi->MemorySize;
