@@ -1516,13 +1516,14 @@ translations know it.
 **The MMU must know these addresses.** The first version read back everything that it wrote, and nothing of it arrived.
 `68040.library` maps exec's memory and the boards in `expansion.library`'s list. All other addresses had one 4 KB page of RAM
 in common. So the library adds a `ConfigDev` for each range (manufacturer `0x07DB`, product 11, which no board has). That is in time if
-the library comes from the board's ROM, before `SetPatch`. Loaded from disk after `68040.library` it would be too late.
+the library comes from the board's ROM, before `SetPatch`. Loaded from disk after `68040.library` it would be too late, so
+then it does not ask for such places: BARs of up to 8 MB go through slices, larger ones have no address, and it says so.
 
 ```sh
 scripts/test-q35-big-bars.sh                      # also ARCH=aarch64 ACCEL=hvf
 ```
 
-It has a VGA with 256 MB below 4 GiB and an NVMe controller with 1 GB above. `PCIEProbe MEMORY` writes to both ends of each, and
+It has a VGA with 256 MB below 4 GiB and an NVMe controller with 1 GB above. `PCIEProbe MEMORY` writes to both ends of each prefetchable BAR of 16 MB or more, and
 QEMU's monitor has to find the same bytes at the PCI address. That is what counts, as the paragraph above shows.
 
 **Speed:** 4 MB in longs to the VGA's memory take 0.04 s on ARM with hvf, about 100 MB/s, and 0.9 s with QEMU's emulated x86.

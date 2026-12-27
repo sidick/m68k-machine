@@ -372,8 +372,9 @@ static int display(void)
     return RETURN_OK;
 }
 
-/* `PCIEProbe MEMORY`: write to both ends of every BAR of 16 MB or more that is memory, read it
- * back, and time writes. The test looks at the same bytes from the PC's side. */
+/* `PCIEProbe MEMORY`: write to both ends of every prefetchable BAR of 16 MB or more, read it
+ * back, and time writes. The test looks at the same bytes from the PC's side. Only prefetchable ones are
+ * memory: a graphics card can have 16 MB of registers. It destroys what is there, such as a picture. */
 #define BIG_BAR 0x1000000UL
 #define SPEED_BYTES 0x400000UL
 
@@ -391,6 +392,8 @@ static int memory(void)
                                          PRM_MemoryAddr3, PRM_MemoryAddr4, PRM_MemoryAddr5 };
     static const ULONG size_tag[] = { PRM_MemorySize0, PRM_MemorySize1, PRM_MemorySize2,
                                       PRM_MemorySize3, PRM_MemorySize4, PRM_MemorySize5 };
+    static const ULONG flags_tag[] = { PRM_MemoryFlags0, PRM_MemoryFlags1, PRM_MemoryFlags2,
+                                       PRM_MemoryFlags3, PRM_MemoryFlags4, PRM_MemoryFlags5 };
     struct pci_dev *card = NULL;
     ULONG found = 0;
 
@@ -401,13 +404,14 @@ static int memory(void)
         int b;
 
         for (b = 0; b < 6; b++) {
-            ULONG at = 0, size = 0, i, ticks;
+            ULONG at = 0, size = 0, flags = 0, i, ticks;
             struct TagItem where[] = { { address_tag[b], (ULONG)&at },
-                                       { size_tag[b], (ULONG)&size }, { TAG_DONE, 0 } };
+                                       { size_tag[b], (ULONG)&size },
+                                       { flags_tag[b], (ULONG)&flags }, { TAG_DONE, 0 } };
             volatile ULONG *first, *last;
 
             GetBoardAttrsA(card, where);
-            if (size < BIG_BAR)
+            if (size < BIG_BAR || (flags & 9) != 8) /* bit 0: ports, 3: prefetchable */
                 continue;
             if (!at) {
                 KPrintF((CONST_STRPTR)"PCIEPROBE memory: FAIL %04lx:%04lx BAR%ld of "

@@ -472,6 +472,12 @@ pub fn build_page_table(
         pages[page] = rom_type;
     }
 
+    // What the guest has of PCI memory outside the `pcibridge` board (`machine_core::pcidirect`) comes
+    // and goes without a board, so all of its space is the bus's to answer.
+    if bus.pcibridge().is_some() {
+        pages[page_of(machine_core::pcidirect::BASE)..].fill(PageType::Io);
+    }
+
     // AUTOCONFIG-placed boards: iterate every configured slot, never
     // a constant. The board whose base matches
     // `bus.fast_ram_window()` is fast RAM; every other placed board

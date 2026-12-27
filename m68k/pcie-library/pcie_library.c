@@ -697,9 +697,16 @@ static void map_bars_direct(struct PcieShared *sh)
 
 static void map_bars(struct PcieShared *sh)
 {
-    /* The aperture then takes what has no address yet, which only slices do. */
-    if (sh->sliced && (sh->features & PCIB_FEAT_DIRECT))
-        map_bars_direct(sh);
+    /* The aperture then takes what has no address yet, which only slices do. Not if
+     * this library was loaded from a disk (the board's ROM has no segment list): 68040.library can have
+     * set up the MMU by then, see announce(). */
+    if (sh->sliced && (sh->features & PCIB_FEAT_DIRECT)) {
+        if (!sh->seglist)
+            map_bars_direct(sh);
+        else
+            dbg("pcie.library: loaded from a disk, so large BARs go through "
+                "the aperture or nowhere\n");
+    }
     if (sh->sliced)
         map_bars_sliced(sh);
     else

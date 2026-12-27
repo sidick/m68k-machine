@@ -819,6 +819,50 @@ mod direct_map_differential {
         }
     }
 
+    /// PCI memory outside the `pcibridge` board has no placement for the page table to go by.
+    #[test]
+    fn pci_memory_outside_the_board_is_not_open_bus_with_the_direct_map() {
+        use machine_core::pci::{AccessWidth, Bdf, PciBackend};
+        use machine_core::pcibridge::{direct_op, reg};
+
+        /// One long of memory, at every address.
+        struct Memory(u32);
+        impl PciBackend for Memory {
+            fn config_read(&mut self, _: Bdf, _: u16, _: AccessWidth) -> u32 {
+                u32::MAX
+            }
+            fn config_write(&mut self, _: Bdf, _: u16, _: AccessWidth, _: u32) {}
+            fn reset(&mut self) {}
+            fn mem_read(&mut self, _: u64, _: AccessWidth) -> u32 {
+                self.0
+            }
+            fn mem_write(&mut self, _: u64, _: AccessWidth, value: u32) {
+                self.0 = value;
+            }
+        }
+        let rom = synthetic_rom();
+        let mut memory = Memory(0);
+        let mut chip = ShmRegion::create(CHIP_RAM_SIZE).unwrap();
+        let mut fast = ShmRegion::create(FAST_LEN).unwrap();
+        let Bus(machine, ..) = direct_bus(&mut chip, &rom, &mut fast);
+        let machine = machine.with_pcibridge(&mut memory);
+        let map = ShmRegion::create(CHIP_RAM_SIZE).unwrap();
+        let map = DirectMap::new(map.fd(), None, &rom, &machine).unwrap();
+        let mut bus = Bus(machine, None, false, None, None, Some(map), None, None);
+        configure(&mut bus);
+        let board = 0x5000_0000;
+        AddressBus::write_byte(&mut bus, AUTOCONFIG_BASE + ec::Z3_BASEADDRESS, 0x50);
+        AddressBus::write_byte(&mut bus, AUTOCONFIG_BASE + ec::Z3_BASEADDRESS + 1, 0);
+
+        AddressBus::write_long(&mut bus, board + reg::DIRECT_PCI_HIGH, 1);
+        AddressBus::write_long(&mut bus, board + reg::DIRECT_LEN, 0x100_0000);
+        AddressBus::write_byte(&mut bus, board + reg::DIRECT_OP + 3, direct_op::MAP);
+        let at = AddressBus::read_long(&mut bus, board + reg::DIRECT_GUEST);
+        assert_ne!(at, 0);
+        AddressBus::write_long(&mut bus, at + 0xFF_FFFC, 0x1234_5678);
+        assert_eq!(AddressBus::read_long(&mut bus, at), 0x1234_5678);
+    }
+
     fn read_width(plain: &mut Bus, direct: &mut Bus, addr: u32, width: u32) -> (u32, u32) {
         match width {
             1 => (
