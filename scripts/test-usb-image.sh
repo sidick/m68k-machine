@@ -8,6 +8,9 @@
 #
 # CASE=other: no DRIVERS.ROM, and the computer has an Amiga disk of its own, which has to stay as it is
 #             (disk_from = own). FROM=any is the counter-test: then that one is used, and the case fails.
+# CASE=keep:  the settings that keep the Amiga away from the computer's disks (vm/README-USB.TXT, "Disks"), with an
+#             NVMe and a SATA disk that AmigaOS starts from, and then writes to. Not one write may reach them. The
+#             counter-test is CASE=reach: the settings as they come, and then something has to be written there.
 # CASE=ehci:  the stick and the keyboard are on a USB 2.0 controller, which the Amiga has no driver for:
 #             the host has to keep it and serve the disk.
 #
@@ -27,15 +30,19 @@ stop() {
 trap 'stop; rm -rf "$TMP" "$SOCKET"' EXIT
 fail() { echo "FAIL: $1" >&2; tail -5 "$LOG" | cut -c1-160 >&2; exit 1; }
 
+HDF="$TMP/boot.hdf"
+cp nondistribution/m68k-machine.hdf "$HDF"
+printf 'Echo >SYS:done "STICK" "WAS" "HERE"\n' >"$TMP/startup"
+"$XDFTOOL" "$HDF" delete S/Startup-Sequence + write "$TMP/startup" S/Startup-Sequence >/dev/null
 if [ -z "${IMAGE:-}" ]; then
-    HDF="$TMP/boot.hdf"
-    cp nondistribution/m68k-machine.hdf "$HDF"
-    printf 'Echo >SYS:done "STICK" "WAS" "HERE"\n' >"$TMP/startup"
-    "$XDFTOOL" "$HDF" delete S/Startup-Sequence + write "$TMP/startup" S/Startup-Sequence >/dev/null
     drivers=nondistribution/DRIVERS.ROM config=
     if [ "${CASE:-}" = other ]; then
         drivers= config="$TMP/M68K.CFG"
         { cat vm/M68K.CFG; echo "disk_from = ${FROM:-own}"; } >"$config"
+    elif [ "${CASE:-}" = keep ]; then
+        config="$TMP/M68K.CFG"
+        sed -e '/^usb = guest$/d' -e '/^disk = guest$/d' -e 's/^#drivers = no$/drivers = no/' vm/M68K-USB.CFG >"$config"
+        [ "$(grep -c '= guest$' "$config") $(grep -c '^drivers = no$' "$config")" = "0 1" ] || { echo "error: vm/M68K-USB.CFG has changed" >&2; exit 1; }
     fi
     KICKSTART="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}" HDF="$HDF" \
         DRIVERS="$drivers" CONFIG="$config" scripts/build-usb-image.sh
@@ -52,6 +59,11 @@ for arch in ${ONLY:-x86_64 aarch64}; do
         cp nondistribution/m68k-machine.hdf "$TMP/other.hdf"
         more+=(-drive "file=$TMP/other.hdf,if=none,id=other,format=raw" -device virtio-blk-pci,drive=other,bootindex=1)
     fi
+    if [ "${CASE:-}" = keep ] || [ "${CASE:-}" = reach ]; then
+        for bus in nvme sata; do cp "$HDF" "$TMP/$bus.img"; done
+        more+=(-drive "file=$TMP/nvme.img,if=none,id=own-nvme,format=raw" -device nvme,drive=own-nvme,serial=1,bootindex=1
+            -device ich9-ahci,id=own -drive "file=$TMP/sata.img,if=none,id=own-sata,format=raw" -device ide-hd,bus=own.0,drive=own-sata,bootindex=2)
+    fi
     # ARM virt has no display of its own. hvf is for a Mac with an ARM processor.
     [ $arch != aarch64 ] || more+=(-device ramfb)
     accel=
@@ -62,21 +74,46 @@ for arch in ${ONLY:-x86_64 aarch64}; do
         -device usb-kbd,bus=usb.0 -device usb-mouse,bus=usb.0 ${more[@]+"${more[@]}"} \
         -qmp "unix:$SOCKET,server=on,wait=off" >"$LOG" 2>&1 &
     QPID=$!
+    # Reads and writes that QEMU has seen, of the computer's own two disks: "own-nvme 5 0 own-sata 5 0".
+    use() {
+        python3 tools/qmp.py "$SOCKET" 'json:{"execute":"query-blockstats"}' | python3 -c 'import json, sys
+for d in json.load(sys.stdin):
+    if d.get("device", "").startswith("own-"):
+        print(d["device"], d["stats"]["rd_operations"], d["stats"]["wr_operations"], end=" ")' | sed 's/ $//'
+    }
     if [ -n "${SHOT:-}" ]; then
         sleep "${TIMEOUT:-500}"
         python3 tools/qmp.py "$SOCKET" 'json:{"execute":"screendump","arguments":{"filename":"'"$SHOT"'"}}' >/dev/null
-        echo "$arch: $SHOT"
+        echo "$arch: $SHOT; reads and writes: $(use)"
     else
         # Only the image: grep takes half a minute for the zeros after it.
         SIZE=$(wc -c <"$IMAGE") END_AT=$((SECONDS + ${TIMEOUT:-500}))
         written() { python3 -c 'import sys; sys.exit(b"STICK WAS HERE" not in open(sys.argv[1], "rb").read(int(sys.argv[2])))' "$STICK" "$SIZE"; }
         while [ $SECONDS -lt $END_AT ]; do
             ! written || break
+            [ "${CASE:-}" != reach ] || [ $((SECONDS % 5)) != 0 ] || [[ ! "$(use 2>/dev/null)" =~ \ [1-9][0-9]*(\ own|$) ]] || break
             kill -0 "$QPID" 2>/dev/null || break
             sleep 1
         done
+        if [ "${CASE:-}" = reach ]; then
+            seen="$(use)"
+            echo "$arch: reads and writes: $seen"
+            [[ "$seen" =~ \ [1-9][0-9]*(\ own|$) ]] || fail "$arch: nothing was written to the computer's disks"
+            stop
+            wait "$QPID" 2>/dev/null || true
+            QPID=
+            continue
+        fi
         written || fail "$arch: the Amiga wrote nothing to the stick"
-        if [ "${CASE:-}" = other ]; then
+        if [ "${CASE:-}" = keep ]; then
+            sleep 30 # for something late
+            seen="$(use)"
+            echo "$arch: reads and writes: $seen"
+            [[ "$seen" =~ ^own-nvme\ [0-9]+\ 0\ own-sata\ [0-9]+\ 0$ ]] || fail "$arch: the computer's disks were written to"
+            for bus in nvme sata; do cmp -s "$HDF" "$TMP/$bus.img" || fail "$arch: the $bus disk has changed"; done
+            grep -qa "hostblk: unit 0 attached" "$LOG" || fail "$arch: the host did not serve the stick"
+            ! grep -a "boot.modules: .* started" "$LOG" || fail "$arch: a driver was started"
+        elif [ "${CASE:-}" = other ]; then
             cmp -s nondistribution/m68k-machine.hdf "$TMP/other.hdf" || fail "$arch: the other disk was written to"
             grep -qa "left alone (disk_from = own)" "$LOG" || fail "$arch: the other disk was not left alone"
         else
@@ -96,4 +133,5 @@ for arch in ${ONLY:-x86_64 aarch64}; do
     wait "$QPID" 2>/dev/null || true
     QPID=
 done
+[ "${CASE:-}" != reach ] || { echo "AS EXPECTED: with the settings as they come the Amiga writes to the computer's disks"; exit 0; }
 [ -n "${SHOT:-}" ] || echo "ALL PASS: one image, ${ONLY:-x86_64 and aarch64}"
