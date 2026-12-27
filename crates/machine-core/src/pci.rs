@@ -228,6 +228,13 @@ pub trait PciBackend {
     /// or interrupts, whatever it was doing.
     fn reset(&mut self);
 
+    /// The host itself uses this function for now, though the guest sees it
+    /// ([`crate::pcibridge::PciBridge::share_display`]). Nothing the guest does to its
+    /// configuration may stop it, and nor may [`Self::reset`].
+    fn shield(&mut self, function: Option<Bdf>) {
+        let _ = function;
+    }
+
     /// Live `INTA`-`INTD` line levels, bits 0-3 = INTA..INTD, ORed
     /// together across every function behind this backend --
     /// `docs/pcibridge-protocol.md` §8's level-triggered INTx-to-INT2

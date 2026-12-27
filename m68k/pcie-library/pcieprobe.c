@@ -25,6 +25,7 @@
 
 #include <proto/exec.h>
 #include <proto/expansion.h>
+#include <proto/dos.h>
 #include <clib/debug_protos.h>
 
 #include <libraries/pcie.h>
@@ -328,7 +329,50 @@ static ULONG wait_count(ULONG want)
     return g_intx.counter;
 }
 
-int main(void)
+/* `PCIEProbe DISPLAY`: be a display driver for QEMU's standard VGA for ten seconds. It claims the
+ * card, sets a mode of its own, 320x200, and gives the card back in it. */
+static void vga(volatile UBYTE *regs, UWORD index, UWORD value)
+{
+    /* The registers of the Bochs display, 16 bits each and little-endian. */
+    *(volatile UWORD *)(regs + 0x500 + index * 2) =
+        (UWORD)(value << 8 | value >> 8);
+}
+
+static int display(void)
+{
+    struct pci_dev *card;
+    struct Node owner = { 0 };
+    ULONG regs = 0;
+    struct TagItem where[] = { { PRM_MemoryAddr2, (ULONG)&regs }, { TAG_DONE, 0 } };
+    struct TagItem claim[] = { { PRM_BoardOwner, (ULONG)&owner }, { TAG_DONE, 0 } };
+
+    PCIEBase = OpenLibrary((CONST_STRPTR)"pcie.library", 3);
+    if (!PCIEBase)
+        return fail_result();
+    owner.ln_Name = (char *)"PCIEProbe";
+    card = pci_find_device(0x1234, 0x1111, NULL);
+    if (!card || GetBoardAttrsA(card, where) != 1 || !regs ||
+        !SetBoardAttrsA(card, claim)) {
+        KPrintF((CONST_STRPTR)"PCIEPROBE display: FAIL card $%08lx "
+                "registers $%08lx\n", (ULONG)card, regs);
+        CloseLibrary(PCIEBase);
+        return fail_result();
+    }
+    vga((volatile UBYTE *)regs, 4, 0);
+    vga((volatile UBYTE *)regs, 1, 320);
+    vga((volatile UBYTE *)regs, 2, 200);
+    vga((volatile UBYTE *)regs, 3, 32);
+    vga((volatile UBYTE *)regs, 4, 0x41);
+    KPrintF((CONST_STRPTR)"PCIEPROBE display: claimed\n");
+    Delay(500);
+    claim[0].ti_Data = 0;
+    SetBoardAttrsA(card, claim);
+    KPrintF((CONST_STRPTR)"PCIEPROBE display: released\n");
+    CloseLibrary(PCIEBase);
+    return RETURN_OK;
+}
+
+int main(int argc, char **argv)
 {
     BOOL forgot;
     struct pci_dev *board, *net;
@@ -337,6 +381,9 @@ int main(void)
     ULONG memaddr0 = 0, memsize0 = 0, memflags0 = 0xFF;
     ULONG pci_addr;
     struct ConfigDev *cd = NULL;
+
+    if (argc > 1 && argv[1][0] == 'D')
+        return display();
 
     /* ---- 0: the host, read raw (harness step). --------------------- */
     ExpansionBase = (struct ExpansionBase *)

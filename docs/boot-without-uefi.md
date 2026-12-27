@@ -73,7 +73,7 @@ this board from a 64-bit UEFI too, for tests.
 | `interrupts = lines` | Every card is taken for one older than PCI 2.3 |
 | `fast_ram = board` | A Zorro board. `xhci.device` and `nvme.device` do not work with that (`docs/pcie-library.md` §15), so not from the stick |
 
-`interactive = yes`, `disk = guest`, `usb = guest`, `ps2 = guest` and `pci = pcie` are how it always is. `disk_from` is for the UEFI board, which reads the same file, and is only noted. The last line for `disk` counts, as there: if that is not `guest`, or there is none, a warning says that the Amiga has all disks. Anything else is named
+`interactive = yes`, `disk = guest`, `usb = guest`, `ps2 = guest` and `pci = pcie` are how it always is. `disk_from` is for the UEFI board, which reads the same file, and is only noted. `display = guest` is not there yet. The last line for `disk` counts, as there: if that is not `guest`, or there is none, a warning says that the Amiga has all disks. Anything else is named
 on the screen as not done, which holds the start for 10 seconds.
 
 ## 6. Interrupts

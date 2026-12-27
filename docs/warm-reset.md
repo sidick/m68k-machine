@@ -40,7 +40,7 @@ On real ECAM, bus mastering and INTx are taken from every function the guest was
 bits 2 and 10). From then on none of them writes to memory or interrupts. Without that, a
 network card would go on writing received frames to RAM that the next boot has given to something
 else, and an interrupt nobody serves would hold a shared line. Bridges and the
-functions the host keeps for itself are not touched.
+functions the host keeps for itself are not touched. Nor is the display's, unless a driver has claimed it; then the board has it back (`pcie-library.md` §14.8).
 
 The UEFI board splits the bus like that only in interactive mode. In the other one, which is for
 tests, firmware can be driving any function, the one behind the guest's `hostblk` included. So

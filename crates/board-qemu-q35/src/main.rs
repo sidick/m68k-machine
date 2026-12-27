@@ -45,6 +45,7 @@ use core::fmt::Write;
 use board_cpu::paced::{self, Host};
 use board_cpu::{Bus, Cpu, Exit, Storage};
 use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicBool, Ordering};
 use machine_core::clock::TimeSource;
 use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::render::Renderer;
@@ -156,15 +157,21 @@ impl Write for Serial {
     }
 }
 
+/// Whether a driver of the guest's has the display, and firmware's console would still draw on it.
+static DISPLAY_GIVEN: AtomicBool = AtomicBool::new(false);
+
 /// Print one line to both the UEFI console and COM1 serial.
 ///
 /// The UEFI console write is best-effort: if it fails (no console attached,
 /// e.g. `-display none` without a virtual GPU) the banner still reaches
 /// serial, which is what CI actually checks.
 fn print_line(line: &str) {
-    uefi::system::with_stdout(|stdout| {
-        let _ = writeln!(stdout, "{line}");
-    });
+    // Firmware's console draws on the display, which can be the guest's.
+    if !DISPLAY_GIVEN.load(Ordering::Relaxed) {
+        uefi::system::with_stdout(|stdout| {
+            let _ = writeln!(stdout, "{line}");
+        });
+    }
     let _ = writeln!(Serial, "{line}");
 }
 
@@ -808,6 +815,8 @@ fn boot_guest(
         });
     }
 
+    // `display = guest`: the card the board draws on, for a driver to claim.
+    let mut shared_display: Option<pci::SharedDisplay> = None;
     // Interactive: the guest gets only what the host is not using. Every
     // GOP handle is logged with the PCI function behind it, since which
     // display the board presents on decides what the guest may have.
@@ -885,12 +894,43 @@ fn boot_guest(
                     }
                 ));
             }
-            in_use.extend(shown);
-            if on_all {
-                in_use.extend(displays);
+            if cfg.guest_display {
+                let mut cards: Vec<_> = (displays.iter())
+                    .filter_map(|&h| pci::pci_function_behind(h))
+                    .collect();
+                cards.sort_unstable_by_key(|b| (b.bus, b.device, b.function));
+                cards.dedup();
+                // The board would stop drawing on this one too.
+                let elsewhere = (displays.iter())
+                    .any(|&h| pci::is_a_device(h) && pci::pci_function_behind(h).is_none());
+                let why = match cards[..] {
+                    _ if cfg.prometheus => "only pci = pcie has the calls for it",
+                    [_, ..] if elsewhere => "there is another display, which is not on PCI",
+                    [] => "it is not on PCI",
+                    [bdf] => {
+                        shared_display = pci::SharedDisplay::new(host, bdf);
+                        "firmware has no handle for its card"
+                    }
+                    // Nothing says which of them the user looks at.
+                    _ => "there are several cards with one",
+                };
+                if shared_display.is_none() {
+                    print_line(&format!("display = guest: NOT done, as {why}"));
+                }
+            }
+            if shared_display.is_none() {
+                in_use.extend(shown);
+                if on_all {
+                    in_use.extend(displays);
+                }
             }
             let disk = disk.map(pci::pci_function_behind);
-            let split = pci::hand_over(host, &in_use, cfg.old_cards);
+            let split = pci::hand_over(
+                host,
+                &in_use,
+                cfg.old_cards,
+                shared_display.as_ref().map(|d| d.bdf),
+            );
             // Firmware's keyboard is on these. One that the guest did not get after all must
             // not be left with nobody: its driver may be stopped, or half stopped.
             usb.sort_unstable_by_key(|b| (b.bus, b.device, b.function));
@@ -1028,6 +1068,10 @@ fn boot_guest(
                 };
                 machine_bus = machine_bus.with_pcibridge_personality(host, personality);
                 print_line(&format!("pcibridge: {name} attached to the real ECAM bus"));
+                if let (Some(shared), Some(bridge)) = (&shared_display, machine_bus.pcibridge_mut())
+                {
+                    bridge.share_display(shared.bdf);
+                }
                 if !boot_modules.is_empty() {
                     if personality.has_rom() {
                         machine_bus = machine_bus.with_boot_modules(&boot_modules);
@@ -1086,7 +1130,13 @@ fn boot_guest(
     let mut guest_line = GuestLine::new();
     let mut total_instructions: u64 = 0;
     let outcome = if cfg.interactive {
-        run_interactive(&mut cpu, &mut bus, &mut guest_line, &mut total_instructions)
+        run_interactive(
+            &mut cpu,
+            &mut bus,
+            &mut guest_line,
+            &mut total_instructions,
+            shared_display,
+        )
     } else {
         run_bounded(
             &mut cpu,
@@ -1288,6 +1338,7 @@ fn run_interactive(
     bus: &mut Bus,
     guest_line: &mut GuestLine,
     total_instructions: &mut u64,
+    mut shared: Option<pci::SharedDisplay>,
 ) -> BootOutcome {
     let mut display = interactive::Display::open();
     let mut input = interactive::Input::open();
@@ -1308,6 +1359,9 @@ fn run_interactive(
             Exit::Stopped if cpu.all_masked() => return BootOutcome::CleanHalt,
             Exit::Stopped => paced::wait(bus, &mut clock),
             Exit::Trap(trap) => cpu.take(bus, trap),
+        }
+        if let Some(shared) = shared.as_mut() {
+            pass_display(bus, &mut display, shared);
         }
 
         if !overlay_was_cleared && !bus.0.overlay() {
@@ -1337,6 +1391,55 @@ fn run_interactive(
                 bus.0.chipset.intreq,
             ));
         }
+    }
+}
+
+/// Let go of the display for a driver of the guest's that has claimed it, or have it back. The
+/// driver waits for the answer, so nobody else draws when it starts.
+fn pass_display(
+    bus: &mut Bus,
+    display: &mut Option<interactive::Display>,
+    shared: &mut pci::SharedDisplay,
+) {
+    let request = |bus: &mut Bus| bus.0.pcibridge_mut().and_then(|b| b.display_request());
+    let Some(guest) = request(bus) else {
+        return;
+    };
+    let name = format!(
+        "{:02x}:{:02x}.{}",
+        shared.bdf.bus, shared.bdf.device, shared.bdf.function
+    );
+    let done = if guest {
+        print_line(&format!("display: a driver of the guest's claims {name}"));
+        // Its protocol has to be closed before firmware's driver can stop.
+        *display = None;
+        DISPLAY_GIVEN.store(shared.console_draws(), Ordering::Relaxed);
+        let given = shared.give();
+        if given.is_err() {
+            DISPLAY_GIVEN.store(false, Ordering::Relaxed);
+            *display = interactive::Display::open();
+        }
+        print_line(&match given {
+            Ok(how) => format!("display: {name} is the guest's ({how})"),
+            Err(e) => format!("display: {name} is NOT given ({e:?}), the board draws on"),
+        });
+        given.is_ok()
+    } else {
+        let back = shared.take_back();
+        *display = interactive::Display::open();
+        let set = display.as_mut().map(|d| d.restore());
+        DISPLAY_GIVEN.store(false, Ordering::Relaxed);
+        print_line(&match (back, set) {
+            (Ok(()), Some(Ok(()))) => format!("display: {name} is the board's again"),
+            (back, set) => format!(
+                "display: {name} is back, but there may be NO picture (driver {back:?}, mode {set:?})"
+            ),
+        });
+        // The guest's driver is gone, whatever became of the picture.
+        true
+    };
+    if let Some(bridge) = bus.0.pcibridge_mut() {
+        bridge.answer_display(done);
     }
 }
 

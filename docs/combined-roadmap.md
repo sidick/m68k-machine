@@ -30,7 +30,7 @@ Against the definition of "basically usable", per place the machine runs:
 | | Hosted runner (`machine-hosted`) | UEFI board under QEMU, x86-64 and ARM64 | `board-pc` under QEMU (trial, BIOS and UEFI) |
 |---|---|---|---|
 | Unattended boot to a desktop | Yes: Kickstart 3.2.2 to Workbench (the Phase 3 gate) | Yes: AROS to Wanderer from the images; Kickstart 3.2.2 to Workbench; the AmigaOS 3.2 CD from its ISO | Kickstart 3.2.2 to a shell from the Amiga's disk, the AmigaOS 3.2 CD to its desktop, and AROS to Wanderer |
-| RTG | Yes (`rtgboard` + our P96 `.card`) | `virtiogfx.card` on QEMU's virtio-gpu, on that card's own screen. `rtgboard` is not attached, so none on a real PC | No |
+| RTG | Yes (`rtgboard` + our P96 `.card`) | `virtiogfx.card` on QEMU's virtio-gpu, on that card's own screen, or as the only one. `rtgboard` is not attached, so none on a real PC | No |
 | Keyboard and mouse | Yes (native `input` card) | Yes: the `input` card from virtio-input or firmware, or the Amiga's own USB (`usb.md`) and PS/2 (`ps2.md`, x86) drivers. Firmware has never delivered a pointer event in QEMU, and gives press-only keys | Yes, by the Amiga's own drivers |
 | Storage | Yes (`hostblk`, plus host-side filesystems over `pktport`) | Yes: `hostblk` over UEFI Block I/O, or booting with the Amiga's own drivers from SATA (x86), NVMe, USB and virtio (`boot-modules.md`) | Yes, by the Amiga's own drivers |
 | Network | **Proof of chain only:** there is no backend to a real network (tap/socket `NetBackend` deferred) | Yes: TCP/IP with PrismNet over virtio-net; Realtek and Intel cards pass SANA-II tests | Not tried; the same bus and drivers |
@@ -189,7 +189,7 @@ If bare metal, in order of effort and reuse (original list, annotated):
 In the order that closes the most for the least, with the owner's open decisions kept separate:
 
 1. **Run the try-it image under KVM on a Linux x86 box** (and an ARM one if there is one). Hours, not days; turns "should work" into a proven half of Phase 4's exit, and the same box gives the owed Linux fault-cost number.
-2. **RTG on the UEFI board.** The QEMU route runs (`virtiogfx.card`, above). Left: make the GPU's head the one the user sees, then the native track (attach `rtgboard`, present through GOP), which is what bare metal needs. Closes the last gap to "basically usable" that needs no hardware.
+2. **RTG on the UEFI board.** The QEMU route runs (`virtiogfx.card`, above). The GPU can be the only display since 2026-12-27 (`display = guest`, `pcie-library.md` §14.8). Left: a larger aperture for real cards, native screens beside RTG (`native-screens.md`), and the native track (attach `rtgboard`, present through GOP), which is what bare metal needs. Closes the last gap to "basically usable" that needs no hardware.
 3. **Boot the image on a real PC from USB.** Phase 5's first step as a test; what breaks sets Phase 5's real scope. The one stick has both programs: a PC that can start from UEFI and from its BIOS tries both.
 4. **VFIO and the period-card rig** on an IOMMU-capable x86 box. What had to come first is there: `prometheus.library` on real ECAM, and interrupts on the x86 UEFI board, MSI/MSI-X and the lines of older cards.
 5. **Rock 5B:** the week-one checks, the image under KVM, the image on edk2-rk3588, and the interpreter numbers.

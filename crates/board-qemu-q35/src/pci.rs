@@ -819,6 +819,120 @@ pub fn guest_sees(host: &mut EcamHost, bdf: Bdf) -> bool {
         && host.config_read(bdf, 0, AccessWidth::W16) != 0xFFFF
 }
 
+/// The display that the board draws on through firmware, and that a driver of the guest's may
+/// claim (`docs/pcie-library.md` §14.8).
+pub struct SharedDisplay {
+    pub bdf: Bdf,
+    handle: Handle,
+    /// Its firmware driver talks to it through rings in memory, and waits for the answers. So
+    /// it has to stop before another driver resets the device. Any other card is left as it is:
+    /// its driver does nothing unless called, and to stop it could turn off a screen
+    /// that the next one expects to be on.
+    virtio: bool,
+    /// Its config space in memory.
+    config: u64,
+    /// What firmware had enabled on the function.
+    attributes: uefi_raw::protocol::pci::io::PciIoProtocolAttributes,
+}
+
+impl SharedDisplay {
+    pub fn new(host: &mut EcamHost, bdf: Bdf) -> Option<SharedDisplay> {
+        let handle = boot::find_handles::<PciIo>()
+            .ok()?
+            .into_iter()
+            .find(|&h| pci_location(h) == Some(bdf))?;
+        Some(SharedDisplay {
+            bdf,
+            handle,
+            virtio: host.host_config_read(bdf, 0, AccessWidth::W16) == VENDOR_VIRTIO,
+            config: host.region().base
+                + (u64::from(bdf.bus) << 20
+                    | u64::from(bdf.device) << 15
+                    | u64::from(bdf.function) << 12),
+            attributes: Default::default(),
+        })
+    }
+
+    /// Whether firmware still draws on the card when something is written to its console.
+    pub fn console_draws(&self) -> bool {
+        !self.virtio
+    }
+
+    /// Firmware is to leave the card alone from now on.
+    pub fn give(&mut self) -> Result<&'static str, uefi::Status> {
+        use uefi_raw::protocol::pci::io::PciIoProtocolAttributeOperation as Operation;
+        self.attributes = pci_attributes(self.handle, Operation::GET, Default::default())?;
+        if !self.virtio {
+            return Ok("firmware's driver is not called any more");
+        }
+        // A driver that stops may turn decoding off. The guest's library has turned it on, and
+        // tells its drivers that it is.
+        let decode = |how| {
+            pci_attributes(
+                self.handle,
+                Operation::ENABLE,
+                uefi_raw::protocol::pci::io::PciIoProtocolAttributes::MEMORY,
+            )
+            .map(|_| how)
+            .inspect_err(|_| {
+                let _ = boot::connect_controller(self.handle, &[], None, true);
+            })
+        };
+        match boot::disconnect_controller(self.handle, None, None) {
+            Ok(()) => decode("firmware's driver disconnected"),
+            Err(e) if e.status() == uefi::Status::NOT_FOUND => decode("no firmware driver"),
+            Err(e) => {
+                // It may have stopped in part.
+                let _ = boot::connect_controller(self.handle, &[], None, true);
+                Err(e.status())
+            }
+        }
+    }
+
+    /// Firmware is to have the card again, in whatever state it is.
+    pub fn take_back(&mut self) -> Result<(), uefi::Status> {
+        use uefi_raw::protocol::pci::io::PciIoProtocolAttributeOperation as Operation;
+        if self.virtio {
+            // One that is a VGA as well shows the last picture of the guest's until then, and
+            // firmware's driver for the VGA does not know.
+            if !super::virtio_input::reset_function(self.config) {
+                print_line("display: the device does not answer to a reset");
+            }
+            return boot::connect_controller(self.handle, &[], None, true).map_err(|e| e.status());
+        }
+        pci_attributes(self.handle, Operation::ENABLE, self.attributes).map(|_| ())
+    }
+}
+
+/// Firmware's own `Attributes` call for a PCI function.
+fn pci_attributes(
+    handle: Handle,
+    operation: uefi_raw::protocol::pci::io::PciIoProtocolAttributeOperation,
+    attributes: uefi_raw::protocol::pci::io::PciIoProtocolAttributes,
+) -> Result<uefi_raw::protocol::pci::io::PciIoProtocolAttributes, uefi::Status> {
+    // SAFETY: `GetProtocol`, as in `pci_location`; the protocol is used in this scope only.
+    let mut io = unsafe {
+        boot::open_protocol::<PciIo>(
+            OpenProtocolParams {
+                handle,
+                agent: boot::image_handle(),
+                controller: None,
+            },
+            OpenProtocolAttributes::GetProtocol,
+        )
+    }
+    .map_err(|e| e.status())?;
+    let this: *mut uefi_raw::protocol::pci::io::PciIoProtocol = &mut io.0;
+    let mut result = Default::default();
+    // SAFETY: a valid protocol instance from firmware, and an out-parameter that lives longer.
+    let status = unsafe { ((*this).attributes)(this, operation, attributes, &mut result) };
+    if status.is_success() {
+        Ok(result)
+    } else {
+        Err(status)
+    }
+}
+
 /// Let firmware's drivers have their devices again: `only` that function, or all of them
 /// after a [`hand_over`] that failed halfway. Firmware may have stopped some of a
 /// function's drivers before it refused to stop the last.
@@ -857,7 +971,14 @@ pub fn take_back(only: Option<Bdf>) {
 /// before any further disconnect.
 ///
 /// `old_cards` takes all of the guest's functions for older than PCI 2.3.
-pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> bool {
+///
+/// `shared` is the guest's to see and firmware's to go on with, until a driver claims it.
+pub fn hand_over(
+    host: &mut EcamHost,
+    in_use: &[Handle],
+    old_cards: bool,
+    shared: Option<Bdf>,
+) -> bool {
     /// The one that the guest's libraries start from.
     const GUEST_BUS: u8 = 0;
     host.confine_guest_below(GUEST_BUS);
@@ -1010,6 +1131,13 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
                 print_line(&format!("PCI: {}: bridge, visible read-only", f.name));
                 continue;
             }
+            if shared == Some(f.bdf) {
+                print_line(&format!(
+                    "PCI: {}: the guest's once a driver claims it; the board draws there till then",
+                    f.name
+                ));
+                continue;
+            }
             match disconnect(f.bdf) {
                 Some(what) => print_line(&format!("PCI: {}: the guest's ({what})", f.name)),
                 None if n == 0 => {
@@ -1036,7 +1164,7 @@ pub fn hand_over(host: &mut EcamHost, in_use: &[Handle], old_cards: bool) -> boo
     let guests: Vec<Bdf> = devices
         .iter()
         .flatten()
-        .filter(|f| !f.bridge && !host.is_hidden(f.bdf))
+        .filter(|f| !f.bridge && !host.is_hidden(f.bdf) && shared != Some(f.bdf))
         .map(|f| f.bdf)
         .collect();
     host.open_bridges(|b, behind, state| {

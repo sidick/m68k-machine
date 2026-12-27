@@ -380,6 +380,9 @@ list returns `FALSE`.
   the current owner (silent no-op otherwise).
 - Owner is advisory: it does not stop config or region calls. It is a
   cooperation lock between drivers, as on real Prometheus.
+- With `CLAIMS` in the bridge's `FEATURES`, a new owner is told to the host first
+  (`docs/pcibridge-protocol.md` §8b), and so is the end of one. If the host refuses, `SetBoardAttrsA`
+  and `pci_obtain_card` return `FALSE`, as with a card that has an owner.
 
 ## 6. Config space and port I/O
 
@@ -1308,7 +1311,7 @@ listed the GPU first would make the board keep it, and say so in the log. Since 
 the first is the console splitter, the host keeps every function with a GOP: the splitter
 shows on all of them, and in a real PC the one with the screen is usually behind a root port,
 which is the guest's now. So a guest's GPU needs another display beside it that firmware
-lists as a device, as ARM's `ramfb` is.
+lists as a device, as ARM's `ramfb` is. With `display = guest` it can be the only one (§14.8).
 
 ### 14.4 Real message interrupts on x86
 
@@ -1466,6 +1469,41 @@ Not proven, or not there:
 - **Port I/O by this library.** The bridge has a port window on x86 since 2026-12-25
   (`docs/pcibridge-protocol.md` §5b), and `prometheus.library` uses it. This library
   still leaves I/O BARs alone, and `legacy_io` is 0: no driver for it has needed them.
+
+### 14.8 The display's card, for a driver of the guest's
+
+**Works in QEMU, 2026-12-27; no real card tried.** With `display = guest` in `M68K.CFG` on the UEFI board the guest sees
+the card that the board draws on. The board goes on drawing until a driver claims the card, and has it back after a
+restart. So the boot menu and what comes before Picasso96 are seen as before, on the only screen there is.
+
+```sh
+scripts/build-virtiogfx-card.sh; scripts/patch-virtiogfx-hdf.sh
+scripts/test-q35-display.sh                       # also ARCH=aarch64 ACCEL=hvf, GPU=virtio-vga
+CASE=vga scripts/test-q35-display.sh              # a card whose firmware driver is left alone
+```
+
+- **The claim is the `PRM_BoardOwner` that every such driver sets** before it uses its card: `virtiogfx.card`, `intelgfx.card`,
+  `nvidia.card` and `matrox.card` all do. Nothing in them has to change.
+- **Firmware's driver stays loaded, and is not called any more.** To disconnect it could turn the screen off, and
+  `intelgfx.card` goes on with the mode that firmware has set. Firmware's text console is silent too, as it draws. On ARM the board's log comes
+  by that console, so there it stops until the display is back.
+- **virtio is the exception:** firmware's driver for it waits for answers in rings that are gone once another driver
+  has reset the device. So that one is disconnected at the claim, and connected again afterwards.
+- **To have the card back**, the board enables on the function what firmware had enabled and has firmware set the
+  mode again. In QEMU that repairs a VGA left in 320x200. Whether a real card's firmware driver
+  sets a mode it believes to be set is not known. A virtio device is reset first: `virtio-vga` otherwise shows the guest's last picture.
+- **The library sizes the card's BARs at every start**, while the board draws there. With decoding really off in between,
+  a virtio driver of firmware's would wait for ever. So the bridge's host side does that part at once
+  (`docs/pcibridge-protocol.md` §8b).
+- **One card with a display only.** With several, or another display that is not on PCI, nothing says which one the user looks at, and it is as without the setting.
+- BARs of this card stay where they are, also above 4 GiB (§14.5), as firmware is using them.
+
+**Not there yet:**
+
+- **Room for a real card's memory.** The aperture is 8 MB. `intelgfx.card` and `nvidia.card` have 16 MB of registers,
+  `matrox.card` 16 MB of video memory. By their sources they cannot work without it.
+- **Native screens** after the claim: `docs/native-screens.md`.
+- **`board-pc`**, where firmware is gone already. It would only have to stop drawing, but has nobody to set the mode again.
 
 ## 15. Fast RAM at the address it has in the PC
 

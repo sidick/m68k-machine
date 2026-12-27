@@ -153,52 +153,67 @@ fn bar_base(cfg: u64, bar: u8) -> Option<u64> {
     (base != 0).then_some(base)
 }
 
+/// Where a function's virtio registers are: common, notify and device, 0 for one that is not
+/// there, and the notify multiplier.
+fn registers(cfg: u64) -> Option<(u64, u64, u64, u32)> {
+    let (mut common, mut notify, mut device, mut mult) = (0u64, 0u64, 0u64, 0u32);
+    if rd16(cfg + 6) & 0x10 == 0 {
+        return None; // no capability list
+    }
+    let mut ptr = rd8(cfg + 0x34) & 0xFC;
+    let mut guard = 0;
+    while ptr != 0 && guard < 48 {
+        guard += 1;
+        let c = cfg + ptr as u64;
+        if rd8(c) == 0x09 {
+            let ty = rd8(c + 3);
+            let base = bar_base(cfg, rd8(c + 4));
+            let off = rd32(c + 8) as u64;
+            if let Some(b) = base {
+                match ty {
+                    CAP_COMMON => common = b + off,
+                    CAP_NOTIFY => {
+                        notify = b + off;
+                        mult = rd32(c + 16);
+                    }
+                    CAP_DEVICE => device = b + off,
+                    _ => {}
+                }
+            }
+        }
+        ptr = rd8(c + 1) & 0xFC;
+    }
+    Some((common, notify, device, mult))
+}
+
+/// Whether the device has gone back to its state after power-on.
+fn reset(common: u64) -> bool {
+    wr8(common + 20, 0);
+    // Bounded: a device (or an unmapped BAR reading all-ones) that never
+    // shows the reset is refused, not waited on forever.
+    (0..1_000_000).any(|_| rd8(common + 20) == 0)
+}
+
+/// Reset the virtio device of the function whose config space is at `cfg`, whoever drove it.
+/// `false` if it does not answer.
+pub fn reset_function(cfg: u64) -> bool {
+    wr16(cfg + 4, rd16(cfg + 4) | 0x2);
+    registers(cfg).is_some_and(|(common, ..)| common != 0 && reset(common))
+}
+
 impl VirtioInput {
     fn init(cfg: u64) -> Option<VirtioInput> {
         // Memory decode + bus master on.
         wr16(cfg + 4, rd16(cfg + 4) | 0x6);
 
-        let (mut common, mut notify, mut device, mut mult) = (0u64, 0u64, 0u64, 0u32);
-        if rd16(cfg + 6) & 0x10 == 0 {
-            return None; // no capability list
-        }
-        let mut ptr = rd8(cfg + 0x34) & 0xFC;
-        let mut guard = 0;
-        while ptr != 0 && guard < 48 {
-            guard += 1;
-            let c = cfg + ptr as u64;
-            if rd8(c) == 0x09 {
-                let ty = rd8(c + 3);
-                let base = bar_base(cfg, rd8(c + 4));
-                let off = rd32(c + 8) as u64;
-                if let Some(b) = base {
-                    match ty {
-                        CAP_COMMON => common = b + off,
-                        CAP_NOTIFY => {
-                            notify = b + off;
-                            mult = rd32(c + 16);
-                        }
-                        CAP_DEVICE => device = b + off,
-                        _ => {}
-                    }
-                }
-            }
-            ptr = rd8(c + 1) & 0xFC;
-        }
+        let (common, notify, device, mult) = registers(cfg)?;
         if common == 0 || notify == 0 || device == 0 {
             return None;
         }
 
         // Reset, then ACK + DRIVER, accept VERSION_1 (feature bit 32) only.
-        wr8(common + 20, 0);
-        // Bounded: a device (or an unmapped BAR reading all-ones) that never
-        // shows the reset is refused, not waited on forever.
-        let mut spins = 0u32;
-        while rd8(common + 20) != 0 {
-            spins += 1;
-            if spins > 1_000_000 {
-                return None;
-            }
+        if !reset(common) {
+            return None;
         }
         wr8(common + 20, STATUS_ACK | STATUS_DRIVER);
         wr32(common, 1); // device_feature_select = 1 (bits 32..63)
