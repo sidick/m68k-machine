@@ -367,7 +367,7 @@ gives you "somewhere in this run, RAM ended up different," not "at
 ordinal N."
 
 Header: magic (`M68KREPL`), format version (`2`), `--instructions-per-line`,
-an FNV-1a 64-bit hash of the exact ROM bytes (not cryptographic -- an
+an FNV-1a 64-bit hash of the exact ROM bytes, with those of the extended ROM after them if there is one (not cryptographic -- an
 identity check against replaying a log against a different ROM, not a
 security boundary), chip/fast RAM sizes, and the initial 64 KiB-page
 table. End record: final ordinal, total instructions, final

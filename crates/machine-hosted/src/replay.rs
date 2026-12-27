@@ -158,6 +158,12 @@ pub struct Header {
     pub initial_table: Box<[PageType; PAGE_COUNT]>,
 }
 
+/// [`Header::rom_hash`]: the ROM's bytes, and after them those of the extended ROM if there is one, whose
+/// reads are not in the log either.
+pub fn rom_hash(rom: &[u8], ext_rom: Option<&[u8]>) -> u64 {
+    fnv1a64(&[rom, ext_rom.unwrap_or(&[])].concat())
+}
+
 /// FNV-1a 64-bit, `docs/replay-log.md`'s "ROM identity" field. Not
 /// cryptographic; see [`Header::rom_hash`]'s own doc comment.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -478,6 +484,7 @@ impl Recorder {
         path: &Path,
         bus: &MachineBus,
         rom: &[u8],
+        ext_rom: Option<&[u8]>,
         instructions_per_line: u32,
         checkpoint_interval: u64,
     ) -> io::Result<Self> {
@@ -492,7 +499,7 @@ impl Recorder {
         writer.write_all(MAGIC)?;
         write_u32(&mut writer, VERSION)?;
         write_u32(&mut writer, instructions_per_line)?;
-        write_u64(&mut writer, fnv1a64(rom))?;
+        write_u64(&mut writer, rom_hash(rom, ext_rom))?;
         write_u32(&mut writer, chip_ram_size)?;
         write_u32(&mut writer, fast_ram_size)?;
         write_table(&mut writer, &table)?;
@@ -1327,8 +1334,9 @@ mod tests {
         let path = dir.join(format!("replay-test-{}.log", std::process::id()));
 
         {
-            let mut rec = Recorder::create(&path, &bus, &rom, 424, DEFAULT_CHECKPOINT_INTERVAL)
-                .expect("recorder creation");
+            let mut rec =
+                Recorder::create(&path, &bus, &rom, None, 424, DEFAULT_CHECKPOINT_INTERVAL)
+                    .expect("recorder creation");
             rec.finish(
                 0,
                 Regs {
@@ -1359,8 +1367,9 @@ mod tests {
         let path = dir.join(format!("replay-test-assert-{}.log", std::process::id()));
 
         {
-            let mut rec = Recorder::create(&path, &bus, &rom, 424, DEFAULT_CHECKPOINT_INTERVAL)
-                .expect("recorder creation");
+            let mut rec =
+                Recorder::create(&path, &bus, &rom, None, 424, DEFAULT_CHECKPOINT_INTERVAL)
+                    .expect("recorder creation");
             rec.advance_ordinal();
             rec.log_io_read(0x00DFF006, 2, 0x1234).unwrap();
             rec.finish(

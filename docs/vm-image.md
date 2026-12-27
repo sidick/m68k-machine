@@ -18,7 +18,7 @@ scripts/build-vm-image.sh            # -> target/vm/
 virtual), `run-x86_64.sh`, `run-aarch64.sh`, `README.TXT` (the user-facing
 instructions, `vm/README.TXT`) and `LICENSES/`. Inputs: the AROS userland
 tree (`tools/amibake/aros.toml`'s `dir` output, default
-`nondistribution/aros/aros`), amibake's venv (amitools), mtools, qemu-img.
+`nondistribution/aros-20261226/aros`), amibake's venv (amitools), mtools, qemu-img.
 
 ## Layout
 
@@ -145,8 +145,7 @@ the client took a screenshot of Wanderer on the same shared session.
   `virtio-gpu-pci` (`scripts/patch-virtiogfx-hdf.sh`), but on the GPU's
   own QEMU console, not in this window (`docs/pcie-library.md` §14.3).
 * No sound, network or floppy with AROS. Kickstart with `DRIVERS.ROM` has drivers for more (`docs/boot-modules.md`). The AROS nightly the userland comes from
-  (2026-09-30) has been pruned from SourceForge, so a rebuild needs the
-  local tree; the 2026-12-09 nightly's Wanderer crashes at start on this
-  machine and is not used.
+  (2026-12-26, as the ROM) stays on SourceForge for only some days, so a rebuild needs the
+  local tree.
 * Real hardware: virtio-input and the DMA assumptions are QEMU's
   (`docs/pcie-library.md` §14.2).

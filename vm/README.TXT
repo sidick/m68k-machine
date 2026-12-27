@@ -44,7 +44,7 @@ What it is not (yet)
 * No sound, no network, no floppy with AROS as it comes. With your own Kickstart
   the Amiga can drive PCI devices that you add to the VM (DRIVERS.ROM and M68K.CFG,
   docs/boot-modules.md in the source).
-* AROS nightly 2026-09-30's Wanderer overflows its default 8 KiB stack
+* AROS's Wanderer (seen in the nightly of 2026-09-30) overflows its default 8 KiB stack
   when opening drawers (an AROS issue, reproduced on other emulators); this
   image's S:Startup-Sequence raises it with `Stack 65536`. If you replace
   the Startup-Sequence, keep that line.
