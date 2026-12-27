@@ -107,7 +107,8 @@ disk = guest
   boots:** `sata.device` with a disk on NVMe or USB, say. The log has where the disk is.
 - `module` without `disk = guest` starts drivers for what the host does not use.
 - A disk must have an RDB, or a partition with one: MBR type `0x76`, or GPT type
-  `3F82EEBC-87C9-4097-8165-89D6540557C0`. The try-it VM image has the latter.
+  `3F82EEBC-87C9-4097-8165-89D6540557C0`. The try-it VM image has the latter. `docs/virtual-drives.md` has how to make one,
+  its device and unit for HDToolBox, and what the drivers protect.
 
 **Hosted runner:** `--pcibridge=pcie --boot-module FILE`, also with a set. It has no SATA controller, but it has virtio
 disks: `--virtio-disk FILE`, for `virtioblk.device` (`docs/virtio-disk.md`).
@@ -153,7 +154,7 @@ disks: `--virtio-disk FILE`, for `virtioblk.device` (`docs/virtio-disk.md`).
   to answer may be missed on real hardware, if firmware has not started it.
   Reported with a fix: AmigaPorts/sata.device pull request 2.
 - **`disk = guest` shows the guest every disk it gets a driver for,** the one the PC boots from
-  included. HDToolBox and AmiPart can then overwrite it.
+  included. HDToolBox and AmiPart can then overwrite it, the partition table of a PC's disk too (`docs/virtual-drives.md`).
 - **Two disks with the same volume name and creation date,** as copies of one image have, stop
   AmigaDOS at start-up. Rename one of them.
 - Only the `pcie` personality. `prometheus.library` has no ROM to start it from.

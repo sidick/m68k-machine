@@ -134,10 +134,9 @@ Not yet done:
 - **AROS joins the gate properly** (superseded 2026-12-13: AROS is not a gate, see the note at the top; kept as a nice-to-have): today's CI asserts the AROS ROM boot; "reaches Wanderer from the image" is proven by hand and by VNC, not gated. Known AROS-side issues to carry: Wanderer's 8 KiB stack (worked around in the image; worth reporting upstream), and the 2026-12-09 nightly's Wanderer crashing at start here (uninvestigated; the image pins the 2026-09-30 userland).
 - **A USB stick image — built (2026-12-26),** `scripts/build-usb-image.sh`, `docs/usb-image.md`: one image starts on x86-64 and ARM64 machines with UEFI, and on PCs with only a BIOS (`boot-without-uefi.md`). In QEMU so far; item 3 of "What to do next" is trying it on a PC.
 - **A stick that starts the PC but boots the Amiga from the local drive** (owner's idea, 2026-12-26; later, not started). The native way is the boot priority that each partition has in its RDB: with `disk = guest` Kickstart sees the stick and the local drive with its own drivers and starts from the highest. A stick whose partition has a low priority is then only the fallback, HDToolBox changes the order, and the boot menu overrides it once. To be tried: that order with two disks, and a drive that is slow to appear. With the host serving the disk (`hostblk`, one disk) only `disk_from = any` or `own` chooses; following priorities there would need it to offer several.
-- **Amiga disks in partitions of a PC's disk** (owner's idea, 2026-12-26; later, not started): how PiStorm and the like handle them, and what
-  this machine should do. There so far: a partition of MBR type `0x76`, or of the GPT type in `scripts/build-vm-image.py`, holds a whole Amiga
-  disk with its RDB, and the drivers show it as one more disk (`boot-modules.md` §3). To settle: several on one disk, making them from the
-  Amiga side, and whether all drivers treat them alike.
+- **Amiga disks in partitions of a PC's disk** (owner's idea, 2026-12-26): looked at and written down 2026-12-27, `virtual-drives.md`. All four
+  drivers show them, several on one disk, by Emu68's convention. The drivers stay as their authors made them (owner's decision), so no write
+  protection of ours. Not started: making one from the Amiga side.
 - **An easier installation of AmigaOS** (from the first full one, 2026-12-26, `usb-image.md`). ~~The date~~: done
   2026-12-26, `clock-protocol.md`. ~~FAT sticks just appear~~: done 2026-12-26, `fat95` in `DRIVERS.ROM` (`boot-modules.md` §3). Not to
   be done: a `68040.library` of our own. AmigaOS's stays, as on every Amiga with a 68040 (owner's decision, 2026-12-26).
