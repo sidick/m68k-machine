@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# Gets a USB stack for the Amiga side (docs/usb.md), into the git-ignored nondistribution/usb/:
+# Gets a USB stack for the Amiga side (docs/usb.md), into the git-ignored nondistribution/usb/, and the NVMe
+# driver, which shares its author's code and so two of the changes:
 #
 #   xhci.device   AmigaPorts' PC branch of rondoval's driver (GPL), built here
+#   nvme.device   rondoval's driver (GPL), at the commit of emu68-driver-stack 2.4.2, built here
 #   Neptune/      rondoval's USB stack (derived from Poseidon), its release as it is
 #   boot/         those files of both that a module = line starts before DOS
 #   UsbTest       this project's own test program (m68k/usb/usbtest.c)
 #
 #   scripts/build-usb.sh
 #
-# THE DRIVER IS CHANGED, in two places, as it was written for a Raspberry Pi. Nothing from its
-# tree is copied into this repository; the changes are made to the clone:
+# THE DRIVERS ARE CHANGED, in three places, as they were written for a Raspberry Pi. Nothing from their
+# trees is copied into this repository; the changes are made to the clone:
 #   - emu68-common's timing.h reads the Pi's timer at a fixed address. m68k/usb/timing.h takes
-#     its place, over timer.device.
-#   - It does not start without gic400.library, which only the Pi's own USB port needs.
+#     its place, over timer.device. With an MMU in use, as AROS does, that read is a crash.
+#   - xhci.device does not start without gic400.library, which only the Pi's own USB port needs.
+#   - Their tasks' arguments go where AROS leaves them too (docs/usb.md section 3).
 # The result is a separate GPL work that is only *run* (CLAUDE.md licensing firewall).
 #
 # SINK=serial makes a driver with its debug output on exec's raw serial output, and takes the
@@ -43,6 +46,9 @@ clone() { # address commit directory
 XHCI=ea7ddeea4404c2c13070cc17a44ff8e0030aa761
 # The rest at the commits of rondoval's emu68-driver-stack that x86ume-tools builds it with.
 clone https://github.com/AmigaPorts/xhci.device.git "$XHCI" xhci
+NVME=21fba4ef4e81ab83f31e5d94c8d6a62f7f9a61b9
+clone https://github.com/rondoval/emu68-nvme-driver.git "$NVME" nvme
+git -C "$WORK/nvme" submodule --quiet update --init --recursive
 clone https://github.com/rondoval/emu68-common.git 1a56d2cef49564dc2a3e9dbfa968c1d3c38669cc common
 clone https://github.com/rondoval/emu68-gic400-library.git 052507b94ec6d784ccd250712ccc18cb5e6b2519 gic400
 clone https://github.com/rondoval/emu68-pcie-library.git 1cf0e6687831674cfc6e049af8869208a1e0543c pcie
@@ -72,11 +78,24 @@ if (first, second) != (1, 1):
     sys.exit(f"error: device.c is not as expected ({first}, {second})")
 open(path, "w").write(text)
 PY
+# AROS since autumn 2026 rounds a new task's stack pointer down to 8 bytes, so arguments put on the stack have to
+# end on such an address, or the task reads others.
+python3 - "$WORK/common/src/driver_task.c" <<'PY'
+import sys
+
+path = sys.argv[1]
+text = open(path).read()
+old = "ULONG *sp = (ULONG *)task->tc_SPUpper;"
+if text.count(old) != 1:
+    sys.exit("error: driver_task.c is not as expected")
+open(path, "w").write(text.replace(old, "ULONG *sp = (ULONG *)((ULONG)task->tc_SPUpper & ~7UL); /* two arguments */"))
+PY
 
 # With the changes in them. Of the two repositories that name no licence only the interface goes along, as generated.
 # shellcheck source=lib/sources.sh
 . "$REPO_ROOT/scripts/lib/sources.sh"
 for name in xhci common gic400 pcie; do keep_source "$WORK/$name" "xhci.device-build-$name"; done
+keep_source "$WORK/nvme" nvme.device-build-nvme
 keep_source "$GEN" xhci.device-build-gen none
 
 component() { # name
@@ -89,12 +108,15 @@ component() { # name
         PATH="$TOOLCHAIN/bin:$PATH" cmake --build "$WORK/$1.build" --target install -j8 >>"$WORK/$1.log" 2>&1 ||
         { tail -30 "$WORK/$1.log" >&2; echo "error: $1 did not build" >&2; exit 1; }
 }
-for name in common gic400 pcie xhci; do component "$name"; done
+for name in common gic400 pcie xhci nvme; do component "$name"; done
 DEVICE="$WORK/sdk/DEVS/USBHardware/xhci.device"
-[ "$(od -An -t x1 -N 4 "$DEVICE" | tr -d ' \n')" = 000003f3 ] || { echo "error: no hunk executable" >&2; exit 1; }
-# The Pi's timer, which would be read as 0 here and never move.
-python3 -c 'import sys; sys.exit(bytes.fromhex("f2003004") in open(sys.argv[1], "rb").read())' "$DEVICE" ||
-    { echo "error: still reads the Pi's timer" >&2; exit 1; }
+NVME_DEVICE="$(find "$WORK/sdk" -name nvme.device -type f)"
+for f in "$DEVICE" "$NVME_DEVICE"; do
+    [ "$(od -An -t x1 -N 4 "$f" | tr -d ' \n')" = 000003f3 ] || { echo "error: $f: no hunk executable" >&2; exit 1; }
+    # The Pi's timer, which would be read as 0 here and never move.
+    python3 -c 'import sys; sys.exit(bytes.fromhex("f2003004") in open(sys.argv[1], "rb").read())' "$f" ||
+        { echo "error: $f still reads the Pi's timer" >&2; exit 1; }
+done
 
 mkdir "$WORK/neptune"
 curl -fsSL -o "$WORK/neptune.lha" \
@@ -110,6 +132,7 @@ mkdir -p "$OUT_DIR"
 rm -rf "$OUT_DIR/Neptune"
 mv "$WORK/neptune/$NEPTUNE" "$OUT_DIR/Neptune"
 cp "$DEVICE" "$OUT_DIR/xhci.device"
+cp "$NVME_DEVICE" "$OUT_DIR/nvme.device"
 # The set that Neptune's own ROM kit has (ROM/ROM-ReadMe.md).
 rm -rf "$OUT_DIR/boot"
 mkdir "$OUT_DIR/boot"
@@ -119,7 +142,9 @@ cp "$DEVICE" "$OUT_DIR/Neptune/LIBS/neptune.library" "$OUT_DIR/Neptune/ROM/usbro
 cat >"$OUT_DIR/PROVENANCE.txt" <<PROV
 built $(date -u +%Y-%m-%dT%H:%M:%SZ) by scripts/build-usb.sh, debug output: $SINK
 xhci.device: https://github.com/AmigaPorts/xhci.device @ $XHCI (GPL)
-             CHANGED: timing.h replaced, gic400.library optional; see the script
+             CHANGED: timing.h replaced, gic400.library optional, task stack aligned; see the script
+nvme.device: https://github.com/rondoval/emu68-nvme-driver @ $NVME (GPL)
+             CHANGED: timing.h replaced, task stack aligned; see the script
 Neptune:     https://github.com/rondoval/neptune-usb-stack v6.5, $NEPTUNE.lha, as released
 compiler:    $("$CC" --version | head -1)
 PROV

@@ -1352,6 +1352,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             path,
             &machine_bus,
             &rom_bytes,
+            ext_rom_bytes.as_deref(),
             args.instructions_per_line.max(1),
             checkpoint_interval,
         ) {
@@ -1371,7 +1372,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     if let Some(path) = &args.replay {
         match crate::replay::Player::open(path) {
             Ok(p) => {
-                let rom_hash = crate::replay::fnv1a64(&rom_bytes);
+                let rom_hash = crate::replay::rom_hash(&rom_bytes, ext_rom_bytes.as_deref());
                 if p.header().rom_hash != rom_hash {
                     return setup_error(
                         console,

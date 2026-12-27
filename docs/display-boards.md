@@ -180,7 +180,7 @@ smoke checks to a still-genuinely-unmapped probe address.
 - `machine-core` untouched — the `Framebuffer`/`Renderer` seam already
   covered everything this task needed.
 - CI's existing serial assertions are unaffected: `ci-grep-serial.sh`
-  kills QEMU as soon as it sees `'chip memory'`, which happens well
+  kills QEMU as soon as it sees its last marker from AROS, which comes well
   before either board's display step runs (the display step only runs
   once the whole bounded boot loop finishes — up to 200 frames / 50M
   instructions later). Every new serial line lands strictly after the

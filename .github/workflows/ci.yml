@@ -113,15 +113,13 @@ jobs:
       #
       # Poll for the LAST line we intend to assert. The poll kills QEMU
       # the moment it matches, so waiting on an earlier line races the
-      # rest of the output -- polling `callroms done` and then asserting
-      # the chip-memory list passed on virt and failed on q35 for exactly
-      # that reason.
+      # rest of the output, which once passed on virt and failed on q35.
       - name: Run under QEMU and wait for the AROS boot
         run: |
           ./scripts/run-qemu-virt.sh > virt-serial.log 2>&1 &
           qemu_pid=$!
           ./scripts/ci-grep-serial.sh \
-            "'chip memory'" \
+            "GUEST | DF0 failed to recalibrate" \
             virt-serial.log \
             180 \
             "$qemu_pid"
@@ -134,8 +132,8 @@ jobs:
             "PHASE0 BOARD-QEMU-VIRT: ALL CHECKS PASSED" \
             "booting AROS 68k on m68k-${{ matrix.core == 'vp' && 'vp' || 'rs' }}" \
             "PHASE1 BOARD-QEMU-VIRT: overlay cleared" \
-            "GUEST | callroms done" \
-            "'chip memory'"
+            "GUEST | ROMInfo: 1MiB ROM detected" \
+            "GUEST | DF0 failed to recalibrate"
 
       - name: Upload serial log
         if: always()
@@ -185,7 +183,7 @@ jobs:
           ./scripts/run-qemu-q35.sh > q35-serial.log 2>&1 &
           qemu_pid=$!
           ./scripts/ci-grep-serial.sh \
-            "'chip memory'" \
+            "GUEST | DF0 failed to recalibrate" \
             q35-serial.log \
             240 \
             "$qemu_pid"
@@ -205,8 +203,8 @@ jobs:
             "edu MSI interrupts the processor" \
             "e1000e MSI-X interrupts the processor" \
             "PHASE1 BOARD-QEMU-Q35: overlay cleared" \
-            "GUEST | callroms done" \
-            "'chip memory'"
+            "GUEST | ROMInfo: 1MiB ROM detected" \
+            "GUEST | DF0 failed to recalibrate"
 
       - name: Upload serial log
         if: always()
@@ -250,7 +248,7 @@ jobs:
           ARCH=aarch64 ./scripts/run-qemu-q35.sh > uefi-aa64-serial.log 2>&1 &
           qemu_pid=$!
           ./scripts/ci-grep-serial.sh \
-            "'chip memory'" \
+            "GUEST | DF0 failed to recalibrate" \
             uefi-aa64-serial.log \
             300 \
             "$qemu_pid"
@@ -266,7 +264,7 @@ jobs:
             "completion interrupt reaches INTX_STATUS" \
             "edu interrupts by INTx" \
             "PHASE1 BOARD-QEMU-Q35: overlay cleared" \
-            "'chip memory'"
+            "GUEST | DF0 failed to recalibrate"
 
       - name: Upload serial log
         if: always()
@@ -335,22 +333,18 @@ jobs:
       #     marker (crates/machine-hosted/src/run.rs), not AROS's, so it
       #     is stable regardless of AROS version: the CPU left the ROM
       #     overlay and is running from RAM-mapped exec.
-      #   - "callroms done" is exec's own boot-time trace once it has
-      #     finished walking and initialising ROM resident modules --
-      #     present in every AROS nightly that gets this far, and a much
-      #     more direct proxy for "exec started" than any address or
-      #     version string.
-      #   - "'chip memory'" is exec's MemHeader listing reaching serial,
-      #     the concrete "serial output reached" evidence, without
-      #     pinning to the exact byte ranges (which move if the machine's
-      #     memory map ever changes) or ROM revision numbers (which
-      #     change every nightly).
+      #   - "ROMInfo: 1MiB ROM detected" is AROS finding both ROMs, the
+      #     first thing it says: serial output reached.
+      #   - "DF0 failed to recalibrate" is its trackdisk.device finding no
+      #     floppy drive: exec runs and starts the ROM's devices. The
+      #     last line of a boot with no disk. (Builds before autumn 2026
+      #     also listed boards and memory; newer ones do not.)
       - name: Check AROS serial output
         run: |
           ./scripts/check-serial-markers.sh aros-serial.log \
             "PHASE1 HOSTED: reached overlay-cleared" \
-            "GUEST | callroms done" \
-            "'chip memory'"
+            "GUEST | ROMInfo: 1MiB ROM detected" \
+            "GUEST | DF0 failed to recalibrate"
 
       - name: Upload serial log
         if: always()

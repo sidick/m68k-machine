@@ -1,7 +1,7 @@
 # The files that CI cannot make and the public stick images need (docs/nightly-images.md): the release of this
 # repository that has them, and their sums. scripts/build-nightly-parts.sh makes them, fetch-nightly-parts.sh gets them.
-release image-parts-2
-5128731cba4e626942d0063bddae1e047be1add38e83f3cebf5a0a708594f8e7  DRIVERS.ROM
-7f6c001bbdead3ec49736eae73c099328d905de677257b00d121e828cb22bb8f  DRIVERS-LICENSES.TXT
-f27952f174ab3bf5dd5933d1aad7e8791cd9c47c2eb4a8a1a1981d9f6fc5ac35  drivers-source.tar
-10a3ff16344f97da7303ed6def1688fdb8c88a41d0cfe2b5db7a0878551f1f16  aros-disk.hdf.xz
+release image-parts-3
+e6d45e688b2eb19b76919ec78cdf3764b05a6c38bfc57f7620a1f5bda3746acc  DRIVERS.ROM
+89f507beeb7204f3ed42e38e4f2f923ea24ff7968e61c07215e8c287a428a38d  DRIVERS-LICENSES.TXT
+cacf0652bf61317991b534991126ae349eb5693922f17b1270bc6778abbeaec6  drivers-source.tar
+c7d3accf1ab325b74efede942a74649f135099548b76587b5f1ce468ebdbe6fc  aros-disk.hdf.xz

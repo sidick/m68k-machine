@@ -1060,10 +1060,8 @@ mod tests {
         assert!(info.checksum_ok);
         // The header's own exec_rev claim (46, 12) undersells what's
         // actually inside; the resident-derived version is what the
-        // running OS reports. Confirmed against this exact vendored
-        // file's own `PROVENANCE.md` ("Local verification" section) --
-        // 51.9, not the 51.8 an earlier revision of this ROM reported.
-        assert_eq!(info.exec_rev, (51, 9));
+        // running OS reports.
+        assert_eq!(info.exec_rev, (51, 22));
     }
 
     /// `identify()` against the vendored AROS extended ROM. See

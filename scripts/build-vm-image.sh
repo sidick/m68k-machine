@@ -5,12 +5,12 @@
 #
 # Usage: scripts/build-vm-image.sh [AROS userland tree]
 #   The tree is the aros68k recipe's `dir` output (tools/amibake/aros.toml),
-#   default nondistribution/aros/aros. Needs: amibake's venv (amitools),
+#   default nondistribution/aros-20261226/aros. Needs: amibake's venv (amitools),
 #   mtools, qemu-img, rustup targets x86_64-unknown-uefi and
 #   aarch64-unknown-uefi.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-TREE="${1:-nondistribution/aros/aros}"
+TREE="${1:-nondistribution/aros-20261226/aros}"
 PY="${AMIBAKE_PY:-$HOME/src/amibake/.venv/bin/python}"
 OUT=target/vm
 [ -d "$TREE" ] || { echo "error: AROS tree $TREE not found" >&2; exit 1; }

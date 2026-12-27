@@ -9,8 +9,8 @@ AROS Research Operating System -- the 68k ROM pair embedded in
 them, and the system disk in partition 2: AROS Public License 1.1
 (LICENSE-AROS.TXT). The Source Code is available under that licence from
 https://github.com/aros-development-team/AROS and the AROS nightly build
-system at https://aros.sourceforge.io/ (ROM: nightly 2026-09-04; system
-disk: nightly 2026-09-30, Developer/ and Demos/ omitted, and 13 files whose
+system at https://aros.sourceforge.io/ (ROM: nightly 2026-12-26; system
+disk: of the same, Developer/ and Demos/ omitted, and 11 files whose
 names exceed FFS's 30-character limit left out). Unmodified.
 
 Rust crates linked into them: MIT and/or Apache-2.0, except

@@ -46,11 +46,11 @@ mkdir -p "$out_dir"
 # updating PROVENANCE.md to match) is the deliberate, reviewable way the
 # vendored ROM pair changes -- never silently track "latest". See
 # docs/ci.md's "Refreshing the vendored ROM pair" for the full procedure.
-aros_date="20260904"
+aros_date="20261226"
 zip_url="https://sourceforge.net/projects/aros/files/nightly2/${aros_date}/Binaries/AROS-${aros_date}-amiga-m68k-boot-iso.zip/download"
-zip_sha256="6e6fefd70d9a8943dc4fc221d9335d6562a2dab6ffd833b29cd3985b7719fe0b"
-rom_sha256="cf469f18daa1e82645de1d6cf79ac1b6681983a210fbffb120a955f3f00e7fb9"
-ext_sha256="681bc4309fd958a1f12046c9d4477ed80434afc8f319ebe64ee24aa0d5bb943c"
+zip_sha256="75054859bb93ca46ca30d9b726c73be901ca4bf851846b51db87d0755dec02f0"
+rom_sha256="70fc0eee4f06b252834f9a9523368599bf7690cda333c86d8a8dd0a33e531c8b"
+ext_sha256="3145c0834aa6fa39f1c53e3af4a06d8ddbe7d373fcc4cf88a280a9b2d46a18fd"
 
 rom_out="$out_dir/aros-amiga-m68k-rom.bin"
 ext_out="$out_dir/aros-amiga-m68k-ext.bin"

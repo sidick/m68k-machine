@@ -2,7 +2,7 @@
 # Builds an image for a USB stick that starts on 64-bit PCs, from UEFI or only a BIOS, and on ARM machines with
 # UEFI (docs/usb-image.md): target/usb/m68k-machine-usb.img, with vm/README-USB.TXT on it.
 #
-#   scripts/build-usb-image.sh [AROS userland tree]     (default nondistribution/aros/aros)
+#   scripts/build-usb-image.sh [AROS userland tree]     (default nondistribution/aros-20261226/aros)
 #
 # PARTS=DIR makes the image that is for everybody: with the drivers and the AROS disk of
 # scripts/build-nightly-parts.sh or fetch-nightly-parts.sh. Otherwise, for a stick of your own, NOT TO BE GIVEN TO ANYONE:
@@ -23,7 +23,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION=12.12.0 SHA256=112c67884dcd7c9d3c2305fa039776915ac1bd7d3eb971cb3e744ebb9218ad30
-TREE="${1:-nondistribution/aros/aros}"
+TREE="${1:-nondistribution/aros-20261226/aros}"
 PY="${AMIBAKE_PY:-$HOME/src/amibake/.venv/bin/python}"
 IMG=target/usb/m68k-machine-usb.img
 for var in KICKSTART HDF DRIVERS ISO CONFIG; do

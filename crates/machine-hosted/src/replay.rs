@@ -158,6 +158,12 @@ pub struct Header {
     pub initial_table: Box<[PageType; PAGE_COUNT]>,
 }
 
+/// [`Header::rom_hash`]: the ROM's bytes, and after them those of the extended ROM if there is one, whose
+/// reads are not in the log either.
+pub fn rom_hash(rom: &[u8], ext_rom: Option<&[u8]>) -> u64 {
+    fnv1a64(&[rom, ext_rom.unwrap_or(&[])].concat())
+}
+
 /// FNV-1a 64-bit, `docs/replay-log.md`'s "ROM identity" field. Not
 /// cryptographic; see [`Header::rom_hash`]'s own doc comment.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -478,13 +484,14 @@ impl Recorder {
         path: &Path,
         bus: &MachineBus,
         rom: &[u8],
+        ext_rom: Option<&[u8]>,
         instructions_per_line: u32,
         checkpoint_interval: u64,
     ) -> io::Result<Self> {
         let file = File::create(path)?;
         let mut writer = BufWriter::new(file);
         let rom_is_full_window = rom.len() == machine_core::ROM_WINDOW_SIZE;
-        let table = build_page_table(bus, rom_is_full_window, bus.fast_ram_window());
+        let table = log_page_table(bus, rom_is_full_window);
         let fingerprint = Fingerprint::of(bus);
         let chip_ram_size = machine_core::CHIP_RAM_SIZE as u32;
         let fast_ram_size = bus.fast_ram_window().map(|(_, l)| l).unwrap_or(0);
@@ -492,7 +499,7 @@ impl Recorder {
         writer.write_all(MAGIC)?;
         write_u32(&mut writer, VERSION)?;
         write_u32(&mut writer, instructions_per_line)?;
-        write_u64(&mut writer, fnv1a64(rom))?;
+        write_u64(&mut writer, rom_hash(rom, ext_rom))?;
         write_u32(&mut writer, chip_ram_size)?;
         write_u32(&mut writer, fast_ram_size)?;
         write_table(&mut writer, &table)?;
@@ -606,7 +613,7 @@ impl Recorder {
             return Ok(());
         }
         self.fingerprint = fp;
-        self.table = build_page_table(bus, self.rom_is_full_window, bus.fast_ram_window());
+        self.table = log_page_table(bus, self.rom_is_full_window);
         self.transition_events += 1;
         write_event(
             &mut self.writer,
@@ -1193,6 +1200,17 @@ impl Player {
     }
 }
 
+/// The direct map's table, but with the extended ROM as `Rom`: the player has it too, as it runs the code
+/// in it. A core may read there without need, and another not: at the end of a `DBF` m68k-rs also reads
+/// the word after it as data. As `Io` that is a divergence between cores that do the same.
+fn log_page_table(bus: &MachineBus, rom_is_full_window: bool) -> Box<[PageType; PAGE_COUNT]> {
+    use machine_core::rom::{EXT_ROM_BASE, EXT_ROM_WINDOW_SIZE};
+    let mut table = build_page_table(bus, rom_is_full_window, bus.fast_ram_window());
+    table[page_of(EXT_ROM_BASE)..page_of(EXT_ROM_BASE + EXT_ROM_WINDOW_SIZE as u32)]
+        .fill(PageType::Rom);
+    table
+}
+
 pub fn read_rom_value(bus: &mut MachineBus, addr: u32, width: u8) -> u32 {
     match width {
         1 => bus.read_byte(addr) as u32,
@@ -1316,8 +1334,9 @@ mod tests {
         let path = dir.join(format!("replay-test-{}.log", std::process::id()));
 
         {
-            let mut rec = Recorder::create(&path, &bus, &rom, 424, DEFAULT_CHECKPOINT_INTERVAL)
-                .expect("recorder creation");
+            let mut rec =
+                Recorder::create(&path, &bus, &rom, None, 424, DEFAULT_CHECKPOINT_INTERVAL)
+                    .expect("recorder creation");
             rec.finish(
                 0,
                 Regs {
@@ -1348,8 +1367,9 @@ mod tests {
         let path = dir.join(format!("replay-test-assert-{}.log", std::process::id()));
 
         {
-            let mut rec = Recorder::create(&path, &bus, &rom, 424, DEFAULT_CHECKPOINT_INTERVAL)
-                .expect("recorder creation");
+            let mut rec =
+                Recorder::create(&path, &bus, &rom, None, 424, DEFAULT_CHECKPOINT_INTERVAL)
+                    .expect("recorder creation");
             rec.advance_ordinal();
             rec.log_io_read(0x00DFF006, 2, 0x1234).unwrap();
             rec.finish(
