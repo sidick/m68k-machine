@@ -6020,13 +6020,13 @@ fn kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource() {
         (
             "plain",
             vec!["--dtboard", "--dtboard-dump", plain_dump_arg.as_str()],
-            6,
+            8,
             vec![],
         ),
         (
             "legacy",
             vec!["--dtboard", "--pcibridge=pcie"],
-            7,
+            9,
             // SLICES ($08) is always set: slicing is the card's own machinery
             // (pcibridge-protocol.md §5a), not a host decision.
             vec!["DTPROBE bridge: features $08, 0 DMA region(s)"],
@@ -6038,7 +6038,7 @@ fn kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource() {
                 "--pcibridge=pcie",
                 "--pcibridge-layout=host",
             ],
-            7,
+            9,
             vec![
                 "DTPROBE bridge: features $0F, 2 DMA region(s)",
                 "DTPROBE /pci ranges window base == WINDOW_BASE: expected $80000000 got $80000000 PASS",
@@ -6054,6 +6054,8 @@ fn kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource() {
             node_line.as_str(),
             "DTPROBE resource node type (NT_RESOURCE=8): expected $00000008 got $00000008 PASS",
             "DTPROBE chip RAM size == exec's MaxLocMem: expected $00200000 got $00200000 PASS",
+            "DTPROBE the timer is found as an HPET: expected $00000001 got $00000001 PASS",
+            "DTPROBE the timer goes as fast as the E clock: expected $00000001 got $00000001 PASS",
             "DTPROBE a memory node sits at the fast-RAM board's AUTOCONFIG base: expected $00000001 got $00000001 PASS",
             "DTPROBE cpu compatible matches exec's AttnFlags: expected $00000001 got $00000001 PASS",
             // The public structure layout (devicetree-resource.md §2a),
@@ -6103,7 +6105,7 @@ fn kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource() {
     // Positive evidence the NOP'd tree is the one that was served and
     // registered, not a generated one.
     let registered = format!(
-        "devicetree.resource: 6 node(s), 13 properties, {} bytes",
+        "devicetree.resource: 8 node(s), 16 properties, {} bytes",
         nops.len()
     );
     for marker in [
@@ -6265,6 +6267,7 @@ fn dt_good_blob() -> Vec<u8> {
         memory_count: 2,
         unannounced: None,
         pci: None,
+        timer: None,
         i8042: None,
     };
     let mut buf = vec![0u8; MACHINE_TREE_MAX];

@@ -13,12 +13,13 @@ Surveyed 2026-12-09 against `Emu68-tools`. Who opens `devicetree.resource`:
 | Consumer | What it reads | Verdict |
 |---|---|---|
 | `ListDeviceTree` | everything (generic walker) | **useful oracle**: run unmodified, it prints whatever we emit |
-| `Emu68Info`, `Emu68Version`, `Emu68EDID` | `/emu68`, mailbox/EDID nodes | Pi/Emu68-specific; need nodes we will never emit |
+| `Emu68Info`, `Emu68Version`, `Emu68EDID` | `/emu68`, mailbox/EDID nodes | Pi/Emu68-specific; need nodes we will never emit, or properties of `/emu68` that ours has not |
 | `i2c.library` | nothing (the call is commented out) | no |
 | Emu68's `pcie.library` | `ranges`, `dma-ranges`, `bus-range`, `interrupt-map`, `iommus`… | **out of scope** (see below) |
 | `sata.device`, `virtionet.device`, `bcm5720`, … | nothing | no |
 
-So no driver we run today needs it. Its value is (a) our own guests can ask
+So no driver we ran then needed it. (Since 2026-12-27 one is on its way: `emu68-common` 3 finds the clock of
+`nvme.device` 1.11 there, `docs/timer.md`.) Its value is (a) our own guests can ask
 the machine what it is without a bespoke register per question, (b) the
 bare-metal boards can pass their firmware's description through, and (c) it is
 the prerequisite for ever running Emu68's real `pcie.library`, which would
@@ -26,7 +27,7 @@ also need an interrupt controller library (`interrupt.library`), explicitly
 out of scope. This is therefore scoped as **the resource and an honest tree**.
 That does include its ABI, the structure layout of §2a among it, so that
 any Emu68 tool that reads only generic nodes runs unmodified. It does not
-include the Pi- or Emu68-specific nodes those tools look for.
+include the Pi- or Emu68-specific nodes those tools look for, but for one property that says whose the addresses are.
 
 ## 2. The ABI (facts, recorded for implementation)
 
@@ -155,6 +156,9 @@ Generated, never hand-written addresses. A conservative, honest subset:
   memory@<fast base>   device_type="memory" reg=<base size>      (when attached; order: §4a)
                        m68k,add-memory                           (no board announces it)
   chosen               (empty; reserved for later)
+  emu68                guest-ranges=<1>: the addresses here are the 68k's (docs/timer.md)
+  timer@<base>         compatible="m68k-machine,timer","intel,ce4100-hpet"   (docs/timer.md)
+                       reg=<base 0x400>
   pci                  only when a pcibridge is attached:
                        compatible="m68k-machine,pcibridge" device_type="pci"
                        #address-cells=3 #size-cells=2

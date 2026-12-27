@@ -32,7 +32,8 @@ gh release create image-parts-4 target/parts/{DRIVERS.ROM,DRIVERS-LICENSES.TXT,d
 A release that is in use stays as it is: its images point to it for the source.
 
 **Later:** once every driver has a release of its own, CI can pack `DRIVERS.ROM` itself. Missing on 2026-12-26: `virtioblk.device`,
-`virtionet.device`, `realteknet.device`, `intelgigabit.device`, `ps2.resource`, and `xhci.device`, which first needs its pull request 1, and an `nvme.device` that runs on a PC.
+`virtionet.device`, `realteknet.device`, `intelgigabit.device`, `ps2.resource`, and `xhci.device`, which first needs its pull request 1, and an `nvme.device` that runs on a PC. The next one
+of its author finds a clock in our device tree (`docs/timer.md`), but still needs the change to its tasks' stack for AROS (`docs/usb.md` §3).
 
 ## Tests
 

@@ -2196,6 +2196,7 @@ fn run_guest_max<C: GuestCpu>(
     let mut slept = Duration::ZERO;
 
     bus.3 = Some(Pace::new(host_nanos, HOST_HZ));
+    bus.0.time_by_host(host_nanos, HOST_HZ);
 
     let outcome = 'outer: loop {
         let mut hook_wedge: Option<String> = None;

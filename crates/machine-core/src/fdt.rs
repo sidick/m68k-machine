@@ -540,12 +540,18 @@ pub struct MachineDesc<'a> {
     /// `devicetree.resource` has to add it to exec's memory ([`ADD_MEMORY`]).
     pub unannounced: Option<u32>,
     pub pci: Option<PciDesc>,
+    /// Where [`crate::timer`] is.
+    pub timer: Option<u32>,
     /// Where the guest finds port 0 of the PC, if it has the PS/2 controller.
     pub i8042: Option<u32>,
 }
 
 /// The property of a device whose interrupt is the Amiga's `INT2`, shared with others.
 pub const INT2: &str = "m68k,int2";
+
+/// What the timer is, and what it can be read as: the name that Linux has for an HPET.
+const TIMER_COMPATIBLE: &[u8] = b"m68k-machine,timer\0intel,ce4100-hpet\0";
+const TIMER_BYTES: u32 = 0x400;
 
 /// `prefix` + lowercase hex of `value` into `out`; the text it produced.
 fn unit_name<'b>(prefix: &str, value: u32, out: &'b mut [u8; 32]) -> &'b str {
@@ -617,6 +623,19 @@ pub fn build_machine_tree(desc: &MachineDesc<'_>, buf: &mut [u8]) -> Result<usiz
     w.begin_node("chosen");
     w.end_node();
 
+    // How drivers of the Emu68 family are told that the addresses at the root are the guest's.
+    // Without it they take them for the host's, and use none.
+    w.begin_node("emu68");
+    w.prop_cells("guest-ranges", &[1]);
+    w.end_node();
+
+    if let Some(timer) = desc.timer {
+        w.begin_node(unit_name("timer@", timer, &mut name));
+        w.prop("compatible", TIMER_COMPATIBLE);
+        w.prop_cells("reg", &[timer, TIMER_BYTES]);
+        w.end_node();
+    }
+
     if let Some(pci) = &desc.pci {
         // The guest reaches PCI through the bridge's registers, never
         // through ECAM memory, so this node names no ECAM `reg` and does
@@ -687,6 +706,7 @@ mod tests {
             memory_count: 2,
             unannounced: None,
             pci: None,
+            timer: Some(0x4104_0000),
             i8042: None,
         }
     }
@@ -725,7 +745,7 @@ mod tests {
         let blob = build(&desc());
         let fdt = Fdt::new(&blob).unwrap();
         assert_eq!(fdt.total_size(), blob.len());
-        assert_eq!(fdt.validate(), Ok(6)); // root, cpus, cpu, 2x memory, chosen
+        assert_eq!(fdt.validate(), Ok(8)); // root, cpus, cpu, 2x memory, chosen, emu68, timer
         assert_eq!(
             fdt.find_property("/", "model"),
             Some(&b"m68k-machine\0"[..])
@@ -752,6 +772,31 @@ mod tests {
         assert!(fdt.find_property("/pci", "compatible").is_none());
         assert!(fdt.find_property("/nonesuch", "reg").is_none());
         assert!(fdt.find_property("/cpus", "reg").is_none());
+    }
+
+    #[test]
+    fn a_driver_that_looks_for_an_hpet_finds_the_timer() {
+        let blob = build(&desc());
+        let fdt = Fdt::new(&blob).unwrap();
+        let compatible = fdt.find_property("/timer", "compatible").unwrap();
+        assert!(compatible
+            .split(|&b| b == 0)
+            .any(|name| name == b"intel,ce4100-hpet"));
+        assert_eq!(
+            cells(fdt.find_property("/timer@41040000", "reg").unwrap()),
+            [0x4104_0000, 0x400]
+        );
+        // Without this it would not believe the address.
+        assert_eq!(
+            fdt.find_property("/emu68", "guest-ranges").map(cells),
+            Some(vec![1])
+        );
+        let blob = build(&MachineDesc {
+            timer: None,
+            ..desc()
+        });
+        let fdt = Fdt::new(&blob).unwrap();
+        assert!(fdt.find_property("/timer", "reg").is_none());
     }
 
     #[test]
@@ -840,7 +885,7 @@ mod tests {
         d.memory_count = 1;
         let blob = build(&d);
         let fdt = Fdt::new(&blob).unwrap();
-        assert_eq!(fdt.validate(), Ok(5));
+        assert_eq!(fdt.validate(), Ok(7));
         assert!(fdt.find_property("/memory@40000000", "reg").is_none());
     }
 

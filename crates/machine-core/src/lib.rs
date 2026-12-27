@@ -72,6 +72,7 @@ pub mod render;
 pub mod rom;
 pub mod rtgboard;
 pub mod sysboard;
+pub mod timer;
 
 use autoconfig::AutoConfig;
 use blitter::Blitter;
@@ -532,9 +533,13 @@ pub struct MachineBus<'a> {
     /// model text its tree names.
     dtboard: Option<dtboard::Dtboard<'a>>,
     dtboard_cpu: &'static str,
+    /// For the drivers that look for a clock in the tree, so there whenever that is.
+    timer: timer::Timer,
+    /// Clocks since the machine was made, up to the last flush.
+    clocks: u64,
     /// The host's clock, if attached ([`Self::with_clock`]).
     clock: Option<clock::ClockBoard<'a>>,
-    /// Chain index of the board that `input`, `dtboard` and `clock` share ([`sysboard`]):
+    /// Chain index of the board that `input`, `dtboard`, `clock` and `timer` share ([`sysboard`]):
     /// there as soon as one of them is.
     system_board: Option<usize>,
 
@@ -678,6 +683,8 @@ impl<'a> MachineBus<'a> {
             pcibridge_window: None,
             dtboard: None,
             dtboard_cpu: "68000",
+            timer: timer::Timer::default(),
+            clocks: 0,
             clock: None,
             system_board: None,
             overlay: true,
@@ -1008,6 +1015,7 @@ impl<'a> MachineBus<'a> {
             (DeviceTree, self.dtboard.is_some()),
             (Input, self.input.is_some()),
             (Clock, self.clock.is_some()),
+            (Timer, self.dtboard.is_some()),
         ]
         .into_iter()
         .filter(|&(_, there)| there)
@@ -1020,12 +1028,19 @@ impl<'a> MachineBus<'a> {
         Some(self.system_board_base().filter(|_| there)? + f.offset())
     }
 
+    // Out of line, as this is rare and what it is inlined into is not.
+    #[inline(never)]
     fn read_system(&mut self, offset: u32) -> u8 {
         use sysboard::Function::*;
         match sysboard::Function::at(offset) {
             None => sysboard::read(offset, self.system_functions()),
             Some((DeviceTree, at)) => self.dtboard.as_ref().map_or(0, |dev| dev.read(at)),
             Some((Clock, at)) => self.clock.as_mut().map_or(0, |dev| dev.read(at)),
+            Some((Timer, _)) if self.dtboard.is_none() => 0,
+            Some((Timer, at)) => {
+                let clocks = self.clocks + u64::from(self.pending_clocks);
+                self.timer.read(at, clocks)
+            }
             Some((Input, at)) => {
                 let Some(dev) = &self.input else { return 0 };
                 let value = dev.read(at);
@@ -1039,10 +1054,11 @@ impl<'a> MachineBus<'a> {
         }
     }
 
+    #[inline(never)]
     fn write_system(&mut self, offset: u32, value: u8) {
         use sysboard::Function::*;
         match sysboard::Function::at(offset) {
-            None => {}
+            None | Some((Timer, _)) => {}
             Some((DeviceTree, at)) => {
                 let rang = self.dtboard.as_mut().is_some_and(|dev| {
                     dev.write(at, value);
@@ -1087,6 +1103,18 @@ impl<'a> MachineBus<'a> {
         self.system_function_base(sysboard::Function::DeviceTree)
     }
 
+    /// Where the timer is ([`timer`]), once the guest has configured its board.
+    pub fn timer_base(&self) -> Option<u32> {
+        self.system_function_base(sysboard::Function::Timer)
+    }
+
+    /// From now on the timer goes by the host's clock, and not by the clocks of [`Self::tick`].
+    /// For a host that keeps device time with [`pace::Pace`], and with the same clock.
+    pub fn time_by_host(&mut self, now: fn() -> u64, hz: u64) {
+        let count = self.clocks + u64::from(self.pending_clocks);
+        self.timer.by_host(now, hz, count);
+    }
+
     /// Describe this machine as it is *now*: RAM from the real backing
     /// stores and the placement AUTOCONFIG gave fast RAM, PCI from what the
     /// bridge actually publishes. Every address is read off the live bus.
@@ -1098,6 +1126,7 @@ impl<'a> MachineBus<'a> {
             memory_count: 0,
             unannounced: self.ram.fast_ram_at.filter(|_| regions[1].len != 0),
             pci: None,
+            timer: self.timer_base(),
             i8042: None,
         };
         for r in regions.iter().filter(|r| r.len != 0) {
@@ -1530,6 +1559,7 @@ impl<'a> MachineBus<'a> {
         }
         let clocks = core::mem::replace(&mut self.pending_clocks, 0);
         self.tick_exact(clocks);
+        self.clocks += u64::from(clocks);
         self.recompute_next_event();
     }
 
@@ -3801,17 +3831,50 @@ mod tests {
         configure_zorro_iii(&mut bus, 0x4000_0000);
         assert!(bus.autoconfig.is_done(), "one board for the two");
         assert_eq!(bus.read_long(0x4000_0000), sysboard::MAGIC);
-        assert_eq!(bus.read_long(0x4000_0008), 0b011);
+        assert_eq!(bus.read_long(0x4000_0008), 0b1011);
         assert_eq!(bus.read_long(0x4001_0000), dtboard::MAGIC);
         assert_eq!(bus.read_long(0x4003_0000), 0, "no clock");
-        assert_eq!(bus.read_long(0x4004_0000), 0, "nothing past the last");
+        assert_eq!(bus.read_long(0x4005_0000), 0, "nothing past the last");
         assert_eq!(bus.input_board_base(), Some(0x4002_0000));
         // Each has its own registers, and the board's own cannot be written.
         bus.write_long(0x4001_0000 + dtboard::reg::LATCH, 1);
         assert_eq!(bus.read_long(0x4001_0000 + dtboard::reg::STATUS), 1);
         bus.write_long(0x4000_0008, 0);
         bus.write_long(0x4003_0008, 1);
-        assert_eq!(bus.read_long(0x4000_0008), 0b011);
+        assert_eq!(bus.read_long(0x4000_0008), 0b1011);
+    }
+
+    /// Little-endian, as the drivers read an HPET.
+    fn timer_count(bus: &mut MachineBus, base: u32) -> u64 {
+        let low = bus.read_long(base + timer::reg::COUNT_LOW).swap_bytes();
+        let high = bus.read_long(base + timer::reg::COUNT_HIGH).swap_bytes();
+        u64::from(high) << 32 | u64::from(low)
+    }
+
+    #[test]
+    fn the_timer_counts_every_clock_and_goes_on_over_a_reset() {
+        let mut ram = boxed_chip_ram();
+        let rom = [0u8; ROM_WINDOW_SIZE];
+        let mut blob = vec![0u8; fdt::MACHINE_TREE_MAX];
+        let mut bus = new_bus(&mut ram, &rom).with_dtboard(&mut blob, "68040");
+        assert_eq!(bus.machine_description().timer, None);
+        let mut gone = 0;
+        for board in [0x4000_0000, 0x5000_0000] {
+            configure_zorro_iii(&mut bus, board);
+            let base = board + sysboard::Function::Timer.offset();
+            assert_eq!(bus.machine_description().timer, Some(base));
+            // Within a line, over one, and over several frames.
+            for clocks in [0, 1, 40, 907, 908, 1_000_000, 3] {
+                bus.tick(clocks);
+                gone += u64::from(clocks);
+                assert_eq!(timer_count(&mut bus, base), gone);
+            }
+            bus.write_long(base + timer::reg::CONFIGURATION, 0);
+            bus.write_long(base + timer::reg::COUNT_LOW, 0);
+            assert_eq!(timer_count(&mut bus, base), gone, "it cannot be set");
+            bus.reset_devices();
+            assert_eq!(bus.timer_base(), None, "the board has no place now");
+        }
     }
 
     #[test]

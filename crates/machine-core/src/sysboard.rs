@@ -34,6 +34,8 @@ pub enum Function {
     DeviceTree = 1,
     Input = 2,
     Clock = 3,
+    /// Without a ROM: drivers find it in the device tree.
+    Timer = 4,
 }
 
 impl Function {
@@ -50,7 +52,7 @@ impl Function {
     /// Whose the address is, and where in its part. `None` for the board's own part, and past
     /// the last.
     pub fn at(offset: u32) -> Option<(Self, u32)> {
-        [Self::DeviceTree, Self::Input, Self::Clock]
+        [Self::DeviceTree, Self::Input, Self::Clock, Self::Timer]
             .into_iter()
             .find(|f| offset & !(FUNCTION_BYTES - 1) == f.offset())
             .map(|f| (f, offset & (FUNCTION_BYTES - 1)))
@@ -95,12 +97,18 @@ mod tests {
         assert_eq!(Function::at(0x1_0000), Some((Function::DeviceTree, 0)));
         assert_eq!(Function::at(0x2_1004), Some((Function::Input, 0x1004)));
         assert_eq!(Function::at(0x3_FFFF), Some((Function::Clock, 0xFFFF)));
-        assert_eq!(Function::at(0x4_0000), None);
+        assert_eq!(Function::at(0x4_00F0), Some((Function::Timer, 0xF0)));
+        assert_eq!(Function::at(0x5_0000), None);
         assert_eq!(Function::at(u32::MAX), None);
         assert_eq!(read(u32::MAX, 0), 0);
         assert_eq!(read(reg::FUNCTIONS + 3, 5), 5);
         // As the 68k code finds them.
-        for f in [Function::DeviceTree, Function::Input, Function::Clock] {
+        for f in [
+            Function::DeviceTree,
+            Function::Input,
+            Function::Clock,
+            Function::Timer,
+        ] {
             assert_eq!((f.bit().trailing_zeros() + 1) << 16, f.offset());
         }
         // The ROMs of the functions fit.

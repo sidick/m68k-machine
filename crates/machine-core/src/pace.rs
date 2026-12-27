@@ -10,11 +10,10 @@
 //! when the CPU was last let go. So accesses that [`tells_time`] picks out go
 //! through [`Pace::read`] and [`Pace::write`].
 
-use crate::cia::E_CLOCK_HZ;
-use crate::{MachineBus, CIA_BASE, CPU_CLOCKS_PER_ECLOCK, CUSTOM_END};
+use crate::{MachineBus, CIA_BASE, CUSTOM_END};
 
 /// The rate of the clocks [`MachineBus::tick`] counts.
-const GUEST_HZ: u64 = E_CLOCK_HZ as u64 * CPU_CLOCKS_PER_ECLOCK as u64;
+const GUEST_HZ: u64 = crate::timer::HZ;
 
 /// The CPU runs this long at most before the host's clock and the interrupt
 /// level are looked at again. A raster line is 64 µs.
@@ -41,7 +40,8 @@ const LARGEST_BACKLOG: u64 = GUEST_HZ / 10;
 
 /// Whether the guest can tell the time from what is at `address`, or set a timer
 /// there: the CIAs and the custom chips, whose places the Amiga fixes, and
-/// what is between them.
+/// what is between them. Not [`crate::timer`], which asks the host's clock itself: its place is
+/// AUTOCONFIG's to choose, and one more comparison here is a quarter off the speed of `CopyMem`.
 #[inline(always)]
 pub fn tells_time(address: u32) -> bool {
     (CIA_BASE..CUSTOM_END).contains(&address)

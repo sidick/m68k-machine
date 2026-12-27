@@ -61,9 +61,9 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
   to RTG, not here), Zorro III AUTOCONFIG (`autoconfig.rs`), fast RAM,
   `hostblk` (block storage, doorbell + INT2), `pktport` (DosPacket
   transport to host filesystems), `rtgboard` (RTG display), `input`,
-  `sysboard.rs` (one board for `input`, `dtboard` and `clock`: `docs/system-board.md`),
+  `sysboard.rs` (one board for `input`, `dtboard`, `clock` and `timer`: `docs/system-board.md`),
   `dtboard` + `fdt.rs` (the machine's own device tree, generated from the
-  live map: `docs/devicetree-resource.md`), `clock` (the host's date, `docs/clock-protocol.md`), `pcibridge` + `pci.rs` (`PciBackend` seam; `VirtioNetStub` and
+  live map: `docs/devicetree-resource.md`), `clock` (the host's date, `docs/clock-protocol.md`), `timer` (the counter that drivers of the Emu68 family look for, `docs/timer.md`), `pcibridge` + `pci.rs` (`PciBackend` seam; `VirtioNetStub` and
   `VirtioBlk` are real virtio device models, `docs/virtio-disk.md`). `pace.rs` keeps device time on the host's clock,
   for the hosted `max` mode and the UEFI board alike. Register-file idiom: one hot byte per
   4-byte-aligned slot, u32s as four big-endian byte lanes; checked

@@ -79,6 +79,10 @@ What is left of the Raspberry Pi:
 | `gic400.library`, or no unit opens | there is none | opened if it is there; only the Pi's own port needs it |
 | a new task finds its two arguments where the driver put them, on a stack whose size is not a multiple of 8 (`driver_task.c` of `emu68-common`) | AmigaOS does as asked. AROS since 2026-09-09 rounds the stack pointer down to 8 bytes, so the task reads others and crashes | the arguments end on an address that is a multiple of 8, which suits both |
 
+**The first will not be needed** once these drivers are released on `emu68-common` 3: they then take the clock from the device
+tree, where ours is (`docs/timer.md`). `nvme.device` 1.11 of its author's branch `dev-pi5` boots AmigaOS that way, unchanged. **The last is still
+needed for AROS:** that branch puts the arguments where it did.
+
 The script makes these changes to its own clone, and nothing of the driver is in this repository. The first and the last go into `nvme.device` too.
 An alternative was to have the machine answer at the Pi's address. That is a fixed address in the
 guest's map, which this project does not do (`docs/device-ledger.md`), and the driver would stay tied to it.
