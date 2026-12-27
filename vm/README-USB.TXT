@@ -14,8 +14,8 @@ NOT FOR: Macs with Apple's own processors, PCs with a 32-bit processor.
 It has only been run in virtual machines so far. Expect surprises on real
 hardware, and please report them.
 
-THE AMIGA CAN REACH THE COMPUTER'S OWN DISKS: see "Disks" below. The sure way
-to protect them is to unplug them.
+THE AMIGA CAN REACH THE COMPUTER'S OWN DISKS. See "Keep it away from them" below
+before the first start. The sure way to protect them is to unplug them.
 
 Write it to a stick
 -------------------
@@ -150,11 +150,26 @@ HDToolBox as above, but with these names:
 Look at the size first. SAVING TO THE WHOLE DISK DESTROYS THE PC'S PARTITION
 TABLE, and nothing stops HDToolBox from doing that.
 
-To keep it away from them on a computer with UEFI, take the lines usb = guest and
-disk = guest out of M68K.CFG and add drivers = no. Taking out disk = guest
-alone does not do it. The Amiga then has only the disk on the stick, no AmigaOS
-CD, and maybe no mouse. On a PC with only a BIOS there is no such setting.
-The sure way is to unplug the disks.
+Keep it away from them
+----------------------
+For a first try on a computer whose disks matter, with UEFI. On the stick, change
+three lines of M68K.CFG before you start it: put a # before two, and take the
+one before "drivers" away. ALL THREE: with fewer, the Amiga still reaches the
+disks, or there is no keyboard.
+
+    #usb = guest
+    #disk = guest
+    drivers = no
+
+The Amiga then has no driver for any disk, and gets only the one on the stick.
+Tried in virtual machines with an NVMe and a SATA disk that the Amiga would
+otherwise start from: nothing was written to them. The computer's firmware has to
+provide keyboard and mouse. The keyboard works, but MAYBE THERE IS NO MOUSE.
+Leave AMIGA.ISO off the stick for this: the CD does not start in this way, and
+neither does AROS then.
+On a PC with only a BIOS there is no such setting, so choose the stick's UEFI
+entry in the boot menu.
+The sure way, on every computer, is to unplug the disks. Have a backup.
 
 The clock
 ---------

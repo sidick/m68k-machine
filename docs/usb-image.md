@@ -61,6 +61,12 @@ mouse buttons held) chooses another.
 for only on the stick as well. `disk_from = any` takes a whole Amiga disk in the computer first. In that file the last line
 for `disk` counts, so `disk = guest` has to come after `disk = writable`.
 
+**To keep the Amiga away from them** on a computer with UEFI: `usb = guest` and `disk = guest` turned off and `drivers = no`
+(`vm/README-USB.TXT` has the steps). The controllers are still the Amiga's, but it has no driver for them, and the host looks only for the
+stick's own disk. Tried 2026-12-27 in QEMU, with an NVMe and a SATA disk that AmigaOS starts from and then writes to: no write
+reached either, on x86 and ARM; with the settings as they come, one was written to. The price is that input comes from
+firmware. The keyboard works; the mouse does not in QEMU, whose firmware has no driver for one. An AmigaOS CD does not start either.
+
 Kickstart does not start from the AROS disk: the screen stays dark. It needs the CD, or an AmigaOS disk.
 
 ## Installing AmigaOS from the CD
@@ -93,6 +99,8 @@ Not tried: SATA (HDToolBox with `sata.device`), x86, a start from a BIOS, the 3.
   Kickstart starts on x86 and then on ARM from the same file, starts the drivers, and writes to the stick with its own USB driver.
   `CASE=other`: with an Amiga disk of the computer's own and no drivers, the stick's is used and the other has not changed by a byte. With
   `disk_from = any` instead the case fails, as it should. `CASE=ehci`: from a USB 2.0 controller the host serves the disk.
+  `CASE=keep`: the settings that keep the Amiga away from the computer's disks, by QEMU's own count of writes and byte by byte.
+  `CASE=reach` is its counter-test. AROS from the public image was looked at in the same way (x86).
 - `scripts/test-pc.sh`: the same from a BIOS, and more (`docs/boot-without-uefi.md`).
 - `IMAGE=FILE scripts/test-iso.sh`: a Kickstart and the AmigaOS CD copied to the public image. With `KICKSTART_ROM=cd` only the CD.
 - CI builds the public one each night: `docs/nightly-images.md`.
