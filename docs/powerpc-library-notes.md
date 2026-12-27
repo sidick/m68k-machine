@@ -62,10 +62,13 @@ Facts, read at `powerpc.library` `f65d062` and Emu68 `0136c8b` (both 2026-12-27)
 |---|---|
 | 68k doorbell | `MOVEC` register `$1E0`. Write bit 31: interrupt the PowerPC. Bit 30: read, an interrupt from the PowerPC is pending; write 1, acknowledge it. Bit 29 is the same for Emu68's own ARM interrupt |
 | 68k interrupt | Arrives as `PORTS`, and is held back while that is disabled |
-| PowerPC doorbell | SPR 921, write bit 31: interrupt the 68k |
+| PowerPC doorbell | SPR 921, write bit 31: interrupt the 68k. That bit reads as 0; the others are kept |
+| PowerPC kernel's base | SPR 944, a word of storage for supervisor mode, 0 after reset. Read on every exception |
+| PowerPC counter frequency | SPR 904, read only: what the time base and the decrementer count at, in Hz. Read when the kernel starts |
+| PowerPC waiting | `$7C20007C` (`waitrsv`): sleep until the reservation is lost. The boot wait uses it after an `lwarx`, so a plain store by the 68k has to end it. `$7C00007C` (`wait`): sleep until an interrupt. The idle task uses it. Neither is an instruction of a real G3 |
 | PowerPC interrupt | External interrupt, vector `$500`. Delivery clears it |
 | PowerPC ROM | At `$FFF00000`; starts at the reset vector, `$FFF00100` |
-| Shared area | Below the ROM. `$FFEFFF80`: the PowerPC waits there for the library's base. `$FFEFFFFC`: that base. The boot stack is at `$FFEFFF00`, going down |
+| Shared area | Below the ROM. `$FFEFFF80`: the PowerPC waits there for the address of a start-up record from the 68k. `$FFEFFFFC`: the library's base. The boot stack is at `$FFEFFF00`, going down |
 | Processor | Supervisor mode, exceptions, the decrementer, the time base, floating point. No AltiVec, and it is built without BATs and segments, so no MMU |
 | Device tree | `devicetree.resource`, and `/emu68` with a `version` of three cells. We have the node, without `version` |
 | Fences | On the 68k, `NOP` is a full memory barrier. On the PowerPC, `sync` and `lwsync` |
@@ -79,8 +82,13 @@ Facts, read at `powerpc.library` `f65d062` and Emu68 `0136c8b` (both 2026-12-27)
 - So a program that looks for exactly a 603e or 604e may refuse to run, or take a slower path. It would do the same on
   a PiStorm. Presenting a 604e could be an option later, if a program needs it; volamos can do either.
 
-Two things to look at when it comes to it:
+Emu68 describes its PowerPC registers in its `docs/internals/PowerPCControlRegisters.md`, with more than the library uses. One it does not
+know raises a program exception, as on a 750.
 
+Three things to look at when it comes to it:
+
+- The two halves have to be from the same build. The 68k's passes the hash of its source at the start, and the PowerPC's goes on
+  waiting, without a word, if it is not its own.
 - Those addresses are fixed by the library, not placed by AUTOCONFIG. The machine has to keep boards and PCI
   windows away from them.
 - `version` tells every driver of the Emu68 family that this is an Emu68 of that version, not only this library. Check
