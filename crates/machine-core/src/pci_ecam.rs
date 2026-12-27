@@ -686,6 +686,9 @@ impl<M: Mmio> EcamBackend<M> {
         if offset == OFF_COMMAND {
             let works = self.cfg_read(bdf, OFF_COMMAND, AccessWidth::W8) & WORKS;
             self.cfg_write(bdf, offset, width, value & !WORKS | works);
+        } else if offset == OFF_COMMAND + 1 && width == AccessWidth::W8 {
+            // Its upper half, with INTx Disable.
+            self.cfg_write(bdf, offset, width, value);
         }
     }
 
@@ -1824,6 +1827,8 @@ mod tests {
         // INTx is not what the host uses.
         b.config_write(at, OFF_COMMAND, AccessWidth::W16, COMMAND_INTX_DISABLE);
         assert_eq!(h.borrow().config[&GPU][0x04..0x06], [6, 4]);
+        b.config_write(at, OFF_COMMAND + 1, AccessWidth::W8, 0);
+        assert_eq!(h.borrow().config[&GPU][0x04..0x06], [6, 0]);
 
         b.shield(None);
         b.config_write(at, OFF_COMMAND, AccessWidth::W16, 0);

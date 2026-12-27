@@ -726,6 +726,15 @@ impl<'a> PciBridge<'a> {
         if self.display == Some(Self::bdf(self.claim_function)) {
             self.display_wanted = wanted;
             waiting = wanted != self.display_given;
+            // The driver may have left its messages on, and the host's own use of the function
+            // shuts out what would turn them off.
+            if waiting && !wanted {
+                if let Ok(slots) =
+                    (self.messages).release(self.backend, Self::bdf(self.claim_function))
+                {
+                    self.forget_messages(slots);
+                }
+            }
         }
         self.claim_status = if waiting {
             claim_status::WAITING
@@ -2764,6 +2773,26 @@ mod tests {
         claim(&mut dev, GPU, claim_op::TAKE);
         dev.reset();
         assert_eq!(dev.display_request(), None);
+    }
+
+    #[test]
+    fn a_driver_that_gives_the_display_back_leaves_no_messages() {
+        with_msix_net(true, |dev| {
+            dev.share_display(PciBridge::bdf(NET));
+            write_u32(dev, reg::CLAIM_FUNCTION, NET);
+            dev.write(reg::CLAIM_OP + 3, claim_op::TAKE);
+            dev.answer_display(true);
+            let ask = |dev: &mut PciBridge| msg(dev, msg_op::ALLOCATE_MSIX, 1 << 16 | 2, 0);
+            assert_eq!(ask(dev), msg_status::OK);
+            assert_eq!(msg(dev, msg_op::OPEN, 0, 0b11), msg_status::OK);
+            dev.write(reg::CLAIM_OP + 3, claim_op::RELEASE);
+            write_u32(dev, reg::MSG_TEST, 0b11);
+            assert_eq!(read_u32(dev, reg::MSG_PENDING), 0, "nobody holds them");
+            dev.answer_display(true);
+            dev.write(reg::CLAIM_OP + 3, claim_op::TAKE);
+            dev.answer_display(true);
+            assert_eq!(ask(dev), msg_status::OK, "for the next driver");
+        });
     }
 
     // ---- message interrupts ------------------------------------------------
