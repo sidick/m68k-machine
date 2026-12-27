@@ -7,7 +7,8 @@
  *   - chip RAM from exec's own MaxLocMem, fast RAM from its AUTOCONFIG
  *     ConfigDev -- so a tree that merely agrees with itself cannot pass;
  *   - the CPU from exec's AttnFlags;
- *   - the pcibridge node from the bridge's raw registers (window, DMA map).
+ *   - the pcibridge node from the bridge's raw registers (window, DMA map);
+ *   - the timer (docs/timer.md) against the E clock of timer.device.
  *
  * It also pins the ABI semantics clients rely on (absolute paths only,
  * name@unit matching, NULL-argument behaviour, parent chain), and the
@@ -20,9 +21,12 @@
 #include <exec/execbase.h>
 #include <exec/memory.h>
 #include <libraries/configvars.h>
+#include <devices/timer.h>
 #include <dos/dos.h>
+#include <proto/dos.h>
 #include <proto/exec.h>
 #include <proto/expansion.h>
+#include <proto/timer.h>
 #include <clib/debug_protos.h>
 
 #include "dt_card.h"
@@ -30,6 +34,7 @@
 #include "inline/devicetree.h"
 
 struct ExpansionBase *ExpansionBase;
+struct Device *TimerBase;
 APTR DeviceTreeBase;
 
 static LONG g_all_pass = 1;
@@ -116,6 +121,78 @@ static ULONG count_children(APTR key)
     for (c = DT_GetChild(key, NULL); c; c = DT_GetChild(key, c))
         n++;
     return n;
+}
+
+/* Whether a compatible property, a list of strings, has the name. */
+static BOOL is_compatible(APTR prop, const char *name)
+{
+    const char *at = (const char *)DT_GetPropValue(prop);
+    const char *end = at + DT_GetPropLen(prop);
+
+    for (; at && at < end; at++) {
+        if (streq(at, name))
+            return TRUE;
+        while (at < end && *at)
+            at++;
+    }
+    return FALSE;
+}
+
+/* The timer's registers are little-endian. */
+static ULONG le32(const volatile UBYTE *at)
+{
+    ULONG v = *(const volatile ULONG *)at;
+
+    return v << 24 | (v & 0xFF00) << 8 | (v >> 8 & 0xFF00) | v >> 24;
+}
+
+/* As a driver of the Emu68 family finds it, then a second of it against the E clock. */
+static void check_timer(void)
+{
+    APTR emu68 = DT_OpenKey("/emu68"), timer = DT_OpenKey("/timer");
+    APTR guest = emu68 ? DT_FindProperty(emu68, "guest-ranges") : NULL;
+    APTR compatible = timer ? DT_FindProperty(timer, "compatible") : NULL;
+    APTR reg = timer ? DT_FindProperty(timer, "reg") : NULL;
+    const volatile UBYTE *at = reg ? (const volatile UBYTE *)cell(reg, 0) : NULL;
+    static struct timerequest request;
+    struct EClockVal from, to;
+    ULONG count, period, rate, clocks, expected, off;
+
+    check((CONST_STRPTR)"/emu68 says that addresses are the guest's", 1,
+          guest && cell(guest, 0) == 1);
+    check((CONST_STRPTR)"the timer is found as an HPET", 1,
+          compatible && is_compatible(compatible, "intel,ce4100-hpet"));
+    if (!at)
+        return;
+    period = le32(at + 4);
+    check((CONST_STRPTR)"it counts in 64 bits, and runs", 1,
+          (le32(at) & 1UL << 13) && (le32(at + 0x10) & 1));
+    check((CONST_STRPTR)"its period is one an HPET may have", 1,
+          period != 0 && period <= 100000000UL);
+    if (OpenDevice((CONST_STRPTR)TIMERNAME, UNIT_ECLOCK, (struct IORequest *)&request, 0)) {
+        check((CONST_STRPTR)"timer.device opens", 1, 0);
+        return;
+    }
+    TimerBase = request.tr_node.io_Device;
+    Forbid();
+    rate = ReadEClock(&from);
+    count = le32(at + 0xF0);
+    Permit();
+    Delay(50);
+    Forbid();
+    ReadEClock(&to);
+    count = le32(at + 0xF0) - count;
+    Permit();
+    CloseDevice((struct IORequest *)&request);
+
+    /* Counts per E clock, from the two rates; then both in counts. */
+    clocks = to.ev_lo - from.ev_lo;
+    expected = clocks * ((1000000000UL / (period / 1000) * 1000 + rate / 2) / rate);
+    off = count > expected ? count - expected : expected - count;
+    KPrintF((CONST_STRPTR)"DTPROBE timer at $%08lx: %ld counts of %ld fs in %ld E clocks\n",
+            (ULONG)at, count, period, clocks);
+    check((CONST_STRPTR)"the timer goes as fast as the E clock", 1,
+          clocks > rate / 2 && off < expected / 1000);
 }
 
 int main(void)
@@ -298,6 +375,8 @@ int main(void)
             }
         }
     }
+
+    check_timer();
 
     /* ---- enumeration agrees with itself, and shows the whole tree ------ */
     expect_cpu = 0;

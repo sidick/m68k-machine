@@ -78,7 +78,7 @@ Name:
         dc.b    "system.rom",0
         even
 IdString:
-        dc.b    "system.rom 1.0 (26.12.2026) m68k-machine",13,10,0
+        dc.b    "system.rom 1.1 (27.12.2026) m68k-machine",13,10,0
         even
 EndCopy:
 
@@ -115,6 +115,7 @@ Start:
         lea     ROM_BASE(a3),a4
         moveq   #0,d3
         move.w  DA_SIZE(a4),d3
+        beq.s   .out                    ; the timer has no ROM
         move.l  d3,d0
         moveq   #MEMF_PUBLIC,d1
         jsr     _LVOAllocMem(a6)

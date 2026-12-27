@@ -226,6 +226,7 @@ mod tests {
             memory_count: 2,
             unannounced: None,
             pci: None,
+            timer: None,
             i8042: None,
         }
     }

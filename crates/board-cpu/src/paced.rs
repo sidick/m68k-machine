@@ -32,6 +32,7 @@ pub struct Step {
 /// From now on `bus` keeps real time. Device time and the host's clock start level.
 pub fn start<H: Host>(bus: &mut Bus, host: &H) {
     bus.1 = Some(Pace::new(H::now, host.hz()));
+    bus.0.time_by_host(H::now, host.hz());
 }
 
 fn parts<'b, 'a>(bus: &'b mut Bus<'a>) -> (&'b mut MachineBus<'a>, &'b mut Pace) {

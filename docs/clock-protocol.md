@@ -64,8 +64,7 @@ Looked at on 2026-12-26, for facts only (their licences are not ours):
   [`battclock.resource`](https://github.com/AmigaPorts/battclock.resource) (MPL-2.0). It finds the clock's ports, the ACPI
   table with the century register, and the HPET timer in `devicetree.resource`.
 
-The last is the native way, and would fit here for PCs. It needs those three in our device tree, and the HPET within the guest's
-reach, which are not there. ARM computers have no CMOS clock, and the hosted runner has none either, so this
+The last is the native way, and would fit here for PCs. It needs those three in our device tree. The timer is there since 2026-12-27 (`docs/timer.md`), the other two are not. ARM computers have no CMOS clock, and the hosted runner has none either, so this
 one would have to stay for them. It also steps back if there is a `battclock.resource` already; ours, which replaces what it
 finds, would have to do the same then.
 
