@@ -1531,11 +1531,12 @@ fn check_host_layout(
     let want = machine_core::pcibridge::features::HOST_WINDOW
         | machine_core::pcibridge::features::BARS_PREASSIGNED
         | machine_core::pcibridge::features::DMA_MAP
-        | machine_core::pcibridge::features::SLICES;
+        | machine_core::pcibridge::features::SLICES
+        | machine_core::pcibridge::features::DIRECT;
     // `check_interrupts` is about the other one.
     let feat = feat & !features::MESSAGES;
     report_check(
-        "PCI: the bridge advertises a host window, preassigned BARs, a DMA map and aperture slices",
+        "PCI: the bridge advertises a host window, preassigned BARs, a DMA map, aperture slices and places outside the board",
         feat == want,
         all_passed,
     );
