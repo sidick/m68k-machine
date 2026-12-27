@@ -208,7 +208,7 @@ from `MachineBus::reset_devices`.
 | System board (`docs/system-board.md`) | permanent | — | never; one board for `input`, `dtboard`, `clock`, `timer` and small functions to come |
 | `input` native input card | permanent | — | never; the machine's own keyboard/mouse path |
 | `rtgboard` native RTG display board | permanent | — | never; ADR 0002's generic-board tier. Has its P96 `.card` driver. In the hosted runner only: no board attaches it yet |
-| `pcibridge` PCI/ECAM shim | permanent | — | never; ADR 0005 — the machine's real bus surface, growing more load-bearing over time like AUTOCONFIG itself |
+| `pcibridge` PCI/ECAM shim | permanent | — | never; ADR 0005 — the machine's real bus surface, growing more load-bearing over time like AUTOCONFIG itself. With `display = guest` it also passes on a driver's claim to the display (`pcibridge-protocol.md` §8b) |
 | `dtboard` device-tree card + `devicetree.resource` | permanent | — | never; the machine describing itself to the guest (issue #19). Generated from the live map, so it cannot drift from it |
 | `clock` + `battclock.resource` | permanent | — | on PCs a 68k driver for the CMOS clock could take its place (`docs/clock-protocol.md` section 4); ARM and the hosted runner need it |
 | `timer` (`docs/timer.md`) | permanent | — | on a PC its own HPET could take its place. It has an HPET's registers because drivers know those; no chip is emulated beyond a count that can be read |

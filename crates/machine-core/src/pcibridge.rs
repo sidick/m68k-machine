@@ -486,6 +486,13 @@ pub mod reg {
     /// Diagnostic, like [`INTX_TEST`]: a 1 has the effect of a message for that
     /// slot, if a function holds it. Reads `0`.
     pub const MSG_TEST: u32 = 0xAC;
+    /// The function a [`CLAIM_OP`] is about, folded like [`MSG_FUNCTION`]. This register and
+    /// the next two exist when [`super::features::CLAIMS`] is set.
+    pub const CLAIM_FUNCTION: u32 = 0xB0;
+    /// Hot byte: does a [`super::claim_op`]. Reads `0`.
+    pub const CLAIM_OP: u32 = 0xB4;
+    /// How the last [`CLAIM_OP`] is going ([`super::claim_status`]). Read-only.
+    pub const CLAIM_STATUS: u32 = 0xB8;
     /// [`super::SLICE_COUNT`] eight-byte entries, each two big-endian-lane
     /// `u32`s: the PCI address slice `i` maps to, high then low. Plain
     /// scratch, like [`APERTURE_BASE`].
@@ -511,6 +518,26 @@ pub mod features {
     pub const MESSAGES: u32 = 1 << 4;
     /// The guest's functions have I/O ports, at [`super::PORT_WINDOW_OFFSET`].
     pub const PORTS: u32 = 1 << 5;
+    /// The host draws on one of the guest's functions until a driver claims it: the
+    /// `CLAIM_*` registers work, and a driver is to have its function claimed first.
+    pub const CLAIMS: u32 = 1 << 6;
+}
+
+/// [`reg::CLAIM_OP`] values.
+pub mod claim_op {
+    /// A driver wants the function.
+    pub const TAKE: u8 = 1;
+    /// It is done with it.
+    pub const RELEASE: u8 = 2;
+}
+
+/// [`reg::CLAIM_STATUS`] values. `0`: nothing was asked.
+pub mod claim_status {
+    /// The host has still to let go of the function, or to have it back. Read again.
+    pub const WAITING: u8 = 1;
+    pub const DONE: u8 = 2;
+    /// The host keeps the function, or there is no such operation.
+    pub const REFUSED: u8 = 3;
 }
 
 /// [`reg::MSG_OP`] values.
@@ -607,6 +634,13 @@ pub struct PciBridge<'a> {
     msg_enable: u32,
     /// Messages that came from functions, for `--inspect`.
     messages_seen: u32,
+    /// The function that the host draws on, if the guest may have it.
+    display: Option<Bdf>,
+    /// Whether the guest wants it, and whether it has it.
+    display_wanted: bool,
+    display_given: bool,
+    claim_function: u32,
+    claim_status: u8,
 }
 
 impl<'a> PciBridge<'a> {
@@ -642,7 +676,59 @@ impl<'a> PciBridge<'a> {
             msg_pending: 0,
             msg_enable: 0,
             messages_seen: 0,
+            display: None,
+            display_wanted: false,
+            display_given: false,
+            claim_function: 0,
+            claim_status: 0,
         }
+    }
+
+    /// Let the guest claim the function that the host draws on
+    /// (`docs/pcibridge-protocol.md` §8b). The host's loop then has to ask
+    /// [`Self::display_request`] and act on it.
+    pub fn share_display(&mut self, function: Bdf) {
+        self.display = Some(function);
+    }
+
+    /// What the host has yet to do: `Some(true)` is to stop drawing and let go of the display,
+    /// `Some(false)` to have it back. [`Self::answer_display`] when it is done.
+    pub fn display_request(&self) -> Option<bool> {
+        (self.display_wanted != self.display_given).then_some(self.display_wanted)
+    }
+
+    /// The host has done what [`Self::display_request`] asked, or with `false` it cannot, and
+    /// the display stays with who has it.
+    pub fn answer_display(&mut self, done: bool) {
+        if done {
+            self.display_given = self.display_wanted;
+            self.claim_status = claim_status::DONE;
+        } else {
+            self.display_wanted = self.display_given;
+            self.claim_status = claim_status::REFUSED;
+        }
+    }
+
+    fn claim_op(&mut self, op: u8) {
+        let wanted = match op {
+            claim_op::TAKE => true,
+            claim_op::RELEASE => false,
+            _ => {
+                self.claim_status = claim_status::REFUSED;
+                return;
+            }
+        };
+        // The host does nothing with any other function.
+        let mut waiting = false;
+        if self.display == Some(Self::bdf(self.claim_function)) {
+            self.display_wanted = wanted;
+            waiting = wanted != self.display_given;
+        }
+        self.claim_status = if waiting {
+            claim_status::WAITING
+        } else {
+            claim_status::DONE
+        };
     }
 
     /// Show a store of drivers ([`bootmod::build`]), which the board's ROM starts
@@ -656,7 +742,13 @@ impl<'a> PciBridge<'a> {
     pub fn reset(&mut self) {
         // While the functions still answer. One that refuses is silenced by the bus.
         let _ = self.messages.release_all(self.backend);
-        self.backend.reset();
+        // A display the guest has is the host's again, once the host sees to it. One the host
+        // still draws on goes on running.
+        self.display_wanted = false;
+        self.claim_function = 0;
+        self.claim_status = 0;
+        self.backend
+            .reset_sparing(self.display.filter(|_| !self.display_given));
         // A message that was on its way is nobody's now.
         self.backend.take_messages();
         self.cfg_addr = 0;
@@ -778,6 +870,9 @@ impl<'a> PciBridge<'a> {
         }
         if self.backend.has_ports() {
             word |= features::PORTS;
+        }
+        if self.display.is_some() {
+            word |= features::CLAIMS;
         }
         word | features::SLICES
     }
@@ -1193,6 +1288,10 @@ impl<'a> PciBridge<'a> {
                 byte_of(self.msg_pending, o - reg::MSG_PENDING)
             }
             o if in_slot(o, reg::MSG_ENABLE) => byte_of(self.msg_enable, o - reg::MSG_ENABLE),
+            o if in_slot(o, reg::CLAIM_FUNCTION) => {
+                byte_of(self.claim_function, o - reg::CLAIM_FUNCTION)
+            }
+            o if in_slot(o, reg::CLAIM_STATUS) => low_byte(o, reg::CLAIM_STATUS, self.claim_status),
             o if (reg::SLICE_TABLE..reg::SLICE_TABLE + 8 * SLICE_COUNT as u32).contains(&o) => {
                 let rel = o - reg::SLICE_TABLE;
                 byte_of(self.slice_half(rel), rel % 4)
@@ -1280,6 +1379,10 @@ impl<'a> PciBridge<'a> {
             o if in_slot(o, reg::MSG_ENABLE) => {
                 set_byte_of(&mut self.msg_enable, o - reg::MSG_ENABLE, value)
             }
+            o if in_slot(o, reg::CLAIM_FUNCTION) => {
+                set_byte_of(&mut self.claim_function, o - reg::CLAIM_FUNCTION, value)
+            }
+            o if in_slot(o, reg::CLAIM_OP) && o - reg::CLAIM_OP == 3 => self.claim_op(value),
             o if in_slot(o, reg::MSG_TEST) => {
                 let mut test = 0;
                 set_byte_of(&mut test, o - reg::MSG_TEST, value);
@@ -2603,6 +2706,62 @@ mod tests {
         assert_eq!(rd32(&mut dev, at + 8), 1, "bus base high");
         assert_eq!(rd32(&mut dev, at + 12), 0x5000_0000, "bus base low");
         assert_eq!(rd32(&mut dev, at + 16), 0, "past the end reads zero");
+    }
+
+    // ---- the shared display ------------------------------------------------
+
+    #[test]
+    fn a_driver_waits_for_the_display_until_the_host_has_let_go() {
+        const GPU: u32 = 2 << 15; // 00:02.0
+        let mut p = Policy {
+            layout: None,
+            map_only_nonzero_bases: false,
+        };
+        let mut dev = PciBridge::new(&mut p);
+        let claim = |dev: &mut PciBridge, function: u32, op: u8| {
+            write_u32(dev, reg::CLAIM_FUNCTION, function);
+            dev.write(reg::CLAIM_OP + 3, op);
+            dev.read(reg::CLAIM_STATUS + 3)
+        };
+        assert_eq!(rd32(&mut dev, reg::FEATURES) & features::CLAIMS, 0);
+        assert_eq!(claim(&mut dev, GPU, claim_op::TAKE), claim_status::DONE);
+        assert_eq!(dev.display_request(), None);
+
+        dev.share_display(PciBridge::bdf(GPU));
+        assert_ne!(rd32(&mut dev, reg::FEATURES) & features::CLAIMS, 0);
+        // Any other function is nothing to the host.
+        assert_eq!(claim(&mut dev, NET, claim_op::TAKE), claim_status::DONE);
+        assert_eq!(claim(&mut dev, GPU, 9), claim_status::REFUSED);
+        assert_eq!(dev.display_request(), None);
+
+        assert_eq!(claim(&mut dev, GPU, claim_op::TAKE), claim_status::WAITING);
+        assert_eq!(dev.display_request(), Some(true));
+        dev.answer_display(false);
+        assert_eq!(dev.read(reg::CLAIM_STATUS + 3), claim_status::REFUSED);
+        assert_eq!(dev.display_request(), None, "it stays the host's");
+
+        claim(&mut dev, GPU, claim_op::TAKE);
+        dev.answer_display(true);
+        assert_eq!(dev.read(reg::CLAIM_STATUS + 3), claim_status::DONE);
+        assert_eq!(dev.display_request(), None);
+        assert_eq!(claim(&mut dev, GPU, claim_op::TAKE), claim_status::DONE);
+
+        assert_eq!(
+            claim(&mut dev, GPU, claim_op::RELEASE),
+            claim_status::WAITING
+        );
+        assert_eq!(dev.display_request(), Some(false));
+        dev.answer_display(true);
+
+        // A reset takes it back too, and forgets a claim the host had not seen yet.
+        claim(&mut dev, GPU, claim_op::TAKE);
+        dev.answer_display(true);
+        dev.reset();
+        assert_eq!(dev.display_request(), Some(false));
+        dev.answer_display(true);
+        claim(&mut dev, GPU, claim_op::TAKE);
+        dev.reset();
+        assert_eq!(dev.display_request(), None);
     }
 
     // ---- message interrupts ------------------------------------------------

@@ -1278,12 +1278,16 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
     /// of the functions then, such as the one the guest's own disk is on, and nothing
     /// says which.
     fn reset(&mut self) {
+        self.reset_sparing(None);
+    }
+
+    fn reset_sparing(&mut self, spared: Option<Bdf>) {
         self.restore_port_bars();
         if let Some(controller) = &mut self.i8042 {
             controller.quiet();
         }
         for n in 0..=u16::MAX {
-            let Some(bdf) = self.guest_function(n) else {
+            let Some(bdf) = self.guest_function(n).filter(|b| Some(*b) != spared) else {
                 continue;
             };
             let command = self.cfg_read(bdf, OFF_COMMAND, AccessWidth::W16);
@@ -1740,6 +1744,9 @@ mod tests {
         // Functions in the order 0:1, 0:2, 0:3, 1:0.
         assert_eq!(commands(&h), [(2, 4), (6, 0), (6, 0), (6, 0)]);
         assert_eq!(h.borrow().config[&(0, 1, 0)][0x13], 0x80, "the BAR stays");
+        h.borrow_mut().config.get_mut(&(0, 1, 0)).unwrap()[0x04..0x06].copy_from_slice(&[6, 0]);
+        b.reset_sparing(Some(bdf(0, 1, 0)));
+        assert_eq!(commands(&h), [(6, 0); 4], "the host uses that one itself");
 
         // What answers without a function 0 is not there.
         let mut host = Host::default();

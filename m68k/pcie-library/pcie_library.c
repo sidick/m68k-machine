@@ -1349,6 +1349,47 @@ static ULONG LGetBoardAttrsA(struct pci_dev *dev __asm("a0"),
     return count;
 }
 
+/* Tell the host that a driver takes a function, or is done with it. The host may be drawing
+ * on it, and has let go of it only when the answer is there (docs/pcibridge-protocol.md section
+ * 8b). Call under Forbid(), which holds until then: the host needs no task of ours. */
+static BOOL claim(struct PcieShared *sh, const struct PcieDev *d, UBYTE op)
+{
+    UBYTE *regs = sh->regs;
+    UBYTE status;
+    ULONG tries = 0x1000000;
+
+    if (!(sh->features & PCIB_FEAT_CLAIMS))
+        return TRUE;
+    *(volatile ULONG *)(regs + PCIB_CLAIM_FUNCTION) =
+        ((ULONG)d->bus << 20) | ((ULONG)d->dev << 15) | ((ULONG)d->fn << 12);
+    *(volatile UBYTE *)(regs + PCIB_CLAIM_OP + 3) = op;
+    do {
+        status = *(volatile UBYTE *)(regs + PCIB_CLAIM_STATUS + 3);
+    } while (status == PCIB_CLAIM_ST_WAITING && --tries);
+    if (status == PCIB_CLAIM_ST_DONE)
+        return TRUE;
+    dbg("pcie.library: the host %s %02lx:%02lx.%lx\n",
+        status == PCIB_CLAIM_ST_REFUSED ? "keeps" : "says nothing about",
+        (ULONG)d->bus, (ULONG)d->dev, (ULONG)d->fn);
+    if (op == PCIB_CLAIM_OP_TAKE && status == PCIB_CLAIM_ST_WAITING)
+        *(volatile UBYTE *)(regs + PCIB_CLAIM_OP + 3) = PCIB_CLAIM_OP_RELEASE;
+    return FALSE;
+}
+
+/* Under Forbid(). FALSE if it has an owner, or the host keeps it. */
+static BOOL set_owner(struct PcieShared *sh, struct PcieDev *d,
+                      struct Node *owner)
+{
+    if (owner == NULL) {
+        if (d->pub.owner != NULL)
+            claim(sh, d, PCIB_CLAIM_OP_RELEASE);
+    } else if (d->pub.owner != NULL || !claim(sh, d, PCIB_CLAIM_OP_TAKE)) {
+        return FALSE;
+    }
+    d->pub.owner = owner;
+    return TRUE;
+}
+
 static BOOL LSetBoardAttrsA(struct pci_dev *dev __asm("a0"),
                             struct TagItem *tags __asm("a1"),
                             struct PcieBase *b __asm("a6"))
@@ -1365,9 +1406,7 @@ static BOOL LSetBoardAttrsA(struct pci_dev *dev __asm("a0"),
             continue;
         }
         Forbid();
-        if (t->ti_Data == 0 || d->pub.owner == NULL)
-            d->pub.owner = (struct Node *)t->ti_Data;
-        else
+        if (!set_owner(b->sh, d, (struct Node *)t->ti_Data))
             ok = FALSE;
         Permit();
     }
@@ -1380,15 +1419,12 @@ static BOOL Lpci_obtain_card(struct pci_dev *dev __asm("a0"),
                              struct PcieBase *b __asm("a6"))
 {
     struct PcieDev *d = valid_dev(b->sh, dev);
-    BOOL ok = FALSE;
+    BOOL ok;
 
     if (!d)
         return FALSE;
     Forbid();
-    if (d->pub.owner == NULL) {
-        d->pub.owner = (struct Node *)FindTask(NULL);
-        ok = TRUE;
-    }
+    ok = set_owner(b->sh, d, (struct Node *)FindTask(NULL));
     Permit();
     return ok;
 }
@@ -1402,7 +1438,7 @@ static void Lpci_release_card(struct pci_dev *dev __asm("a0"),
         return;
     Forbid();
     if (d->pub.owner == (struct Node *)FindTask(NULL))
-        d->pub.owner = NULL;
+        set_owner(b->sh, d, NULL);
     Permit();
 }
 

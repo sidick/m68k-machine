@@ -60,6 +60,7 @@
 #define PCIB_FEAT_SLICES           0x08UL /* the aperture can be sliced */
 #define PCIB_FEAT_MESSAGES         0x10UL /* the PCIB_MSG_* registers work */
 #define PCIB_FEAT_PORTS            0x20UL /* the port window works */
+#define PCIB_FEAT_CLAIMS           0x40UL /* the PCIB_CLAIM_* registers work */
 
 #define PCIB_DMA_REGIONS_MAX 4
 #define PCIB_DMA_ENTRY_BYTES 16
@@ -84,6 +85,16 @@
 #define PCIB_MSG_ENABLE    0xA8  /* RW: which of them assert INT2 */
 #define PCIB_MSG_TEST      0xAC  /* W:  diagnostic: act as if a message came */
 #define PCIB_MSG_SLOTS_MAX 32
+
+/* The host may draw on one of the functions until a driver claims it (section 8b). */
+#define PCIB_CLAIM_FUNCTION 0xB0 /* RW: bus<<20 | dev<<15 | fn<<12 */
+#define PCIB_CLAIM_OP       0xB4 /* W  byte (+3): PCIB_CLAIM_OP_* */
+#define PCIB_CLAIM_STATUS   0xB8 /* R  byte (+3): PCIB_CLAIM_ST_* */
+#define PCIB_CLAIM_OP_TAKE    1
+#define PCIB_CLAIM_OP_RELEASE 2
+#define PCIB_CLAIM_ST_WAITING 1
+#define PCIB_CLAIM_ST_DONE    2
+#define PCIB_CLAIM_ST_REFUSED 3
 
 #define PCIB_MSG_OP_ALLOC_MSIX  1
 #define PCIB_MSG_OP_ALLOC_MSI   2

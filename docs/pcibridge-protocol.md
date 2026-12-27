@@ -180,7 +180,7 @@ Anything not listed reads `0` and discards writes.
 | `0x1C` | `INTX_STATUS` | u32 | R | live `INTA`–`INTD` line levels (bits 0–3) ORed with `INTX_TEST`'s own bits, recomputed on every read — never stored, never latched (§8). Writes discarded |
 | `0x20` | `INTX_ENABLE` | u32 | RW | mask of which `INTX_STATUS` bits assert `INT2`; only bits 0–3 are writable, the rest always read `0` and discard writes (§8) |
 | `0x24` | `INTX_TEST` | u32 | RW | diagnostic line assertion ORed straight into `INTX_STATUS`, so the `INTx`-to-`INT2` routing is provable before any device has real function logic; only bits 0–3 are writable (§8) |
-| `0x28` | `FEATURES` | u32 | R | what the host has decided about PCI memory and DMA — bit 0 `HOST_WINDOW`, bit 1 `BARS_PREASSIGNED`, bit 2 `DMA_MAP` (§4a); bit 3 `SLICES`, which this card always sets (§5a); bit 4 `MESSAGES` (§8a), bit 5 `PORTS` (§5b). **Reads `0` on a card or host that does not implement it**, which is the legacy contract |
+| `0x28` | `FEATURES` | u32 | R | what the host has decided about PCI memory and DMA — bit 0 `HOST_WINDOW`, bit 1 `BARS_PREASSIGNED`, bit 2 `DMA_MAP` (§4a); bit 3 `SLICES`, which this card always sets (§5a); bit 4 `MESSAGES` (§8a), bit 5 `PORTS` (§5b), bit 6 `CLAIMS` (§8b). **Reads `0` on a card or host that does not implement it**, which is the legacy contract |
 | `0x2C` | `WINDOW_BASE` | u32 | R | base of the PCI memory window the guest may use (valid with `HOST_WINDOW`) |
 | `0x30` | `WINDOW_LEN` | u32 | R | its length, clipped so `base + len <= 2^32` |
 | `0x34` | `DMA_COUNT` | u32 | R | number of valid `DMA_TABLE` entries (`0` unless `DMA_MAP`) |
@@ -195,6 +195,9 @@ Anything not listed reads `0` and discards writes.
 | `0xA4` | `MSG_PENDING` | u32 | RW | slots whose message has come. Write 1 to clear |
 | `0xA8` | `MSG_ENABLE` | u32 | RW | which `MSG_PENDING` bits assert `INT2` |
 | `0xAC` | `MSG_TEST` | u32 | W | diagnostic: a 1 acts like a message for that slot, if a function holds it. Reads `0` |
+| `0xB0` | `CLAIM_FUNCTION` | u32 | RW | the function the next `CLAIM_OP` is about, folded like `MSG_FUNCTION` (§8b) |
+| `0xB4` | `CLAIM_OP` | byte | W | `1`: a driver takes the function, `2`: it gives it back. Reads `0` |
+| `0xB8` | `CLAIM_STATUS` | byte | R | `1`: the host is not done yet, `2`: done, `3`: refused; `0` if nothing was asked |
 | `0x100`–`0x4FF` | `SLICE_TABLE` | 128 × 8 B | RW | per slice: `base_hi`, `base_lo` (u32 each, big-endian lanes), the 64-bit PCI address the slice starts at. Byte-writable; takes effect on the next aperture access |
 | `0x400000`–`0x40FFFF` | port window | — | RW (byte, word, long) | PCI I/O space, with `PORTS` (§5b) |
 | `0x800000`–`0xFFFFFF` | BAR aperture | — | RW (byte, word, long — §5) | 8 MB banked window into PCI memory space (§5) |
@@ -521,6 +524,29 @@ its BARs.
 address and 32 consecutive values, and `take_messages`, which slots were hit.
 On x86 that is a local APIC and 32 vectors; an ARM GICv2m frame has the same
 shape. Everything above is common.
+
+## 8b. A function that the host uses until a driver claims it
+
+With `CLAIMS` in `FEATURES` the host is drawing on one of the functions that the guest sees. A driver must not
+touch that one before the host has let go, so the guest's library asks when a driver becomes the owner:
+
+```
+CLAIM_FUNCTION = bus<<20 | dev<<15 | fn<<12;
+CLAIM_OP       = 1;                     /* 2 when the owner gives it up */
+while (CLAIM_STATUS == 1)
+    ;
+owned = CLAIM_STATUS == 2;
+```
+
+The library asks for every function and need not know which one it is: for any other the answer is `2` at once.
+Unlike the rest of this card the operation is not over within the write. The host's loop does it between two runs of the 68k
+(`PciBridge::display_request`, `answer_display`), so the guest may wait with multitasking off.
+
+After `RESET` the function is the host's again without being asked, and the host loop has it back when it next runs.
+Until a claim, `RESET` does not stop the function, as it does the guest's others: the host is using it
+(`PciBackend::reset_sparing`).
+
+`prometheus.library` does not ask, so a host must not set `CLAIMS` with that personality.
 
 ## 9. Verification
 
