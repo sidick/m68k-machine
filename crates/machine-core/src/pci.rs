@@ -228,11 +228,11 @@ pub trait PciBackend {
     /// or interrupts, whatever it was doing.
     fn reset(&mut self);
 
-    /// [`Self::reset`], but one function goes on as it is: the host itself uses it
-    /// ([`crate::pcibridge::PciBridge::share_display`]).
-    fn reset_sparing(&mut self, spared: Option<Bdf>) {
-        let _ = spared;
-        self.reset();
+    /// The host itself uses this function for now, though the guest sees it
+    /// ([`crate::pcibridge::PciBridge::share_display`]). Nothing the guest does to its
+    /// configuration may stop it, and nor may [`Self::reset`].
+    fn shield(&mut self, function: Option<Bdf>) {
+        let _ = function;
     }
 
     /// Live `INTA`-`INTD` line levels, bits 0-3 = INTA..INTD, ORed

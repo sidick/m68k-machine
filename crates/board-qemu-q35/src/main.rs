@@ -900,8 +900,12 @@ fn boot_guest(
                     .collect();
                 cards.sort_unstable_by_key(|b| (b.bus, b.device, b.function));
                 cards.dedup();
+                // The board would stop drawing on this one too.
+                let elsewhere = (displays.iter())
+                    .any(|&h| pci::is_a_device(h) && pci::pci_function_behind(h).is_none());
                 let why = match cards[..] {
                     _ if cfg.prometheus => "only pci = pcie has the calls for it",
+                    [_, ..] if elsewhere => "there is another display, which is not on PCI",
                     [] => "it is not on PCI",
                     [bdf] => {
                         shared_display = pci::SharedDisplay::new(host, bdf);

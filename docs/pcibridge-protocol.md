@@ -543,8 +543,9 @@ Unlike the rest of this card the operation is not over within the write. The hos
 (`PciBridge::display_request`, `answer_display`), so the guest may wait with multitasking off.
 
 After `RESET` the function is the host's again without being asked, and the host loop has it back when it next runs.
-Until a claim, `RESET` does not stop the function, as it does the guest's others: the host is using it
-(`PciBackend::reset_sparing`).
+Until a claim, nothing the guest does to its config space stops the function, and nor does `RESET`: the host is using it
+(`PciBackend::shield`). Writes to its BARs do not arrive, nor those that would turn off memory, ports or bus mastering. Sizing
+works all the same: when ones are written to a BAR, the host does it at once, and the register reads what came of it.
 
 `prometheus.library` does not ask, so a host must not set `CLAIMS` with that personality.
 

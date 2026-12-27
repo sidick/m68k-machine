@@ -865,9 +865,22 @@ impl SharedDisplay {
         if !self.virtio {
             return Ok("firmware's driver is not called any more");
         }
+        // A driver that stops may turn decoding off. The guest's library has turned it on, and
+        // tells its drivers that it is.
+        let decode = |how| {
+            pci_attributes(
+                self.handle,
+                Operation::ENABLE,
+                uefi_raw::protocol::pci::io::PciIoProtocolAttributes::MEMORY,
+            )
+            .map(|_| how)
+            .inspect_err(|_| {
+                let _ = boot::connect_controller(self.handle, &[], None, true);
+            })
+        };
         match boot::disconnect_controller(self.handle, None, None) {
-            Ok(()) => Ok("firmware's driver disconnected"),
-            Err(e) if e.status() == uefi::Status::NOT_FOUND => Ok("no firmware driver"),
+            Ok(()) => decode("firmware's driver disconnected"),
+            Err(e) if e.status() == uefi::Status::NOT_FOUND => decode("no firmware driver"),
             Err(e) => {
                 // It may have stopped in part.
                 let _ = boot::connect_controller(self.handle, &[], None, true);

@@ -689,6 +689,7 @@ impl<'a> PciBridge<'a> {
     /// [`Self::display_request`] and act on it.
     pub fn share_display(&mut self, function: Bdf) {
         self.display = Some(function);
+        self.backend.shield(self.display);
     }
 
     /// What the host has yet to do: `Some(true)` is to stop drawing and let go of the display,
@@ -703,6 +704,8 @@ impl<'a> PciBridge<'a> {
         if done {
             self.display_given = self.display_wanted;
             self.claim_status = claim_status::DONE;
+            self.backend
+                .shield(self.display.filter(|_| !self.display_given));
         } else {
             self.display_wanted = self.display_given;
             self.claim_status = claim_status::REFUSED;
@@ -747,8 +750,7 @@ impl<'a> PciBridge<'a> {
         self.display_wanted = false;
         self.claim_function = 0;
         self.claim_status = 0;
-        self.backend
-            .reset_sparing(self.display.filter(|_| !self.display_given));
+        self.backend.reset();
         // A message that was on its way is nobody's now.
         self.backend.take_messages();
         self.cfg_addr = 0;

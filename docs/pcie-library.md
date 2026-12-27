@@ -1492,7 +1492,10 @@ CASE=vga scripts/test-q35-display.sh              # a card whose firmware driver
 - **To have the card back**, the board enables on the function what firmware had enabled and has firmware set the
   mode again. In QEMU that repairs a VGA left in 320x200. Whether a real card's firmware driver
   sets a mode it believes to be set is not known. A virtio device is reset first: `virtio-vga` otherwise shows the guest's last picture.
-- **One card with a display only.** With several, nothing says which one the user looks at, and it is as without the setting.
+- **The library sizes the card's BARs at every start**, while the board draws there. With decoding really off in between,
+  a virtio driver of firmware's would wait for ever. So the bridge's host side does that part at once
+  (`docs/pcibridge-protocol.md` §8b).
+- **One card with a display only.** With several, or another display that is not on PCI, nothing says which one the user looks at, and it is as without the setting.
 - BARs of this card stay where they are, also above 4 GiB (§14.5), as firmware is using them.
 
 **Not there yet:**

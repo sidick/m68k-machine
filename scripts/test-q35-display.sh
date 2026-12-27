@@ -10,6 +10,7 @@
 # CASE=host: without the setting, where the driver must find no card.
 # CASE=vga: a card whose firmware driver goes on, as with any real one: QEMU's standard VGA. PCIEProbe
 # claims it, sets a mode of its own, and gives the card back in it. x86 only.
+# CASE=two: another display beside it, so that the board must keep to what it has without the setting.
 # KEEP=DIR for the log and the pictures.
 # TIMEOUT= seconds. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
@@ -24,7 +25,7 @@ SRC=nondistribution/m68k-machine-virtiogfx.hdf
 for f in "$ROM" "$SRC"; do
     [ -f "$f" ] || { echo "error: $f not found; see the top of $0" >&2; exit 1; }
 done
-case "$CASE" in guest | host | vga) ;; *) echo "error: no CASE=$CASE" >&2; exit 1 ;; esac
+case "$CASE" in guest | host | vga | two) ;; *) echo "error: no CASE=$CASE" >&2; exit 1 ;; esac
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-q35-display.XXXXXX")"
 SOCKET="/tmp/${TMP##*/}.qmp" QPID= LOG="$TMP/serial.log"
@@ -56,6 +57,7 @@ if [ "$CASE" = vga ]; then echo 'C:PCIEProbe DISPLAY'; else echo 'Run >NIL: Exec
 
 vga=()
 [ "${ARCH:-x86_64}" = aarch64 ] || vga=(-vga none)
+[ "$CASE" != two ] || if [ "${ARCH:-x86_64}" = aarch64 ]; then vga=(-device ramfb); else vga=(); fi
 M68K_CFG="$TMP/M68K.CFG" KICKSTART_ROM="$ROM" BUILD_PROFILE=release E1000E=no \
     ./scripts/run-qemu-q35.sh ${vga[@]+"${vga[@]}"} -device "$GPU" \
         -drive "file=$HDF,if=none,id=boot,format=raw" -device virtio-blk-pci,drive=boot \
@@ -112,6 +114,10 @@ if [ "$CASE" = host ]; then
     await 1 "frame 3000,"
     shot 1-boot board
     ! grep -qa "claims" "$LOG" || fail "the driver got the card"
+elif [ "$CASE" = two ]; then
+    await 1 "display = guest: NOT done, as there"
+    await 1 "frame 1000,"
+    ! grep -qa "claims" "$LOG" || fail "the display was given all the same"
 elif [ "$CASE" = vga ]; then
     await 1 "PCIEPROBE display: claimed"
     grep -qa "is the guest's (firmware's driver is not called" "$LOG" || fail "the board did not let go"

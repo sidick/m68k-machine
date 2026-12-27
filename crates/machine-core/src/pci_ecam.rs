@@ -192,6 +192,7 @@ const OFF_COMMAND: u16 = 0x04;
 const OFF_STATUS: u16 = 0x06;
 const OFF_BASE_CLASS: u16 = 0x0B;
 const OFF_HEADER_TYPE: u16 = 0x0E;
+const OFF_BAR0: u16 = 0x10;
 const OFF_CAPABILITIES: u16 = 0x34;
 const OFF_INT_LINE: u16 = 0x3C;
 const OFF_INT_PIN: u16 = 0x3D;
@@ -317,6 +318,8 @@ pub struct EcamBackend<M: Mmio> {
     guest_buses: Option<[u32; 8]>,
     /// Those of them that are a link to one device ([`Self::confine_guest_below`]).
     links: [u32; 8],
+    /// See [`PciBackend::shield`].
+    shield: Option<Shield>,
     /// See [`Self::show_only_bus`].
     shown_bus: Option<u8>,
     layout: Option<HostLayout>,
@@ -327,6 +330,25 @@ pub struct EcamBackend<M: Mmio> {
     port_range_count: usize,
     /// An I/O BAR found no room in the table.
     port_bars_lost: bool,
+}
+
+/// A function that works for the host while the guest looks at it. To learn a BAR's size the
+/// guest turns decoding off and writes ones, over many instructions in between which the host
+/// uses the function. So it is done here at once, and the guest reads the outcome.
+struct Shield {
+    bdf: Bdf,
+    /// What each BAR's register is to read after the guest has written ones there.
+    sizes: [Option<u32>; Shield::BARS],
+}
+
+impl Shield {
+    const BARS: usize = 6;
+
+    /// Which BAR an access at `offset` touches.
+    fn bar(offset: u16) -> Option<usize> {
+        let n = usize::from(offset.checked_sub(OFF_BAR0)? / 4);
+        (n < Self::BARS).then_some(n)
+    }
 }
 
 fn all_ones(width: AccessWidth) -> u32 {
@@ -368,6 +390,7 @@ impl<M: Mmio> EcamBackend<M> {
             shown_bus: None,
             layout: None,
             messages: None,
+            shield: None,
             i8042: None,
             ports: None,
             port_ranges: [PortRange {
@@ -636,6 +659,35 @@ impl<M: Mmio> EcamBackend<M> {
     fn is_disabled(&self, bdf: Bdf) -> bool {
         let functions = &self.functions[..self.function_count];
         functions.iter().any(|f| f.bdf == bdf && f.disabled)
+    }
+
+    /// A guest's write to the function that the host uses ([`Shield`]): it goes on decoding, and
+    /// mastering the bus, where it is.
+    fn shielded_write(&mut self, bdf: Bdf, offset: u16, width: AccessWidth, value: u32) {
+        const WORKS: u32 = COMMAND_PORTS | COMMAND_MEMORY | COMMAND_BUS_MASTER;
+        if let Some(bar) = Shield::bar(offset) {
+            let size = (width == AccessWidth::W32 && value == u32::MAX).then(|| {
+                let command = self.cfg_read(bdf, OFF_COMMAND, AccessWidth::W16);
+                let address = self.cfg_read(bdf, offset, width);
+                let off = command & !(COMMAND_PORTS | COMMAND_MEMORY);
+                self.cfg_write(bdf, OFF_COMMAND, AccessWidth::W16, off);
+                self.cfg_write(bdf, offset, width, value);
+                let size = self.cfg_read(bdf, offset, width);
+                self.cfg_write(bdf, offset, width, address);
+                self.cfg_write(bdf, OFF_COMMAND, AccessWidth::W16, command);
+                size
+            });
+            if let Some(shield) = &mut self.shield {
+                shield.sizes[bar] = size;
+            }
+            return;
+        }
+        let value = if offset == OFF_COMMAND {
+            value & !WORKS | self.cfg_read(bdf, OFF_COMMAND, AccessWidth::W8) & WORKS
+        } else {
+            value
+        };
+        self.cfg_write(bdf, offset, width, value);
     }
 
     /// Whether a function is older than PCI 2.3: software cannot set its `INTx Disable`.
@@ -1278,16 +1330,13 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
     /// of the functions then, such as the one the guest's own disk is on, and nothing
     /// says which.
     fn reset(&mut self) {
-        self.reset_sparing(None);
-    }
-
-    fn reset_sparing(&mut self, spared: Option<Bdf>) {
+        let shielded = self.shield.as_ref().map(|s| s.bdf);
         self.restore_port_bars();
         if let Some(controller) = &mut self.i8042 {
             controller.quiet();
         }
         for n in 0..=u16::MAX {
-            let Some(bdf) = self.guest_function(n).filter(|b| Some(*b) != spared) else {
+            let Some(bdf) = self.guest_function(n).filter(|b| Some(*b) != shielded) else {
                 continue;
             };
             let command = self.cfg_read(bdf, OFF_COMMAND, AccessWidth::W16);
@@ -1297,9 +1346,24 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
         self.calls_until_refresh = 0;
     }
 
+    fn shield(&mut self, function: Option<Bdf>) {
+        self.shield = function.map(|bdf| Shield {
+            bdf,
+            sizes: Default::default(),
+        });
+    }
+
     fn config_read(&mut self, bdf: Bdf, offset: u16, width: AccessWidth) -> u32 {
         if self.is_hidden(bdf) {
             return all_ones(width);
+        }
+        let size = self
+            .shield
+            .as_ref()
+            .filter(|s| s.bdf == bdf && width == AccessWidth::W32)
+            .and_then(|s| s.sizes[Shield::bar(offset)?]);
+        if let Some(size) = size {
+            return size;
         }
         let value = self.cfg_read(bdf, offset, width);
         match Self::intx_disable_in(offset, width) {
@@ -1312,6 +1376,9 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
         if self.is_hidden(bdf) {
             self.refused_hidden_writes = self.refused_hidden_writes.saturating_add(1);
             return;
+        }
+        if self.shield.as_ref().is_some_and(|s| s.bdf == bdf) {
+            return self.shielded_write(bdf, offset, width, value);
         }
         self.cfg_write(bdf, offset, width, value);
     }
@@ -1717,6 +1784,46 @@ mod tests {
     }
 
     #[test]
+    fn a_shielded_function_works_on_while_the_guest_sizes_its_bars() {
+        const GPU: (u8, u8, u8) = (0, 1, 0);
+        let mut host = Host::default();
+        host.function(0, 1, 0, 0x1AF4, 0, false);
+        let c = host.config.get_mut(&GPU).unwrap();
+        c[0x04] = 0x06;
+        c[0x10..0x14].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        // 64 KB. The fake sets bit 0 as well, as in an I/O BAR.
+        host.fixed.insert((GPU, 0x10), 0xFFFF);
+        let (mut b, h) = backend(host);
+        let at = bdf(0, 1, 0);
+        let hardware = |h: &std::cell::RefCell<Host>| {
+            let c = &h.borrow().config[&GPU];
+            (
+                c[0x04],
+                u32::from_le_bytes(c[0x10..0x14].try_into().unwrap()) & !1,
+            )
+        };
+        b.shield(Some(at));
+        b.config_write(at, OFF_COMMAND, AccessWidth::W16, 0);
+        assert_eq!(hardware(&h), (6, 0x8000_0000));
+        b.config_write(at, OFF_BAR0, AccessWidth::W32, u32::MAX);
+        assert_eq!(hardware(&h), (6, 0x8000_0000));
+        assert_eq!(b.config_read(at, OFF_BAR0, AccessWidth::W32), 0xFFFF_0001);
+        b.config_write(at, OFF_BAR0, AccessWidth::W32, 0x9000_0000);
+        assert_eq!(hardware(&h), (6, 0x8000_0000));
+        assert_eq!(
+            b.config_read(at, OFF_BAR0, AccessWidth::W32) & !1,
+            0x8000_0000
+        );
+        // INTx is not what the host uses.
+        b.config_write(at, OFF_COMMAND, AccessWidth::W16, COMMAND_INTX_DISABLE);
+        assert_eq!(h.borrow().config[&GPU][0x04..0x06], [6, 4]);
+
+        b.shield(None);
+        b.config_write(at, OFF_COMMAND, AccessWidth::W16, 0);
+        assert_eq!(hardware(&h), (0, 0x8000_0000));
+    }
+
+    #[test]
     fn reset_stops_the_guests_functions_and_no_others() {
         let mut host = Host::default();
         host.function(0, 1, 0, 0x1AF4, 1, false); // the guest's
@@ -1745,7 +1852,8 @@ mod tests {
         assert_eq!(commands(&h), [(2, 4), (6, 0), (6, 0), (6, 0)]);
         assert_eq!(h.borrow().config[&(0, 1, 0)][0x13], 0x80, "the BAR stays");
         h.borrow_mut().config.get_mut(&(0, 1, 0)).unwrap()[0x04..0x06].copy_from_slice(&[6, 0]);
-        b.reset_sparing(Some(bdf(0, 1, 0)));
+        b.shield(Some(bdf(0, 1, 0)));
+        b.reset();
         assert_eq!(commands(&h), [(6, 0); 4], "the host uses that one itself");
 
         // What answers without a function 0 is not there.
