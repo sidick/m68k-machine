@@ -11,7 +11,7 @@ the board has the display then.
 
 ## What each driver does when Picasso96 switches to a native screen
 
-Read in the drivers' sources, not tried:
+Read in the drivers' sources; only `virtiogfx.card` has been tried (below):
 
 | Driver | On `SetSwitch(FALSE)` | Can the board draw? |
 |---|---|---|
@@ -28,7 +28,7 @@ These drivers stay as their authors made them.
 |---|---|---|
 | **The board draws again** while a native screen is in front | all that the chipset renderer can draw | only `intelgfx.card` leaves it a picture to draw on |
 | **`FakeNativeModes`** of Picasso96: native modes become modes of the card | programs that use the system's calls | programs that use the chips themselves. The modes have a palette: `intelgfx.card` and `virtiogfx.card` have no 8-bit mode, and on `rtgboard`, which has none either, it went wrong (`rtgboard-protocol.md` §10) |
-| **A mode promoter** such as ModePro | the same programs, one by one or all | the same. Tools of 1995 to 2001, not tried on 3.2. ModePro may be passed on only as its whole archive |
+| **A mode promoter** such as ModePro | the same programs, one by one or all | the same. Tools of 1995 to 2001; ModePro 4.67 works on 3.2 (below). ModePro may be passed on only as its whole archive |
 | **No native modes to choose**: no such monitor drivers, Workbench's mode set | choosing one by mistake | PAL and NTSC are in the ROM and stay |
 
 ## What the experiments showed
