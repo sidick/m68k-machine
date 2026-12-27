@@ -661,8 +661,9 @@ impl<M: Mmio> EcamBackend<M> {
         functions.iter().any(|f| f.bdf == bdf && f.disabled)
     }
 
-    /// A guest's write to the function that the host uses ([`Shield`]): it goes on decoding, and
-    /// mastering the bus, where it is.
+    /// A guest's write to the function that the host uses ([`Shield`]). Of the command register the
+    /// bits the host does not need arrive, and nothing else does: a function can also be put to sleep
+    /// or reset from its config space.
     fn shielded_write(&mut self, bdf: Bdf, offset: u16, width: AccessWidth, value: u32) {
         const WORKS: u32 = COMMAND_PORTS | COMMAND_MEMORY | COMMAND_BUS_MASTER;
         if let Some(bar) = Shield::bar(offset) {
@@ -682,12 +683,10 @@ impl<M: Mmio> EcamBackend<M> {
             }
             return;
         }
-        let value = if offset == OFF_COMMAND {
-            value & !WORKS | self.cfg_read(bdf, OFF_COMMAND, AccessWidth::W8) & WORKS
-        } else {
-            value
-        };
-        self.cfg_write(bdf, offset, width, value);
+        if offset == OFF_COMMAND {
+            let works = self.cfg_read(bdf, OFF_COMMAND, AccessWidth::W8) & WORKS;
+            self.cfg_write(bdf, offset, width, value & !WORKS | works);
+        }
     }
 
     /// Whether a function is older than PCI 2.3: software cannot set its `INTx Disable`.
@@ -1331,6 +1330,8 @@ impl<M: Mmio> PciBackend for EcamBackend<M> {
     /// says which.
     fn reset(&mut self) {
         let shielded = self.shield.as_ref().map(|s| s.bdf);
+        // A guest stopped in the middle of sizing is not to find the size as the address.
+        self.shield(shielded);
         self.restore_port_bars();
         if let Some(controller) = &mut self.i8042 {
             controller.quiet();
@@ -1814,6 +1815,12 @@ mod tests {
             b.config_read(at, OFF_BAR0, AccessWidth::W32) & !1,
             0x8000_0000
         );
+        b.config_write(at, OFF_BAR0, AccessWidth::W32, u32::MAX);
+        b.reset();
+        let after = b.config_read(at, OFF_BAR0, AccessWidth::W32);
+        assert_eq!(after & !1, 0x8000_0000, "a reset in between");
+        b.config_write(at, 0x60, AccessWidth::W16, 3);
+        assert_eq!(h.borrow().config[&GPU][0x60], 0, "it may put it to sleep");
         // INTx is not what the host uses.
         b.config_write(at, OFF_COMMAND, AccessWidth::W16, COMMAND_INTX_DISABLE);
         assert_eq!(h.borrow().config[&GPU][0x04..0x06], [6, 4]);
