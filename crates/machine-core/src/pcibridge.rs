@@ -279,6 +279,7 @@ use crate::autoconfig::{BoardSpec, ERTF_DIAGVALID, ERT_ZORROIII};
 use crate::bootmod;
 use crate::msi::{Error, Kind, Messages};
 use crate::pci::{all_ones, AccessWidth, Bdf, HostLayout, PciBackend};
+use crate::pcidirect::{self, DirectMap};
 
 /// Reuses `hostblk`/`rtgboard`'s reserved manufacturer ID rather than
 /// minting a new placeholder — the same NDK 3.2 `libraries/configregs.h`
@@ -493,6 +494,14 @@ pub mod reg {
     pub const CLAIM_OP: u32 = 0xB4;
     /// How the last [`CLAIM_OP`] is going ([`super::claim_status`]). Read-only.
     pub const CLAIM_STATUS: u32 = 0xB8;
+    /// The PCI memory that the next [`DIRECT_OP`] is about, high then low, and its length.
+    pub const DIRECT_PCI_HIGH: u32 = 0xC0;
+    pub const DIRECT_PCI_LOW: u32 = 0xC4;
+    pub const DIRECT_LEN: u32 = 0xC8;
+    /// Write-only: one of [`super::direct_op`].
+    pub const DIRECT_OP: u32 = 0xCC;
+    /// Where the guest has it, or `0` if it was refused. Read-only.
+    pub const DIRECT_GUEST: u32 = 0xD0;
     /// [`super::SLICE_COUNT`] eight-byte entries, each two big-endian-lane
     /// `u32`s: the PCI address slice `i` maps to, high then low. Plain
     /// scratch, like [`APERTURE_BASE`].
@@ -521,6 +530,16 @@ pub mod features {
     /// The host draws on one of the guest's functions until a driver claims it: the
     /// `CLAIM_*` registers work, and a driver is to have its function claimed first.
     pub const CLAIMS: u32 = 1 << 6;
+    /// PCI memory can be had outside the board ([`super::reg::DIRECT_OP`]).
+    pub const DIRECT: u32 = 1 << 7;
+}
+
+/// [`reg::DIRECT_OP`] values.
+pub mod direct_op {
+    /// Map a range ([`crate::pcidirect`]).
+    pub const MAP: u8 = 1;
+    /// Forget all ranges.
+    pub const CLEAR: u8 = 2;
 }
 
 /// [`reg::CLAIM_OP`] values.
@@ -641,6 +660,12 @@ pub struct PciBridge<'a> {
     display_given: bool,
     claim_function: u32,
     claim_status: u8,
+    direct: DirectMap,
+    /// Whether the address space above [`pcidirect::BASE`] is free for it.
+    direct_offered: bool,
+    direct_pci: u64,
+    direct_len: u32,
+    direct_guest: u32,
 }
 
 impl<'a> PciBridge<'a> {
@@ -681,7 +706,38 @@ impl<'a> PciBridge<'a> {
             display_given: false,
             claim_function: 0,
             claim_status: 0,
+            direct: DirectMap::default(),
+            direct_offered: false,
+            direct_pci: 0,
+            direct_len: 0,
+            direct_guest: 0,
         }
+    }
+
+    /// `MachineBus` says whether the guest's address space above [`pcidirect::BASE`] is free.
+    pub fn offer_direct(&mut self, free: bool) {
+        self.direct_offered = free;
+        if !free {
+            self.direct = DirectMap::default();
+        }
+    }
+
+    fn direct_op(&mut self, op: u8) {
+        self.direct_guest = 0;
+        match op {
+            direct_op::MAP if self.direct_offered => {
+                let guest = self.direct.map(self.direct_pci, self.direct_len);
+                self.direct_guest = guest.unwrap_or(0);
+            }
+            direct_op::CLEAR => self.direct = DirectMap::default(),
+            _ => {}
+        }
+    }
+
+    /// Whether the guest has PCI memory at `address`, outside the board. Such an address goes to
+    /// [`Self::read`] and the others as it is, in place of an offset.
+    pub fn is_direct(&self, address: u32) -> bool {
+        address >= pcidirect::BASE && self.direct.covers(address)
     }
 
     /// Let the guest claim the function that the host draws on
@@ -778,6 +834,10 @@ impl<'a> PciBridge<'a> {
         self.msg_status = 0;
         self.msg_pending = 0;
         self.msg_enable = 0;
+        self.direct = DirectMap::default();
+        self.direct_pci = 0;
+        self.direct_len = 0;
+        self.direct_guest = 0;
     }
 
     /// The `BoardSpec` this card registers on the AUTOCONFIG chain: one
@@ -884,6 +944,9 @@ impl<'a> PciBridge<'a> {
         }
         if self.display.is_some() {
             word |= features::CLAIMS;
+        }
+        if self.direct_offered {
+            word |= features::DIRECT;
         }
         word | features::SLICES
     }
@@ -1032,6 +1095,10 @@ impl<'a> PciBridge<'a> {
 
     /// One aligned access of `width`, where [`Self::takes_sized`] says so.
     pub fn read_sized(&mut self, offset: u32, width: AccessWidth) -> u32 {
+        if offset >= pcidirect::BASE {
+            let addr = self.direct.pci(offset);
+            return self.read_pci(addr, width);
+        }
         match self.port_at(offset) {
             Some(port) => swap_lanes(self.backend.port_read(port, width), width),
             None => self.read_aperture_sized(offset - APERTURE_BASE_OFFSET, width),
@@ -1040,6 +1107,10 @@ impl<'a> PciBridge<'a> {
 
     /// As [`Self::read_sized`].
     pub fn write_sized(&mut self, offset: u32, width: AccessWidth, value: u32) {
+        if offset >= pcidirect::BASE {
+            let addr = self.direct.pci(offset);
+            return self.write_pci(addr, width, value);
+        }
         match self.port_at(offset) {
             Some(port) => self
                 .backend
@@ -1058,7 +1129,13 @@ impl<'a> PciBridge<'a> {
     pub fn read_aperture_sized(&mut self, k: u32, width: AccessWidth) -> u32 {
         // An aligned access of at most 4 bytes never straddles two slices
         // (module docs, "Aperture slices"), so one address serves it all.
-        match self.aperture_addr(k) {
+        let addr = self.aperture_addr(k);
+        self.read_pci(addr, width)
+    }
+
+    /// One access of `width` to PCI memory, in the guest's byte order.
+    fn read_pci(&mut self, addr: Option<u64>, width: AccessWidth) -> u32 {
+        match addr {
             Some(addr) => swap_lanes(self.backend.mem_read(addr, width), width),
             None => all_ones(width),
         }
@@ -1068,7 +1145,12 @@ impl<'a> PciBridge<'a> {
     /// addressing and swap as [`Self::read_aperture_sized`] (symmetric:
     /// swap first, then hand the backend its little-endian value).
     pub fn write_aperture_sized(&mut self, k: u32, width: AccessWidth, value: u32) {
-        if let Some(addr) = self.aperture_addr(k) {
+        let addr = self.aperture_addr(k);
+        self.write_pci(addr, width, value);
+    }
+
+    fn write_pci(&mut self, addr: Option<u64>, width: AccessWidth, value: u32) {
+        if let Some(addr) = addr {
             if !self.messages.refuses_mem(addr, width) {
                 self.backend
                     .mem_write(addr, width, swap_lanes(value, width));
@@ -1303,6 +1385,15 @@ impl<'a> PciBridge<'a> {
                 byte_of(self.claim_function, o - reg::CLAIM_FUNCTION)
             }
             o if in_slot(o, reg::CLAIM_STATUS) => low_byte(o, reg::CLAIM_STATUS, self.claim_status),
+            o if o >= pcidirect::BASE => self.read_sized(o, AccessWidth::W8) as u8,
+            o if in_slot(o, reg::DIRECT_PCI_HIGH) => {
+                byte_of((self.direct_pci >> 32) as u32, o - reg::DIRECT_PCI_HIGH)
+            }
+            o if in_slot(o, reg::DIRECT_PCI_LOW) => {
+                byte_of(self.direct_pci as u32, o - reg::DIRECT_PCI_LOW)
+            }
+            o if in_slot(o, reg::DIRECT_LEN) => byte_of(self.direct_len, o - reg::DIRECT_LEN),
+            o if in_slot(o, reg::DIRECT_GUEST) => byte_of(self.direct_guest, o - reg::DIRECT_GUEST),
             o if (reg::SLICE_TABLE..reg::SLICE_TABLE + 8 * SLICE_COUNT as u32).contains(&o) => {
                 let rel = o - reg::SLICE_TABLE;
                 byte_of(self.slice_half(rel), rel % 4)
@@ -1394,6 +1485,21 @@ impl<'a> PciBridge<'a> {
                 set_byte_of(&mut self.claim_function, o - reg::CLAIM_FUNCTION, value)
             }
             o if in_slot(o, reg::CLAIM_OP) && o - reg::CLAIM_OP == 3 => self.claim_op(value),
+            o if o >= pcidirect::BASE => self.write_sized(o, AccessWidth::W8, value.into()),
+            o if in_slot(o, reg::DIRECT_PCI_HIGH) => {
+                let mut half = (self.direct_pci >> 32) as u32;
+                set_byte_of(&mut half, o - reg::DIRECT_PCI_HIGH, value);
+                self.direct_pci = u64::from(half) << 32 | self.direct_pci & 0xFFFF_FFFF;
+            }
+            o if in_slot(o, reg::DIRECT_PCI_LOW) => {
+                let mut half = self.direct_pci as u32;
+                set_byte_of(&mut half, o - reg::DIRECT_PCI_LOW, value);
+                self.direct_pci = self.direct_pci >> 32 << 32 | u64::from(half);
+            }
+            o if in_slot(o, reg::DIRECT_LEN) => {
+                set_byte_of(&mut self.direct_len, o - reg::DIRECT_LEN, value)
+            }
+            o if in_slot(o, reg::DIRECT_OP) && o - reg::DIRECT_OP == 3 => self.direct_op(value),
             o if in_slot(o, reg::MSG_TEST) => {
                 let mut test = 0;
                 set_byte_of(&mut test, o - reg::MSG_TEST, value);
@@ -2773,6 +2879,62 @@ mod tests {
         claim(&mut dev, GPU, claim_op::TAKE);
         dev.reset();
         assert_eq!(dev.display_request(), None);
+    }
+
+    #[test]
+    fn pci_memory_can_be_had_outside_the_board() {
+        let mut policy = Recorder::default();
+        let mut dev = PciBridge::new(&mut policy);
+        let dev = &mut dev;
+        let map = |dev: &mut PciBridge, pci: u64, len: u32| {
+            write_u32(dev, reg::DIRECT_PCI_HIGH, (pci >> 32) as u32);
+            write_u32(dev, reg::DIRECT_PCI_LOW, pci as u32);
+            write_u32(dev, reg::DIRECT_LEN, len);
+            dev.write(reg::DIRECT_OP + 3, direct_op::MAP);
+            read_u32(dev, reg::DIRECT_GUEST)
+        };
+        const HIGH: u64 = 0x40_0000_0000;
+        assert_eq!(read_u32(dev, reg::FEATURES) & features::DIRECT, 0);
+        assert_eq!(map(dev, HIGH, 0x1000_0000), 0, "not offered");
+
+        dev.offer_direct(true);
+        assert_ne!(read_u32(dev, reg::FEATURES) & features::DIRECT, 0);
+        let guest = map(dev, HIGH, 0x1000_0000);
+        assert_ne!(guest, 0);
+        assert_eq!(read_u32(dev, reg::DIRECT_PCI_HIGH), 0x40);
+        assert_eq!(read_u32(dev, reg::DIRECT_LEN), 0x1000_0000);
+        assert!(dev.is_direct(guest) && dev.is_direct(guest + 0x0FFF_FFFF));
+        assert!(!dev.is_direct(guest + 0x1000_0000) && !dev.is_direct(0));
+        assert!(dev.takes_sized(guest));
+
+        dev.write_sized(guest + 0x0FFF_FFFC, AccessWidth::W32, 0x1122_3344);
+        dev.write(guest + 1, 0x55);
+        let _ = dev.read_sized(guest + 2, AccessWidth::W16);
+        // Nowhere, so nothing reaches the backend.
+        assert_eq!(dev.read(guest + 0x1000_0000), 0xFF);
+        dev.write(guest + 0x1000_0000, 1);
+
+        dev.reset();
+        assert!(!dev.is_direct(guest));
+        assert_eq!(read_u32(dev, reg::DIRECT_GUEST), 0);
+        assert_eq!(
+            map(dev, HIGH, 0x1000_0000),
+            guest,
+            "a reset does not end the offer"
+        );
+        dev.write(reg::DIRECT_OP + 3, direct_op::CLEAR);
+        assert!(!dev.is_direct(guest));
+        assert_eq!(map(dev, HIGH, 0x1000_0000), guest);
+        dev.offer_direct(false);
+        assert!(!dev.is_direct(guest));
+        assert_eq!(map(dev, HIGH, 0x1000_0000), 0);
+
+        assert_eq!(policy.reads, [(HIGH + 2, AccessWidth::W16)]);
+        let written = [
+            (HIGH + 0x0FFF_FFFC, AccessWidth::W32, 0x4433_2211),
+            (HIGH + 1, AccessWidth::W8, 0x55),
+        ];
+        assert_eq!(policy.writes, written);
     }
 
     #[test]

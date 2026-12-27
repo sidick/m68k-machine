@@ -372,6 +372,82 @@ static int display(void)
     return RETURN_OK;
 }
 
+/* `PCIEProbe MEMORY`: write to both ends of every BAR of 16 MB or more that is memory, read it
+ * back, and time writes. The test looks at the same bytes from the PC's side. */
+#define BIG_BAR 0x1000000UL
+#define SPEED_BYTES 0x400000UL
+
+static ULONG frames(void)
+{
+    struct DateStamp now;
+
+    DateStamp(&now);
+    return (ULONG)(now.ds_Minute * 60 * TICKS_PER_SECOND + now.ds_Tick);
+}
+
+static int memory(void)
+{
+    static const ULONG address_tag[] = { PRM_MemoryAddr0, PRM_MemoryAddr1, PRM_MemoryAddr2,
+                                         PRM_MemoryAddr3, PRM_MemoryAddr4, PRM_MemoryAddr5 };
+    static const ULONG size_tag[] = { PRM_MemorySize0, PRM_MemorySize1, PRM_MemorySize2,
+                                      PRM_MemorySize3, PRM_MemorySize4, PRM_MemorySize5 };
+    struct pci_dev *card = NULL;
+    ULONG found = 0;
+
+    PCIEBase = OpenLibrary((CONST_STRPTR)"pcie.library", 3);
+    if (!PCIEBase)
+        return fail_result();
+    while ((card = FindBoardA(card, NULL)) != NULL) {
+        int b;
+
+        for (b = 0; b < 6; b++) {
+            ULONG at = 0, size = 0, i, ticks;
+            struct TagItem where[] = { { address_tag[b], (ULONG)&at },
+                                       { size_tag[b], (ULONG)&size }, { TAG_DONE, 0 } };
+            volatile ULONG *first, *last;
+
+            GetBoardAttrsA(card, where);
+            if (size < BIG_BAR)
+                continue;
+            if (!at) {
+                KPrintF((CONST_STRPTR)"PCIEPROBE memory: FAIL %04lx:%04lx BAR%ld of "
+                        "$%08lx has no address\n", (ULONG)card->vendor,
+                        (ULONG)card->device, (LONG)b, size);
+                continue;
+            }
+            first = (volatile ULONG *)at;
+            last = (volatile ULONG *)(at + size - 4);
+            *first = 0x416D6967UL;              /* "Amig" */
+            *last = 0x61204D34UL;               /* "a M4" */
+            *(volatile UBYTE *)(at + 5) = 0x5A; /* and one byte beside it */
+            *(volatile UWORD *)(at + 8 + 1) = 0xBEEF; /* not aligned */
+            check((CONST_STRPTR)"memory: the first long", 0x416D6967UL, *first);
+            check((CONST_STRPTR)"memory: the last long", 0x61204D34UL, *last);
+            check((CONST_STRPTR)"memory: a byte", 0x5A,
+                  *(volatile UBYTE *)(at + 5));
+            check((CONST_STRPTR)"memory: a word at an odd address", 0xBEEF,
+                  *(volatile UWORD *)(at + 9));
+            ticks = frames();
+            for (i = 0; i < SPEED_BYTES / 4; i++)
+                first[0x1000 + i] = i;
+            ticks = frames() - ticks;
+            check((CONST_STRPTR)"memory: the last of many", SPEED_BYTES / 4 - 1,
+                  first[0x1000 + SPEED_BYTES / 4 - 1]);
+            /* Where the MMU has no memory it can have one page for all addresses, and that
+             * passes everything before this. */
+            check((CONST_STRPTR)"memory: the first long after them", 0x416D6967UL, *first);
+            KPrintF((CONST_STRPTR)"PCIEPROBE memory: %04lx:%04lx BAR%ld of $%08lx at "
+                    "$%08lx: 4 MB written in %ld/50 s\n", (ULONG)card->vendor,
+                    (ULONG)card->device, (LONG)b, size, at, ticks);
+            found++;
+        }
+    }
+    KPrintF((CONST_STRPTR)"PCIEPROBE memory: done, %ld BAR(s), %s\n", found,
+            g_all_pass && found ? (CONST_STRPTR)"all pass" : (CONST_STRPTR)"FAIL");
+    CloseLibrary(PCIEBase);
+    return g_all_pass && found ? RETURN_OK : fail_result();
+}
+
 int main(int argc, char **argv)
 {
     BOOL forgot;
@@ -384,6 +460,8 @@ int main(int argc, char **argv)
 
     if (argc > 1 && argv[1][0] == 'D')
         return display();
+    if (argc > 1 && argv[1][0] == 'M')
+        return memory();
 
     /* ---- 0: the host, read raw (harness step). --------------------- */
     ExpansionBase = (struct ExpansionBase *)

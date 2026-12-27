@@ -48,14 +48,14 @@
 
 #define LIBVERSION  3 /* >= MIN_OPENPCI_VERSION, so an OpenLibrary asking
                        * for the interface version succeeds (section 2) */
-#define LIBREVISION 2
+#define LIBREVISION 3
 
 static const char name_pcie[]  = "pcie.library";
 static const char name_bcm[]   = "bcmpcie.library";
 static const char id_pcie[]    =
-    "$VER: pcie.library 3.2 (25.12.2026) m68k-machine\r\n";
+    "$VER: pcie.library 3.3 (27.12.2026) m68k-machine\r\n";
 static const char id_bcm[]     =
-    "$VER: bcmpcie.library 3.2 (25.12.2026) pcie.library alias\r\n";
+    "$VER: bcmpcie.library 3.3 (27.12.2026) pcie.library alias\r\n";
 static const char exp_name[]   = "expansion.library";
 
 /* ---- config-space constants used by this library's own enumeration -- */
@@ -617,8 +617,89 @@ static void map_bars_sliced(struct PcieShared *sh)
     *(volatile ULONG *)(sh->regs + PCIB_SLICE_CONTROL) = 1;
 }
 
+/* A BAR this large does not go through the aperture if the bridge has a place outside
+ * the board (docs/pcibridge-protocol.md section 5c). */
+#define DIRECT_FROM 0x100000UL
+
+/* Have the system know of memory that no board announced. 68040.library, and others that
+ * set up the MMU, map what is in expansion.library's list and in exec's memory. All other
+ * addresses they may put on one page of RAM, without a word (docs/pcie-library.md section 14.9). They
+ * come after this library if it is in the board's ROM. */
+static BOOL announce(ULONG at, ULONG size)
+{
+    struct Library *ExpansionBase = OpenLibrary((CONST_STRPTR)exp_name, 36);
+    struct ConfigDev *cd = NULL;
+
+    if (!ExpansionBase)
+        return FALSE;
+    while ((cd = FindConfigDev(cd, PCIBRIDGE_MANUFACTURER, PCIB_DIRECT_PRODUCT)) != NULL)
+        if ((ULONG)cd->cd_BoardAddr == at && (ULONG)cd->cd_BoardSize == size)
+            break; /* by an earlier init that failed */
+    if (!cd && (cd = AllocConfigDev()) != NULL) {
+        cd->cd_Rom.er_Type = ERT_ZORROIII;
+        cd->cd_Rom.er_Product = PCIB_DIRECT_PRODUCT;
+        cd->cd_Rom.er_Flags = ERFF_ZORRO_III;
+        cd->cd_Rom.er_Manufacturer = PCIBRIDGE_MANUFACTURER;
+        cd->cd_BoardAddr = (APTR)at;
+        cd->cd_BoardSize = size;
+        AddConfigDev(cd);
+    }
+    CloseLibrary(ExpansionBase);
+    return cd != NULL;
+}
+
+/* The largest first, as they are the hardest to place. What is refused is left to the
+ * aperture. */
+static void map_bars_direct(struct PcieShared *sh)
+{
+    ULONG tried = 0xFFFFFFFFUL;
+
+    *(volatile UBYTE *)(sh->regs + PCIB_DIRECT_OP + 3) = PCIB_DIRECT_OP_CLEAR;
+    while (tried > DIRECT_FROM) {
+        ULONG i, b, size = 0;
+
+        for (i = 0; i < sh->ndevs; i++)
+            for (b = 0; b < 6; b++) {
+                ULONG len = sh->devs[i].barlen[b];
+
+                if (len >= DIRECT_FROM && len < tried && len > size)
+                    size = len;
+            }
+        if (!size)
+            break;
+        tried = size;
+        for (i = 0; i < sh->ndevs; i++)
+            for (b = 0; b < 6; b++) {
+                struct PcieDev *d = &sh->devs[i];
+                ULONG at;
+
+                if (d->barlen[b] != size)
+                    continue;
+                *(volatile ULONG *)(sh->regs + PCIB_DIRECT_PCI_HIGH) = d->barhi[b];
+                *(volatile ULONG *)(sh->regs + PCIB_DIRECT_PCI_LOW) = d->barpci[b];
+                *(volatile ULONG *)(sh->regs + PCIB_DIRECT_LEN) = size;
+                *(volatile UBYTE *)(sh->regs + PCIB_DIRECT_OP + 3) =
+                    PCIB_DIRECT_OP_MAP;
+                at = *(volatile ULONG *)(sh->regs + PCIB_DIRECT_GUEST);
+                if (at && !announce(at, size)) {
+                    dbg("pcie.library: no ConfigDev for $%08lx\n", at);
+                    at = 0;
+                }
+                d->pub.base_address[b] = at;
+                dbg("pcie.library: %02lx:%02lx.%lx BAR%ld (PCI $%08lx:%08lx "
+                    "size $%08lx) is at $%08lx%s\n", (ULONG)d->bus,
+                    (ULONG)d->dev, (ULONG)d->fn, (LONG)b, d->barhi[b],
+                    d->barpci[b], size, at,
+                    at ? "" : ": the bridge has no room, trying the aperture");
+            }
+    }
+}
+
 static void map_bars(struct PcieShared *sh)
 {
+    /* The aperture then takes what has no address yet, which only slices do. */
+    if (sh->sliced && (sh->features & PCIB_FEAT_DIRECT))
+        map_bars_direct(sh);
     if (sh->sliced)
         map_bars_sliced(sh);
     else

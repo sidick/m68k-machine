@@ -1222,7 +1222,8 @@ does not take the slices another card's registers need. The price: a BAR of
 8 MB, the whole aperture, is mapped only if it is the only one. Before, it was
 mapped only if it came first, and then no other card had an address. Serial
 narrates the table: `aperture slice 1 to 1 -> PCI $00000080:00000000`, a line for each run. A BAR that
-finds no free run, or is larger than the aperture, is unmapped and narrated.
+finds no free run, or is larger than the aperture, is unmapped and narrated. Since 2026-12-27 a BAR of
+1 MB or more goes outside the aperture first (§14.9).
 Without `SLICES` the library falls back to the single bank, exactly as
 before.
 
@@ -1500,10 +1501,34 @@ CASE=vga scripts/test-q35-display.sh              # a card whose firmware driver
 
 **Not there yet:**
 
-- **Room for a real card's memory.** The aperture is 8 MB. `intelgfx.card` and `nvidia.card` have 16 MB of registers,
-  `matrox.card` 16 MB of video memory. By their sources they cannot work without it.
+- **A real card.** There is room for its memory since the same day (§14.9).
 - **Native screens** after the claim: `docs/native-screens.md`.
 - **`board-pc`**, where firmware is gone already. It would only have to stop drawing, but has nobody to set the mode again.
+
+### 14.9 BARs too large for the aperture
+
+**Works in QEMU, 2026-12-27.** `intelgfx.card` and `nvidia.card` have 16 MB of registers, `matrox.card` 16 MB of video
+memory, `nvidia.card` up to 256 MB, and the aperture is 8 MB. So since 3.3 the library asks the bridge for a place outside the
+board for every BAR of 1 MB or more (`docs/pcibridge-protocol.md` §5c), the largest first. Smaller ones go through slices as before, and so
+does what the bridge refuses. A driver sees no difference: `PRM_MemoryAddrN` is the 68k's address, `ObtainPCIRegion` and the
+translations know it.
+
+**The MMU must know these addresses.** The first version read back everything that it wrote, and nothing of it arrived.
+`68040.library` maps exec's memory and the boards in `expansion.library`'s list. All other addresses had one 4 KB page of RAM
+in common. So the library adds a `ConfigDev` for each range (manufacturer `0x07DB`, product 11, which no board has). That is in time if
+the library comes from the board's ROM, before `SetPatch`. Loaded from disk after `68040.library` it would be too late.
+
+```sh
+scripts/test-q35-big-bars.sh                      # also ARCH=aarch64 ACCEL=hvf
+```
+
+It has a VGA with 256 MB below 4 GiB and an NVMe controller with 1 GB above. `PCIEProbe MEMORY` writes to both ends of each, and
+QEMU's monitor has to find the same bytes at the PCI address. That is what counts, as the paragraph above shows.
+
+**Speed:** 4 MB in longs to the VGA's memory take 0.04 s on ARM with hvf, about 100 MB/s, and 0.9 s with QEMU's emulated x86.
+On a PC it is not known. How firmware has the memory cached decides there.
+
+`prometheus.library` does not use this, so a card for the period's drivers still has to fit the aperture.
 
 ## 15. Fast RAM at the address it has in the PC
 

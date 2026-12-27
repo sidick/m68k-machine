@@ -61,6 +61,7 @@
 #define PCIB_FEAT_MESSAGES         0x10UL /* the PCIB_MSG_* registers work */
 #define PCIB_FEAT_PORTS            0x20UL /* the port window works */
 #define PCIB_FEAT_CLAIMS           0x40UL /* the PCIB_CLAIM_* registers work */
+#define PCIB_FEAT_DIRECT           0x80UL /* the PCIB_DIRECT_* registers work */
 
 #define PCIB_DMA_REGIONS_MAX 4
 #define PCIB_DMA_ENTRY_BYTES 16
@@ -95,6 +96,17 @@
 #define PCIB_CLAIM_ST_WAITING 1
 #define PCIB_CLAIM_ST_DONE    2
 #define PCIB_CLAIM_ST_REFUSED 3
+
+/* PCI memory outside the board, for what no slice can take (section 5c). */
+#define PCIB_DIRECT_PCI_HIGH 0xC0 /* RW: the PCI address of the range */
+#define PCIB_DIRECT_PCI_LOW  0xC4 /* RW */
+#define PCIB_DIRECT_LEN      0xC8 /* RW: its length */
+#define PCIB_DIRECT_OP       0xCC /* W  byte (+3): PCIB_DIRECT_OP_* */
+#define PCIB_DIRECT_GUEST    0xD0 /* R:  the 68k's address for it, 0 = refused */
+#define PCIB_DIRECT_OP_MAP    1
+#define PCIB_DIRECT_OP_CLEAR  2
+/* The product number of the ConfigDev that says so to the system. No board has it. */
+#define PCIB_DIRECT_PRODUCT   11
 
 #define PCIB_MSG_OP_ALLOC_MSIX  1
 #define PCIB_MSG_OP_ALLOC_MSI   2

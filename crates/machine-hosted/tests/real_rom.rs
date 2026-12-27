@@ -2252,7 +2252,8 @@ fn run_pcieprobe(pcibridge_arg: &str, hd: &str, from_board_rom: bool, layout: &s
     for marker in message_markers {
         assert!(serial_log.contains(marker), "{marker:?}:\n{serial_log}");
     }
-    let features = if host { 0x0F } else { 0x08 } | if msix { 0x10 } else { 0 };
+    // `SLICES` and `DIRECT` are the card's own, on every host.
+    let features = 0x88 | if host { 0x07 } else { 0 } | if msix { 0x10 } else { 0 };
     // What the host layout looks like from inside the guest, and that the
     // library followed it (the markers differ by layout; both are positive
     // evidence of WHICH policy was applied).
@@ -6029,7 +6030,7 @@ fn kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource() {
             9,
             // SLICES ($08) is always set: slicing is the card's own machinery
             // (pcibridge-protocol.md §5a), not a host decision.
-            vec!["DTPROBE bridge: features $08, 0 DMA region(s)"],
+            vec!["DTPROBE bridge: features $88, 0 DMA region(s)"],
         ),
         (
             "host",
@@ -6040,7 +6041,7 @@ fn kickstart_3_2_2_a1200_dtprobe_proves_devicetree_resource() {
             ],
             9,
             vec![
-                "DTPROBE bridge: features $0F, 2 DMA region(s)",
+                "DTPROBE bridge: features $8F, 2 DMA region(s)",
                 "DTPROBE /pci ranges window base == WINDOW_BASE: expected $80000000 got $80000000 PASS",
                 "DTPROBE dma-ranges bus address (low): expected $10000000 got $10000000 PASS",
             ],
