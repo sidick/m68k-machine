@@ -39,7 +39,9 @@ for case in "$@"; do
     python3 -c 'import os, sys; os.truncate(sys.argv[1], 2 << 30)' "$STICK"
     : >"$LOG"
     END_AT=$((SECONDS + ${TIMEOUT:-900}))
-    usb=(-drive "file=$STICK,if=none,id=stick,format=raw" -device usb-storage,bus=usb.0,drive=stick,removable=on,bootindex=0
+    # With an NVMe disk, as most PCs have: its driver starts too.
+    usb=(-blockdev driver=null-co,node-name=nvme0,size=1073741824,read-zeroes=on -device nvme,drive=nvme0,serial=nvme0
+        -drive "file=$STICK,if=none,id=stick,format=raw" -device usb-storage,bus=usb.0,drive=stick,removable=on,bootindex=0
         -device usb-kbd,bus=usb.0 -device usb-mouse,bus=usb.0 -qmp "unix:$SOCKET,server=on,wait=off")
     case "$case" in
     uefi-x86_64 | uefi-aarch64)
@@ -77,9 +79,12 @@ for case in "$@"; do
     done
     grep -qa "$started" "$LOG" || fail "not $started"
     grep -qa "$drivers" "$LOG" || fail "DRIVERS.ROM was not taken"
+    grep -qa "boot.modules: nvme.device: started" "$LOG" || fail "its NVMe driver was not started"
     # That the Amiga has the stick by its own driver, and not from the host.
     grep -qa "boot.modules: xhci.device: started" "$LOG" || fail "its USB driver was not started"
     ! grep -qa "hostblk: unit 0 attached" "$LOG" || fail "the host served the disk"
+    # AROS using a lock that is freed. It mostly gets away with it, and else crashes on some later night.
+    ! grep -qa "BAD handler port" "$LOG" || fail "AROS sent a packet to a handler that is none"
     stop
     echo "PASS: $case: $why"
 done

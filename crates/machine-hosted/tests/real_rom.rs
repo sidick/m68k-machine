@@ -5685,7 +5685,9 @@ fn aros_serial_output_is_complete_by_default() {
             .collect::<Vec<_>>()
     };
     let fixed = guest_lines("100", &["--cpu-speed", "fixed"]);
-    assert!(fixed.iter().any(|line| line.contains("callroms done")));
+    assert!(fixed
+        .iter()
+        .any(|line| line.contains("DF0 failed to recalibrate")));
     let mut default = guest_lines("400", &[]);
     default.truncate(fixed.len());
     assert_eq!(default, fixed);
@@ -5708,7 +5710,7 @@ fn vp_core_replays_an_m68k_rs_aros_boot() {
     let recorded = run_with(&["--cpu-core", "m68k-rs", "--record", log_arg]);
     let out = run_with(&["--cpu-core", "vp", "--replay", log_arg]);
     let _ = std::fs::remove_file(&log);
-    assert!(recorded.contains("callroms done"), "{recorded}");
+    assert!(recorded.contains("DF0 failed to recalibrate"), "{recorded}");
     assert!(
         out.contains("REPLAY CLEAN") && out.contains("zero divergences"),
         "vp diverged from m68k-rs:\n{out}"

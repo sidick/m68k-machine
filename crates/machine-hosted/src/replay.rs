@@ -484,7 +484,7 @@ impl Recorder {
         let file = File::create(path)?;
         let mut writer = BufWriter::new(file);
         let rom_is_full_window = rom.len() == machine_core::ROM_WINDOW_SIZE;
-        let table = build_page_table(bus, rom_is_full_window, bus.fast_ram_window());
+        let table = log_page_table(bus, rom_is_full_window);
         let fingerprint = Fingerprint::of(bus);
         let chip_ram_size = machine_core::CHIP_RAM_SIZE as u32;
         let fast_ram_size = bus.fast_ram_window().map(|(_, l)| l).unwrap_or(0);
@@ -606,7 +606,7 @@ impl Recorder {
             return Ok(());
         }
         self.fingerprint = fp;
-        self.table = build_page_table(bus, self.rom_is_full_window, bus.fast_ram_window());
+        self.table = log_page_table(bus, self.rom_is_full_window);
         self.transition_events += 1;
         write_event(
             &mut self.writer,
@@ -1191,6 +1191,17 @@ impl Player {
             })),
         }
     }
+}
+
+/// The direct map's table, but with the extended ROM as `Rom`: the player has it too, as it runs the code
+/// in it. A core may read there without need, and another not: at the end of a `DBF` m68k-rs also reads
+/// the word after it as data. As `Io` that is a divergence between cores that do the same.
+fn log_page_table(bus: &MachineBus, rom_is_full_window: bool) -> Box<[PageType; PAGE_COUNT]> {
+    use machine_core::rom::{EXT_ROM_BASE, EXT_ROM_WINDOW_SIZE};
+    let mut table = build_page_table(bus, rom_is_full_window, bus.fast_ram_window());
+    table[page_of(EXT_ROM_BASE)..page_of(EXT_ROM_BASE + EXT_ROM_WINDOW_SIZE as u32)]
+        .fill(PageType::Rom);
+    table
 }
 
 pub fn read_rom_value(bus: &mut MachineBus, addr: u32, width: u8) -> u32 {

@@ -25,12 +25,12 @@ data): main ROM revision **46.12**, ext ROM revision **46.11** — see
 ## Upstream artifact
 
 Both files are extracted, unmodified, from the **official AROS nightly
-build** dated **2026-09-04** (SourceForge's `nightly2` tree names builds
-by date, `20260904`):
+build** dated **2026-12-26** (SourceForge's `nightly2` tree names builds
+by date, `20261226`):
 
-- Download: `https://sourceforge.net/projects/aros/files/nightly2/20260904/Binaries/AROS-20260904-amiga-m68k-boot-iso.zip`
-- That zip contains `AROS-20260904-amiga-m68k-boot-iso/aros-amiga-m68k.iso`
-  (ISO9660, 411314176 bytes).
+- Download: `https://sourceforge.net/projects/aros/files/nightly2/20261226/Binaries/AROS-20261226-amiga-m68k-boot-iso.zip`
+- That zip contains `AROS-20261226-amiga-m68k-boot-iso/aros-amiga-m68k.iso`
+  (ISO9660, 466681856 bytes).
 - Inside that ISO: `boot/amiga/aros-rom.bin` and `boot/amiga/aros-ext.bin`
   (renamed here to the WinUAE/FS-UAE `aros-amiga-m68k-{rom,ext}.bin`
   convention that `crates/machine-hosted` and Copperline both use).
@@ -44,13 +44,17 @@ needs a stock, citable AROS build, and the vanilla nightly was confirmed
 locally to produce identical boot behaviour for this repo's purposes —
 see "Local verification" below.)
 
+**Why this one:** the pair of 2026-09-04 crashed now and then while starting from a USB stick. AROS's library
+loader kept the current directory of a caller who had already freed it, and sent packets to whatever was there
+(AROS commit `a5e2ee7e53`, 2026-11-04, fixes it). Every boot did so, as its `BAD handler port` messages showed; few crashed.
+
 ## Checksums
 
 SHA256 of the two files exactly as committed here:
 
 ```
-cf469f18daa1e82645de1d6cf79ac1b6681983a210fbffb120a955f3f00e7fb9  aros-amiga-m68k-rom.bin
-681bc4309fd958a1f12046c9d4477ed80434afc8f319ebe64ee24aa0d5bb943c  aros-amiga-m68k-ext.bin
+70fc0eee4f06b252834f9a9523368599bf7690cda333c86d8a8dd0a33e531c8b  aros-amiga-m68k-rom.bin
+3145c0834aa6fa39f1c53e3af4a06d8ddbe7d373fcc4cf88a280a9b2d46a18fd  aros-amiga-m68k-ext.bin
 ```
 
 SHA256 of the upstream zip these were extracted from (for re-deriving the
@@ -58,7 +62,7 @@ chain from scratch; the zip itself is not vendored, only its two ROM
 files):
 
 ```
-6e6fefd70d9a8943dc4fc221d9335d6562a2dab6ffd833b29cd3985b7719fe0b  AROS-20260904-amiga-m68k-boot-iso.zip
+75054859bb93ca46ca30d9b726c73be901ca4bf851846b51db87d0755dec02f0  AROS-20261226-amiga-m68k-boot-iso.zip
 ```
 
 ## Licence and source-availability notice
@@ -77,7 +81,7 @@ description of how to obtain it. This file is that notice:
 > <https://github.com/aros-development-team/AROS>, and from the AROS
 > nightly build system at <https://aros.sourceforge.io/>. The exact
 > nightly these binaries were built from is identified above (build date
-> `20260904`); AROS nightlies are built directly and reproducibly from
+> `20261226`); AROS nightlies are built directly and reproducibly from
 > that repository's `master` branch, so that repository's history is the
 > Source Code corresponding to this Executable form.
 
@@ -94,13 +98,12 @@ evidence on serial (`docs/ci.md`'s `aros-smoke` section has the full
 rationale for the specific markers asserted in CI):
 
 ```
-host  | main ROM: Aros rev 46.12, exec 51.9, 524288 bytes, checksum ok, boot_pc 0x00f800d8
-host  | ext ROM: Aros rev 46.11, exec 46.11, 524288 bytes, checksum ok, boot_pc 0x00f80002
-host  | PHASE1 HOSTED: reached overlay-cleared (frame 3, instr 562948, PC 0x00f80324)
+host  | main ROM: Kickstart rev 46.12, exec 46.12, 524288 bytes, checksum ok, boot_pc 0x00f800d8, doubled no
+host  | ext ROM: Kickstart rev 46.11, exec 46.11, 524288 bytes, checksum ok, boot_pc 0x00f80002, doubled no
+host  | PHASE1 HOSTED: reached overlay-cleared (frame 4, instr 564344, PC 0x00f8016c)
 GUEST | ROMInfo: 1MiB ROM detected
-GUEST | callroms done
-GUEST | 00001000: 00001000 - 00200000 00001703 -10 'chip memory'
-host  | PHASE1 HOSTED: LIMIT REACHED (max-frames) -- 2584153 instructions, 305 frames, overlay cleared, final PC 0x00fe8316
+GUEST | DF0 failed to recalibrate!?
+host  | PHASE1 HOSTED: LIMIT REACHED (max-frames) -- 10015818 instructions, 300 frames, overlay cleared, final PC 0x00fe520e
 ```
 
 ## Refreshing this pair

@@ -3,7 +3,7 @@
 **Status:** tried 2026-12-26. It can also start from the board ROM: then a USB keyboard and mouse work in
 Kickstart's boot menu, and the Amiga can boot from a USB stick with its own driver. rondoval's USB stack Neptune 6.5 (derived from Poseidon) and `xhci.device` 6.7
 run over this project's `pcie.library` on the UEFI board in QEMU, on x86 and ARM. Not on real
-hardware. The driver is **changed** in two places; Neptune is as released.
+hardware. The driver is **changed** in three places; Neptune is as released.
 
 ## 1. Using it
 
@@ -75,10 +75,11 @@ What is left of the Raspberry Pi:
 
 | It assumes | Here | Change |
 |---|---|---|
-| a microsecond counter at `$F2003004`, the Pi's system timer (`timing.h` of `emu68-common`) | nothing is there, so every wait would be endless | `m68k/usb/timing.h` in its place: the same four functions over `timer.device`'s E clock |
+| a microsecond counter at `$F2003004`, the Pi's system timer (`timing.h` of `emu68-common`) | nothing is there, so every wait would be endless; under AROS, which uses the MMU, the read is a crash | `m68k/usb/timing.h` in its place: the same four functions over `timer.device`'s E clock |
 | `gic400.library`, or no unit opens | there is none | opened if it is there; only the Pi's own port needs it |
+| a new task finds its two arguments where the driver put them, on a stack whose size is not a multiple of 8 (`driver_task.c` of `emu68-common`) | AmigaOS does as asked. AROS since 2026-09-09 rounds the stack pointer down to 8 bytes, so the task reads others and crashes | the arguments end on an address that is a multiple of 8, which suits both |
 
-The script makes both changes to its own clone, and nothing of the driver is in this repository.
+The script makes these changes to its own clone, and nothing of the driver is in this repository. The first and the last go into `nvme.device` too.
 An alternative was to have the machine answer at the Pi's address. That is a fixed address in the
 guest's map, which this project does not do (`docs/device-ledger.md`), and the driver would stay tied to it.
 

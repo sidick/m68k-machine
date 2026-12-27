@@ -14,7 +14,7 @@
 # On the EFI partition as \DRIVERS.ROM the UEFI board takes it by itself. Hosted runner:
 # --boot-module DRIVERS.ROM.
 #
-# Each is its authors' release where there is one (ODFileSystem, fat95, sata.device, nvme.device, Neptune), and
+# Each is its authors' release where there is one (ODFileSystem, fat95, sata.device, Neptune), and
 # otherwise built, at the commit that this project has tested, by the scripts named below. NOTHING of them is in this repository. The file holds separate works under their own licences:
 # DRIVERS-PROVENANCE.txt says which. Read those before giving the file to anyone.
 # Not in it: drivers that Picasso96 and AHI load from the disk (virtiogfx.card, intelhd.audio).
@@ -47,13 +47,8 @@ mkdir "$WORK/sata"
 SATA="$WORK/sata/Devs/sata.device"
 [ -s "$SATA" ] || { echo "error: no sata.device in its release" >&2; exit 1; }
 
-STACK=emu68-drivers-2.4.2 STACK_SHA=313870030427aaea8bfe33bf71ae8c15ea86931ea35ae74a6b8b772e69eeb6a2
-STACK_URL="https://github.com/rondoval/emu68-driver-stack/releases/download/v2.4.2/$STACK.lha"
-fetch "$STACK_URL" "$STACK_SHA" "$WORK/stack.lha"
-mkdir "$WORK/stack"
-(cd "$WORK/stack" && lha xq ../stack.lha >/dev/null 2>&1) || true
-NVME="$(find "$WORK/stack" -name nvme.device -type f)"
-[ -s "$NVME" ] || { echo "error: not one nvme.device in $STACK.lha" >&2; exit 1; }
+# Not its author's release, which reads the Raspberry Pi's timer: under AROS that is a crash (docs/boot-modules.md).
+NVME="$WORK/usb/nvme.device"
 
 ODFS_URL="https://github.com/reinauer/ODFileSystem/releases/download/v1.0.0-rc2/ODFileSystem-rom"
 ODFS_SHA=af47dde2f59ba2276d537da985a5c2c4953360aa7ffcd0baaba7b4c18efb80c1
@@ -80,7 +75,6 @@ if [ -n "$SOURCES_DIR" ]; then
     get reinauer/ODFileSystem v1.0.0-rc2
     get pulchart/fat95 v20261218
     get AmigaPorts/sata.device 1.0.0
-    get rondoval/emu68-driver-stack v2.4.2 components/emu68-nvme-driver/LICENSE
     get rondoval/neptune-usb-stack v6.5
 fi
 
@@ -95,8 +89,7 @@ python3 tools/driver-rom.py pack "$OUT" "$WORK/ODFileSystem" "$FAT" "$SATA" "$WO
     python3 tools/driver-rom.py list "$OUT"
     printf '\nODFileSystem: BSD-2-Clause, as released, from %s\n' "$ODFS_URL"
     printf 'fat95: LGPL-2.1, as released, from %s\n' "$FAT_URL"
-    printf 'sata.device: MPL-2.0, as released, from %s\n' "$SATA_URL"
-    printf 'nvme.device: GPL-2.0, as released, from %s\n\n' "$STACK_URL"
+    printf 'sata.device: MPL-2.0, as released, from %s\n\n' "$SATA_URL"
     cat "$WORK"/ports/*-PROVENANCE.txt "$WORK/usb/PROVENANCE.txt"
 } >"${OUT%.*}-PROVENANCE.txt"
 echo "built $OUT:"

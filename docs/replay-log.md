@@ -193,6 +193,10 @@ clamped extent directly, unrounded. The two produce identical tables
 whenever the window's length is already a whole number of 64 KiB pages,
 which is the case for every configuration this project boots.
 
+The other difference: the extended ROM (AROS) is `Io` for the direct map and `Rom` in the log (since 2026-12-27).
+The player has the same one, as it runs code from it. As `Io`, a read that only one core makes was a divergence:
+m68k-rs reads the word after a `DBF` that ends as data, `vp` does not.
+
 **Neither the recorder nor the player uses `DirectMap` itself** (no mmap,
 no 4 GiB reservation). The recorder rebuilds its own table straight from
 live `MachineBus` state whenever a placement/overlay fingerprint changes

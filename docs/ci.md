@@ -60,8 +60,8 @@ harnesses, observed via serial").
 
 The jobs assert the whole chain on the finished log with
 `scripts/check-serial-markers.sh`: the Phase 0 marker, the
-`PHASE1 ... overlay cleared` line, and AROS's own `callroms done` and
-chip-memory list. Asserting all four rather than just the last means a
+`PHASE1 ... overlay cleared` line, and AROS's own `ROMInfo: 1MiB ROM detected` and
+`DF0 failed to recalibrate`. Asserting all four rather than just the last means a
 regression in the bus or CPU checks cannot hide behind a successful
 boot.
 
@@ -94,10 +94,9 @@ asserts INTx only.
 
 **Poll for the last line you intend to assert.**
 `scripts/ci-grep-serial.sh` kills QEMU the moment its marker matches, so
-waiting on an earlier line races the rest of the output. Polling
-`callroms done` and then asserting the chip-memory list that follows it
-passed on virt and failed on q35 for exactly that reason; both now poll
-on the chip-memory line itself.
+waiting on an earlier line races the rest of the output, which once passed
+on virt and failed on q35. Both poll on `DF0 failed to recalibrate`, the last
+line of a boot with no disk.
 
 Neither harness script exits QEMU on its own — the
 payload parks forever once done — so both jobs run the script in the
@@ -271,14 +270,14 @@ version bump should not spuriously break this job):
 - `PHASE1 HOSTED: reached overlay-cleared` — `machine-hosted`'s own
   marker, not AROS's, so it never changes with the guest ROM: the CPU has
   left the ROM overlay and is executing from RAM-mapped exec.
-- `GUEST | callroms done` — exec's own boot trace once it has finished
-  walking and initialising ROM resident modules; present on every AROS
-  nightly that gets this far, and a much more direct "exec started" proxy
-  than any address or version string.
-- `'chip memory'` — exec's `MemHeader` listing reaching serial, the
-  concrete "serial output reached" evidence, without pinning to exact
-  address ranges (which would break if the machine's memory map changes)
-  or ROM revision numbers (which change every nightly).
+- `GUEST | ROMInfo: 1MiB ROM detected` — AROS has found both ROMs, the first
+  thing it says: "serial output reached".
+- `GUEST | DF0 failed to recalibrate` — its `trackdisk.device` finds no floppy
+  drive, so exec runs and starts the ROM's devices. The last line of a boot
+  with no disk.
+
+Until the pair of 2026-12-26 these were `callroms done` and exec's `'chip memory'`
+list. AROS no longer prints either: what it says does change between nightlies.
 
 `aros-serial.log` is uploaded as a build artifact unconditionally
 (`if: always()`, matching the QEMU jobs), and a missing marker makes

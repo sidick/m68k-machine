@@ -179,14 +179,14 @@ other `M68K.CFG`; a fall-back to `hostblk` cannot be automatic, once the disk is
 
 ## 7. Drivers tried
 
-All but `intelhd.audio` and `xhci.device` unmodified, over this project's `pcie.library`, on the UEFI board in QEMU. None on a real
+All but `intelhd.audio`, `xhci.device` and `nvme.device` unmodified, over this project's `pcie.library`, on the UEFI board in QEMU. None on a real
 PC yet. "Boots": from the board ROM, with Kickstart on the driver's disk.
 
 | Driver | Licence | Version | x86 | ARM |
 |---|---|---|---|---|
 | `sata.device` (AmigaPorts) | MPL-2.0 | release 1.0.0 (and `cf04345`, the same but for a type cast) | boots | runs from `DEVS:`; from the ROM it finds no disk (section 5) |
 | `virtioblk.device` (AmigaPorts) | MPL-2.0 | `057c14c` | boots | boots |
-| `nvme.device` (rondoval) | GPL-2.0 | 1.10 | boots | boots |
+| `nvme.device` (rondoval) | GPL-2.0 | 1.10, changed as `xhci.device` is (`docs/usb.md` §3): as released it crashes under AROS, though not under AmigaOS | boots | boots |
 | `virtionet.device` (AmigaPorts) | MPL-2.0 | `e9acaeb` | runs | runs |
 | `virtiogfx.card` (AmigaPorts) | MPL-2.0 | `506cd5c` | runs | runs |
 | `intelhd.audio` (AmigaPorts) | MPL-2.0 | `589dc59` | plays with two fixes (`docs/sound.md`) | the same |
