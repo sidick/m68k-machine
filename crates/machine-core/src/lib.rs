@@ -67,6 +67,7 @@ pub mod pace;
 pub mod pci;
 pub mod pci_ecam;
 pub mod pcibridge;
+pub mod pcidirect;
 pub mod pktport;
 pub mod render;
 pub mod rom;
@@ -742,6 +743,12 @@ impl<'a> MachineBus<'a> {
         let regions = self.ram.dma_regions();
         if let Some(bridge) = self.pcibridge.as_mut() {
             bridge.set_ram_regions(&regions);
+            // What the guest has of PCI memory outside the board is above all boards. If one is
+            // there after all, it is the board that answers.
+            bridge.offer_direct(!(0..autoconfig::MAX_BOARDS).any(|i| {
+                (self.autoconfig.placement(i))
+                    .is_some_and(|p| p.base.saturating_add(p.size_bytes) > pcidirect::BASE)
+            }));
         }
 
         debug_assert!(
@@ -1979,6 +1986,8 @@ impl<'a> MachineBus<'a> {
                 self.boundary_request = true;
             }
             value
+        } else if let Some(dev) = self.pcibridge.as_mut().filter(|d| d.is_direct(address)) {
+            dev.read(address)
         } else {
             OPEN_BUS_BYTE
         }
@@ -2136,8 +2145,11 @@ impl<'a> MachineBus<'a> {
         if !address.is_multiple_of(width.bytes()) {
             return None;
         }
-        let offset = self.pcibridge_target(address)?;
         let card = self.pcibridge.as_ref()?;
+        if card.is_direct(address) {
+            return Some(address);
+        }
+        let offset = self.pcibridge_target(address)?;
         card.takes_sized(offset).then_some(offset)
     }
 
@@ -2484,6 +2496,10 @@ impl<'a> MachineBus<'a> {
                     self.reassert_level_irqs();
                 }
             }
+        } else if let Some(dev) = self.pcibridge.as_mut().filter(|d| d.is_direct(address)) {
+            // Nobody asks for an interrupt here, nor in the wider writes: that can mean to read the
+            // config space of every function, for each pixel. `tick_exact` asks on every line.
+            dev.write(address, value);
         }
         // ROM and open-bus writes: discarded.
     }
@@ -2519,7 +2535,7 @@ impl<'a> MachineBus<'a> {
                 // for its own always-false-today check: a future device
                 // whose BAR-mapped registers *do* affect its INTx line
                 // must not require remembering to add this back in.
-                if dev.irq_pending() {
+                if !dev.is_direct(k) && dev.irq_pending() {
                     let level_before = self.chipset.pending_level();
                     self.chipset.raise_int(chipset::intbit::PORTS);
                     if self.chipset.pending_level() != level_before {
@@ -2550,7 +2566,7 @@ impl<'a> MachineBus<'a> {
                 dev.write_sized(k, pci::AccessWidth::W32, value);
                 // See `write_word`'s matching arm: future-proofing only,
                 // nothing behind a BAR can change INTx state yet.
-                if dev.irq_pending() {
+                if !dev.is_direct(k) && dev.irq_pending() {
                     let level_before = self.chipset.pending_level();
                     self.chipset.raise_int(chipset::intbit::PORTS);
                     if self.chipset.pending_level() != level_before {
@@ -4446,6 +4462,72 @@ mod tests {
             pcibridge_read_u32(&mut bus, base + pcibridge::reg::CFG_DATA),
             0xFFFF_C000
         );
+    }
+
+    /// `docs/pcibridge-protocol.md` §5c, at every width and alignment, and beside a board.
+    #[test]
+    fn pci_memory_outside_the_board_is_reached_through_the_bus() {
+        const PCI: u64 = 0x40_0000_0000;
+        /// 1 MB of memory there.
+        struct Memory(std::vec::Vec<u8>);
+        impl pci::PciBackend for Memory {
+            fn config_read(&mut self, _: pci::Bdf, _: u16, _: pci::AccessWidth) -> u32 {
+                u32::MAX
+            }
+            fn config_write(&mut self, _: pci::Bdf, _: u16, _: pci::AccessWidth, _: u32) {}
+            fn reset(&mut self) {}
+            fn mem_read(&mut self, addr: u64, width: pci::AccessWidth) -> u32 {
+                let at = (addr - PCI) as usize;
+                let mut bytes = [0; 4];
+                let n = width.bytes() as usize;
+                bytes[..n].copy_from_slice(&self.0[at..at + n]);
+                u32::from_le_bytes(bytes)
+            }
+            fn mem_write(&mut self, addr: u64, width: pci::AccessWidth, value: u32) {
+                let at = (addr - PCI) as usize;
+                let n = width.bytes() as usize;
+                self.0[at..at + n].copy_from_slice(&value.to_le_bytes()[..n]);
+            }
+        }
+        let mut ram = boxed_chip_ram();
+        let rom = [0u8; ROM_WINDOW_SIZE];
+        let mut memory = Memory(std::vec![0; 0x10_0000]);
+        let mut fast = std::vec![0u8; 0x0100_0000];
+        let mut bus = new_bus(&mut ram, &rom)
+            .with_pcibridge(&mut memory)
+            .with_fast_ram(&mut fast);
+        let base = 0x4000_0000;
+        configure_zorro_iii(&mut bus, base);
+        let map = |bus: &mut MachineBus| {
+            pcibridge_write_u32(bus, base + pcibridge::reg::DIRECT_PCI_HIGH, 0x40);
+            pcibridge_write_u32(bus, base + pcibridge::reg::DIRECT_LEN, 0x10_0000);
+            let op = base + pcibridge::reg::DIRECT_OP + 3;
+            bus.write_byte(op, pcibridge::direct_op::MAP);
+            pcibridge_read_u32(bus, base + pcibridge::reg::DIRECT_GUEST)
+        };
+        let at = map(&mut bus);
+        assert!(at >= pcidirect::BASE);
+        for offset in [0, 1, 2, 3, 0x1234, 0xF_FFFC] {
+            bus.write_long(at + offset, 0x1122_3344);
+            assert_eq!(bus.read_long(at + offset), 0x1122_3344, "{offset:#x}");
+            assert_eq!(bus.read_word(at + offset + 1), 0x2233);
+            assert_eq!(bus.read_byte(at + offset + 3), 0x44);
+            bus.write_word(at + offset + 1, 0x5566);
+            bus.write_byte(at + offset, 0x77);
+            assert_eq!(bus.read_long(at + offset), 0x7755_6644);
+        }
+        bus.write_long(at + 0x10_0000, 1);
+        assert_eq!(bus.read_long(at + 0x10_0000), 0xFFFF_FFFF);
+
+        // A board where boards do not go is the one that answers, and the offer ends.
+        configure_zorro_iii(&mut bus, at);
+        assert!(!bus.pcibridge().unwrap().is_direct(at));
+        assert_eq!(map(&mut bus), 0);
+        let features = pcibridge_read_u32(&mut bus, base + pcibridge::reg::FEATURES);
+        assert_eq!(features & pcibridge::features::DIRECT, 0);
+        bus.reset_devices();
+        configure_zorro_iii(&mut bus, base);
+        assert_eq!(map(&mut bus), at, "after a reset it is free again");
     }
 
     #[test]

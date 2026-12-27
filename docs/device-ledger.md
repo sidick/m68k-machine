@@ -489,6 +489,11 @@ guest library keeps every firmware-placed BAR, including 64-bit BARs above
 the functions it uses from the guest (`EcamBackend::hide`,
 `docs/pcie-library.md` §14.3).
 
+**PCI memory outside the board (2026-12-27).** `FEATURES` bit 7 `DIRECT`: a BAR too large for the aperture gets a place above
+2 GB that the card chooses, up to 32 of them (`docs/pcibridge-protocol.md` §5c). `pcie.library` uses it from 1 MB on, and
+announces each as a `ConfigDev` of product `11`, which no board has, as `68040.library` would not map it otherwise
+(`docs/pcie-library.md` §14.9).
+
 **Message interrupts (2026-12-24).** `FEATURES` bit 4 `MESSAGES`: MSI and
 MSI-X, 32 slots at `0x90`–`0xAF`, onto the same `INT2`. The host programs the
 function (`msi.rs`) and refuses the guest's own writes to it. Offered by the UEFI

@@ -180,7 +180,7 @@ Anything not listed reads `0` and discards writes.
 | `0x1C` | `INTX_STATUS` | u32 | R | live `INTA`–`INTD` line levels (bits 0–3) ORed with `INTX_TEST`'s own bits, recomputed on every read — never stored, never latched (§8). Writes discarded |
 | `0x20` | `INTX_ENABLE` | u32 | RW | mask of which `INTX_STATUS` bits assert `INT2`; only bits 0–3 are writable, the rest always read `0` and discard writes (§8) |
 | `0x24` | `INTX_TEST` | u32 | RW | diagnostic line assertion ORed straight into `INTX_STATUS`, so the `INTx`-to-`INT2` routing is provable before any device has real function logic; only bits 0–3 are writable (§8) |
-| `0x28` | `FEATURES` | u32 | R | what the host has decided about PCI memory and DMA — bit 0 `HOST_WINDOW`, bit 1 `BARS_PREASSIGNED`, bit 2 `DMA_MAP` (§4a); bit 3 `SLICES`, which this card always sets (§5a); bit 4 `MESSAGES` (§8a), bit 5 `PORTS` (§5b), bit 6 `CLAIMS` (§8b). **Reads `0` on a card or host that does not implement it**, which is the legacy contract |
+| `0x28` | `FEATURES` | u32 | R | what the host has decided about PCI memory and DMA — bit 0 `HOST_WINDOW`, bit 1 `BARS_PREASSIGNED`, bit 2 `DMA_MAP` (§4a); bit 3 `SLICES`, which this card always sets (§5a); bit 4 `MESSAGES` (§8a), bit 5 `PORTS` (§5b), bit 6 `CLAIMS` (§8b), bit 7 `DIRECT` (§5c). **Reads `0` on a card or host that does not implement it**, which is the legacy contract |
 | `0x2C` | `WINDOW_BASE` | u32 | R | base of the PCI memory window the guest may use (valid with `HOST_WINDOW`) |
 | `0x30` | `WINDOW_LEN` | u32 | R | its length, clipped so `base + len <= 2^32` |
 | `0x34` | `DMA_COUNT` | u32 | R | number of valid `DMA_TABLE` entries (`0` unless `DMA_MAP`) |
@@ -198,6 +198,11 @@ Anything not listed reads `0` and discards writes.
 | `0xB0` | `CLAIM_FUNCTION` | u32 | RW | the function the next `CLAIM_OP` is about, folded like `MSG_FUNCTION` (§8b) |
 | `0xB4` | `CLAIM_OP` | byte | W | `1`: a driver takes the function, `2`: it gives it back. Reads `0` |
 | `0xB8` | `CLAIM_STATUS` | byte | R | `1`: the host is not done yet, `2`: done, `3`: refused; `0` if nothing was asked |
+| `0xC0` | `DIRECT_PCI_HIGH` | u32 | RW | the PCI address that the next `DIRECT_OP` is about, bits 63–32 (§5c) |
+| `0xC4` | `DIRECT_PCI_LOW` | u32 | RW | its bits 31–0 |
+| `0xC8` | `DIRECT_LEN` | u32 | RW | how many bytes |
+| `0xCC` | `DIRECT_OP` | byte | W | `1`: map them, `2`: forget all that are mapped. Reads `0` |
+| `0xD0` | `DIRECT_GUEST` | u32 | R | the 68k's address for what was mapped last, `0` if it was refused |
 | `0x100`–`0x4FF` | `SLICE_TABLE` | 128 × 8 B | RW | per slice: `base_hi`, `base_lo` (u32 each, big-endian lanes), the 64-bit PCI address the slice starts at. Byte-writable; takes effect on the next aperture access |
 | `0x400000`–`0x40FFFF` | port window | — | RW (byte, word, long) | PCI I/O space, with `PORTS` (§5b) |
 | `0x800000`–`0xFFFFFF` | BAR aperture | — | RW (byte, word, long — §5) | 8 MB banked window into PCI memory space (§5) |
@@ -243,8 +248,8 @@ one 8 MB stretch of 32-bit PCI space. A real bus does not oblige: firmware
 spreads BARs over its window and puts 64-bit prefetchable BARs above
 4 GiB (QEMU's virtio devices: their register BAR at `0x80_0000_0000` on
 ARM, `0xC0_0000_0000` on q35). The slices of §5a answer that. BARs bigger
-than a slice run, or bigger than the aperture (a 16 MB VGA BAR), still
-cannot be mapped and the guest leaves them alone.
+than a slice run, or bigger than the aperture (a 16 MB VGA BAR),
+go outside the board (§5c).
 
 ## 5. The BAR aperture: banked, address-invariant, byte-granular
 
@@ -351,6 +356,30 @@ has no ports.
 
 The register file now runs to `0x4FF`; everything up to the aperture at
 `0x800000` that is not listed in §4 still reads `0` and discards writes.
+
+## 5c. PCI memory outside the board
+
+A graphics card can have 16 MB of registers and 256 MB of memory, and the aperture is 8 MB. With `DIRECT` in
+`FEATURES` the guest can have such a range in its own address space, beside the board:
+
+```
+DIRECT_PCI_HIGH = 0x40; DIRECT_PCI_LOW = 0; DIRECT_LEN = 0x10000000;
+DIRECT_OP = 1;
+address = DIRECT_GUEST;                 /* 0: refused */
+```
+
+- **The card chooses the place**, above 2 GB, where neither Zorro III boards nor fast RAM go: at the range's PCI address
+  if that is there and free, elsewhere otherwise. The guest takes what it is told.
+- **Not as a larger board:** that would have to be as large as the largest card's memory, at a power of two, in the 1 GB that
+  Kickstart has for all boards.
+- Ranges are whole 64 KB, at most 32 of them. A range within one that is there already gets no new one. `RESET` forgets them.
+- Widths and byte order are the aperture's (§5), and what is not in the host's windows reads as all-ones there too.
+- **A write there does not ask for interrupts at once,** as one to the aperture does: that can mean to read the config space of
+  every function, and took 1.4 µs for each pixel. A card's interrupt is seen on the next raster line.
+- **If a board is placed above 2 GB** after all, the board answers, the bit goes, and so do the ranges.
+
+**The guest has to tell its system.** No board announces these addresses, and what sets up the MMU does not know them
+(`pcie-library.md` §14.9).
 
 ## 6. Config cycles: what `CFG_OP` checks, in order
 
