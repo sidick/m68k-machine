@@ -1,6 +1,6 @@
 # Native screens beside a graphics card's
 
-**Status:** research of 2026-12-27; nothing built. What is from reading only is marked so.
+**Status:** research and experiments of 2026-12-27; nothing built. What is from reading only is marked so.
 
 ## The problem
 
@@ -31,18 +31,34 @@ These drivers stay as their authors made them.
 | **A mode promoter** such as ModePro | the same programs, one by one or all | the same. Tools of 1995 to 2001, not tried on 3.2. ModePro may be passed on only as its whole archive |
 | **No native modes to choose**: no such monitor drivers, Workbench's mode set | choosing one by mistake | PAL and NTSC are in the ROM and stay |
 
+## What the experiments showed
+
+A small program opened four screens over an RTG Workbench: PAL low, high and laced high resolution by mode, and one with no mode given. It drew
+colour bars and asked Picasso96 for `P96BD_MonitorSwitch`; the pictures are QEMU's or the hosted runner's. Kickstart 3.2, Picasso96API 2.490.
+
+| Card and setting | What was seen |
+|---|---|
+| `virtiogfx.card` | nothing: the display is off. Workbench comes back when the screen closes |
+| the same, `FakeNativeModes=Yes` | the same: no native mode is replaced, at 1280x800 or at 640x480. Not known why |
+| the same, ModePro 4.67 | **the screen, in the right colours**, on the card's 32-bit mode |
+| `rtgboard`, `FakeNativeModes=Yes` | the screen, in false greens and doubled: the board has no palette and shows pen numbers as RGB565 |
+| emulated Graffity, `FakeNativeModes=Yes` | **the screen, in the right colours**, on the 8-bit mode |
+
+- `P96BD_MonitorSwitch` was right each time: 0 with a native screen in front, 1 before and after. With modes replaced or promoted it stays 1.
+- Neither way scales: a 320x256 screen is in the top left corner at its own size.
+- **Colours changed after drawing** (fades, colour cycling) show on Graffity's palette mode. On the 32-bit mode with ModePro they do not: what is
+  drawn keeps its colour.
+- One ModePro rule for all screens (`#?`) works, and leaves Workbench alone. Its settings are `ENV:ModePro.pref`; the rule has to name the
+  card's mode, `$50001303` for `virtiogfx.card`.
+- Not tried: programs that use the chips or the bitplanes themselves (neither way can help those), real old programs, a real card.
+
 ## Recommended
 
 1. Images with an RTG driver have its mode set for Workbench and no native monitor drivers, as `patch-virtiogfx-hdf.sh` does.
-2. For `intelgfx.card` the board draws again while a native screen is in front. How it learns of that: Picasso96's public
-   `P96BD_MonitorSwitch`, which a small program of ours would pass on. It has to know where firmware's picture is from before the claim.
-3. For the others, `FakeNativeModes` where the card has a palette mode (`matrox.card`, `nvidia.card` in part), or a promoter.
-
-## To try first
-
-In this order, all but the last in QEMU with `virtiogfx.card`:
-
-1. Open a PAL screen from RTG: is it black, and what does `P96BD_MonitorSwitch` say?
-2. `FakeNativeModes=Yes` on a card without a palette mode, with the present Picasso96.
-3. ModePro, sending PAL screens to the 32-bit mode.
-4. A PC with an Intel UHD 620: the board draws in firmware's picture after the switch.
+2. With a driver that has no palette mode, ModePro with a rule for all screens. It is the user's to install: it may be passed on only whole.
+3. **An 8-bit palette mode for `rtgboard`**, then `FakeNativeModes` on it. The board is ours, so the host can turn pens into colours on any
+   display, changes after drawing included. It is the direction `device-ledger.md` has recorded since September, and Graffity shows that the
+   present Picasso96 does its part.
+4. For `intelgfx.card` the board draws again while a native screen is in front, which alone covers programs that use the chips. A small program of
+   ours would pass `P96BD_MonitorSwitch` on. The board has to know where firmware's picture is from before the claim. This waits for a real card.
+5. For `matrox.card` and `nvidia.card`, `FakeNativeModes` where they have a palette mode (from reading, not tried).
