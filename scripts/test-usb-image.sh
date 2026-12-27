@@ -74,10 +74,12 @@ for arch in ${ONLY:-x86_64 aarch64}; do
         -device usb-kbd,bus=usb.0 -device usb-mouse,bus=usb.0 ${more[@]+"${more[@]}"} \
         -qmp "unix:$SOCKET,server=on,wait=off" >"$LOG" 2>&1 &
     QPID=$!
-            # Reads and writes that QEMU has seen, of the computer's own two disks: "own-nvme 5 0 own-sata 5 0".
+    # Reads and writes that QEMU has seen, of the computer's own two disks: "own-nvme 5 0 own-sata 5 0".
     use() {
         python3 tools/qmp.py "$SOCKET" 'json:{"execute":"query-blockstats"}' | python3 -c 'import json, sys
-print(*(f"{d["device"]} {d["stats"]["rd_operations"]} {d["stats"]["wr_operations"]}" for d in json.load(sys.stdin) if d.get("device", "").startswith("own-")))'
+for d in json.load(sys.stdin):
+    if d.get("device", "").startswith("own-"):
+        print(d["device"], d["stats"]["rd_operations"], d["stats"]["wr_operations"], end=" ")' | sed 's/ $//'
     }
     if [ -n "${SHOT:-}" ]; then
         sleep "${TIMEOUT:-500}"
