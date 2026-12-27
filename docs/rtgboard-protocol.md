@@ -341,7 +341,9 @@ touches this driver or this register file:
   instance of §6's "close gives a black screen" point, except here it is
   a rejected commit rather than a wrong-but-applied one. The real-ROM
   test above asserts the serial log carries no `"committed: REJECTED"`
-  for exactly this reason.
+  for exactly this reason. (Since driver 0.3 Workbench opens in the
+  palette mode with that default, see the end of this section; the flag is
+  still what gives it 16 bits.)
 
 **Pointer-and-click combination verified (2026-09-15).** §9's open
 combination — the native `input` card driving a pointer and clicks on a
@@ -378,6 +380,11 @@ pictures: colours, colours changed after drawing, and Workbench afterwards. What
   driver used to refuse those, and the screen then opened outside the card, without an error and without a picture. Now `SetPanning` commits
   the bitmap's stride and the offset of the part to be shown. The test scrolls to line 511.
 - **`MaxBMHeight`** has to allow it too: with 480 the 512 line screen said that it was on the card, and `SetGC` was never called for it.
+- **A refused `SetGC` must stop `SetPanning`.** The driver used to commit the new mode at the old screen's offset, where a 16-bit picture can lack
+  the room that an 8-bit one had; `SetPanning` then showed the 16-bit Workbench as pen numbers. `SetGC` uses offset 0 now, and `SetPanning`
+  does nothing after a refusal (tried with `--rtgboard-vram-mb 1`).
+- **The driver offers the formats that the catalog has.** Without `RGB_565` in it (`--rtgboard-format rgbx8888`), Workbench opens in the palette
+  mode.
 - The old driver works on the new board, and goes on refusing larger bitmaps.
 
 ## 11. What this increment does not include

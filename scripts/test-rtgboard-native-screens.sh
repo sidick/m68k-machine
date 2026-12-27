@@ -5,7 +5,9 @@
 #
 #   scripts/build-rtgboard-card.sh; scripts/patch-rtgboard-hdf.sh; scripts/test-rtgboard-native-screens.sh
 #
-# KEEP=DIR for the log and the pictures. Needs licensed media CI does not have: run by hand.
+# KEEP=DIR for the log and the pictures. BOARD="--rtgboard-format rgb565 --rtgboard-vram-mb 1" for a board where a
+# palette screen lies where a 16-bit one has no room; BOARD="--rtgboard-format rgbx8888"
+# for one whose Workbench has the palette too. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # shellcheck source=lib/xdf.sh
@@ -31,7 +33,7 @@ printf 'Wait 12\nC:ScreenProbe\n' >"$TMP/probe"
     + write "$TMP/ScreenProbe" C/ScreenProbe >/dev/null
 
 cargo build -q --release -p machine-hosted
-"${CARGO_TARGET_DIR:-target}/release/machine-hosted" --rom "$ROM" --hostblk "$HDF" --rtgboard 640x480 --rtgboard-format rgb565 \
+"${CARGO_TARGET_DIR:-target}/release/machine-hosted" --rom "$ROM" --hostblk "$HDF" --rtgboard 640x480 ${BOARD:---rtgboard-format rgb565} \
     --max-frames 2400 --max-instructions 100000000000 --screenshot "$TMP/s.png" --screenshot-frame 50 --screenshot-every 50 \
     --serial-log "$TMP/serial.log" >"$TMP/host.log" 2>&1 || true
 
@@ -40,7 +42,7 @@ fail() { echo "FAIL: $1" >&2; log | grep -a "rtgboard:\|SCREENPROBE [^m]" | LC_A
 [ -f "$TMP/serial.log" ] || { tail -5 "$TMP/host.log" >&2; exit 1; }
 log | grep -a "SCREENPROBE .*: id" | LC_ALL=C uniq
 log | grep -a "SCREENPROBE done" >/dev/null || fail "the probe did not end"
-[ "$(log | grep -a "SCREENPROBE .*(FakeNative:.*on the card 1, switch 1" | LC_ALL=C sort -u | wc -l)" -eq 4 ] || fail "not all four screens are on the card"
+[ "$(log | grep -a "SCREENPROBE [^W].*(FakeNative:.*on the card 1, switch 1" | LC_ALL=C sort -u | wc -l)" -eq 4 ] || fail "not all four screens are on the card"
 ! log | grep -a "REJECTED\|not committing" || fail "the board refused a mode"
 python3 -I - "$TMP"/s-*.png <<'END' || fail "the pictures are not right"
 import struct, sys, zlib
