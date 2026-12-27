@@ -435,23 +435,20 @@ pub struct Args {
 
     /// Attach the native RTG display board (`machine_core::rtgboard`,
     /// ADR 0002) over heap-allocated VRAM, with a **single** advertised
-    /// mode: `WIDTHxHEIGHT`, e.g. `640x480`. Without this flag nothing
+    /// size: `WIDTHxHEIGHT`, e.g. `640x480`, in `--rtgboard-format` and
+    /// with a palette of 256 colours. Without this flag nothing
     /// about the boot path changes -- the chain and every address this
     /// board would occupy stay untouched
     /// (`MachineBus::with_rtgboard`'s own doc comment).
     ///
-    /// A single-entry catalog, not a menu, is the deliberate choice: it
+    /// One size, not a menu, is the deliberate choice: it
     /// is the honest shape of what a real Phase 5 board (a UEFI GOP
     /// framebuffer fixed at `ExitBootServices`) can actually offer --
-    /// `machine_core::rtgboard`'s module docs, "Mode advertisement". A
-    /// richer host could advertise more, but nothing in this project
-    /// currently negotiates that, and there is no driver yet to consume
-    /// it either way (this board's own module docs: host side only,
-    /// this increment).
+    /// `machine_core::rtgboard`'s module docs, "Mode advertisement".
     #[arg(long)]
     pub rtgboard: Option<String>,
 
-    /// Pixel format `--rtgboard`'s single advertised mode uses --
+    /// Pixel format of `--rtgboard`'s mode without a palette --
     /// `rgb565`, `rgbx8888` (default) or `bgrx8888`
     /// (`machine_core::rtgboard::format`). Ignored without `--rtgboard`.
     #[arg(long, default_value = "rgbx8888")]

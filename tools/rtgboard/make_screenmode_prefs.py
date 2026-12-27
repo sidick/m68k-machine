@@ -8,12 +8,10 @@ icon -- the same mechanism the amibake Graffity image uses to get
 Workbench onto RTG with no prefs step. On this board that produced a
 green-on-black, half-width-doubled desktop: FakeNativeModes fabricates
 native-substitute modes as 8-bit CLUT screens, Graffity has palette
-hardware for that, and this board deliberately has none
-(docs/rtgboard-protocol.md SS11) -- so P96's CPU renderer drew 1-byte
+hardware for that, and this board had none then -- so P96's CPU renderer drew 1-byte
 chunky pen indices into VRAM the board scanned out as 16-bit RGB565.
-The fix is to steer Workbench onto the real 16-bit mode explicitly with
-this prefs file, and not to advertise fake native modes at all
-(tools/rtgboard/make_monitor_info.py keeps FakeNativeModes inactive).
+The board has a palette since 2026-12-27, and the icon FakeNativeModes=Yes for
+native screens. This file still gives Workbench the real 16-bit mode.
 
 FORMAT: byte-for-byte the shape of amirfb's known-good template
 (tools/screenmode-amirfb-800x600-16bit.prefs -- written by the OS's own

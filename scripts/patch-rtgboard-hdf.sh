@@ -133,8 +133,8 @@ echo "==> generated $SETTINGS, $INFO and $SCREENMODE"
     + delete Devs/Monitors/Graffity.info \
     + write "$SCREENMODE" Prefs/Env-Archive/Sys/ScreenMode.prefs
 echo "==> wrote rtgboard.card, Picasso96Settings, Devs/Monitors/rtgboard{,.info},"
-echo "==> ScreenMode.prefs (steers Workbench onto the 16-bit mode -- fake"
-echo "==> native modes are CLUT screens this board has no hardware for);"
+echo "==> ScreenMode.prefs (steers Workbench onto the 16-bit mode; native"
+echo "==> modes become the board's 8-bit mode, FakeNativeModes=Yes in the icon);"
 echo "==> removed Graffity monitor"
 
 # --- Verify positively. Absence of complaint is never success on this

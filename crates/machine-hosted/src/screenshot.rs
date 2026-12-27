@@ -57,7 +57,7 @@ use crate::console::Console;
 /// `0xAARRGGBB`, the same job [`render_rtg`] does for a Graffity/Cirrus
 /// framebuffer -- but written fresh here rather than by feeding
 /// `render_rtg` a synthesised `cirrus::DecodedMode`, because
-/// `rtgboard::format`'s three pixel formats (module docs there: explicit
+/// `rtgboard::format`'s pixel formats (module docs there: explicit
 /// big-endian `RGB_565`, and UEFI-named `RGBX_8888`/`BGRX_8888` with
 /// their own byte order) do not correspond to any of `render_rtg`'s four
 /// depths, which are little-endian VGA/Cirrus conventions this project's
@@ -72,6 +72,7 @@ use crate::console::Console;
 /// applies to its own already-validated `DecodedMode`, cheap insurance
 /// against this function ever being handed a mode that didn't actually
 /// come from the same board's own `current_mode()`.
+#[allow(clippy::too_many_arguments)] // the board's mode, as it reports it
 fn render_rtgboard(
     width: u32,
     height: u32,
@@ -79,6 +80,7 @@ fn render_rtgboard(
     stride: u32,
     fb_offset: u32,
     vram: &[u8],
+    palette: &[u32; 256],
     fb: &mut Framebuffer,
 ) {
     let width = (width as usize).min(fb.width);
@@ -88,6 +90,10 @@ fn render_rtgboard(
         let row_start = fb_offset as usize + y * stride as usize;
         for x in 0..width {
             let argb = match format {
+                rtg_format::CLUT_8 => {
+                    let pen = vram.get(row_start + x).copied().unwrap_or(0);
+                    0xFF00_0000 | palette[pen as usize]
+                }
                 rtg_format::RGB_565 => {
                     let off = row_start + x * 2;
                     let hi = vram.get(off).copied().unwrap_or(0) as u16;
@@ -297,6 +303,7 @@ fn capture(bus: &mut MachineBus, surface: &mut PngSurface) -> FrameStats {
                 stride,
                 fb_offset,
                 card.vram(),
+                card.palette(),
                 &mut fb,
             );
         }
@@ -456,9 +463,20 @@ mod tests {
         ];
         let mut pixels = [0u32; 2];
         let mut fb = Framebuffer::new(&mut pixels, 2, 1).unwrap();
-        render_rtgboard(2, 1, format::RGBX_8888, 8, 0, &vram, &mut fb);
+        render_rtgboard(2, 1, format::RGBX_8888, 8, 0, &vram, &[0; 256], &mut fb);
         assert_eq!(pixels[0], 0xFF11_2233);
         assert_eq!(pixels[1], 0xFFAA_BBCC);
+    }
+
+    #[test]
+    fn clut8_pattern_takes_its_colours_from_the_palette() {
+        let mut palette = [0u32; 256];
+        palette[7] = 0x0011_2233;
+        palette[255] = 0x00AA_BBCC;
+        let mut pixels = [0u32; 2];
+        let mut fb = Framebuffer::new(&mut pixels, 2, 1).unwrap();
+        render_rtgboard(2, 1, format::CLUT_8, 2, 0, &[7, 255], &palette, &mut fb);
+        assert_eq!(pixels, [0xFF11_2233, 0xFFAA_BBCC]);
     }
 
     #[test]
@@ -466,7 +484,7 @@ mod tests {
         let vram = [0x11, 0x22, 0x33, 0x00]; // B=0x11 G=0x22 R=0x33
         let mut pixels = [0u32; 1];
         let mut fb = Framebuffer::new(&mut pixels, 1, 1).unwrap();
-        render_rtgboard(1, 1, format::BGRX_8888, 4, 0, &vram, &mut fb);
+        render_rtgboard(1, 1, format::BGRX_8888, 4, 0, &vram, &[0; 256], &mut fb);
         assert_eq!(
             pixels[0], 0xFF33_2211,
             "BGRX_8888 must not decode identically to RGBX_8888 (ADR 0002's black-screen warning)"
@@ -483,7 +501,7 @@ mod tests {
         vram[16..20].copy_from_slice(&[0x04, 0x05, 0x06, 0x00]);
         let mut pixels = [0u32; 2];
         let mut fb = Framebuffer::new(&mut pixels, 1, 2).unwrap();
-        render_rtgboard(1, 2, format::RGBX_8888, 16, 0, &vram, &mut fb);
+        render_rtgboard(1, 2, format::RGBX_8888, 16, 0, &vram, &[0; 256], &mut fb);
         assert_eq!(pixels[0], 0xFF01_0203);
         assert_eq!(
             pixels[1], 0xFF04_0506,
@@ -496,7 +514,8 @@ mod tests {
         let vram = [0u8; 2]; // far short of what a 4x4 RGBX_8888 frame needs
         let mut pixels = [0u32; 16];
         let mut fb = Framebuffer::new(&mut pixels, 4, 4).unwrap();
-        render_rtgboard(4, 4, format::RGBX_8888, 16, 0, &vram, &mut fb); // must not panic
+        render_rtgboard(4, 4, format::RGBX_8888, 16, 0, &vram, &[0; 256], &mut fb);
+        // must not panic
     }
 
     // ---- end-to-end through the real screenshot present path ---------------

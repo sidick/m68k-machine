@@ -160,7 +160,7 @@ Out of scope for the first increment, recorded so it isn't
 rediscovered: the pointer/input interaction (protocol §9 — soft-sprite
 pointer plus the native `input` card's absolute events is the
 combination test, and the `input` m68k driver doesn't exist yet);
-palette/CLUT modes (the board has no palette registers by design);
+palette/CLUT modes (added 2026-12-27, `rtgboard-protocol.md` §6);
 acceleration (by design); DiagArea/ROM-resident delivery (§1); and
 demoting Cirrus/Graffity in the device ledger, which happens only after
 this driver is the verified default path.

@@ -100,7 +100,8 @@ Two further properties fall out:
 
 - **Advertise the host's own pixel format** rather than CLUT, and
   scanout becomes a copy with no palette expansion — the path where
-  this project's red-backdrop defect lived.
+  this project's red-backdrop defect lived. (Workbench still does. Since 2026-12-27 the board also has a palette format, for
+  native screens through `FakeNativeModes`: `native-screens.md`.)
 - **The driver is our code**, MIT/Apache-2.0, rather than a dependency
   on a binary P96 happens to ship.
 

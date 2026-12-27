@@ -49,7 +49,7 @@ renderer into every accelerable slot *before* the driver's `InitCard`
 runs; a driver accelerates by overwriting slots, not by negotiating.
 Decline everything and P96 draws straight into VRAM with the CPU.
 
-So this board carries no BitBLT engine, no RAMDAC, no palette hardware,
+So this board carries no BitBLT engine, no RAMDAC,
 no acceleration hooks of any kind — a driver for it needs exactly the
 fourteen mandatory `BoardInfo` vectors ADR 0002's "Resolved" section
 lists (`FindCard`/`InitCard`, `SetGC`, `SetPanning`, `SetSwitch`,
@@ -73,8 +73,8 @@ two different stories:
   ADR 0001's option A/bare-metal path) hands this board a **one-entry**
   catalog — the boot-time mode, and nothing else.
 
-`machine-hosted --rtgboard WIDTHxHEIGHT` always builds a one-entry
-catalog, deliberately: it is the honest shape of what this project's own
+`machine-hosted --rtgboard WIDTHxHEIGHT` always builds a catalog of one
+size, deliberately, in the format asked for and in `CLUT_8`, whose colours the host applies when it draws: it is the honest shape of what this project's own
 Phase 5 hardware will actually be able to offer, not a menu this host
 doesn't really have. A driver enumerates the catalog with `MODE_COUNT`/
 `MODE_INDEX`/`MODE_WIDTH`/`MODE_HEIGHT`/`MODE_FORMAT` (§4) before ever
@@ -110,7 +110,8 @@ Anything not listed reads `0` and discards writes.
 | `0x3C` | `CUR_STRIDE` | u32 | R | the currently applied mode's stride |
 | `0x40` | `CUR_FB_OFFSET` | u32 | R | the currently applied mode's framebuffer offset |
 | `0x44` | `VRAM_BYTES` | u32 | R | total VRAM attached to this board — **read this, do not hardcode a limit** |
-| `0x48` | `VERSION` | u32 | R | protocol version; `1` for this document |
+| `0x48` | `VERSION` | u32 | R | protocol version; `1` for this document. The palette did not change it, as the driver of before refuses any other: the catalog tells |
+| `0x400`–`0x7FC` | `PALETTE` | 256 × u32 | RW | the colours of `CLUT_8` (§6), `$00RRGGBB` each. In effect at once, kept across `COMMIT`, black after a reset |
 | `0x100000` onward | VRAM aperture | — | RW | the linear framebuffer itself; the CPU reads and writes pixels here directly, no register indirection |
 
 Driver-side mode-set shape:
@@ -163,7 +164,7 @@ Both `~/src/p96-experiment`'s `docs/rtg-gotchas.md` and ADR 0002 name the
 same failure mode: the wrong `RGBFTYPE` (`R8G8B8A8` vs. `A8R8G8B8`) gives
 a black screen with byte-correct VRAM, because two formats can agree on
 bit depth and disagree only on channel order — a bug that produces no
-error, no crash, just nothing on screen. This board's three formats are
+error, no crash, just nothing on screen. The direct formats are
 therefore named by byte order, not just depth:
 
 | Value | Name | Layout |
@@ -171,6 +172,7 @@ therefore named by byte order, not just depth:
 | `0` | `RGB_565` | 16 bits/pixel, **big-endian** `RRRRRGGGGGGBBBBB` — read with a 16-bit big-endian load |
 | `1` | `RGBX_8888` | 32 bits/pixel, byte order low→high address = R, G, B, pad — UEFI `PixelRedGreenBlueReserved8BitPerColor` (UEFI Spec §12.9) |
 | `2` | `BGRX_8888` | 32 bits/pixel, byte order low→high address = B, G, R, pad — UEFI `PixelBlueGreenRedReserved8BitPerColor` |
+| `3` | `CLUT_8` | 8 bits/pixel, an index into `PALETTE` (since 2026-12-27). A board has a palette if its catalog has a mode of this format |
 | `0xFF` | `INVALID` | sentinel only — "no such catalog entry" / "no mode applied", never a real format a driver programs |
 
 Naming the two 32bpp formats after UEFI's own `EFI_GRAPHICS_PIXEL_FORMAT`
@@ -199,13 +201,13 @@ never a partial apply, never a panic:
    bytes_per_pixel(SET_FORMAT)`. Checked with `checked_mul` throughout,
    so a hostile width/format combination cannot overflow into looking
    valid.
-3. **Framebuffer past the end of VRAM.** `SET_FB_OFFSET + SET_HEIGHT *
-   SET_STRIDE` must fit within the real, attached VRAM length (`checked_
+3. **Framebuffer past the end of VRAM.** `SET_FB_OFFSET + (SET_HEIGHT - 1) *
+   SET_STRIDE` and one row of pixels must fit within the real, attached VRAM length (`checked_
    mul`/`checked_add` throughout) — not `VRAM_BYTES` alone, the actual
    backing store, the same "ask the real backing store, never assume a
    range" discipline `hostblk`'s buffer-bounds check follows.
 
-An unrecognised `SET_FORMAT` (not one of §6's three real values) fails
+An unrecognised `SET_FORMAT` (not one of §6's real values) fails
 check 2 immediately (`bytes_per_pixel` is undefined for it), so it can
 never reach check 3 by accident.
 
@@ -326,7 +328,7 @@ touches this driver or this register file:
   screen (measured: 21 distinct colours, 13,637/307,200 non-background
   pixels), not a crash or a rejected `COMMIT`. The fix is both halves,
   not either alone: the monitor icon ships `FakeNativeModes` inactive
-  (`tools/rtgboard/make_monitor_info.py` -- do not re-enable it), and
+  (until the board got a palette, see the end of this section), and
   `scripts/patch-rtgboard-hdf.sh` writes `Prefs/Env-Archive/Sys/
   ScreenMode.prefs` pinning Workbench to `DisplayID 0x60001102` (this
   driver's advertised 640x480/16-bit mode) before Workbench ever asks P96
@@ -339,7 +341,9 @@ touches this driver or this register file:
   instance of §6's "close gives a black screen" point, except here it is
   a rejected commit rather than a wrong-but-applied one. The real-ROM
   test above asserts the serial log carries no `"committed: REJECTED"`
-  for exactly this reason.
+  for exactly this reason. (Since driver 0.3 Workbench opens in the
+  palette mode with that default, see the end of this section; the flag is
+  still what gives it 16 bits.)
 
 **Pointer-and-click combination verified (2026-09-15).** §9's open
 combination — the native `input` card driving a pointer and clicks on a
@@ -368,16 +372,26 @@ a fix, with the driver's serial narration staying clean throughout
 (`FindCard`/`InitCard`/`SetGC APPLIED`/`SetPanning APPLIED`, zero
 `REJECTED` commits).
 
+**The palette and native screens (2026-12-27).** The driver (0.3) offers 640x480 with a palette if the catalog has it, and the image has
+`FakeNativeModes=Yes`, so PAL and NTSC screens open on that mode. `scripts/test-rtgboard-native-screens.sh` opens four of them and checks the
+pictures: colours, colours changed after drawing, and Workbench afterwards. What that took beyond the palette:
+
+- **Bitmaps larger than the mode.** For a low resolution screen Picasso96 asks for 640x481, and an interlaced PAL screen has 512 lines. The
+  driver used to refuse those, and the screen then opened outside the card, without an error and without a picture. Now `SetPanning` commits
+  the bitmap's stride and the offset of the part to be shown. The test scrolls to line 511.
+- **`MaxBMHeight`** has to allow it too: with 480 the 512 line screen said that it was on the card, and `SetGC` was never called for it.
+- **A refused `SetGC` must stop `SetPanning`.** The driver used to commit the new mode at the old screen's offset, where a 16-bit picture can lack
+  the room that an 8-bit one had; `SetPanning` then showed the 16-bit Workbench as pen numbers. `SetGC` uses offset 0 now, and `SetPanning`
+  does nothing after a refusal (tried with `--rtgboard-vram-mb 1`).
+- **The driver offers the formats that the catalog has.** Without `RGB_565` in it (`--rtgboard-format rgbx8888`), Workbench opens in the palette
+  mode.
+- The old driver works on the new board, and goes on refusing larger bitmaps.
+
 ## 11. What this increment does not include
 
 - No DiagArea boot ROM. The P96 `.card` driver (`m68k/rtgboard-card/`)
   now exists and is disk-loaded/AUTOINIT'd instead -- see the Status
   paragraph above and §10's driver-side verification.
-- No palette/CLUT support of any kind. ADR 0002 explicitly favours
-  advertising direct-colour formats over CLUT to avoid the palette-
-  expansion class of bug this project's own red-backdrop defect lived
-  in; this board simply never grew palette registers rather than growing
-  and then avoiding them.
 - No acceleration hooks (§2) — by design, not as a gap to fill later.
   ADR 0002's plan is to add them only if profiling later shows CPU
   rendering is the bottleneck on real hardware.

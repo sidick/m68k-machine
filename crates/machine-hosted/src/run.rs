@@ -893,21 +893,16 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     } else {
         Vec::new()
     };
-    // A single-entry catalog is this flag's whole point (`cli.rs`'s own
-    // doc comment on `--rtgboard`): the honest shape of a fixed-mode
-    // Phase 5 board, not a menu this host doesn't actually offer.
-    let rtgboard_modes: [machine_core::rtgboard::ModeDescriptor; 1] = match rtgboard_geometry {
-        Some((width, height)) => [machine_core::rtgboard::ModeDescriptor {
+    // One size, the honest shape of a fixed-mode Phase 5 board, in the format asked for and in
+    // the palette format, which the host turns into colours on any display.
+    let (width, height) = rtgboard_geometry.unwrap_or((0, 0));
+    let rtgboard_modes = [rtgboard_format, machine_core::rtgboard::format::CLUT_8].map(|format| {
+        machine_core::rtgboard::ModeDescriptor {
             width,
             height,
-            format: rtgboard_format,
-        }],
-        None => [machine_core::rtgboard::ModeDescriptor {
-            width: 0,
-            height: 0,
-            format: machine_core::rtgboard::format::INVALID,
-        }],
-    };
+            format,
+        }
+    });
     if let Some((width, height)) = rtgboard_geometry {
         let bpp = machine_core::rtgboard::format::bytes_per_pixel(rtgboard_format)
             .expect("RtgFormatArg::to_format_byte only ever produces a recognised format");
@@ -1176,8 +1171,8 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     // first, driver-less increments took.
     let machine_bus = if let Some((width, height)) = rtgboard_geometry {
         console.diag(&format!(
-            "rtgboard: native RTG board attached (Zorro III AUTOCONFIG), one advertised mode \
-             {width}x{height}, {} MB VRAM",
+            "rtgboard: native RTG board attached (Zorro III AUTOCONFIG), {width}x{height} \
+             in the format asked for and with a palette, {} MB VRAM",
             args.rtgboard_vram_mb
         ));
         machine_bus.with_rtgboard(&mut rtgboard_vram, &rtgboard_modes)

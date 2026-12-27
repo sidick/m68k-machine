@@ -64,16 +64,11 @@ ICON_H = 22
 TOOLTYPES = [
     "BOARDTYPE=rtgboard",
     "SettingsFile=SYS:Devs/Picasso96Settings",
-    # FakeNativeModes deliberately INACTIVE (first-light finding,
-    # 2026-09-15): fake native modes are fabricated as 8-bit CLUT
-    # screens, and this board has no palette hardware by design
-    # (docs/rtgboard-protocol.md SS11). With it active, Workbench's
-    # first boot landed on a CLUT screen -- P96's CPU renderer drew
-    # 1-byte pen indices into VRAM the board scanned out as 16-bit
-    # RGB565 (green-on-black, rows doubled side by side). Workbench is
-    # steered onto the real 16-bit mode by ENVARC:Sys/ScreenMode.prefs
-    # (tools/rtgboard/make_screenmode_prefs.py) instead.
-    "(FakeNativeModes=Yes)",
+    # Native modes become 8-bit modes with a palette, which this board has since
+    # 2026-12-27 (docs/native-screens.md). Workbench is steered onto the 16-bit mode
+    # by ENVARC:Sys/ScreenMode.prefs (tools/rtgboard/make_screenmode_prefs.py).
+    # Inactive for any other BOARDTYPE, see the end of this file.
+    "FakeNativeModes=Yes",
     "(BORDERBLANK=Yes)",
     "(IGNOREMASK=Yes)",
 ]
@@ -171,6 +166,8 @@ if __name__ == "__main__":
         raise SystemExit(__doc__)
     if len(sys.argv) == 3:
         TOOLTYPES[0] = f"BOARDTYPE={sys.argv[2]}"
+        if sys.argv[2] != "rtgboard":
+            TOOLTYPES[TOOLTYPES.index("FakeNativeModes=Yes")] = "(FakeNativeModes=Yes)"
     data = build()
     with open(sys.argv[1], "wb") as f:
         f.write(data)
