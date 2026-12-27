@@ -2,6 +2,7 @@
 # PCI memory that no slice of the bridge's aperture can take (docs/pcibridge-protocol.md section 5c):
 # a VGA with 256 MB below 4 GiB, and an NVMe controller with 1 GB of memory above. PCIEProbe writes to both ends of
 # each from the Amiga and reads it back, and QEMU's monitor shows the same bytes from the PC's side.
+# Then memory is flushed, and the library has to be there still.
 #
 #   scripts/test-q35-big-bars.sh
 #
@@ -29,7 +30,7 @@ trap 'stop; [ -z "${KEEP:-}" ] || { mkdir -p "$KEEP"; cp "$TMP"/*.log "$KEEP/" |
 
 HDF="$TMP/boot.hdf"
 cp "$SRC" "$HDF"
-printf 'C:PCIEProbe MEMORY\n' >"$TMP/user"
+printf 'C:PCIEProbe MEMORY\nAvail FLUSH\nC:PCIEProbe MEMORY\n' >"$TMP/user"
 if "$XDFTOOL" -r "$HDF" read S/User-Startup "$TMP/old" >/dev/null 2>&1; then
     cat "$TMP/user" >>"$TMP/old"
     mv "$TMP/old" "$TMP/user"
@@ -53,13 +54,13 @@ fail() {
     exit 1
 }
 END_AT=$((SECONDS + ${TIMEOUT:-400}))
-until tr -d '\r' <"$LOG" | grep -qa "PCIEPROBE memory: done"; do
+until [ "$(tr -d '\r' <"$LOG" | LC_ALL=C uniq | grep -ac "PCIEPROBE memory: done")" -ge 2 ]; do
     kill -0 "$QPID" 2>/dev/null || fail "QEMU ended before the probe did"
     [ $SECONDS -lt $END_AT ] || fail "not in time"
     sleep 0.5
 done
 tr -d '\r' <"$LOG" | grep -a "PCIEPROBE memory: .* BAR\|is at \$" | cut -c1-170
-grep -qa "PCIEPROBE memory: done.*all pass" "$LOG" || fail "the probe"
+[ "$(tr -d '\r' <"$LOG" | LC_ALL=C uniq | grep -ac "PCIEPROBE memory: done, 2 BAR(s), all pass")" = 2 ] || fail "the probe"
 
 # Where each is on the PC's side comes from the library's line, and what is there from QEMU.
 at() { # device, size

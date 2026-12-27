@@ -118,6 +118,7 @@ struct DmaMapEntry {
 };
 
 struct PcieShared {
+    struct ConfigDev *board;
     UBYTE *regs;              /* the pcibridge board (cd_BoardAddr) */
     UBYTE *aperture;          /* regs + PCIB_APERTURE_OFFSET */
 
@@ -634,7 +635,7 @@ static BOOL announce(ULONG at, ULONG size)
         return FALSE;
     while ((cd = FindConfigDev(cd, PCIBRIDGE_MANUFACTURER, PCIB_DIRECT_PRODUCT)) != NULL)
         if ((ULONG)cd->cd_BoardAddr == at && (ULONG)cd->cd_BoardSize == size)
-            break; /* by an earlier init that failed */
+            break; /* by an earlier start */
     if (!cd && (cd = AllocConfigDev()) != NULL) {
         cd->cd_Rom.er_Type = ERT_ZORROIII;
         cd->cd_Rom.er_Product = PCIB_DIRECT_PRODUCT;
@@ -2291,6 +2292,11 @@ static APTR LExpunge(struct PcieBase *b __asm("a6"))
     struct PcieShared *sh = b->sh;
     APTR seg = NULL;
 
+    /* From the board's ROM there is no segment list. Its code would stay in memory, and
+     * nothing would start it again before the next reset: a driver opened after memory ran low
+     * once would find no library. So it stays. */
+    if (!sh->seglist)
+        return NULL;
     Forbid();
     sh->bases[0]->lib_Flags |= LIBF_DELEXP;
     sh->bases[1]->lib_Flags |= LIBF_DELEXP;
@@ -2320,6 +2326,7 @@ static APTR LExpunge(struct PcieBase *b __asm("a6"))
         }
 
         seg = sh->seglist;
+        sh->board->cd_Flags |= CDF_CONFIGME; /* for the next start */
         Remove((struct Node *)sh->bases[0]);
         Remove((struct Node *)sh->bases[1]);
         {
@@ -2503,6 +2510,7 @@ static struct Library *init_resident(APTR seglist __asm("a0"),
             return NULL;
         }
         sh->regs = board;
+        sh->board = cd;
     }
     sh->aperture = sh->regs + PCIB_APERTURE_OFFSET;
     sh->seglist = seglist;

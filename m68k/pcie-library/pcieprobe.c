@@ -43,6 +43,7 @@
  * reading, in whichever mode the host is in. */
 static volatile UBYTE *g_regs; /* the pcibridge board, from FindConfigDev */
 static ULONG g_features;
+static BOOL g_rom; /* the board has a ROM, so the library is that one */
 static ULONG g_win_lo, g_win_hi;
 
 static ULONG rd(ULONG off)
@@ -299,9 +300,12 @@ static void probe_expunge(struct pci_dev *net, BOOL ours)
     lib = (struct Library *)FindName(&SysBase->LibList,
                                      (CONST_STRPTR)"pcie.library");
     Permit();
-    check((CONST_STRPTR)"expunged", 0, (ULONG)lib);
+    if (g_rom)
+        check((CONST_STRPTR)"the board's ROM: not expunged", 1, (ULONG)(lib != NULL));
+    else
+        check((CONST_STRPTR)"expunged", 0, (ULONG)lib);
     if (lib) {
-        /* Someone else has it open. Leave no server in our memory, and their
+        /* The ROM's, or someone else has it open. Leave no server in our memory, and their
          * slots alone. */
         if (ours &&
             (PCIEBase = OpenLibrary((CONST_STRPTR)"pcie.library", 0))) {
@@ -317,6 +321,10 @@ static void probe_expunge(struct pci_dev *net, BOOL ours)
     check((CONST_STRPTR)"expunged: no slot held", 0,
           *(volatile ULONG *)(g_regs + PCIB_MSG_PENDING));
     check((CONST_STRPTR)"expunged: server not called", count, g_msg.count);
+    lib = OpenLibrary((CONST_STRPTR)"pcie.library", 0);
+    check((CONST_STRPTR)"expunged: it can be started again", 1, (ULONG)(lib != NULL));
+    if (lib)
+        CloseLibrary(lib);
 }
 
 static ULONG wait_count(ULONG want)
@@ -479,6 +487,7 @@ int main(int argc, char **argv)
         return fail_result();
     }
     g_regs = (volatile UBYTE *)cd->cd_BoardAddr;
+    g_rom = (cd->cd_Rom.er_Type & ERTF_DIAGVALID) != 0;
     g_features = rd(PCIB_FEATURES);
     if (g_features & PCIB_FEAT_HOST_WINDOW) {
         g_win_lo = rd(PCIB_WINDOW_BASE);

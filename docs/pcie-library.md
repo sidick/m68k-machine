@@ -196,7 +196,8 @@ pack(2)`; offsets in bytes:
 | 92 | 4 | `legacy_io` | legacy I/O window (0: none) |
 | 96 | 4 | `owner` | `struct Node *` owner, or NULL |
 
-A `struct pci_dev` handed out is valid until the library expunges;
+The library of the board's ROM never expunges: nothing would start it again before the next reset. Until 3.3 it did, and
+no copy could start after it. One from a disk does, and gives the board back. A `struct pci_dev` handed out is valid until the library expunges;
 the library never frees one earlier. Enumeration is done once, at init
 (§4). Passing a pointer the library did not hand out to any call is
 answered as "no such device" (all-ones / NULL / `FALSE`), never
