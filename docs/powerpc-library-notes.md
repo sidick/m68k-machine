@@ -1,60 +1,133 @@
-# powerpc.library notes (idea, not scheduled)
+# PowerPC support: notes (not scheduled)
 
-Status: exploratory notes from 2026-12-14. Nothing is built and nothing
-is on the roadmap. This records what was found and the direction the
-owner wants, for when PPC support is picked up.
+Status: research, 2026-12-14, rewritten 2026-12-27 after volamos got a PowerPC interpreter and Emu68's
+`powerpc.library` became public. Nothing is built here and nothing is on the roadmap. The first version planned a
+library of our own, called through the host; section 3 says why that is no longer the plan.
 
-## Goal
+## 1. Goal
 
-Run classic Amiga PowerPC software (PowerUP `powerpc.library` titles,
-and maybe WarpOS `ppc.library` titles later) on this machine.
+Run classic Amiga PowerPC software, with the PowerPC as a **second processor that runs at the same time as the
+68k**, as on the real cards.
 
-**Compatibility target: the PiStorm implementation, once it arrives.**
-The ideal is that software and any PPC-side interfaces behave the same
-here as under PiStorm's PPC support, so titles and drivers that work
-there work here. Its design and licence are unknown as of this note.
-When it appears, read its documentation first. If it is GPL, MPL or a
-similar licence, it is a read-never-copy oracle under the CLAUDE.md
-firewall: record the ABI facts in our own docs, then implement from
-those docs.
+There are two systems for it, and their names are easily swapped:
 
-**Not a goal (for now): OS4 Classic compatibility.** The owner doubts
-it is worth trying. OS4 Classic needs a full PPC system with an MMU,
-exceptions and a real PPC kernel, the opposite of the high-level shape
-below.
+| System | Library | Programs |
+|---|---|---|
+| WarpOS (Haage & Partner) | `powerpc.library` | Ordinary hunk files |
+| PowerUP (phase5) | `ppc.library` | ELF objects |
 
-## Existing engines (surveyed 2026-12-14)
+- **WarpOS first**, because it is what PiStorm's Emu68 implements, and software that works there should work here.
+- **PowerUP later**, perhaps by `ppclibemu` (Aminet `util/libs/ppclibemu`), which puts `ppc.library` on top of WarpOS.
+  Its archive states no licence.
+- **OS4 Classic is not a goal.** It needs an MMU and the hardware of a real card.
 
-No published Rust crate executes PowerPC code.
+## 2. What exists
 
-| Candidate | What it is | Usable? |
-| --- | --- | --- |
-| [`ppc750cl`](https://crates.io/crates/ppc750cl) / [`ppc750cl-asm`](https://crates.io/crates/ppc750cl-asm) ([repo](https://github.com/riptl/ppc750cl)) | Table-driven 750-family disassembler and assembler, MIT/Apache-2.0 | Yes, as the decode base for our own interpreter. The 750's user-level ISA is close to the 603e/604e that Amiga PPC cards used. Ignore Gekko's paired singles. |
-| [`powerpc-asm`](https://lib.rs/crates/powerpc-asm) | Assembler and disassembler | Decode or test help only |
-| [FtCube](https://github.com/azziz1601/FtCube) | Partial Gekko interpreter inside a GameCube project, which depends on a GPL-3.0 core | Not a library; read-only at most |
-| [RustCube](https://github.com/mobdon/RustCube) | Static recompiler from Gekko to Rust | Wrong shape: Amiga PPC code is loaded at run time |
-| QEMU, unicorn-engine (a QEMU fork; the Rust bindings link its GPLv2 C core), PearPC | Full PPC emulators | GPL, so excluded. QEMU may be *run* as a differential oracle. |
+### volamos: the processor
 
-## Direction (native-first, per `device-ledger.md`)
+`crates/volamos-ppc` in [volamos](https://github.com/sidick/volamos) (the owner's, MIT/Apache-2.0) is an interpreter for the
+whole 32-bit user-mode instruction set, floating point included. Memory is a trait the caller brings. It has no
+dependencies, and all it takes from `std` is also in `core`. Its results are compared with QEMU's.
 
-WinUAE emulates a CyberStorm PPC or BlizzardPPC card and runs phase5's
-real PPC kernel from the card's flash. That means emulated silicon, so
-it is the wrong model here. Instead:
+- **Missing for us:** supervisor mode. Those instructions decode, and stop the run. A reservation (`lwarx`) is only an address
+  kept in the registers, which is enough for one processor and not for two.
+- **Speed**, from one run of two small loops on the owner's Mac, 2026-12-27: about 200 million integer and 77 million
+  floating-point instructions a second. It decodes each instruction every time. Keeping decoded blocks, as `m68k-vp`
+  does, is the obvious first gain.
 
-1. **A user-mode PPC interpreter on the host.** It runs user code only:
-   no MMU, no BATs, no supervisor exceptions. Decode comes from
-   `ppc750cl`'s tables. Differential tests run against QEMU user-mode
-   as an oracle, run but never copied.
-2. **The library interface implemented natively.** A 68k-side
-   `powerpc.library` (and later perhaps `ppc.library`) whose calls,
-   such as `RunPPC`, hand off to the host through a doorbell device,
-   the same way `hostblk` and `pktport` do.
-3. **Our own bridge back from PPC code to 68k code.** It covers PPC
-   code calling 68k libraries and shared memory between the two.
-   LVOs, calling conventions and structure layouts are written into
-   our own protocol doc before any code.
+How volamos *runs* PowerPC code does not carry over. A 68k task and its PowerPC half are one entry in its scheduler
+and take turns, and the library's functions are Rust on the host. Here there is a real Kickstart, so the library
+has to be a real one in the guest. The design and its research are in
+[volamos issue 709](https://github.com/sidick/volamos/issues/709).
 
-Scale guess (not scoped): a few weeks for an interpreter good enough
-to run real PowerUP titles. The software base is small: WarpOS/PowerUP
-games and demos, plus some codecs. A future JIT for the 68k
-(`cpu-core-proposal.md`) could feed a PPC JIT too.
+### Emu68: the system software
+
+Emu68 translates PowerPC code on an ARM core of its own when `enable-ppc` is set.
+[`powerpc.library`](https://github.com/michalsc/powerpc.library) is in two halves: a resident for the 68k, and a ROM for the
+PowerPC with a small kernel in it (tasks, semaphores, exceptions). They exchange messages through rings in shared
+memory and interrupt each other. It is MPL-2.0, with parts by Dennis van der Boon under MIT: read, never copied, and
+its built binaries may be run as they are.
+
+No release of the library exists, and it changed on the day this was written. The newest Emu68 1.1 release is a beta of
+2026-09-01, older than most of it.
+
+## 3. Direction: run Emu68's library as it is
+
+What it asks of the machine is little, so the plan is to provide that and use the built library, unmodified. That
+gives the same behaviour as on PiStorm without writing a kernel. It has **not been tried**.
+
+Facts, read at `powerpc.library` `f65d062` and Emu68 `0136c8b` (both 2026-12-27). Check them again before building on them:
+
+| Needed | Detail |
+|---|---|
+| 68k doorbell | `MOVEC` register `$1E0`. Write bit 31: interrupt the PowerPC. Bit 30: read, an interrupt from the PowerPC is pending; write 1, acknowledge it. Bit 29 is the same for Emu68's own ARM interrupt |
+| 68k interrupt | Arrives as `PORTS`, and is held back while that is disabled |
+| PowerPC doorbell | SPR 921, write bit 31: interrupt the 68k |
+| PowerPC interrupt | External interrupt, vector `$500`. Delivery clears it |
+| PowerPC ROM | At `$FFF00000`; starts at the reset vector, `$FFF00100` |
+| Shared area | Below the ROM. `$FFEFFF80`: the PowerPC waits there for the library's base. `$FFEFFFFC`: that base. The boot stack is at `$FFEFFF00`, going down |
+| Processor | Supervisor mode, exceptions, the decrementer, the time base, floating point. No AltiVec, and it is built without BATs and segments, so no MMU |
+| Device tree | `devicetree.resource`, and `/emu68` with a `version` of three cells. We have the node, without `version` |
+| Fences | On the 68k, `NOP` is a full memory barrier. On the PowerPC, `sync` and `lwsync` |
+
+Two things to look at when it comes to it:
+
+- Those addresses are fixed by the library, not placed by AUTOCONFIG. The machine has to keep boards and PCI
+  windows away from them.
+- `version` tells every driver of the Emu68 family that this is an Emu68 of that version, not only this library. Check
+  what the others do with it first.
+
+If this fails, or the library goes a way we cannot follow, the fallback is a library of our own, written from
+Haage & Partner's documentation (Aminet `misc/os/WarpUP_V51Upd`).
+
+## 4. Two processors at once
+
+What it gains: a plain `RunPPC` makes the calling program wait, so one program gains little. The rest of
+the system goes on running meanwhile, and asynchronous calls and PowerPC tasks of their own do overlap. AmigaOS itself
+does not become a multiprocessor system.
+
+| Part | Work |
+|---|---|
+| Supervisor mode in the interpreter | Moderate |
+| Doorbells, ROM, shared area | Small |
+| A second thread in the hosted runner | Small |
+| A second processor on the boards | Moderate. None starts one today. UEFI has MP Services, Limine a request for it; on ARM, PSCI is the other way |
+| RAM shared by two processors | **The hard part** |
+| Devices and graphics memory for the PowerPC | Moderate |
+
+**RAM.** Everything assumes one thread. `MachineBus` borrows RAM as `&mut [u8]`, and the safety argument of the hosted direct map
+(`crates/machine-hosted/src/directmap.rs`) says so outright. With two processors:
+
+- RAM has to be reached by raw or atomic accesses, from both processors and from devices, without slowing the 68k. One
+  more comparison per access has cost 26% on copies before.
+- ARM hosts reorder memory accesses, so the fences in section 3 have to be real there.
+- `TAS`, `CAS` and `CAS2`, and `lwarx`/`stwcx.`, have to be atomic on the host.
+- Code that one processor writes for the other has to reach the other's cache of decoded blocks. The library's cache
+  functions are the place where programs say so.
+
+**Devices.** Graphics memory should be mapped for both. Other device accesses from the PowerPC can be passed to the
+68k's thread, which stays the only one to touch `MachineBus`.
+
+**Sleep.** An idle 68k puts the host's processor to sleep. A doorbell has to wake it, and the PowerPC's has to sleep too.
+
+## 5. Order of work
+
+1. Wait for a release of Emu68's library, and for volamos to finish its own PowerPC work.
+2. Make `volamos-ppc` a crate that both projects use: `no_std`, with supervisor mode as an option.
+3. Start Emu68's library in the hosted runner with both processors **taking turns on one thread**. That is repeatable,
+   so it is where bugs are found, and it stays as the mode for tests.
+4. Show with a small stress test that the design for shared RAM holds, on x86 and ARM. Then give the PowerPC its
+   own thread.
+5. Start the second processor on the boards.
+6. Speed: decoded blocks, then perhaps a JIT.
+
+Step 4 has the most risk: its bugs would be rare and depend on timing.
+
+## 6. Other engines
+
+Surveyed 2026-12-14, when no published Rust crate ran PowerPC code. None is needed now.
+
+- [`ppc750cl`](https://github.com/riptl/ppc750cl): disassembler and assembler, MIT/Apache-2.0. Possible help for tests.
+- QEMU, Unicorn and PearPC: GPL. QEMU is run for comparison.
+- WinUAE emulates a phase5 card and runs its real kernel from the card's flash. That is emulated silicon, the wrong model
+  here (`device-ledger.md`).
