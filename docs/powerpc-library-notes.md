@@ -70,6 +70,15 @@ Facts, read at `powerpc.library` `f65d062` and Emu68 `0136c8b` (both 2026-12-27)
 | Device tree | `devicetree.resource`, and `/emu68` with a `version` of three cells. We have the node, without `version` |
 | Fences | On the 68k, `NOP` is a full memory barrier. On the PowerPC, `sync` and `lwsync` |
 
+**Which processor.** Amiga cards had a 603e or 604e. Emu68 presents a later one, a G3 (750), and so should we:
+
+- For ordinary programs the instructions are essentially the same. Emu68 also runs `fsqrt`, which none of the three has. AltiVec
+  came with the G4. `volamos-ppc` is compared with QEMU's 750 already.
+- `GetCPU` returns the G3's bit and one of Emu68's own (`$10200000`), where WarpOS's documentation promises exactly one bit.
+  The version register (`mfpvr`) reads `$EE68` in its upper half, which is no real chip's.
+- So a program that looks for exactly a 603e or 604e may refuse to run, or take a slower path. It would do the same on
+  a PiStorm. Presenting a 604e could be an option later, if a program needs it; volamos can do either.
+
 Two things to look at when it comes to it:
 
 - Those addresses are fixed by the library, not placed by AUTOCONFIG. The machine has to keep boards and PCI
