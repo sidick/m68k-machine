@@ -70,6 +70,7 @@ this board from a 64-bit UEFI too, for tests.
 | `drivers = no` | `DRIVERS.ROM` is left alone |
 | `module = NAME` | One more driver or set, or another in place of one with that name. `limine.conf` needs a `module_path` line for it: the loader reads the files, and the board has no file system |
 | `iso = NAME`, `iso = no` | The image of a CD. Without the line it is `AMIGA.ISO`, if that is there, with no `module_path`; another name needs one. `ISO=FILE scripts/build-usb-image.sh` puts one on the stick. Without a `KICKSTART.ROM` the Kickstart comes from it, also with `no` (`docs/usb-image.md`) |
+| `internal_disks = no` | The Amiga does not see the controllers of the disks inside the PC (`docs/usb-image.md`) |
 | `interrupts = lines` | Every card is taken for one older than PCI 2.3 |
 | `fast_ram = board` | A Zorro board. `xhci.device` and `nvme.device` do not work with that (`docs/pcie-library.md` §15), so not from the stick |
 

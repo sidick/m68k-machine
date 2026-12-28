@@ -8,14 +8,18 @@
 # FIRMWARE=bios|uefi; from UEFI a stick as it comes starts the other board. CASE=stick: all on one USB stick, bigger than the image, and a USB keyboard. CASE=sata: SATA disks and a PS/2 keyboard. CASE=usb: both disks and the keyboard on xHCI.
 # CASE=old: a PC from before PCI Express (BIOS only), with a SATA card. CASE=none: one with no PCI at all, where the
 # board has to say why the guest gets no cards.
+# CASE=keep: as stick, with an NVMe and a SATA disk in the PC that AmigaOS starts from, and internal_disks = no. Not one
+#   byte of them may change. SETTINGS=' ' is the counter-test, and fails.
 # SETTINGS='interrupts = lines' (or others) in M68K.CFG. With that one the interrupts have to come by the PC's lines.
+#   printf's escapes work in it: '# \0351\ninternal_disks = no' is a file with a letter in Latin-1.
 # KEEP=DIR for the log. TIMEOUT= seconds. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # shellcheck source=lib/xdf.sh
 . scripts/lib/xdf.sh
 xdf_find
-FIRMWARE="${FIRMWARE:-bios}" CASE="${CASE:-stick}" SETTINGS="${SETTINGS:-}"
+FIRMWARE="${FIRMWARE:-bios}" CASE="${CASE:-stick}" SETTINGS="${SETTINGS:-}" KEPT=
+if [ "$CASE" = keep ]; then CASE=stick KEPT=yes SETTINGS="${SETTINGS:-internal_disks = no}"; fi
 for f in nondistribution/DRIVERS.ROM nondistribution/m68k-machine.hdf; do
     [ -f "$f" ] || { echo "error: $f not found; see the top of $0" >&2; exit 1; }
 done
@@ -27,7 +31,7 @@ trap 'stop; [ -z "${KEEP:-}" ] || { mkdir -p "$KEEP"; cp "$LOG" "$KEEP/" || true
 cp nondistribution/m68k-machine.hdf "$HDF"
 printf '%s\n' 'If EXISTS SYS:first' 'Echo >SYS:second here' 'Else' 'Echo >SYS:first here' 'EndIf' >"$TMP/startup"
 "$XDFTOOL" "$HDF" delete S/Startup-Sequence + write "$TMP/startup" S/Startup-Sequence >/dev/null
-printf '%s\n' "$SETTINGS" >"$TMP/M68K.CFG"
+printf '%b\n' "$SETTINGS" >"$TMP/M68K.CFG"
 on_image=none
 [ "$CASE" != stick ] || on_image="$HDF"
 OUT="$IMG" HDF="$on_image" CONFIG="$TMP/M68K.CFG" LIMINE=yes DRIVERS=nondistribution/DRIVERS.ROM \
@@ -59,6 +63,12 @@ case "$CASE" in
     none) args+=(-M isapc -cpu qemu64 -drive "$boot,index=0,media=disk") ;;
     *) echo "error: no CASE=$CASE" >&2; exit 1 ;;
 esac
+if [ -n "$KEPT" ]; then
+    cp "$HDF" "$TMP/before.hdf"
+    for bus in nvme sata; do cp "$HDF" "$TMP/$bus.img"; done
+    args+=(-drive "file=$TMP/nvme.img,format=raw,if=none,id=nvme" -device nvme,drive=nvme,serial=1
+        -drive "file=$TMP/sata.img,format=raw,index=1,media=disk")
+fi
 touch "$LOG"
 qemu-system-x86_64 "${args[@]}" 2>"$TMP/qemu.log" &
 QPID=$!
@@ -99,15 +109,17 @@ if [ "$CASE" = none ]; then
     echo "ALL PASS: board-pc, $FIRMWARE, $CASE"
     exit
 fi
+untouched() { [ -z "$KEPT" ] || { cmp -s "$TMP/before.hdf" "$TMP/nvme.img" && cmp -s "$TMP/before.hdf" "$TMP/sata.img"; }; }
 await "the first shell" on_disk first
 await "a typed command" typed a
 python3 tools/qmp.py "$SOCKET" 'json:{"execute":"input-send-event","arguments":{"events":[{"type":"key","data":{"down":true,"key":{"type":"qcode","data":"ctrl"}}},{"type":"key","data":{"down":true,"key":{"type":"qcode","data":"meta_l"}}},{"type":"key","data":{"down":true,"key":{"type":"qcode","data":"meta_r"}}}]}}' \
     sleep:0.3 'json:{"execute":"input-send-event","arguments":{"events":[{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"ctrl"}}},{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"meta_l"}}},{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"meta_r"}}}]}}' >/dev/null
 await "the shell after a restart" on_disk second
 await "a typed command after the restart" typed b
+untouched || fail "the PC's own disks have changed"
 if [[ "$SETTINGS" == *lines* ]]; then
     says ", [1-9][0-9]* by line" || fail "no interrupt came by the PC's lines"
 elif [ "$CASE" = usb ] || [ "$CASE" = stick ]; then
     says "interrupts: [1-9]" || fail "no interrupt came by message"
 fi
-echo "ALL PASS: board-pc, $FIRMWARE, $CASE"
+echo "ALL PASS: board-pc, $FIRMWARE, $CASE${KEPT:+, and the disks of the PC are as they were}"

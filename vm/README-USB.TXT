@@ -152,24 +152,23 @@ TABLE, and nothing stops HDToolBox from doing that.
 
 Keep it away from them
 ----------------------
-For a first try on a computer whose disks matter, with UEFI. On the stick, change
-three lines of M68K.CFG before you start it: put a # before two, and take the
-one before "drivers" away. ALL THREE: with fewer, the Amiga still reaches the
-disks, or there is no keyboard.
+For a first try on a computer whose disks matter. On the stick, change one line of
+M68K.CFG before you start it: take away the # at the start of
 
-    #usb = guest
-    #disk = guest
-    drivers = no
+    internal_disks = no
 
-The Amiga then has no driver for any disk, and gets only the one on the stick.
+The Amiga then does not find the controllers of the disks inside the computer:
+SATA, NVMe and others, and SD card readers. It has the stick, keyboard, mouse and
+everything else as before. It cannot start from those disks, nor install to them.
+
+DISKS ON USB ARE NOT PROTECTED, so unplug those that matter.
+
+Among the text at the start is then a line with "internal_disks = no". On a computer
+with UEFI it says how many controllers were found; with only a BIOS there is
+one line for each. If there is none, turn the computer off and look at M68K.CFG.
 Tried in virtual machines with an NVMe and a SATA disk that the Amiga would
-otherwise start from: nothing was written to them. The computer's firmware has to
-provide keyboard and mouse. The keyboard works, but MAYBE THERE IS NO MOUSE.
-Leave AMIGA.ISO off the stick for this: the CD does not start in this way, and
-neither does AROS then.
-On a PC with only a BIOS there is no such setting, so choose the stick's UEFI
-entry in the boot menu.
-The sure way, on every computer, is to unplug the disks. Have a backup.
+otherwise start from: nothing was written to them. Not on a real computer yet.
+The sure way is to unplug the disks. Have a backup.
 
 The clock
 ---------

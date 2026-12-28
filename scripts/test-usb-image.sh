@@ -8,9 +8,11 @@
 #
 # CASE=other: no DRIVERS.ROM, and the computer has an Amiga disk of its own, which has to stay as it is
 #             (disk_from = own). FROM=any is the counter-test: then that one is used, and the case fails.
-# CASE=keep:  the settings that keep the Amiga away from the computer's disks (vm/README-USB.TXT, "Disks"), with an
-#             NVMe and a SATA disk that AmigaOS starts from, and then writes to. Not one write may reach them. The
-#             counter-test is CASE=reach: the settings as they come, and then something has to be written there.
+# CASE=keep:  the setting that keeps the Amiga away from the computer's disks (internal_disks = no; vm/README-USB.TXT,
+#             "Keep it away from them"), with an NVMe and a SATA disk that AmigaOS starts from, and then writes to. Not one
+#             write may reach them, and the Amiga has to drive the stick itself. The counter-test is CASE=reach: the
+#             settings as they come, and then something has to be written there.
+# CASE=nodrivers: the same with no drivers at all (drivers = no), so the host serves the stick.
 # CASE=ehci:  the stick and the keyboard are on a USB 2.0 controller, which the Amiga has no driver for:
 #             the host has to keep it and serve the disk.
 #
@@ -41,6 +43,10 @@ if [ -z "${IMAGE:-}" ]; then
         { cat vm/M68K.CFG; echo "disk_from = ${FROM:-own}"; } >"$config"
     elif [ "${CASE:-}" = keep ]; then
         config="$TMP/M68K.CFG"
+        sed 's/^#internal_disks = no$/internal_disks = no/' vm/M68K-USB.CFG >"$config"
+        grep -q '^internal_disks = no$' "$config" || { echo "error: vm/M68K-USB.CFG has changed" >&2; exit 1; }
+    elif [ "${CASE:-}" = nodrivers ]; then
+        config="$TMP/M68K.CFG"
         sed -e '/^usb = guest$/d' -e '/^disk = guest$/d' -e 's/^#drivers = no$/drivers = no/' vm/M68K-USB.CFG >"$config"
         [ "$(grep -c '= guest$' "$config") $(grep -c '^drivers = no$' "$config")" = "0 1" ] || { echo "error: vm/M68K-USB.CFG has changed" >&2; exit 1; }
     fi
@@ -59,7 +65,7 @@ for arch in ${ONLY:-x86_64 aarch64}; do
         cp nondistribution/m68k-machine.hdf "$TMP/other.hdf"
         more+=(-drive "file=$TMP/other.hdf,if=none,id=other,format=raw" -device virtio-blk-pci,drive=other,bootindex=1)
     fi
-    if [ "${CASE:-}" = keep ] || [ "${CASE:-}" = reach ]; then
+    if [[ "${CASE:-}" =~ ^(keep|nodrivers|reach)$ ]]; then
         for bus in nvme sata; do cp "$HDF" "$TMP/$bus.img"; done
         more+=(-drive "file=$TMP/nvme.img,if=none,id=own-nvme,format=raw" -device nvme,drive=own-nvme,serial=1,bootindex=1
             -device ich9-ahci,id=own -drive "file=$TMP/sata.img,if=none,id=own-sata,format=raw" -device ide-hd,bus=own.0,drive=own-sata,bootindex=2)
@@ -105,14 +111,20 @@ for d in json.load(sys.stdin):
             continue
         fi
         written || fail "$arch: the Amiga wrote nothing to the stick"
-        if [ "${CASE:-}" = keep ]; then
+        if [[ "${CASE:-}" =~ ^(keep|nodrivers)$ ]]; then
             sleep 30 # for something late
             seen="$(use)"
             echo "$arch: reads and writes: $seen"
             [[ "$seen" =~ ^own-nvme\ [0-9]+\ 0\ own-sata\ [0-9]+\ 0$ ]] || fail "$arch: the computer's disks were written to"
             for bus in nvme sata; do cmp -s "$HDF" "$TMP/$bus.img" || fail "$arch: the $bus disk has changed"; done
-            grep -qa "hostblk: unit 0 attached" "$LOG" || fail "$arch: the host did not serve the stick"
-            ! grep -a "boot.modules: .* started" "$LOG" || fail "$arch: a driver was started"
+            if [ "$CASE" = keep ]; then
+                grep -qa "internal_disks = no: [2-9] controller" "$LOG" || fail "$arch: the controllers were not kept"
+                grep -qa "boot.modules: xhci.device: started" "$LOG" || fail "$arch: the Amiga has no USB"
+                grep -qa "hostblk: no drive attached" "$LOG" || fail "$arch: the host served the stick"
+            else
+                grep -qa "hostblk: unit 0 attached" "$LOG" || fail "$arch: the host did not serve the stick"
+                ! grep -a "boot.modules: .* started" "$LOG" || fail "$arch: a driver was started"
+            fi
         elif [ "${CASE:-}" = other ]; then
             cmp -s nondistribution/m68k-machine.hdf "$TMP/other.hdf" || fail "$arch: the other disk was written to"
             grep -qa "left alone (disk_from = own)" "$LOG" || fail "$arch: the other disk was not left alone"

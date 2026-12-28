@@ -972,11 +972,15 @@ pub fn take_back(only: Option<Bdf>) {
 ///
 /// `old_cards` takes all of the guest's functions for older than PCI 2.3.
 ///
+/// With `keep_disks` the host also keeps every controller of internal disks
+/// ([`EcamBackend::is_disk_controller`]), whoever uses it.
+///
 /// `shared` is the guest's to see and firmware's to go on with, until a driver claims it.
 pub fn hand_over(
     host: &mut EcamHost,
     in_use: &[Handle],
     old_cards: bool,
+    keep_disks: bool,
     shared: Option<Bdf>,
 ) -> bool {
     /// The one that the guest's libraries start from.
@@ -1012,6 +1016,7 @@ pub fn hand_over(
         kept: bool,
     }
     let mut devices: Vec<Vec<Function>> = Vec::new();
+    let mut disks = 0;
     for (bus, device) in guest_buses
         .iter()
         .flat_map(|bus| (0u8..32).map(move |device| (*bus, device)))
@@ -1034,6 +1039,8 @@ pub fn hand_over(
             let class = host.host_config_read(bdf, 0x0B, AccessWidth::W8);
             let header = host.host_config_read(bdf, 0x0E, AccessWidth::W8);
             let bridge = class == 0x06 || matches!(header & 0x7F, 1 | 2);
+            let disk = keep_disks && !bridge && host.is_disk_controller(bdf);
+            disks += usize::from(disk);
             let virtio_input = id & 0xFFFF == VENDOR_VIRTIO && id >> 16 == DEVICE_VIRTIO_INPUT;
             functions.push(Function {
                 bdf,
@@ -1046,7 +1053,7 @@ pub fn hand_over(
                     id >> 16
                 ),
                 bridge,
-                kept: !bridge && (virtio_input || wanted.contains(&bdf)),
+                kept: !bridge && (virtio_input || disk || wanted.contains(&bdf)),
             });
             if function == 0 && header & 0x80 == 0 {
                 break; // single-function device
@@ -1055,6 +1062,12 @@ pub fn hand_over(
         if !functions.is_empty() {
             devices.push(functions);
         }
+    }
+
+    if keep_disks {
+        print_line(&format!(
+            "PCI: internal_disks = no: {disks} controller(s) of internal disks, none for the guest"
+        ));
     }
 
     // Hide `fs`, bridges excepted, saying `why`; `false` once the list is

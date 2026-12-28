@@ -70,6 +70,9 @@ pub struct Config {
     /// `disk_from = own`: look for the Amiga's disk only on the one the board was started
     /// from, and leave all others alone. `any`, the default, takes a whole disk first.
     pub own_disk: bool,
+    /// `internal_disks = no`: the controllers of the disks inside the computer are not the guest's,
+    /// and the host looks at no disk but the one the board was started from.
+    pub keep_disks: bool,
     /// `usb = guest`: a USB controller (xHCI) that the host uses for nothing but keyboards and
     /// pointers is the guest's, for a USB stack of its own (docs/usb.md).
     pub guest_usb: bool,
@@ -93,6 +96,18 @@ pub struct Config {
 }
 
 impl Config {
+    /// What else `internal_disks = no` needs. The host looks at no disk but its own, whatever
+    /// `disk_from` says. And only interactive mode shares out the PCI bus; without it the board's
+    /// self-check would even start a SATA controller.
+    fn protect(&mut self) {
+        self.keep_disks = true;
+        self.own_disk = true;
+        if !self.interactive {
+            print_line("M68K.CFG: interactive = yes, as internal_disks = no needs it");
+            self.interactive = true;
+        }
+    }
+
     pub fn load() -> Config {
         use uefi::fs::FileSystem;
         let mut cfg = Config::default();
@@ -114,18 +129,23 @@ impl Config {
         let bytes = match fs.read(path) {
             Ok(b) => b,
             Err(e) => {
-                print_line(&alloc::format!("M68K.CFG: unreadable ({e:?}) -- defaults"));
+                print_line(&alloc::format!("M68K.CFG: unreadable ({e:?})"));
+                cfg.protect(); // it may ask for that
                 return cfg;
             }
         };
-        let Ok(text) = core::str::from_utf8(&bytes) else {
-            print_line("M68K.CFG: not UTF-8 text -- defaults");
+        cfg.keep_disks = !config::internal_disks(&bytes);
+        if !config::is_text(&bytes) {
+            print_line("M68K.CFG: NOT used, as it is no plain text");
+            if cfg.keep_disks {
+                cfg.protect();
+            }
             return cfg;
-        };
+        }
         let mut use_set = true;
         cfg.iso = Some(String::from(config::ISO));
         cfg.cd = String::from(config::ISO);
-        for (k, v) in config::settings(text) {
+        for (k, v) in config::settings(&bytes) {
             let v = v.to_ascii_lowercase();
             let flag = config::flag(&v);
             match (k, v.as_str(), flag) {
@@ -145,6 +165,11 @@ impl Config {
                 ("disk", "read-only" | "readonly" | "ro", _) => {
                     (cfg.disk_writable, cfg.guest_disk) = (false, false);
                 }
+                // Read above, by a rule of its own.
+                ("internal_disks", _, Some(_)) => {}
+                ("internal_disks", ..) => print_line(&alloc::format!(
+                    "M68K.CFG: {k} = {v:?} not understood -- taken for no"
+                )),
                 ("disk_from", "own", _) => cfg.own_disk = true,
                 ("disk_from", "any", _) => cfg.own_disk = false,
                 ("usb", "guest", _) => cfg.guest_usb = true,
@@ -170,6 +195,9 @@ impl Config {
                 _ => print_line(&alloc::format!("M68K.CFG: unknown key {k:?} ignored")),
             }
         }
+        if cfg.keep_disks {
+            cfg.protect();
+        }
         // Without the hand-over of interactive mode, firmware drives the same hardware.
         if !cfg.interactive && (cfg.guest_disk || !cfg.modules.is_empty()) {
             print_line("M68K.CFG: disk = guest and module need interactive = yes -- ignored");
@@ -193,7 +221,7 @@ impl Config {
             }
         }
         print_line(&alloc::format!(
-            "M68K.CFG: interactive {}, disk {}{}{}{}{}{}{}{}",
+            "M68K.CFG: interactive {}, disk {}{}{}{}{}{}{}{}{}",
             cfg.interactive,
             if cfg.guest_disk {
                 "the guest's own"
@@ -204,6 +232,11 @@ impl Config {
             },
             if cfg.own_disk {
                 ", only from the disk the board was started from"
+            } else {
+                ""
+            },
+            if cfg.keep_disks {
+                ", internal disks kept from the guest"
             } else {
                 ""
             },

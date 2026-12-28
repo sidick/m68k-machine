@@ -929,6 +929,7 @@ fn boot_guest(
                 host,
                 &in_use,
                 cfg.old_cards,
+                cfg.keep_disks,
                 shared_display.as_ref().map(|d| d.bdf),
             );
             // Firmware's keyboard is on these. One that the guest did not get after all must

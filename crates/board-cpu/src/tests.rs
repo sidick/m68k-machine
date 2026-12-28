@@ -485,7 +485,7 @@ fn a_fast_interrupt_leaves_time_for_the_program() {
 fn settings_are_read_as_written() {
     use crate::config::{flag, settings};
     let text = "# a = b\r\n disk = Guest # c = d\r\nnonsense\n\nmodule = \\A=B.DEVICE\nusb=";
-    let all: std::vec::Vec<_> = settings(text).collect();
+    let all: std::vec::Vec<_> = settings(text.as_bytes()).collect();
     assert_eq!(
         all,
         [("disk", "Guest"), ("module", "\\A=B.DEVICE"), ("usb", "")]

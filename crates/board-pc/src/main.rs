@@ -113,7 +113,7 @@ fn run() -> Result<(), &'static str> {
     let modules = modules(&config);
     // As on the UEFI board: a CD of AmigaOS is for a Kickstart.
     let mut iso = kickstart.and_then(|_| iso(&config));
-    let mut host = pci::guest_bus(irq::messages(), config.old_cards);
+    let mut host = pci::guest_bus(irq::messages(), config.old_cards, config.keep_disks);
     clock.rest();
 
     let mut tree = vec![0; fdt::MACHINE_TREE_MAX];

@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use board_cpu::config::{flag, iso, settings, ISO};
+use board_cpu::config::{flag, internal_disks, is_text, iso, settings, ISO};
 
 use crate::{limine, say, warn};
 
@@ -14,6 +14,8 @@ pub struct Config {
     pub drivers: bool,
     /// `module = NAME`, once for each: drivers besides, or in place of the set's own.
     pub modules: Vec<&'static str>,
+    /// `internal_disks = no`: the controllers of the disks inside the computer are not the guest's.
+    pub keep_disks: bool,
     /// `interrupts = lines`: take every card for one older than PCI 2.3.
     pub old_cards: bool,
     /// `fast_ram = board`: a Zorro board where Kickstart puts it, not at its own address.
@@ -29,6 +31,7 @@ impl Config {
         let mut c = Config {
             drivers: true,
             modules: Vec::new(),
+            keep_disks: false,
             old_cards: false,
             ram_board: false,
             iso: Some(ISO),
@@ -38,13 +41,17 @@ impl Config {
             say!("M68K.CFG: not there, so all is as it comes");
             return c;
         };
-        let Ok(text) = core::str::from_utf8(file) else {
-            warn!("M68K.CFG: NOT used, as it is no text");
+        c.keep_disks = !internal_disks(file);
+        if !is_text(file) {
+            warn!("M68K.CFG: NOT used, as it is no plain text");
+            if c.keep_disks {
+                warn!("    the Amiga gets no internal disks");
+            }
             return c;
-        };
+        }
         // What the UEFI board does without such a line.
         let mut disk = "read-only";
-        for (key, value) in settings(text) {
+        for (key, value) in settings(file) {
             say!("M68K.CFG: {key} = {value}");
             let is = |word: &str| value.eq_ignore_ascii_case(word);
             if key == "disk" {
@@ -57,6 +64,9 @@ impl Config {
                     c.iso = iso(value);
                     c.cd = c.iso.unwrap_or(c.cd);
                 }
+                // Read above, by a rule of its own.
+                "internal_disks" if flag(value).is_some() => {}
+                "internal_disks" => warn!("    NOT understood, so taken for no"),
                 "interrupts" if is("lines") => c.old_cards = true,
                 "interrupts" if is("best") => c.old_cards = false,
                 "fast_ram" if is("board") => c.ram_board = true,
@@ -84,10 +94,16 @@ impl Config {
                 _ => warn!("    NOT done: there is no such setting"),
             }
         }
+        if c.keep_disks {
+            say!("M68K.CFG: the Amiga gets no internal disks");
+        }
         if !disk.eq_ignore_ascii_case("guest") {
-            warn!(
-                "M68K.CFG: disk = {disk}: NOT done, the Amiga has ALL DISKS and can write to them"
-            );
+            let has = if c.keep_disks {
+                "all disks on USB"
+            } else {
+                "ALL DISKS"
+            };
+            warn!("M68K.CFG: disk = {disk}: NOT done, the Amiga has {has} and can write to them");
         }
         c
     }
