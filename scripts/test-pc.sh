@@ -11,7 +11,7 @@
 # CASE=keep: as stick, with an NVMe and a SATA disk in the PC that AmigaOS starts from, and internal_disks = no. Not one
 #   byte of them may change. SETTINGS=' ' is the counter-test, and fails.
 # SETTINGS='interrupts = lines' (or others) in M68K.CFG. With that one the interrupts have to come by the PC's lines.
-#   printf's escapes work in it: '# \\0351\ninternal_disks = no' is a file with a letter in Latin-1.
+#   printf's escapes work in it: '# \0351\ninternal_disks = no' is a file with a letter in Latin-1.
 # KEEP=DIR for the log. TIMEOUT= seconds. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."

@@ -382,22 +382,7 @@ pub fn guest_bus(
         }
     }
     if keep_disks {
-        for b in functions(&mut host) {
-            if host.host_config_read(b, 0x0E, AccessWidth::W8) & 0x7F != 0
-                || !host.is_disk_controller(b)
-            {
-                continue;
-            }
-            if !host.hide(b) {
-                return Err("a controller of internal disks could not be hidden");
-            }
-            say!(
-                "PCI: {:02x}:{:02x}.{}: has internal disks, so hidden (internal_disks = no)",
-                b.bus,
-                b.device,
-                b.function
-            );
-        }
+        keep_disks_from(&mut host)?;
     }
     host.open_bridges(|b, behind, _| {
         say!(
@@ -434,6 +419,55 @@ pub fn guest_bus(
         None => say!("PS/2: no controller answers at ports 0x60 and 0x64"),
     }
     Ok(host)
+}
+
+/// `internal_disks = no`. The guest looks no further at a device without a function 0, so with that
+/// one goes the whole device, and what is behind a bridge in it.
+fn keep_disks_from(host: &mut Host) -> Result<(), &'static str> {
+    let is_bridge =
+        |host: &mut Host, b| host.host_config_read(b, 0x0E, AccessWidth::W8) & 0x7F != 0;
+    let all = functions(host);
+    let disks: Vec<Bdf> = (all.iter().copied())
+        .filter(|&b| !is_bridge(host, b) && host.is_disk_controller(b))
+        .collect();
+    for &b in &all {
+        let first = Bdf { function: 0, ..b };
+        let disk = disks.contains(&b);
+        if host.is_hidden(b) || !disk && !disks.contains(&first) {
+            continue;
+        }
+        if is_bridge(host, b) {
+            host.keep_buses_behind(b);
+            continue;
+        }
+        quiet(host, b);
+        if !host.hide(b) {
+            return Err("a controller of internal disks could not be hidden");
+        }
+        say!(
+            "PCI: {:02x}:{:02x}.{}: {}, so hidden (internal_disks = no)",
+            b.bus,
+            b.device,
+            b.function,
+            if disk {
+                "has internal disks"
+            } else {
+                "is beside a controller of internal disks"
+            }
+        );
+    }
+    Ok(())
+}
+
+/// Stop a function that nobody drives from now on: what the BIOS left on may hold up an interrupt
+/// line that a card of the guest's has too.
+fn quiet(host: &Host, b: Bdf) {
+    const COMMAND: u64 = 4;
+    const BUS_MASTER: u32 = 1 << 2;
+    const NO_INTX: u32 = 1 << 10;
+    let at = config_address(host, b) + COMMAND;
+    let was = Mmio::read(&mut Direct, at, AccessWidth::W16);
+    Direct.write(at, AccessWidth::W16, was & !BUS_MASTER | NO_INTX);
 }
 
 /// Watch the PC's interrupt lines for cards older than PCI 2.3, which show in no other way.

@@ -96,6 +96,18 @@ pub struct Config {
 }
 
 impl Config {
+    /// What else `internal_disks = no` needs. The host looks at no disk but its own, whatever
+    /// `disk_from` says. And only interactive mode shares out the PCI bus; without it the board's
+    /// self-check would even start a SATA controller.
+    fn protect(&mut self) {
+        self.keep_disks = true;
+        self.own_disk = true;
+        if !self.interactive {
+            print_line("M68K.CFG: interactive = yes, as internal_disks = no needs it");
+            self.interactive = true;
+        }
+    }
+
     pub fn load() -> Config {
         use uefi::fs::FileSystem;
         let mut cfg = Config::default();
@@ -117,13 +129,17 @@ impl Config {
         let bytes = match fs.read(path) {
             Ok(b) => b,
             Err(e) => {
-                print_line(&alloc::format!("M68K.CFG: unreadable ({e:?}) -- defaults"));
+                print_line(&alloc::format!("M68K.CFG: unreadable ({e:?})"));
+                cfg.protect(); // it may ask for that
                 return cfg;
             }
         };
+        cfg.keep_disks = !config::internal_disks(&bytes);
         if !config::is_text(&bytes) {
-            print_line("M68K.CFG: no plain text -- defaults, and no disk but the board's own");
-            (cfg.keep_disks, cfg.own_disk) = (true, true);
+            print_line("M68K.CFG: NOT used, as it is no plain text");
+            if cfg.keep_disks {
+                cfg.protect();
+            }
             return cfg;
         }
         let mut use_set = true;
@@ -149,15 +165,11 @@ impl Config {
                 ("disk", "read-only" | "readonly" | "ro", _) => {
                     (cfg.disk_writable, cfg.guest_disk) = (false, false);
                 }
-                ("internal_disks", value, _) => {
-                    let (guests, understood) = config::internal_disks(value);
-                    cfg.keep_disks = !guests;
-                    if !understood {
-                        print_line(&alloc::format!(
-                            "M68K.CFG: {k} = {v:?} not understood -- taken for no"
-                        ));
-                    }
-                }
+                // Read above, by a rule of its own.
+                ("internal_disks", _, Some(_)) => {}
+                ("internal_disks", ..) => print_line(&alloc::format!(
+                    "M68K.CFG: {k} = {v:?} not understood -- taken for no"
+                )),
                 ("disk_from", "own", _) => cfg.own_disk = true,
                 ("disk_from", "any", _) => cfg.own_disk = false,
                 ("usb", "guest", _) => cfg.guest_usb = true,
@@ -184,11 +196,7 @@ impl Config {
             }
         }
         if cfg.keep_disks {
-            // Whatever disk_from says, before or after.
-            cfg.own_disk = true;
-            if !cfg.interactive {
-                print_line("M68K.CFG: internal_disks = no NOT done, as it needs interactive = yes");
-            }
+            cfg.protect();
         }
         // Without the hand-over of interactive mode, firmware drives the same hardware.
         if !cfg.interactive && (cfg.guest_disk || !cfg.modules.is_empty()) {

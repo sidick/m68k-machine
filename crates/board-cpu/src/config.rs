@@ -18,7 +18,6 @@ pub fn settings(file: &[u8]) -> impl Iterator<Item = (&str, &str)> {
 pub const NO_TEXT: &str = "(a line that is not UTF-8 text)";
 
 /// Whether a file can be read by [`settings`]. One in UTF-16 cannot: it has a 0 beside each letter.
-/// Nobody knows what such a file asks for, so the board then keeps the internal disks from the guest.
 pub fn is_text(file: &[u8]) -> bool {
     !file.contains(&0)
 }
@@ -33,12 +32,25 @@ pub fn flag(value: &str) -> Option<bool> {
     }
 }
 
-/// `internal_disks`: whether the guest has the controllers of the disks inside the computer. The setting
-/// protects them, so a value that is neither yes nor no is a no. The board says so: the second is
-/// whether it was understood.
-pub fn internal_disks(value: &str) -> (bool, bool) {
-    let flag = flag(value);
-    (flag.unwrap_or(false), flag.is_some())
+/// `internal_disks`: whether the guest has the controllers of the disks inside the computer, by the
+/// last line that says so. The setting protects them, so a slip in writing it must not undo it: of
+/// a line only the letters and digits count, and what then starts with its name is a no unless it
+/// goes on with a yes. With a file that is no text and does not name it, nobody knows, so that is a no too.
+pub fn internal_disks(file: &[u8]) -> bool {
+    const NAME: &[u8] = b"internaldisks";
+    let mut guests = is_text(file);
+    for line in file.split(|b| matches!(b, b'\r' | b'\n')) {
+        let line = line.split(|&b| b == b'#').next().unwrap_or(line);
+        let mut said = line
+            .iter()
+            .filter(|b| b.is_ascii_alphanumeric())
+            .map(u8::to_ascii_lowercase);
+        if NAME.iter().all(|&b| said.next() == Some(b)) {
+            let is = |yes: &&str| said.clone().eq(yes.bytes());
+            guests = ["yes", "true", "1", "on"].iter().any(is);
+        }
+    }
+    guests
 }
 
 /// `iso`: the name of the CD's image, or `None` for `no`. Without the setting it is [`ISO`], which
@@ -72,11 +84,29 @@ mod tests {
     }
 
     #[test]
-    fn a_value_that_is_not_understood_protects_the_internal_disks() {
-        assert_eq!(internal_disks("yes"), (true, true));
-        assert_eq!(internal_disks("No"), (false, true));
-        for other in ["", "none", "hots", "read-only"] {
-            assert_eq!(internal_disks(other), (false, false), "{other:?}");
+    fn a_slip_does_not_open_the_internal_disks() {
+        for no in [
+            &b"internal_disks = no"[..],
+            b"internal_disks = none",
+            b"internal_disks =",
+            b"internal_disks",
+            b"internal_disks: no",
+            b"Internal-Disks = No",
+            b"\xEF\xBB\xBFinternal_disks = no",
+            b"internal_disks\xA0= no",
+            b"usb = guest\r  internal_disks = yes\rinternal_disks = no # yes",
+            b"\xFF\xFEi\0n\0t\0e\0r\0n\0a\0l\0_\0d\0i\0s\0k\0s\0=\0n\0o\0",
+            b"\xFF\xFEu\0s\0b\0",
+        ] {
+            assert!(!internal_disks(no), "{:?}", no.escape_ascii());
+        }
+        for yes in [
+            &b""[..],
+            b"#internal_disks = no",
+            b"disk = guest\ninternal_disks = Yes\r\n",
+            b"internal_disks = no\ninternal_disks = on",
+        ] {
+            assert!(internal_disks(yes), "{:?}", yes.escape_ascii());
         }
     }
 }

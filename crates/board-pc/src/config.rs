@@ -41,9 +41,12 @@ impl Config {
             say!("M68K.CFG: not there, so all is as it comes");
             return c;
         };
+        c.keep_disks = !internal_disks(file);
         if !is_text(file) {
-            warn!("M68K.CFG: NOT used, as it is no plain text; the Amiga gets no internal disks");
-            c.keep_disks = true;
+            warn!("M68K.CFG: NOT used, as it is no plain text");
+            if c.keep_disks {
+                warn!("    the Amiga gets no internal disks");
+            }
             return c;
         }
         // What the UEFI board does without such a line.
@@ -61,13 +64,9 @@ impl Config {
                     c.iso = iso(value);
                     c.cd = c.iso.unwrap_or(c.cd);
                 }
-                "internal_disks" => {
-                    let (guests, understood) = internal_disks(value);
-                    c.keep_disks = !guests;
-                    if !understood {
-                        warn!("    NOT understood, so taken for no");
-                    }
-                }
+                // Read above, by a rule of its own.
+                "internal_disks" if flag(value).is_some() => {}
+                "internal_disks" => warn!("    NOT understood, so taken for no"),
                 "interrupts" if is("lines") => c.old_cards = true,
                 "interrupts" if is("best") => c.old_cards = false,
                 "fast_ram" if is("board") => c.ram_board = true,
@@ -94,6 +93,9 @@ impl Config {
                 }
                 _ => warn!("    NOT done: there is no such setting"),
             }
+        }
+        if c.keep_disks {
+            say!("M68K.CFG: the Amiga gets no internal disks");
         }
         if !disk.eq_ignore_ascii_case("guest") {
             let has = if c.keep_disks {
