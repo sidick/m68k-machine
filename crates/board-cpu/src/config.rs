@@ -33,21 +33,19 @@ pub fn flag(value: &str) -> Option<bool> {
 }
 
 /// `internal_disks`: whether the guest has the controllers of the disks inside the computer, by the
-/// last line that says so. The setting protects them, so a slip in writing it must not undo it: of
-/// a line only the letters and digits count, and what then starts with its name is a no unless it
-/// goes on with a yes. With a file that is no text and does not name it, nobody knows, so that is a no too.
+/// last line that says so. The setting protects them, so a slip in writing it must not undo it: a
+/// line whose letters start as its name does, also without the last, is a no, unless it is a
+/// setting of that name with a [`flag`] that is a yes. A file that is no text is a no too.
 pub fn internal_disks(file: &[u8]) -> bool {
-    const NAME: &[u8] = b"internaldisks";
+    const NAME: &[u8] = b"internaldisk";
     let mut guests = is_text(file);
     for line in file.split(|b| matches!(b, b'\r' | b'\n')) {
-        let line = line.split(|&b| b == b'#').next().unwrap_or(line);
-        let mut said = line
-            .iter()
-            .filter(|b| b.is_ascii_alphanumeric())
+        let mut letters = (line.split(|&b| b == b'#').next().unwrap_or(line).iter())
+            .filter(|b| b.is_ascii_alphabetic())
             .map(u8::to_ascii_lowercase);
-        if NAME.iter().all(|&b| said.next() == Some(b)) {
-            let is = |yes: &&str| said.clone().eq(yes.bytes());
-            guests = ["yes", "true", "1", "on"].iter().any(is);
+        if NAME.iter().all(|&b| letters.next() == Some(b)) {
+            guests = settings(line)
+                .any(|(key, value)| key == "internal_disks" && flag(value) == Some(true));
         }
     }
     guests
@@ -91,6 +89,10 @@ mod tests {
             b"internal_disks =",
             b"internal_disks",
             b"internal_disks: no",
+            b"internal_disk = no",
+            b"internal_disks = -1",
+            b"internal_disks = \"yes\"",
+            b"internal disks = yes",
             b"Internal-Disks = No",
             b"\xEF\xBB\xBFinternal_disks = no",
             b"internal_disks\xA0= no",
