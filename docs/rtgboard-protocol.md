@@ -214,7 +214,7 @@ the display's card is for a driver of the guest's (`display = guest`). It has 15
   Workbench is never narrower than 640: on a display that is, it scrolls.
 - **Pointer** (`input-protocol.md` §16): the fraction is one of the picture, not of the display.
 - **Firmware's console** draws on the same display. On x86 it is silent while a picture is shown, and the log goes to the serial port. On ARM that
-  port is only there through the console, so all is drawn again after a line of the log.
+  port is only there through the console, so all is drawn again, the black around it too, after a line of the log.
 
 ## 7. Hostile input: what `COMMIT` checks, in order
 
@@ -419,7 +419,8 @@ pictures: colours, colours changed after drawing, and Workbench afterwards. What
 1280x800, and Workbench opens on the board at that size with 32 bits. ScreenProbe's PAL screens take the display over and give it back,
 and the pointer is where the tablet points, at three places. The same with `rotate` 90, 180 and 270, on ARM (800x600, also turned by 180), and, without
 the pointer, on `board-pc` from BIOS. No real display yet. What the driver (0.4) does differently, each found by trying it on the hosted runner
-with Picasso96 of `rtg.library` 43:
+with Picasso96 3.6.2 (`rtg.library` 43.760). The free 2.1b of 1999 (40.3945, from Aminet) passes `scripts/test-rtgboard-native-screens.sh`
+as well, both ways:
 
 - **Its modes are its own.** `InitCard` puts a `struct LibResolution` (`settings.h` of the driver kit) for each size of the catalog on
   `bi->ResolutionsList`, with a `struct ModeInfo` for each depth. No `Devs/Picasso96Settings` is needed, and the user has the modes of the display

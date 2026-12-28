@@ -20,8 +20,8 @@ pub struct Screen {
 impl Panel for &'static limine::Framebuffer {
     type Pixel = u32;
 
-    fn blank(&mut self) {
-        (0..self.height as usize).for_each(|y| self.fill(0, y, self.width as usize, 0));
+    fn blank(&mut self, rect: Rect) {
+        (rect.y..rect.y + rect.h).for_each(|y| self.fill(rect.x, y, rect.w, 0));
     }
 
     fn put(&mut self, rect: Rect, pixels: &[u32]) {

@@ -678,12 +678,14 @@ impl Gop {
 impl Panel for Gop {
     type Pixel = BltPixel;
 
-    fn blank(&mut self) {
-        self.blt(BltOp::VideoFill {
-            color: BltPixel::new(0, 0, 0),
-            dest: (0, 0),
-            dims: self.size,
-        });
+    fn blank(&mut self, rect: Rect) {
+        if rect.w != 0 && rect.h != 0 {
+            self.blt(BltOp::VideoFill {
+                color: BltPixel::new(0, 0, 0),
+                dest: (rect.x, rect.y),
+                dims: (rect.w, rect.h),
+            });
+        }
     }
 
     fn put(&mut self, rect: Rect, pixels: &[BltPixel]) {

@@ -90,6 +90,27 @@ impl View {
         self.factor
     }
 
+    /// What of the panel is beside the picture, some of it maybe empty.
+    fn border(&self) -> [Rect; 4] {
+        let (x, y) = self.turn.size(self.corner);
+        let (w, h) = self.turn.size(self.shown);
+        // An odd pixel is on the side that the turn puts it.
+        let (pw, ph) = self.panel;
+        let (x, y) = match self.turn {
+            Turn::None => (x, y),
+            Turn::Quarter => (pw - x - w, y),
+            Turn::Half => (pw - x - w, ph - y - h),
+            Turn::ThreeQuarters => (x, ph - y - h),
+        };
+        let rect = |x, y, w, h| Rect { x, y, w, h };
+        [
+            rect(0, 0, pw, y),
+            rect(0, y + h, pw, ph - y - h),
+            rect(0, y, x, h),
+            rect(x + w, y, pw - x - w, h),
+        ]
+    }
+
     /// Rows of the picture for one call of [`Self::draw`].
     fn strip(&self) -> usize {
         STRIP / self.factor
@@ -202,8 +223,8 @@ pub fn fraction(v: usize, size: usize) -> u16 {
 pub trait Panel {
     /// Made of `$FFRRGGBB`.
     type Pixel: Copy + From<u32>;
-    /// All of it black.
-    fn blank(&mut self);
+    /// A part of it black.
+    fn blank(&mut self, rect: Rect);
     /// `pixels` are the lines of `rect`, one after the other.
     fn put(&mut self, rect: Rect, pixels: &[Self::Pixel]);
 }
@@ -288,9 +309,12 @@ impl Picture {
         if fresh {
             self.board = mode.is_some();
             self.view = View::new(self.view.panel, size, self.view.turn);
-            panel.blank();
         }
         let view = self.view;
+        let all = core::mem::take(&mut self.stale) || fresh;
+        if all {
+            view.border().into_iter().for_each(|rect| panel.blank(rect));
+        }
         let mut put = |first: usize, rows: &[u32], out: &mut [T::Pixel]| {
             if let Some((rect, len)) = view.draw(first, rows, out) {
                 panel.put(rect, &out[..len]);
@@ -308,7 +332,7 @@ impl Picture {
             }
             return other;
         };
-        let all = core::mem::take(&mut self.stale) || fresh || board.looks() != self.looks;
+        let all = all || board.looks() != self.looks;
         self.looks = board.looks();
         let (width, height) = (size.0, size.1 as u32);
         let mut from = 0;
@@ -360,8 +384,10 @@ mod tests {
 
     impl Panel for Paper {
         type Pixel = u32;
-        fn blank(&mut self) {
-            self.dots.fill(0);
+        fn blank(&mut self, r: Rect) {
+            for y in r.y..r.y + r.h {
+                self.dots[y * self.size.0 + r.x..][..r.w].fill(0);
+            }
         }
         fn put(&mut self, r: Rect, pixels: &[u32]) {
             assert_eq!(pixels.len(), r.w * r.h);
@@ -378,7 +404,9 @@ mod tests {
         let view = View::new(panel, picture, turn);
         let numbers: Vec<u32> = (1..=(picture.0 * picture.1) as u32).collect();
         let mut paper = Paper::new(panel);
-        paper.blank();
+        // One that no pixel of the picture has, so that nothing is left out.
+        paper.dots.fill(u32::MAX);
+        view.border().into_iter().for_each(|rect| paper.blank(rect));
         let mut out = vec![0; strip_size(panel)];
         for (n, rows) in numbers.chunks(picture.0 * view.strip()).enumerate() {
             if let Some((rect, len)) = view.draw(n * view.strip(), rows, &mut out) {
@@ -497,6 +525,13 @@ mod tests {
         assert!(!picture.show(&mut bus, &mut paper, &mut buffers));
         assert_eq!(paper.put, 0, "nothing was drawn");
 
+        // Someone's text, on a part that the guest does not draw into.
+        paper.dots[5] = 0x55;
+        picture.redraw();
+        assert!(!picture.show(&mut bus, &mut paper, &mut buffers));
+        assert_ne!(paper.dots[5], 0x55);
+        paper.put = 0;
+
         // A pixel of row 100, BGRX.
         let at = VRAM_BASE + (100 * 640 + 7) * 4;
         bus.rtgboard_mut().unwrap().write(at + 2, 0xEE);
@@ -507,5 +542,25 @@ mod tests {
         bus.rtgboard_mut().unwrap().write(reg::OUTPUT + 3, 0);
         assert!(picture.show(&mut bus, &mut paper, &mut buffers));
         assert_eq!(picture.board(), None);
+    }
+
+    #[test]
+    fn a_text_beside_the_picture_goes_with_the_next_one() {
+        const PANEL: (usize, usize) = (800, 600);
+        let mut chip = vec![0u8; machine_core::CHIP_RAM_SIZE];
+        let rom = vec![0u8; 512 * 1024];
+        let mut bus = MachineBus::new(chip.as_mut_slice().try_into().unwrap(), &rom);
+        let mut paper = Paper::new(PANEL);
+        let mut buffers = Buffers {
+            canvas: &mut vec![0; CANVAS],
+            rows: &mut vec![0; strip_size(PANEL)],
+            out: &mut vec![0; strip_size(PANEL)],
+        };
+        let mut picture = Picture::new(PANEL, Turn::None);
+        picture.show(&mut bus, &mut paper, &mut buffers);
+        paper.dots[3] = 0x55;
+        picture.redraw();
+        picture.show(&mut bus, &mut paper, &mut buffers);
+        assert_eq!(paper.dots[3], 0);
     }
 }

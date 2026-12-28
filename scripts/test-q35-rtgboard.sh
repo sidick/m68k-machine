@@ -122,6 +122,8 @@ if what == "workbench":
 elif what == "red":
     # ScreenProbe's last: a screen of the chipset's, whose picture has a black frame.
     ok = near(at(w // 2, h // 2), (255, 0, 0)) and at(3, 3) == at(w - 4, h - 4) == (0, 0, 0)
+    # Nor any of the log's text beside it, which firmware's console on ARM has drawn there.
+    ok = ok and not any(any(at(x, y)) for y in range(h) for x in (*range(2, 20), *range(w - 20, w - 2)))
 elif what == "pointer":
     x, y = where
     red = [(i, j) for j in range(h) for i in range(w) if at(i, j)[0] > 200 and max(at(i, j)[1:]) < 100]

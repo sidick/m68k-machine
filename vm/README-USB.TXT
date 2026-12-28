@@ -121,7 +121,8 @@ A larger desktop
 AmigaOS starts with the picture of an Amiga's own chips, in the middle of the
 screen. The machine has a graphics board too, for the display's full size and up to
 16 million colours. AmigaOS needs Picasso96 for it, which is not on this
-stick. With Picasso96 installed (for any card, as this one is not in its list):
+stick. The free 2.1b from Aminet and the newer 3.6.2 both work. With Picasso96
+installed (for any card, as this one is not in its list):
 
 1. Copy rtgboard.card from this stick's RTGBOARD drawer to LIBS:Picasso96.
 2. In DEVS:Monitors, copy the monitor that Picasso96 has installed, as rtgboard.
