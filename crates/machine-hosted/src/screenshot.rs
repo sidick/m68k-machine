@@ -48,30 +48,12 @@ use std::path::{Path, PathBuf};
 
 use machine_core::display::{DisplaySurface, Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::render::{render_rtg, Renderer};
-use machine_core::rtgboard::format as rtg_format;
 use machine_core::{MachineBus, CHIP_RAM_BASE, CHIP_RAM_SIZE};
 
 use crate::console::Console;
 
-/// Walk `rtgboard`'s currently applied mode and convert each pixel to
-/// `0xAARRGGBB`, the same job [`render_rtg`] does for a Graffity/Cirrus
-/// framebuffer -- but written fresh here rather than by feeding
-/// `render_rtg` a synthesised `cirrus::DecodedMode`, because
-/// `rtgboard::format`'s pixel formats (module docs there: explicit
-/// big-endian `RGB_565`, and UEFI-named `RGBX_8888`/`BGRX_8888` with
-/// their own byte order) do not correspond to any of `render_rtg`'s four
-/// depths, which are little-endian VGA/Cirrus conventions this project's
-/// own module docs there admit are "best-effort", not something
-/// `rtgboard`'s own explicit-by-design formats should be forced through.
-/// `render.rs` is also outside this increment's edit scope.
-///
-/// Every VRAM access is bounds-checked (`vram.get`, defaulting to `0`
-/// past the end) even though [`machine_core::rtgboard::RtgBoard::
-/// current_mode`]'s own commit validation already guarantees the
-/// described rectangle fits -- the same defence-in-depth [`render_rtg`]
-/// applies to its own already-validated `DecodedMode`, cheap insurance
-/// against this function ever being handed a mode that didn't actually
-/// come from the same board's own `current_mode()`.
+/// The picture in `rtgboard`'s mode, as `$FFRRGGBB`: what [`render_rtg`] does for a Graffity, whose
+/// formats are others. Black where `vram` has none.
 #[allow(clippy::too_many_arguments)] // the board's mode, as it reports it
 fn render_rtgboard(
     width: u32,
@@ -86,48 +68,12 @@ fn render_rtgboard(
     let width = (width as usize).min(fb.width);
     let height = (height as usize).min(fb.height);
 
+    let mut row = vec![0; width];
     for y in 0..height {
-        let row_start = fb_offset as usize + y * stride as usize;
-        for x in 0..width {
-            let argb = match format {
-                rtg_format::CLUT_8 => {
-                    let pen = vram.get(row_start + x).copied().unwrap_or(0);
-                    0xFF00_0000 | palette[pen as usize]
-                }
-                rtg_format::RGB_565 => {
-                    let off = row_start + x * 2;
-                    let hi = vram.get(off).copied().unwrap_or(0) as u16;
-                    let lo = vram.get(off + 1).copied().unwrap_or(0) as u16;
-                    let v = (hi << 8) | lo; // big-endian, per `rtgboard::format::RGB_565`
-                    let r = (v >> 11) & 0x1F;
-                    let g = (v >> 5) & 0x3F;
-                    let b = v & 0x1F;
-                    let expand5 = |c: u16| -> u32 { ((c as u32) << 3) | ((c as u32) >> 2) };
-                    let expand6 = |c: u16| -> u32 { ((c as u32) << 2) | ((c as u32) >> 4) };
-                    0xFF00_0000 | (expand5(r) << 16) | (expand6(g) << 8) | expand5(b)
-                }
-                rtg_format::RGBX_8888 => {
-                    let off = row_start + x * 4;
-                    let r = vram.get(off).copied().unwrap_or(0) as u32;
-                    let g = vram.get(off + 1).copied().unwrap_or(0) as u32;
-                    let b = vram.get(off + 2).copied().unwrap_or(0) as u32;
-                    0xFF00_0000 | (r << 16) | (g << 8) | b
-                }
-                rtg_format::BGRX_8888 => {
-                    let off = row_start + x * 4;
-                    let b = vram.get(off).copied().unwrap_or(0) as u32;
-                    let g = vram.get(off + 1).copied().unwrap_or(0) as u32;
-                    let r = vram.get(off + 2).copied().unwrap_or(0) as u32;
-                    0xFF00_0000 | (r << 16) | (g << 8) | b
-                }
-                // Unrecognised format: `current_mode()` can only ever
-                // hold a format `RtgBoard::commit` already validated
-                // against its catalog, so this is unreachable in
-                // practice; render black rather than panic if it is ever
-                // reached anyway (same defensive posture as an
-                // out-of-bounds VRAM read above).
-                _ => 0xFF00_0000,
-            };
+        let start = fb_offset as usize + y * stride as usize;
+        let bytes = vram.get(start..).unwrap_or(&[]);
+        machine_core::rtgboard::draw_pixels(format, bytes, palette, &mut row);
+        for (x, &argb) in row.iter().enumerate() {
             fb.put(x, y, argb);
         }
     }
@@ -285,7 +231,7 @@ fn capture(bus: &mut MachineBus, surface: &mut PngSurface) -> FrameStats {
     }
 
     if let Some((width, height, format, stride, fb_offset)) =
-        bus.rtgboard().and_then(|card| card.current_mode())
+        bus.rtgboard().and_then(|card| card.shown_mode())
     {
         let w = width as usize;
         let h = height as usize;
@@ -412,7 +358,7 @@ impl ScreenshotJob {
         self.surface.set_target(target.clone());
 
         let graffity_mode = bus.graphics().and_then(|card| card.decoded_mode());
-        let rtgboard_mode = bus.rtgboard().and_then(|card| card.current_mode());
+        let rtgboard_mode = bus.rtgboard().and_then(|card| card.shown_mode());
         let stats = capture(bus, &mut self.surface);
         // `capture`'s own present-path priority, mirrored here so the
         // diagnostic line reports whichever geometry actually got

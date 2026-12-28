@@ -207,7 +207,7 @@ from `MachineBus::reset_devices`.
 | Graffity Z2/Z3 | **bring-up** | as Cirrus | as Cirrus |
 | System board (`docs/system-board.md`) | permanent | — | never; one board for `input`, `dtboard`, `clock`, `timer` and small functions to come |
 | `input` native input card | permanent | — | never; the machine's own keyboard/mouse path |
-| `rtgboard` native RTG display board | permanent | — | never; ADR 0002's generic-board tier. Has its P96 `.card` driver. In the hosted runner only: no board attaches it yet |
+| `rtgboard` native RTG display board | permanent | — | never; ADR 0002's generic-board tier. Has its P96 `.card` driver. In the hosted runner, on the UEFI board in interactive mode, and on `board-pc` |
 | `pcibridge` PCI/ECAM shim | permanent | — | never; ADR 0005 — the machine's real bus surface, growing more load-bearing over time like AUTOCONFIG itself. With `display = guest` it also passes on a driver's claim to the display (`pcibridge-protocol.md` §8b) |
 | `dtboard` device-tree card + `devicetree.resource` | permanent | — | never; the machine describing itself to the guest (issue #19). Generated from the live map, so it cannot drift from it |
 | `clock` + `battclock.resource` | permanent | — | on PCs a 68k driver for the CMOS clock could take its place (`docs/clock-protocol.md` section 4); ARM and the hosted runner need it |
@@ -434,12 +434,15 @@ than an internal one — a rich list for a host with real modesetting, a
 single entry for a fixed-mode board, so the interface can express
 "exactly these modes and no others" without lying when that is the
 honest answer (a UEFI GOP framebuffer fixed at `ExitBootServices`) — and
-the `machine-hosted --rtgboard WIDTHxHEIGHT` flag to attach it. **The P96
+the `machine-hosted --rtgboard WIDTHxHEIGHT` flag to attach it. Since
+2026-12-28 both PC boards attach it at their display's size, and draw it or
+the chipset's picture as the driver switches (`docs/rtgboard-protocol.md`
+§6a and §6b). **The P96
 `.card` driver now exists** (`m68k/rtgboard-card/`), disk-loaded and
 AUTOINIT'd rather than found through a DiagArea boot ROM (still not
 built — the same scope line as before). `scripts/patch-rtgboard-hdf.sh`
 delivers it onto a bootable image: installs
-`Libs/Picasso96/rtgboard.card`, replaces `Devs/Picasso96Settings`, clones
+`Libs/Picasso96/rtgboard.card`, removes `Devs/Picasso96Settings` (the modes are the driver's own since 0.4), clones
 the P96 monitor stub as `Devs/Monitors/rtgboard`, and writes
 `Prefs/Env-Archive/Sys/ScreenMode.prefs` to steer Workbench at a mode the
 driver actually proposes. First light is verified end to end
@@ -642,12 +645,12 @@ remembered):* the eventual direction is **P96 FakeNativeModes on the
 screenmodes redirected onto RTG the way P96 forces on a DraCo, shrinking
 the planar renderer's role to the pre-RTG window (boot screens, ROMWack)
 that runs before any driver could load. **Built 2026-12-27** in the hosted runner: the board has an
-8-bit palette format, the driver offers it, and images made by
-`scripts/patch-rtgboard-hdf.sh` have `FakeNativeModes` on
-(`docs/native-screens.md`; `scripts/test-rtgboard-native-screens.sh`). The
+8-bit palette format, the driver offers it, and `FakeNativeModes` works with it
+(`docs/native-screens.md`). The
 protocol `VERSION` stayed, as the catalog says whether there is a palette.
-Programs that use the chips themselves still need the planar path, which is
-not shown while an RTG mode is set.
+**No longer the default since 2026-12-28:** the driver gives the display to the
+chipset's picture for a native screen. That needs no setting and helps programs that use the
+chips themselves too, so the planar path stays in use beside RTG.
 
 ### Bring-up
 

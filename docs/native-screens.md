@@ -1,6 +1,6 @@
 # Native screens beside a graphics card's
 
-**Status:** research and experiments of 2026-12-27; built since: the palette of `rtgboard` (at the end). What is from reading only is marked so.
+**Status:** research and experiments of 2026-12-27; built since: the palette of `rtgboard`, and its switch to the chipset's picture (at the end). What is from reading only is marked so.
 
 ## The problem
 
@@ -39,7 +39,7 @@ colour bars and asked Picasso96 for `P96BD_MonitorSwitch`; the pictures are QEMU
 | Card and setting | What was seen |
 |---|---|
 | `virtiogfx.card` | nothing: the display is off. Workbench comes back when the screen closes |
-| the same, `FakeNativeModes=Yes` | the same: no native mode is replaced, at 1280x800 or at 640x480. Not known why |
+| the same, `FakeNativeModes=Yes` | the same: no native mode is replaced, at 1280x800 or at 640x480. The driver sets `BIF_INTERNALMODESONLY`, and with that `rtgboard.card` lost them too (2026-12-28) |
 | the same, ModePro 4.67 | **the screen, in the right colours**, on the card's 32-bit mode |
 | `rtgboard`, `FakeNativeModes=Yes` | the screen, in false greens and doubled: the board had no palette and showed pen numbers as RGB565 |
 | emulated Graffity, `FakeNativeModes=Yes` | **the screen, in the right colours**, on the 8-bit mode |
@@ -56,7 +56,7 @@ colour bars and asked Picasso96 for `P96BD_MonitorSwitch`; the pictures are QEMU
 
 1. Images with an RTG driver have its mode set for Workbench and no native monitor drivers, as `patch-virtiogfx-hdf.sh` does.
 2. With a driver that has no palette mode, ModePro with a rule for all screens. It is the user's to install: it may be passed on only whole.
-3. On `rtgboard`, `FakeNativeModes`, with the palette mode it has now (below).
+3. On `rtgboard` nothing: the display changes over to the chipset's picture by itself (below).
 4. For `intelgfx.card` the board draws again while a native screen is in front, which alone covers programs that use the chips. A small program of
    ours would pass `P96BD_MonitorSwitch` on. The board has to know where firmware's picture is from before the claim. This waits for a real card.
 5. For `matrox.card` and `nvidia.card`, `FakeNativeModes` where they have a palette mode (from reading, not tried).
@@ -64,10 +64,22 @@ colour bars and asked Picasso96 for `P96BD_MonitorSwitch`; the pictures are QEMU
 ## `rtgboard`'s palette
 
 Built 2026-12-27 (`docs/rtgboard-protocol.md` §6 and §10): the board takes pen numbers and 256 colours, and the host applies the colours when it
-draws. `scripts/patch-rtgboard-hdf.sh` turns `FakeNativeModes` on. `scripts/test-rtgboard-native-screens.sh` opens the same four screens, all of
+draws. With `FakeNativeModes` (`FAKE_NATIVE=1 scripts/patch-rtgboard-hdf.sh`) native screens open on that mode.
+`FAKE_NATIVE=1 scripts/test-rtgboard-native-screens.sh` opens the same four screens, all of
 which are seen in the right colours, changes after drawing included; the interlaced one, higher than the display, scrolls.
 
-- Only the hosted runner has `rtgboard`. The UEFI board does not attach it yet, so on a PC nothing changes.
 - Still not scaled: a 320x256 screen has the top left corner of 640x480.
 - Programs that use the chips or the bitplanes themselves are not helped.
 - Not tried: real old programs, the mouse pointer on such a screen, dragging it, and HAM or half-brite colours.
+
+## `rtgboard`'s switch
+
+Built 2026-12-28 (`docs/rtgboard-protocol.md` §6a), and what images and users get: the first way of the table. The board draws the display itself, so it
+can show either picture. When a native screen comes to the front, Picasso96 calls the driver's `SetSwitch(FALSE)`, and the display has the
+chipset's picture until an RTG screen is in front again. That covers all that the chipset renderer can draw, at its own scale in the middle of
+the display, with programs that use the chips or the bitplanes, and the pointer.
+
+- `scripts/test-rtgboard-native-screens.sh`: the four screens, in the hosted runner. `scripts/test-q35-rtgboard.sh`: on the UEFI board and `board-pc`.
+- Screens of the two kinds cannot be seen at the same time, by dragging one down, as with any real card.
+- `FakeNativeModes` still has a use: it keeps the display's size.
+- Not tried: real old programs.

@@ -893,19 +893,29 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     } else {
         Vec::new()
     };
-    // One size, the honest shape of a fixed-mode Phase 5 board, in the format asked for and in
-    // the palette format, which the host turns into colours on any display.
+    // One size, in the format asked for and in the palette format, which the host turns into
+    // colours on any display. Or what a PC's board has.
     let (width, height) = rtgboard_geometry.unwrap_or((0, 0));
-    let rtgboard_modes = [rtgboard_format, machine_core::rtgboard::format::CLUT_8].map(|format| {
-        machine_core::rtgboard::ModeDescriptor {
-            width,
-            height,
-            format,
-        }
+    let rtgboard_catalog = machine_core::rtgboard::Catalog::new(width, height, rtgboard_vram.len());
+    let one_size = [
+        rtgboard_format.unwrap_or(machine_core::rtgboard::format::INVALID),
+        machine_core::rtgboard::format::CLUT_8,
+    ]
+    .map(|format| machine_core::rtgboard::ModeDescriptor {
+        width,
+        height,
+        format,
     });
+    let rtgboard_modes: &[_] = if rtgboard_format.is_some() {
+        &one_size
+    } else {
+        &rtgboard_catalog
+    };
     if let Some((width, height)) = rtgboard_geometry {
-        let bpp = machine_core::rtgboard::format::bytes_per_pixel(rtgboard_format)
-            .expect("RtgFormatArg::to_format_byte only ever produces a recognised format");
+        // With `all`, those that fit are offered: at least the palette's.
+        let bpp = (rtgboard_format)
+            .and_then(machine_core::rtgboard::format::bytes_per_pixel)
+            .unwrap_or(1);
         let needed = (width as u64) * (height as u64) * (bpp as u64);
         if needed > rtgboard_vram.len() as u64 {
             return setup_error(
@@ -1172,10 +1182,11 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     let machine_bus = if let Some((width, height)) = rtgboard_geometry {
         console.diag(&format!(
             "rtgboard: native RTG board attached (Zorro III AUTOCONFIG), {width}x{height} \
-             in the format asked for and with a palette, {} MB VRAM",
+             ({} modes), {} MB VRAM",
+            rtgboard_modes.len(),
             args.rtgboard_vram_mb
         ));
-        machine_bus.with_rtgboard(&mut rtgboard_vram, &rtgboard_modes)
+        machine_bus.with_rtgboard(&mut rtgboard_vram, rtgboard_modes)
     } else {
         machine_bus
     };

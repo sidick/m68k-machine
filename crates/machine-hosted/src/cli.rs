@@ -449,7 +449,8 @@ pub struct Args {
     pub rtgboard: Option<String>,
 
     /// Pixel format of `--rtgboard`'s mode without a palette --
-    /// `rgb565`, `rgbx8888` (default) or `bgrx8888`
+    /// `rgb565`, `rgbx8888` (default) or `bgrx8888`. Or `all`: the modes that the
+    /// boards for a PC offer on a display of that size
     /// (`machine_core::rtgboard::format`). Ignored without `--rtgboard`.
     #[arg(long, default_value = "rgbx8888")]
     pub rtgboard_format: RtgFormatArg,
@@ -645,14 +646,17 @@ pub enum RtgFormatArg {
     Rgb565,
     Rgbx8888,
     Bgrx8888,
+    All,
 }
 
 impl RtgFormatArg {
-    pub fn to_format_byte(self) -> u8 {
+    /// `None` for `all`.
+    pub fn to_format_byte(self) -> Option<u8> {
         match self {
-            RtgFormatArg::Rgb565 => machine_core::rtgboard::format::RGB_565,
-            RtgFormatArg::Rgbx8888 => machine_core::rtgboard::format::RGBX_8888,
-            RtgFormatArg::Bgrx8888 => machine_core::rtgboard::format::BGRX_8888,
+            RtgFormatArg::Rgb565 => Some(machine_core::rtgboard::format::RGB_565),
+            RtgFormatArg::Rgbx8888 => Some(machine_core::rtgboard::format::RGBX_8888),
+            RtgFormatArg::Bgrx8888 => Some(machine_core::rtgboard::format::BGRX_8888),
+            RtgFormatArg::All => None,
         }
     }
 }

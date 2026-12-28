@@ -852,7 +852,10 @@ with no planes. The chipset has no live copper, so its
 `BPLCON0` is only what the CPU last wrote, while an OS screen sets its
 mode through its copper list. Reading it gave a hires Workbench's
 pointer half its X: aimed at the Tools menu, a click opened Window.
-Fixed 2026-12-13, together with interlace. A laced picture is woven two
+Fixed 2026-12-13, together with interlace. Since 2026-12-28 the board
+also undoes `rotate` here, and while `rtgboard` has the display it sends the
+fraction of *that* picture, which can be smaller than the display and lie in its
+middle (`board_cpu::picture::View`), and gives a relative mouse the RTG mode's own size to move in. A laced picture is woven two
 canvas rows per line from the window top, so the whole lines between
 the View's origin and a laced screen opened lower count double; and the
 renderer drew the pointer sprite at canvas row = line, above where

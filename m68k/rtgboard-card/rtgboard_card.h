@@ -2,9 +2,7 @@
  * rtgboard_card.h -- constants for rtgboard.card, the Picasso96 driver for
  * the `rtgboard` device (docs/rtgboard-protocol.md).
  *
- * Increment 1 (build skeleton): register offsets, pixel format values,
- * STATUS bits and board identity only. No BoardInfo vector wiring, no
- * per-board state layout yet -- those arrive in increment 2.
+ * Register offsets, pixel format values, STATUS bits and board identity.
  */
 
 #ifndef RTGBOARD_CARD_H
@@ -33,6 +31,7 @@
 #define RTG_REG_CUR_FB_OFFSET 0x40  /* u32, R  -- currently applied fb offset */
 #define RTG_REG_VRAM_BYTES    0x44  /* u32, R  -- total attached VRAM; read, don't hardcode */
 #define RTG_REG_VERSION       0x48  /* u32, R  -- protocol version (1 for this doc) */
+#define RTG_REG_OUTPUT        0x4C  /* byte, RW -- 1: the display has this board's picture, 0: the chipset's */
 #define RTG_REG_PALETTE       0x400 /* 256 u32, RW -- $00RRGGBB, for RTG_FMT_CLUT_8 */
 
 /* VRAM aperture starts here, within the same 16 MB AUTOCONFIG window. */
@@ -67,35 +66,10 @@
 #define RTG_BOARD_MANUFACTURER 0x07DB  /* er_Manufacturer, docs SS1 */
 #define RTG_BOARD_PRODUCT      4       /* er_Product, docs SS1 */
 
-/* ---- the one blessed mode (increment 2 scope) ---------------------------
- * A three-way coupling, kept in sync BY HAND across all three (no shared
- * code links them -- same discipline amirfb_card.c's g_modes[] documents
- * for its own settings-file/driver split):
- *   1. this driver (SetGC/SetPanning/ResolvePixelClock/GetPixelClock all
- *      assume 640x480, in RGB_565 or CLUT_8, is the mode that will be requested);
- *   2. the host's `--rtgboard WIDTHxHEIGHT` flag (machine-hosted), which
- *      builds the catalog this board's COMMIT validates against;
- *   3. tools/rtgboard/make_settings.py, whose
- *      Devs:Picasso96Settings entry is what actually gets P96 to request
- *      this geometry in the first place.
- * The board's own COMMIT (docs/rtgboard-protocol.md SS7 check 1) refuses
- * any (width, height, format) that isn't an exact catalog entry -- so a
- * mismatch here doesn't corrupt anything, it just means COMMIT rejects
- * every mode this driver ever proposes. */
-#define RTG_BLESSED_WIDTH  640
-#define RTG_BLESSED_HEIGHT 480
-
 /* Columns and lines of the largest bitmap (a scrolling screen). */
-#define RTG_MAX_BITMAP 1024
+#define RTG_MAX_BITMAP 4096
 
-/* Single source of truth for this board's PixelClock formula, shared by
- * ResolvePixelClock/GetPixelClock (amirfb's AMIRFB_MODE_PIXELCLOCK,
- * issue #51: two independent copies of "width*height*60" drifted apart
- * once a driver had more than one mode -- this board only ever has one,
- * but there's no reason to invite the same mistake). Whatever generates
- * a Devs:Picasso96Settings entry for this board (tools/rtgboard/
- * make_settings.py) must use the identical formula for
- * its own MIHD pixel-clock field, by hand, same coupling as above. */
+/* There is no clock: nominal, the same in all that asks for it. */
 #define RTG_PIXELCLOCK(w, h) ((ULONG)(w) * (ULONG)(h) * 60)
 
 #endif /* RTGBOARD_CARD_H */

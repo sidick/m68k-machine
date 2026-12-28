@@ -30,7 +30,6 @@ mod fast_ram;
 mod interactive;
 mod irq;
 mod pci;
-mod present;
 mod sleep;
 mod storage;
 mod virtio_input;
@@ -43,16 +42,16 @@ use core::arch::asm;
 use core::fmt::Write;
 
 use board_cpu::paced::{self, Host};
+use board_cpu::picture::Turn;
 use board_cpu::{Bus, Cpu, Exit, Storage};
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
 use machine_core::clock::TimeSource;
-use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
-use machine_core::render::Renderer;
+use machine_core::display::{MAX_HEIGHT, MAX_WIDTH};
 use machine_core::{MachineBus, CHIP_RAM_SIZE, ROM_WINDOW_SIZE};
 use uefi::boot::ScopedProtocol;
 use uefi::prelude::*;
-use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput};
+use uefi::proto::console::gop::GraphicsOutput;
 
 /// COM1 I/O port base, per the standard PC UART memory map.
 ///
@@ -157,8 +156,15 @@ impl Write for Serial {
     }
 }
 
-/// Whether a driver of the guest's has the display, and firmware's console would still draw on it.
-static DISPLAY_GIVEN: AtomicBool = AtomicBool::new(false);
+/// Whether firmware's console would draw over the picture: one of the guest's own driver, or this board's.
+static CONSOLE_QUIET: AtomicBool = AtomicBool::new(false);
+/// Whether it may have, as on ARM, where it is the only way to the serial port.
+static CONSOLE_DREW: AtomicBool = AtomicBool::new(false);
+
+/// The board has a picture on the display from now on, or none any more.
+fn console_beside_picture(shown: bool) {
+    CONSOLE_QUIET.store(shown && cfg!(target_arch = "x86_64"), Ordering::Relaxed);
+}
 
 /// Print one line to both the UEFI console and COM1 serial.
 ///
@@ -166,8 +172,8 @@ static DISPLAY_GIVEN: AtomicBool = AtomicBool::new(false);
 /// e.g. `-display none` without a virtual GPU) the banner still reaches
 /// serial, which is what CI actually checks.
 fn print_line(line: &str) {
-    // Firmware's console draws on the display, which can be the guest's.
-    if !DISPLAY_GIVEN.load(Ordering::Relaxed) {
+    if !CONSOLE_QUIET.load(Ordering::Relaxed) {
+        CONSOLE_DREW.store(true, Ordering::Relaxed);
         uefi::system::with_stdout(|stdout| {
             let _ = writeln!(stdout, "{line}");
         });
@@ -1115,6 +1121,30 @@ fn boot_guest(
         print_line("clock: attached");
     }
 
+    // The last board, so that it takes no place from one that was there before it. A guest that gets
+    // the display's own card has its driver for that.
+    let mut rtg = None;
+    if cfg.interactive && !cfg.no_rtgboard && shared_display.is_none() {
+        use machine_core::rtgboard::{Catalog, MAX_VRAM};
+        match (
+            interactive::Display::size(),
+            fast_ram::pages(MAX_VRAM, false),
+        ) {
+            (Some(panel), Some(vram)) => {
+                let (w, h) = cfg.rotate.size(panel);
+                rtg = Some((Catalog::new(w as u32, h as u32, vram.len()), vram, w, h));
+            }
+            (None, _) => print_line("rtgboard: NOT attached, as there is no display"),
+            (_, None) => print_line("rtgboard: NOT attached, as there is no memory for it"),
+        }
+    }
+    if let Some((catalog, vram, w, h)) = &mut rtg {
+        machine_bus = machine_bus.with_rtgboard(vram, catalog);
+        print_line(&format!(
+            "rtgboard: graphics board attached, for a display of {w}x{h}"
+        ));
+    }
+
     let mut bus = Bus::new(machine_bus);
 
     // SAFETY: single-threaded, and no other CPU is alive.
@@ -1137,6 +1167,7 @@ fn boot_guest(
             &mut guest_line,
             &mut total_instructions,
             shared_display,
+            cfg.rotate,
         )
     } else {
         run_bounded(
@@ -1185,7 +1216,7 @@ fn boot_guest(
     // comment / `.github/workflows/ci.yml`), so any new narration has to
     // land after everything CI already asserts (this project's own past
     // CI race, referenced in the task brief this was written against).
-    present_to_gop(&mut bus);
+    present_to_gop(&mut bus, cfg.rotate);
 }
 
 /// The CI boot: a fixed number of instructions per raster line, as fast as
@@ -1340,10 +1371,15 @@ fn run_interactive(
     guest_line: &mut GuestLine,
     total_instructions: &mut u64,
     mut shared: Option<pci::SharedDisplay>,
+    rotate: Turn,
 ) -> BootOutcome {
-    let mut display = interactive::Display::open();
+    let mut display = interactive::Display::open(rotate);
+    if let Some(display) = &display {
+        print_line(&display.describe());
+    }
     let mut input = interactive::Input::open();
     let mut clock = interactive::Clock::new();
+    console_beside_picture(display.is_some());
     paced::start(bus, &clock);
     let mut shown_frame = bus.0.frames();
     let mut last_progress_frame: u64 = 0;
@@ -1357,12 +1393,15 @@ fn run_interactive(
         drain_serial(bus, guest_line);
         match step.exit {
             Exit::Continue => {}
-            Exit::Stopped if cpu.all_masked() => return BootOutcome::CleanHalt,
+            Exit::Stopped if cpu.all_masked() => {
+                console_beside_picture(false);
+                return BootOutcome::CleanHalt;
+            }
             Exit::Stopped => paced::wait(bus, &mut clock),
             Exit::Trap(trap) => cpu.take(bus, trap),
         }
         if let Some(shared) = shared.as_mut() {
-            pass_display(bus, &mut display, shared);
+            pass_display(bus, &mut display, shared, rotate);
         }
 
         if !overlay_was_cleared && !bus.0.overlay() {
@@ -1379,7 +1418,10 @@ fn run_interactive(
         }
         shown_frame = frame;
         if let Some(d) = display.as_mut() {
-            d.present(&bus.0);
+            if CONSOLE_DREW.swap(false, Ordering::Relaxed) {
+                d.picture.redraw();
+            }
+            d.present(&mut bus.0);
         }
         input.poll(&mut bus.0, display.as_ref());
         if frame >= last_progress_frame + BOOT_PROGRESS_EVERY_FRAMES {
@@ -1401,6 +1443,7 @@ fn pass_display(
     bus: &mut Bus,
     display: &mut Option<interactive::Display>,
     shared: &mut pci::SharedDisplay,
+    rotate: Turn,
 ) {
     let request = |bus: &mut Bus| bus.0.pcibridge_mut().and_then(|b| b.display_request());
     let Some(guest) = request(bus) else {
@@ -1414,11 +1457,11 @@ fn pass_display(
         print_line(&format!("display: a driver of the guest's claims {name}"));
         // Its protocol has to be closed before firmware's driver can stop.
         *display = None;
-        DISPLAY_GIVEN.store(shared.console_draws(), Ordering::Relaxed);
+        CONSOLE_QUIET.store(shared.console_draws(), Ordering::Relaxed);
         let given = shared.give();
         if given.is_err() {
-            DISPLAY_GIVEN.store(false, Ordering::Relaxed);
-            *display = interactive::Display::open();
+            *display = interactive::Display::open(rotate);
+            console_beside_picture(display.is_some());
         }
         print_line(&match given {
             Ok(how) => format!("display: {name} is the guest's ({how})"),
@@ -1427,9 +1470,9 @@ fn pass_display(
         given.is_ok()
     } else {
         let back = shared.take_back();
-        *display = interactive::Display::open();
+        *display = interactive::Display::open(rotate);
         let set = display.as_mut().map(|d| d.restore());
-        DISPLAY_GIVEN.store(false, Ordering::Relaxed);
+        console_beside_picture(display.is_some());
         print_line(&match (back, set) {
             (Ok(()), Some(Ok(()))) => format!("display: {name} is the board's again"),
             (back, set) => format!(
@@ -1480,7 +1523,7 @@ fn pci_interrupts(bus: &mut Bus) -> alloc::string::String {
 /// buffer copy (`Vec<BltPixel>`, freed at the end of this function) --
 /// worth it for a single end-of-boot presentation that is not on any hot
 /// path.
-fn present_to_gop(bus: &mut Bus) {
+fn present_to_gop(bus: &mut Bus, rotate: Turn) {
     let handle = match uefi::boot::get_handle_for_protocol::<GraphicsOutput>() {
         Ok(h) => h,
         Err(e) => {
@@ -1490,7 +1533,7 @@ fn present_to_gop(bus: &mut Bus) {
             return;
         }
     };
-    let mut gop: ScopedProtocol<GraphicsOutput> = match uefi::boot::open_protocol_exclusive::<
+    let gop: ScopedProtocol<GraphicsOutput> = match uefi::boot::open_protocol_exclusive::<
         GraphicsOutput,
     >(handle)
     {
@@ -1513,33 +1556,13 @@ fn present_to_gop(bus: &mut Bus) {
         mode.pixel_format()
     ));
 
-    let mut staging = vec![0u32; MAX_WIDTH * MAX_HEIGHT];
-    let mut fb = Framebuffer::new(&mut staging, MAX_WIDTH, MAX_HEIGHT)
-        .expect("staging is sized exactly to MAX_WIDTH * MAX_HEIGHT");
-    Renderer::new().render(&bus.0.chipset, bus.0.chip_ram(), &mut fb);
-
-    let mut host_pixels = vec![0xFF00_0000u32; host_w * host_h]; // opaque black letterbox
-    present::blit_scaled_centered(
-        &mut host_pixels,
-        host_w,
-        host_h,
-        &staging,
-        MAX_WIDTH,
-        MAX_HEIGHT,
-        0xFF00_0000,
-    );
-    let blt_buffer: Vec<BltPixel> = host_pixels.iter().map(|&p| BltPixel::from(p)).collect();
-
-    let factor = present::scale_factor(host_w, host_h, MAX_WIDTH, MAX_HEIGHT);
-    match gop.blt(BltOp::BufferToVideo {
-        buffer: &blt_buffer,
-        src: BltRegion::Full,
-        dest: (0, 0),
-        dims: (host_w, host_h),
-    }) {
-        Ok(()) => print_line(&format!(
-            "display: presented via GOP blt -- host {host_w}x{host_h}, amiga canvas {MAX_WIDTH}x{MAX_HEIGHT} at {factor}x integer scale"
+    let mut display = interactive::Display::on(gop, rotate);
+    display.present(&mut bus.0);
+    match display.panel.failed {
+        None => print_line(&format!(
+            "display: presented via GOP blt -- host {host_w}x{host_h}, amiga canvas {MAX_WIDTH}x{MAX_HEIGHT} at {}x integer scale",
+            display.picture.view().factor()
         )),
-        Err(e) => print_line(&format!("display: GOP blt failed ({e:?})")),
+        Some(e) => print_line(&format!("display: GOP blt failed ({e:?})")),
     }
 }

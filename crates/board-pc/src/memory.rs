@@ -108,6 +108,13 @@ impl Ram {
         None
     }
 
+    /// Memory that only this board touches, from anywhere.
+    pub fn anywhere(&mut self, size: usize) -> Option<&'static mut [u8]> {
+        let base = self.take(size as u64, PAGE, 0..u64::MAX)?;
+        // SAFETY: just taken, and all RAM is mapped there.
+        Some(unsafe { core::slice::from_raw_parts_mut((base + self.direct) as *mut u8, size) })
+    }
+
     /// Give the heap its memory, from anywhere.
     pub fn start_heap(&mut self, size: u64) -> bool {
         let Some(base) = self.take(size, PAGE, 0..u64::MAX) else {

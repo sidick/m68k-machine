@@ -4,7 +4,7 @@
 wired into `MachineBus::with_rtgboard` and `machine-hosted`'s `--rtgboard
 WIDTHxHEIGHT` flag, with the screenshot present path (`crates/machine-hosted/
 src/screenshot.rs`) able to walk this board's VRAM the same way it already
-does Graffity's. **A P96 `.card` driver now exists** at
+does Graffity's. Since 2026-12-28 on both PC boards as well (§6b). **A P96 `.card` driver now exists** at
 `m68k/rtgboard-card/` — disk-loaded and AUTOINIT'd (there is still no
 DiagArea boot ROM; that scope line is unchanged), delivered onto a
 bootable image by `scripts/patch-rtgboard-hdf.sh`. This is verified
@@ -38,7 +38,7 @@ One Zorro III AUTOCONFIG board:
 | `er_Type` | `ERT_ZORROIII` (extended-table code 0 → 16 MB window; no size bits of its own, same as every other Zorro III board here) |
 | `er_Flags` | `ERFF_ZORRO_III \| ERFF_EXTENDED` |
 | `er_InitDiagVec` | `0` — **no DiagArea in this increment.** `ERTF_DIAGVALID` is unset, the same posture `input`'s own first, driver-less increment took. |
-| Window size | 16 MB. The register file occupies the first `0x4C` bytes; VRAM starts at offset `0x100000` (1 MB in) and runs to the end of the window — at most 15 MB reachable through this aperture. The gap between the register file and VRAM is unimplemented board space (reads `0`, writes discarded), room for the register file to grow, the same posture `hostblk::ROM_BASE`'s placement documents. |
+| Window size | 16 MB. The register file occupies the first `0x50` bytes, and the palette `0x400`–`0x7FF`; VRAM starts at offset `0x100000` (1 MB in) and runs to the end of the window — at most 15 MB reachable through this aperture. The gap between the register file and VRAM is unimplemented board space (reads `0`, writes discarded), room for the register file to grow, the same posture `hostblk::ROM_BASE`'s placement documents. |
 
 ## 2. Why no accelerator: the enabling fact this board relies on
 
@@ -74,9 +74,8 @@ two different stories:
   catalog — the boot-time mode, and nothing else.
 
 `machine-hosted --rtgboard WIDTHxHEIGHT` always builds a catalog of one
-size, deliberately, in the format asked for and in `CLUT_8`, whose colours the host applies when it draws: it is the honest shape of what this project's own
-Phase 5 hardware will actually be able to offer, not a menu this host
-doesn't really have. A driver enumerates the catalog with `MODE_COUNT`/
+size, in the format asked for and in `CLUT_8`, whose colours the host applies when it draws. `--rtgboard-format all`
+gives it the catalog that the PC boards have for a display of that size (§6b). A driver enumerates the catalog with `MODE_COUNT`/
 `MODE_INDEX`/`MODE_WIDTH`/`MODE_HEIGHT`/`MODE_FORMAT` (§4) before ever
 attempting `COMMIT`; a `GetCompatibleFormats`/mode-list callback built
 against this contract should report **exactly** the catalog contents, no
@@ -111,6 +110,7 @@ Anything not listed reads `0` and discards writes.
 | `0x40` | `CUR_FB_OFFSET` | u32 | R | the currently applied mode's framebuffer offset |
 | `0x44` | `VRAM_BYTES` | u32 | R | total VRAM attached to this board — **read this, do not hardcode a limit** |
 | `0x48` | `VERSION` | u32 | R | protocol version; `1` for this document. The palette did not change it, as the driver of before refuses any other: the catalog tells |
+| `0x4C` | `OUTPUT` | byte | RW | whose picture the display has while a mode is set: `1` this board's, `0` the chipset's (§6a). `1` after a reset, for drivers from before 2026-12-28. Did not change `VERSION`: on a board without it the write does nothing |
 | `0x400`–`0x7FC` | `PALETTE` | 256 × u32 | RW | the colours of `CLUT_8` (§6), `$00RRGGBB` each. In effect at once, kept across `COMMIT`, black after a reset |
 | `0x100000` onward | VRAM aperture | — | RW | the linear framebuffer itself; the CPU reads and writes pixels here directly, no register indirection |
 
@@ -186,6 +186,35 @@ either side to get subtly wrong. A driver mapping these onto P96's own
 check against a real `Picasso96API.h`, the mapping is a driver
 responsibility this board's protocol does not perform) rather than
 guessing from depth alone.
+
+## 6a. One display for two pictures
+
+The chipset and this board share the machine's display, as a real card does whose monitor cable goes through it. `OUTPUT` is that
+switch. Picasso96 has a call for it, `SetSwitch`: `FALSE` when a screen of the chipset's comes to the front, `TRUE` when one on the
+card does. The driver writes it to `OUTPUT`, and the host then draws what the chipset shows, programs that use the chips
+themselves included. The mode and VRAM stay as they are, so the way back is only the register.
+
+The driver sets it to `0` in `InitCard`. So the boot stays in sight until the first screen opens on the board, and after a reset
+`OUTPUT` is `1` but no mode is set, which is the chipset's picture too.
+
+## 6b. On a PC's display
+
+`board-qemu-q35` in interactive mode and `board-pc` attach the board, as the last one, unless `M68K.CFG` has `rtgboard = no`, there is no display, or
+the display's card is for a driver of the guest's (`display = guest`). It has 15 MB.
+
+- **The catalog** (`rtgboard::Catalog`): the display's own size and that divided by 2, 3 and 4, then 640x480, 800x600, 1024x768, 1280x720, 1280x1024 and
+  1920x1080 as far as they fit; each in `CLUT_8`, `RGB_565` and `BGRX_8888`, as far as VRAM has room. A display of 3840x2160 has its own size
+  with 8 bits only.
+- **Drawing** (`board_cpu::picture`, for both boards): the largest whole factor that fits, in the middle, black around it, as for the chipset's
+  picture. The board notes which 4 KB pieces of VRAM the guest wrote to, and only rows in those are drawn again, 50 times a second at most:
+  a display's memory is slow. A changed mode, colour or `OUTPUT` draws all.
+- **`rotate = 90`, `180`, `270`** turns either picture clockwise, for a panel that is mounted on its side. Picasso96 has nothing for that. The
+  catalog is then for the display as the user sees it: a panel of 800x1280 turned by 90 degrees has 1280x800. The tablet's
+  position is turned back; a mouse's movement needs nothing.
+  Workbench is never narrower than 640: on a display that is, it scrolls.
+- **Pointer** (`input-protocol.md` §16): the fraction is one of the picture, not of the display.
+- **Firmware's console** draws on the same display. On x86 it is silent while a picture is shown, and the log goes to the serial port. On ARM that
+  port is only there through the console, so all is drawn again after a line of the log.
 
 ## 7. Hostile input: what `COMMIT` checks, in order
 
@@ -328,7 +357,7 @@ touches this driver or this register file:
   screen (measured: 21 distinct colours, 13,637/307,200 non-background
   pixels), not a crash or a rejected `COMMIT`. The fix is both halves,
   not either alone: the monitor icon ships `FakeNativeModes` inactive
-  (until the board got a palette, see the end of this section), and
+  (it is inactive again since `SetSwitch` works, §6a), and
   `scripts/patch-rtgboard-hdf.sh` writes `Prefs/Env-Archive/Sys/
   ScreenMode.prefs` pinning Workbench to `DisplayID 0x60001102` (this
   driver's advertised 640x480/16-bit mode) before Workbench ever asks P96
@@ -341,9 +370,8 @@ touches this driver or this register file:
   instance of §6's "close gives a black screen" point, except here it is
   a rejected commit rather than a wrong-but-applied one. The real-ROM
   test above asserts the serial log carries no `"committed: REJECTED"`
-  for exactly this reason. (Since driver 0.3 Workbench opens in the
-  palette mode with that default, see the end of this section; the flag is
-  still what gives it 16 bits.)
+  for exactly this reason. (Since driver 0.4 a format that the catalog lacks
+  is not offered, and a saved mode with it opens on the chipset. `all` has every format.)
 
 **Pointer-and-click combination verified (2026-09-15).** §9's open
 combination — the native `input` card driving a pointer and clicks on a
@@ -373,7 +401,7 @@ a fix, with the driver's serial narration staying clean throughout
 `REJECTED` commits).
 
 **The palette and native screens (2026-12-27).** The driver (0.3) offers 640x480 with a palette if the catalog has it, and the image has
-`FakeNativeModes=Yes`, so PAL and NTSC screens open on that mode. `scripts/test-rtgboard-native-screens.sh` opens four of them and checks the
+`FakeNativeModes=Yes`, so PAL and NTSC screens open on that mode (since 0.4 only with `FAKE_NATIVE=1`, for the image and the test). `scripts/test-rtgboard-native-screens.sh` opens four of them and checks the
 pictures: colours, colours changed after drawing, and Workbench afterwards. What that took beyond the palette:
 
 - **Bitmaps larger than the mode.** For a low resolution screen Picasso96 asks for 640x481, and an interlaced PAL screen has 512 lines. The
@@ -386,6 +414,26 @@ pictures: colours, colours changed after drawing, and Workbench afterwards. What
 - **The driver offers the formats that the catalog has.** Without `RGB_565` in it (`--rtgboard-format rgbx8888`), Workbench opens in the palette
   mode.
 - The old driver works on the new board, and goes on refusing larger bitmaps.
+
+**On a PC's display, and all modes (2026-12-28).** `scripts/test-q35-rtgboard.sh` starts Kickstart 3.2 on the UEFI board with
+1280x800, and Workbench opens on the board at that size with 32 bits. ScreenProbe's PAL screens take the display over and give it back,
+and the pointer is where the tablet points, at three places. The same with `rotate` 90, 180 and 270, on ARM (800x600, also turned by 180), and, without
+the pointer, on `board-pc` from BIOS. No real display yet. What the driver (0.4) does differently, each found by trying it on the hosted runner
+with Picasso96 of `rtg.library` 43:
+
+- **Its modes are its own.** `InitCard` puts a `struct LibResolution` (`settings.h` of the driver kit) for each size of the catalog on
+  `bi->ResolutionsList`, with a `struct ModeInfo` for each depth. No `Devs/Picasso96Settings` is needed, and the user has the modes of the display
+  that is there. Picasso96 calls `SetGC`, `SetPanning` and `SetSwitch` for these. An older note in `amirfb`, that such modes
+  never got those calls, does not hold here.
+- **`BT_Prototype7`** as the board's type: Picasso96 looks up a settings file by the type, and this one has none. A file
+  of another card's that is still on the disk does no harm (tried with Graffity's).
+- **Not `BIF_INTERNALMODESONLY`.** With it Picasso96 takes `FakeNativeModes` for off, without a word.
+- **Display IDs go by the size**, as ScreenMode saves the number: `$60001000` for 640x480, as before, and others from width and height.
+  With an order in the catalog for a number, another display would give a saved one to another size. Picasso96 adds the
+  format: `$000`, `$102` for 16 bits, `$303` for 32.
+- **`SetPanning` comes once before `SetGC`** for a new screen in another format, and again after it. The first is left out, by the format that
+  Picasso96 passes; it would show the new bitmap in the old format.
+- Timings are nominal, as there is no monitor to be driven: the totals are 8 more than the picture.
 
 ## 11. What this increment does not include
 

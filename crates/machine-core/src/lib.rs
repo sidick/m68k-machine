@@ -514,6 +514,9 @@ pub struct MachineBus<'a> {
     /// once [`Self::with_rtgboard`] has registered it -- the same seam
     /// shape as [`Self::mirage_board`]/[`Self::hostblk_board`].
     rtg_board: Option<usize>,
+    /// Where AUTOCONFIG has placed that board and how big it is, kept by [`Self::refresh_windows`]: a
+    /// program draws straight into its memory.
+    rtg_window: Option<(u32, u32)>,
 
     /// The `pcibridge` Zorro III shim (ADR 0005 stage 1, [`pcibridge`]),
     /// when the board layer has attached one via [`Self::with_pcibridge`].
@@ -679,6 +682,7 @@ impl<'a> MachineBus<'a> {
             pktport_board: None,
             rtg: None,
             rtg_board: None,
+            rtg_window: None,
             pcibridge: None,
             pcibridge_board: None,
             pcibridge_window: None,
@@ -730,6 +734,10 @@ impl<'a> MachineBus<'a> {
                 .and_then(|idx| self.autoconfig.placement(idx))
                 .map(|p| (p.base, p.size_bytes)),
         };
+        self.rtg_window = self
+            .rtg_board
+            .and_then(|idx| self.autoconfig.placement(idx))
+            .map(|p| (p.base, p.size_bytes));
         self.pcibridge_window = self
             .pcibridge_board
             .and_then(|idx| self.autoconfig.placement(idx))
@@ -1937,6 +1945,25 @@ impl<'a> MachineBus<'a> {
         None
     }
 
+    /// `N` bytes of the RTG board's memory, for a read of a word or a longword. `None` if `address` is
+    /// elsewhere, its registers included.
+    fn rtg_vram<const N: usize>(&self, address: u32) -> Option<[u8; N]> {
+        let (base, len) = self.rtg_window?;
+        let offset = address.checked_sub(base).filter(|&o| o < len)?;
+        self.rtg.as_ref()?.vram_at(offset, N)?.try_into().ok()
+    }
+
+    /// The same for a write. Whether it is done.
+    fn write_rtg_vram(&mut self, address: u32, bytes: &[u8]) -> bool {
+        let Some((base, len)) = self.rtg_window else {
+            return false;
+        };
+        let Some(offset) = address.checked_sub(base).filter(|&o| o < len) else {
+            return false;
+        };
+        (self.rtg.as_mut()).is_some_and(|dev| dev.write_vram(offset, bytes))
+    }
+
     /// Read one byte. Open-bus addresses return [`OPEN_BUS_BYTE`].
     pub fn read_byte(&mut self, address: u32) -> u8 {
         if let Some((region, off)) = self.fast_region(address) {
@@ -2312,6 +2339,9 @@ impl<'a> MachineBus<'a> {
                 return u16::from_be_bytes([bytes[0], bytes[1]]);
             }
         }
+        if let Some(bytes) = self.rtg_vram(address) {
+            return u16::from_be_bytes(bytes);
+        }
         // `pcibridge`'s BAR aperture, before the byte-decomposition
         // fallback: a naturally-aligned word access becomes ONE width-2
         // backend access rather than two width-1s, the same reason the
@@ -2338,6 +2368,9 @@ impl<'a> MachineBus<'a> {
             if let Some(bytes) = region.get(off..off + 4) {
                 return u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             }
+        }
+        if let Some(bytes) = self.rtg_vram(address) {
+            return u32::from_be_bytes(bytes);
         }
         // Same sized-aperture path as `read_word`, one width-4 backend
         // access instead of four width-1s.
@@ -2368,6 +2401,9 @@ impl<'a> MachineBus<'a> {
         // table at $000000 before clearing OVL.
         if (CHIP_RAM_BASE..CHIP_RAM_END).contains(&address) {
             self.ram.chip_ram[(address - CHIP_RAM_BASE) as usize] = value;
+            return;
+        }
+        if self.write_rtg_vram(address, &[value]) {
             return;
         }
 
@@ -2521,6 +2557,9 @@ impl<'a> MachineBus<'a> {
                 return;
             }
         }
+        if self.write_rtg_vram(address, &value.to_be_bytes()) {
+            return;
+        }
         // `pcibridge`'s BAR aperture, before the byte-decomposition
         // fallback -- see `read_word`'s matching arm for why.
         if let Some(k) = self.pcibridge_sized(address, pci::AccessWidth::W16) {
@@ -2558,6 +2597,9 @@ impl<'a> MachineBus<'a> {
                 slot.copy_from_slice(&value.to_be_bytes());
                 return;
             }
+        }
+        if self.write_rtg_vram(address, &value.to_be_bytes()) {
+            return;
         }
         // Same sized-aperture path as `write_word`, one width-4 backend
         // access instead of decomposing further.

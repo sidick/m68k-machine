@@ -78,6 +78,12 @@ start. That was the only way until 2026-12-28.
 
 Kickstart does not start from the AROS disk: the screen stays dark. It needs the CD, or an AmigaOS disk.
 
+## The display
+
+The Amiga has the graphics board `rtgboard` at the display's own size on all of them (`docs/rtgboard-protocol.md` §6b), unless `rtgboard = no`.
+Its driver and icon are in the drawer `RTGBOARD`, for a Picasso96 that the user has: that cannot be on the image. AROS has no driver for
+it. `rotate = 90`, `180` or `270` turns the picture clockwise, for a panel that is mounted on its side.
+
 ## Installing AmigaOS from the CD
 
 Done once from end to end (2026-12-26): the public image, the AmigaOS 3.2 CD as `AMIGA.ISO`, a blank 4 GB NVMe
