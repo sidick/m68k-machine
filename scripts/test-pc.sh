@@ -11,6 +11,7 @@
 # CASE=keep: as stick, with an NVMe and a SATA disk in the PC that AmigaOS starts from, and internal_disks = no. Not one
 #   byte of them may change. SETTINGS=' ' is the counter-test, and fails.
 # SETTINGS='interrupts = lines' (or others) in M68K.CFG. With that one the interrupts have to come by the PC's lines.
+#   printf's escapes work in it: '# \\0351\ninternal_disks = no' is a file with a letter in Latin-1.
 # KEEP=DIR for the log. TIMEOUT= seconds. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -30,7 +31,7 @@ trap 'stop; [ -z "${KEEP:-}" ] || { mkdir -p "$KEEP"; cp "$LOG" "$KEEP/" || true
 cp nondistribution/m68k-machine.hdf "$HDF"
 printf '%s\n' 'If EXISTS SYS:first' 'Echo >SYS:second here' 'Else' 'Echo >SYS:first here' 'EndIf' >"$TMP/startup"
 "$XDFTOOL" "$HDF" delete S/Startup-Sequence + write "$TMP/startup" S/Startup-Sequence >/dev/null
-printf '%s\n' "$SETTINGS" >"$TMP/M68K.CFG"
+printf '%b\n' "$SETTINGS" >"$TMP/M68K.CFG"
 on_image=none
 [ "$CASE" != stick ] || on_image="$HDF"
 OUT="$IMG" HDF="$on_image" CONFIG="$TMP/M68K.CFG" LIMINE=yes DRIVERS=nondistribution/DRIVERS.ROM \

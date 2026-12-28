@@ -65,7 +65,7 @@ for `disk` counts, so `disk = guest` has to come after `disk = writable`.
 function that is a controller for disks inside the computer: class 01 (SATA, NVMe, RAID, IDE, SCSI) and SD card readers
 (`EcamBackend::is_disk_controller`). It keeps USB, with the stick, keyboard and mouse, so disks on USB are not protected. The host
 then opens no disk but the one it was started from, whatever `disk_from` says; if that one is itself inside the computer, the
-host serves it. A value that is not understood counts as `no`. The log has a line with `internal_disks = no` and the controllers. A function of
+host serves it. A value that is not understood counts as `no`, and so does a file that is no plain text, such as one in UTF-16. The log has a line with `internal_disks = no` and the controllers. A function of
 the same device as a hidden function 0 is hidden with it, so a USB controller there would be lost to the guest. Tried 2026-12-28 in
 QEMU, with an NVMe and a SATA disk that AmigaOS starts from and then writes to: no
 write reached either, on x86 and ARM from UEFI and on x86 from a BIOS; without the setting, disks were written to. Looked at on x86 from UEFI: the

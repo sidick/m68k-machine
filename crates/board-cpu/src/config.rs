@@ -1,12 +1,26 @@
 //! `M68K.CFG`, which the boards read from the volume they are started from: one `key = value`
 //! per line, and comments after `#`. What the keys mean is each board's own.
 
-/// The settings, in their order. A line that is none is left out.
-pub fn settings(text: &str) -> impl Iterator<Item = (&str, &str)> {
-    text.lines().filter_map(|line| {
-        let (key, value) = line.split('#').next()?.split_once('=')?;
-        Some((key.trim(), value.trim()))
-    })
+/// The settings, in their order. A line that is none is left out. Of one in another character set
+/// than UTF-8 only the comment may have such characters: without that it is [`NO_TEXT`].
+pub fn settings(file: &[u8]) -> impl Iterator<Item = (&str, &str)> {
+    file.split(|b| matches!(b, b'\r' | b'\n'))
+        .filter_map(|line| {
+            let Ok(line) = core::str::from_utf8(line.split(|&b| b == b'#').next()?) else {
+                return Some((NO_TEXT, ""));
+            };
+            let (key, value) = line.split_once('=')?;
+            Some((key.trim(), value.trim()))
+        })
+}
+
+/// A key that no board has, so it is named as any other that is unknown.
+pub const NO_TEXT: &str = "(a line that is not UTF-8 text)";
+
+/// Whether a file can be read by [`settings`]. One in UTF-16 cannot: it has a 0 beside each letter.
+/// Nobody knows what such a file asks for, so the board then keeps the internal disks from the guest.
+pub fn is_text(file: &[u8]) -> bool {
+    !file.contains(&0)
 }
 
 /// A value that is yes or no, in any case.
@@ -42,6 +56,20 @@ pub const ISO: &str = "AMIGA.ISO";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_character_of_another_set_costs_no_other_line() {
+        let file = b"# caf\xE9\r\nusb = guest # \xFC\rmodule = \xE9.rom\ninternal_disks = no\n";
+        let all: [_; 3] = {
+            let mut found = settings(file);
+            core::array::from_fn(|_| found.next().unwrap())
+        };
+        assert_eq!(
+            all,
+            [("usb", "guest"), (NO_TEXT, ""), ("internal_disks", "no")]
+        );
+        assert!(is_text(file) && !is_text(b"\xFF\xFEu\0s\0b\0"));
+    }
 
     #[test]
     fn a_value_that_is_not_understood_protects_the_internal_disks() {

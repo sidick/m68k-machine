@@ -121,14 +121,15 @@ impl Config {
                 return cfg;
             }
         };
-        let Ok(text) = core::str::from_utf8(&bytes) else {
-            print_line("M68K.CFG: not UTF-8 text -- defaults");
+        if !config::is_text(&bytes) {
+            print_line("M68K.CFG: no plain text -- defaults, and no disk but the board's own");
+            (cfg.keep_disks, cfg.own_disk) = (true, true);
             return cfg;
-        };
+        }
         let mut use_set = true;
         cfg.iso = Some(String::from(config::ISO));
         cfg.cd = String::from(config::ISO);
-        for (k, v) in config::settings(text) {
+        for (k, v) in config::settings(&bytes) {
             let v = v.to_ascii_lowercase();
             let flag = config::flag(&v);
             match (k, v.as_str(), flag) {

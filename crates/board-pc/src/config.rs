@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use board_cpu::config::{flag, internal_disks, iso, settings, ISO};
+use board_cpu::config::{flag, internal_disks, is_text, iso, settings, ISO};
 
 use crate::{limine, say, warn};
 
@@ -41,13 +41,14 @@ impl Config {
             say!("M68K.CFG: not there, so all is as it comes");
             return c;
         };
-        let Ok(text) = core::str::from_utf8(file) else {
-            warn!("M68K.CFG: NOT used, as it is no text");
+        if !is_text(file) {
+            warn!("M68K.CFG: NOT used, as it is no plain text; the Amiga gets no internal disks");
+            c.keep_disks = true;
             return c;
-        };
+        }
         // What the UEFI board does without such a line.
         let mut disk = "read-only";
-        for (key, value) in settings(text) {
+        for (key, value) in settings(file) {
             say!("M68K.CFG: {key} = {value}");
             let is = |word: &str| value.eq_ignore_ascii_case(word);
             if key == "disk" {
