@@ -190,6 +190,7 @@ pub const LINE_REFRESH_CALLS: u32 = 4;
 const OFF_VENDOR: u16 = 0x00;
 const OFF_COMMAND: u16 = 0x04;
 const OFF_STATUS: u16 = 0x06;
+const OFF_SUBCLASS: u16 = 0x0A;
 const OFF_BASE_CLASS: u16 = 0x0B;
 const OFF_HEADER_TYPE: u16 = 0x0E;
 const OFF_BAR0: u16 = 0x10;
@@ -767,6 +768,14 @@ impl<M: Mmio> EcamBackend<M> {
         }
         self.function_count = kept;
         true
+    }
+
+    /// Whether a function is a controller for disks inside the computer, by its class: SATA, NVMe,
+    /// RAID, IDE and SCSI, and a reader of SD cards, which is what has the eMMC of a small PC. For
+    /// a board that keeps those from the guest. A disk on USB is not among them.
+    pub fn is_disk_controller(&mut self, bdf: Bdf) -> bool {
+        let class = self.cfg_read(bdf, OFF_SUBCLASS, AccessWidth::W16);
+        class >> 8 == 0x01 || class == 0x0805
     }
 
     /// Confine the guest to one bus: every function on any other bus is
@@ -1760,6 +1769,25 @@ mod tests {
         // Its INTx line is the host's: asserted, it does not reach the guest.
         h.borrow_mut().config.get_mut(&(0, 1, 0)).unwrap()[0x06] = 0x08;
         assert_eq!(b.intx_levels(), 0);
+    }
+
+    #[test]
+    fn controllers_of_internal_disks_are_told_by_their_class() {
+        let mut host = Host::default();
+        // SATA, NVMe, RAID (which hides NVMe disks on some laptops), SCSI, SD and eMMC.
+        let disks = [0x0106, 0x0108, 0x0104, 0x0100, 0x0805];
+        // USB, a network card, a base peripheral that is no SD, a display, and one from before classes.
+        let others = [0x0C03, 0x0200, 0x0880, 0x0300, 0x0000];
+        for (at, class) in (0..).zip(disks.into_iter().chain(others)) {
+            host.function(0, at, 0, 0x8086, 1, false);
+            let config = host.config.get_mut(&(0, at, 0)).unwrap();
+            (config[0x0A], config[0x0B]) = (class as u8, (class >> 8) as u8);
+        }
+        let (mut b, _) = backend(host);
+        for at in 0..10 {
+            assert_eq!(b.is_disk_controller(bdf(0, at, 0)), at < 5, "{at}");
+        }
+        assert!(!b.is_disk_controller(bdf(0, 20, 0)), "nothing there");
     }
 
     #[test]

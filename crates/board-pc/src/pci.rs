@@ -339,8 +339,12 @@ fn window(host: &mut Host, gaps: &[MemWindow], kept: &[Bdf]) -> Option<MemWindow
 }
 
 /// The bus for the guest. The error says why there is none. `old_cards` takes every card for one
-/// older than PCI 2.3.
-pub fn guest_bus(messages: irq::Messages, old_cards: bool) -> Result<Host, &'static str> {
+/// older than PCI 2.3. `keep_disks` hides the controllers of internal disks from it.
+pub fn guest_bus(
+    messages: irq::Messages,
+    old_cards: bool,
+    keep_disks: bool,
+) -> Result<Host, &'static str> {
     let in_memory = limine::rsdp()
         .and_then(|rsdp| find_ecam(&Direct, rsdp))
         .filter(|r| r.base.checked_add(r.len()).is_some_and(|end| end <= LOW));
@@ -375,6 +379,24 @@ pub fn guest_bus(messages: irq::Messages, old_cards: bool) -> Result<Host, &'sta
         );
         if !host.hide(b) {
             return Err("the card with the screen could not be hidden");
+        }
+    }
+    if keep_disks {
+        for b in functions(&mut host) {
+            if host.host_config_read(b, 0x0E, AccessWidth::W8) & 0x7F != 0
+                || !host.is_disk_controller(b)
+            {
+                continue;
+            }
+            if !host.hide(b) {
+                return Err("a controller of internal disks could not be hidden");
+            }
+            say!(
+                "PCI: {:02x}:{:02x}.{}: has internal disks, so hidden (internal_disks = no)",
+                b.bus,
+                b.device,
+                b.function
+            );
         }
     }
     host.open_bridges(|b, behind, _| {

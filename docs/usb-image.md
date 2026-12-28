@@ -61,11 +61,19 @@ mouse buttons held) chooses another.
 for only on the stick as well. `disk_from = any` takes a whole Amiga disk in the computer first. In that file the last line
 for `disk` counts, so `disk = guest` has to come after `disk = writable`.
 
-**To keep the Amiga away from them** on a computer with UEFI: `usb = guest` and `disk = guest` turned off and `drivers = no`
-(`vm/README-USB.TXT` has the steps). The controllers are still the Amiga's, but it has no driver for them, and the host looks only for the
-stick's own disk. Tried 2026-12-27 in QEMU, with an NVMe and a SATA disk that AmigaOS starts from and then writes to: no write
-reached either, on x86 and ARM; with the settings as they come, one was written to. The price is that input comes from
-firmware. The keyboard works; the mouse does not in QEMU, whose firmware has no driver for one. An AmigaOS CD does not start either.
+**To keep the Amiga away from them:** `internal_disks = no` in `M68K.CFG`, on both boards. The guest does not see any PCI
+function that is a controller for disks inside the computer: class 01 (SATA, NVMe, RAID, IDE, SCSI) and SD card readers
+(`EcamBackend::is_disk_controller`). It keeps USB, with the stick, keyboard and mouse, so disks on USB are not protected. The host
+then opens no disk but the one it was started from, whatever `disk_from` says; if that one is itself inside the computer, the
+host serves it. A value that is not understood counts as `no`. The log has a line with `internal_disks = no` and the controllers. A function of
+the same device as a hidden function 0 is hidden with it, so a USB controller there would be lost to the guest. Tried 2026-12-28 in
+QEMU, with an NVMe and a SATA disk that AmigaOS starts from and then writes to: no
+write reached either, on x86 and ARM from UEFI and on x86 from a BIOS; without the setting, disks were written to. Looked at on x86 from UEFI: the
+mouse moves, AROS and AmigaOS from `AMIGA.ISO` start, and AmigaOS started from a CD in a drive on USB.
+
+`usb = guest` and `disk = guest` turned off and `drivers = no` does it as well, on a computer with UEFI: the Amiga has no driver for any
+disk, and firmware drives the stick and the keyboard. The mouse did not work in QEMU, whose firmware has no driver for one, and an AmigaOS CD does not
+start. That was the only way until 2026-12-28.
 
 Kickstart does not start from the AROS disk: the screen stays dark. It needs the CD, or an AmigaOS disk.
 
@@ -99,8 +107,8 @@ Not tried: SATA (HDToolBox with `sata.device`), x86, a start from a BIOS, the 3.
   Kickstart starts on x86 and then on ARM from the same file, starts the drivers, and writes to the stick with its own USB driver.
   `CASE=other`: with an Amiga disk of the computer's own and no drivers, the stick's is used and the other has not changed by a byte. With
   `disk_from = any` instead the case fails, as it should. `CASE=ehci`: from a USB 2.0 controller the host serves the disk.
-  `CASE=keep`: the settings that keep the Amiga away from the computer's disks, by QEMU's own count of writes and byte by byte.
-  `CASE=reach` is its counter-test. AROS from the public image was looked at in the same way (x86).
-- `scripts/test-pc.sh`: the same from a BIOS, and more (`docs/boot-without-uefi.md`).
+  `CASE=keep`: `internal_disks = no`, by QEMU's own count of writes to the computer's disks and byte by byte. `CASE=nodrivers`:
+  the same with no drivers. `CASE=reach` is their counter-test.
+- `scripts/test-pc.sh`: the same from a BIOS, `CASE=keep` too, and more (`docs/boot-without-uefi.md`).
 - `IMAGE=FILE scripts/test-iso.sh`: a Kickstart and the AmigaOS CD copied to the public image. With `KICKSTART_ROM=cd` only the CD.
 - CI builds the public one each night: `docs/nightly-images.md`.

@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use board_cpu::config::{flag, iso, settings, ISO};
+use board_cpu::config::{flag, internal_disks, iso, settings, ISO};
 
 use crate::{limine, say, warn};
 
@@ -14,6 +14,8 @@ pub struct Config {
     pub drivers: bool,
     /// `module = NAME`, once for each: drivers besides, or in place of the set's own.
     pub modules: Vec<&'static str>,
+    /// `internal_disks = no`: the controllers of the disks inside the computer are not the guest's.
+    pub keep_disks: bool,
     /// `interrupts = lines`: take every card for one older than PCI 2.3.
     pub old_cards: bool,
     /// `fast_ram = board`: a Zorro board where Kickstart puts it, not at its own address.
@@ -29,6 +31,7 @@ impl Config {
         let mut c = Config {
             drivers: true,
             modules: Vec::new(),
+            keep_disks: false,
             old_cards: false,
             ram_board: false,
             iso: Some(ISO),
@@ -56,6 +59,13 @@ impl Config {
                 "iso" => {
                     c.iso = iso(value);
                     c.cd = c.iso.unwrap_or(c.cd);
+                }
+                "internal_disks" => {
+                    let (guests, understood) = internal_disks(value);
+                    c.keep_disks = !guests;
+                    if !understood {
+                        warn!("    NOT understood, so taken for no");
+                    }
                 }
                 "interrupts" if is("lines") => c.old_cards = true,
                 "interrupts" if is("best") => c.old_cards = false,
@@ -85,9 +95,12 @@ impl Config {
             }
         }
         if !disk.eq_ignore_ascii_case("guest") {
-            warn!(
-                "M68K.CFG: disk = {disk}: NOT done, the Amiga has ALL DISKS and can write to them"
-            );
+            let has = if c.keep_disks {
+                "all disks on USB"
+            } else {
+                "ALL DISKS"
+            };
+            warn!("M68K.CFG: disk = {disk}: NOT done, the Amiga has {has} and can write to them");
         }
         c
     }
