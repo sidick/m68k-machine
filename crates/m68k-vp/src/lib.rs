@@ -21,7 +21,7 @@ pub mod mem;
 mod mmu;
 pub mod passes;
 
-pub use bus::VpBus;
+pub use bus::{HostPage, VpBus};
 pub use cpu::{CpuState, VpCpu};
 pub use interp::{BlockCache, BlockSlot, VpCore, VpExit, VpRunResult};
 pub use ir::IrInstr;

@@ -11,11 +11,20 @@
 //! (CLAUDE.md's device-ledger convention, extended here to the memory
 //! model per docs/cpu-core-proposal.md §4.6's "no allocator" no_std rule).
 
+use core::marker::PhantomData;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::bus::{HostPage, PAGE_SIZE};
+
 /// A flat, byte-addressable guest address space over a borrowed,
 /// power-of-two-sized buffer.
 pub struct VpMemory<'a> {
-    buf: &'a mut [u8],
+    /// Not a reference: the core has pointers into it.
+    buf: NonNull<[u8]>,
+    borrowed: PhantomData<&'a mut [u8]>,
     mask: u32,
+    generation: u64,
 }
 
 impl<'a> VpMemory<'a> {
@@ -36,7 +45,19 @@ impl<'a> VpMemory<'a> {
             "VpMemory backing buffer must fit in a 32-bit address space"
         );
         let mask = (buf.len() - 1) as u32;
-        Self { buf, mask }
+        static LAST: AtomicU64 = AtomicU64::new(1 << 63);
+        Self {
+            buf: NonNull::from(buf),
+            borrowed: PhantomData,
+            mask,
+            generation: LAST.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    fn buf(&mut self) -> &mut [u8] {
+        // SAFETY: borrowed for `'a`, and the core does not run while this reference lives.
+        unsafe { self.buf.as_mut() }
     }
 
     #[inline]
@@ -49,19 +70,19 @@ impl<'a> VpMemory<'a> {
     pub fn load(&mut self, addr: u32, data: &[u8]) {
         for (offset, byte) in data.iter().copied().enumerate() {
             let i = self.idx(addr.wrapping_add(offset as u32));
-            self.buf[i] = byte;
+            self.buf()[i] = byte;
         }
     }
 
     #[inline]
     pub fn read_u8(&self, addr: u32) -> u8 {
-        self.buf[self.idx(addr)]
+        self.as_slice()[self.idx(addr)]
     }
 
     #[inline]
     pub fn write_u8(&mut self, addr: u32, value: u8) {
         let i = self.idx(addr);
-        self.buf[i] = value;
+        self.buf()[i] = value;
     }
 
     #[inline]
@@ -94,8 +115,10 @@ impl<'a> VpMemory<'a> {
     /// Borrow the complete backing buffer, for the differential
     /// byte-for-byte comparison against `LinearMemoryBus::as_slice`
     /// (docs/cpu-core-poc-results.md's correctness gate 2).
+    #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        self.buf
+        // SAFETY: as in `buf`.
+        unsafe { self.buf.as_ref() }
     }
 }
 
@@ -123,5 +146,19 @@ impl crate::bus::VpBus for VpMemory<'_> {
     #[inline]
     fn write32(&mut self, addr: u32, value: u32) {
         self.write_u32(addr, value);
+    }
+    fn lend_page(&mut self, addr: u32) -> Option<HostPage> {
+        if self.buf.len() < PAGE_SIZE {
+            return None;
+        }
+        // SAFETY: the length is a power of two, so a page that starts within it is all there. The generation is
+        // this memory's alone.
+        unsafe {
+            let page = self.idx(addr & !(PAGE_SIZE as u32 - 1));
+            Some(HostPage::new(self.buf.cast::<u8>().add(page), true))
+        }
+    }
+    fn map_generation(&self) -> u64 {
+        self.generation
     }
 }

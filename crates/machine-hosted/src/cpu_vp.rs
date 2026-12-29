@@ -3,7 +3,9 @@
 
 use m68k::AddressBus;
 use m68k_vp::cpu::{VEC_ALINE, VEC_FLINE, VEC_ILLEGAL, VEC_TRAP};
-use m68k_vp::{BlockCache, BlockSlot, IrInstr, VpBus, VpCore, VpCpu, VpExit, VpRunResult};
+use m68k_vp::{
+    BlockCache, BlockSlot, HostPage, IrInstr, VpBus, VpCore, VpCpu, VpExit, VpRunResult,
+};
 
 use crate::bus::Bus;
 use crate::cli::CpuModel;
@@ -55,6 +57,17 @@ impl VpBus for Bus<'_> {
     }
     fn reset_devices(&mut self) {
         self.reset(machine_core::MachineBus::reset_devices);
+    }
+    /// Through the direct map, so not when that is off: something wants to see each access then.
+    fn lend_page(&mut self, addr: u32) -> Option<HostPage> {
+        let page = self.5.as_ref()?.lend_page(addr)?;
+        // SAFETY: the pages of the reservation are there until the map is dropped or its generation, which is
+        // never used again, changes. Only this thread writes to them, and not while the CPU runs.
+        Some(unsafe { HostPage::new(page.memory, page.writable) })
+    }
+    #[inline(always)]
+    fn map_generation(&self) -> u64 {
+        self.5.as_ref().map_or(0, |map| map.generation())
     }
     #[inline]
     fn take_boundary_request(&mut self) -> bool {
@@ -145,7 +158,7 @@ impl HookCpu for VpGuest {
         self.core.cpu.r[index]
     }
     fn int_mask(&self) -> u32 {
-        HookCpu::int_mask(&self.core.cpu)
+        HookCpu::int_mask(self.core.cpu)
     }
     fn set_irq(&mut self, level: u8) {
         self.core.cpu.set_irq(level);
@@ -181,7 +194,7 @@ impl GuestCpu for VpGuest {
             vec![IrInstr::EMPTY; OPS].leak(),
         );
         VpGuest {
-            core: VpCore::new(cache),
+            core: VpCore::new(Box::leak(Box::new(VpCpu::new())), cache),
             retired: 0,
             pending_ipl: None,
         }
@@ -296,7 +309,7 @@ mod tests {
         guest.set_cpu_model(CpuModel::M68040);
         guest.set_mmu(true);
         guest.reset(&mut bus);
-        set_up(&mut guest.core.cpu);
+        set_up(guest.core.cpu);
         let r = guest.run_for_cycles(&mut bus, steps);
         (guest, r.exit)
     }

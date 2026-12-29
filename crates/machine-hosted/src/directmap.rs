@@ -136,6 +136,7 @@
 
 use std::ptr::NonNull;
 
+use machine_core::ram::{Page, PAGE_SIZE};
 use machine_core::{
     autoconfig, rom as rom_module, MachineBus, CHIP_RAM_BASE, CHIP_RAM_END, CHIP_RAM_SIZE,
     CIA_BASE, CIA_END, CUSTOM_BASE, OVERLAY_END, ROM_BASE, ROM_WINDOW_SIZE,
@@ -562,6 +563,8 @@ pub struct DirectMap {
     fast_alias: Option<(u32, u32)>,
     rom_is_full_window: bool,
     fingerprint: Fingerprint,
+    /// See [`Self::generation`].
+    generation: u64,
 }
 
 // SAFETY: single-threaded use only (module docs, condition 1); the raw
@@ -618,6 +621,7 @@ impl DirectMap {
             // does the first rebuild unconditionally by construction
             // (see its own doc comment), so what this starts as does
             // not matter.
+            generation: machine_core::ram::new_generation(),
             fingerprint: Fingerprint {
                 overlay: false,
                 placements: [None; autoconfig::MAX_BOARDS],
@@ -748,6 +752,27 @@ impl DirectMap {
         }
         self.rebuild(bus);
         self.fingerprint = fp;
+        self.generation = machine_core::ram::new_generation();
+    }
+
+    /// Changes whenever the pages do. No other map has or had the same.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The page with `addr` in it, if it is RAM or ROM: there until [`Self::generation`] changes.
+    pub fn lend_page(&self, addr: u32) -> Option<Page> {
+        let writable = match self.page_type(addr) {
+            PageType::Ram => true,
+            PageType::Rom => false,
+            PageType::Io | PageType::OpenBus => return None,
+        };
+        let page = self.reservation_ptr(addr & !(PAGE_SIZE as u32 - 1));
+        Some(Page {
+            memory: NonNull::new(page)?,
+            writable,
+        })
     }
 
     /// Map fast RAM where it is now, and take away where it was.

@@ -71,6 +71,7 @@ pub mod pcibridge;
 pub mod pcidirect;
 pub mod pktport;
 pub mod ppc;
+pub mod ram;
 pub mod render;
 pub mod rom;
 pub mod rtgboard;
@@ -88,6 +89,7 @@ use input::NativeInput;
 use mirage::Mirage;
 use pcibridge::PciBridge;
 use pktport::Pktport;
+use ram::Ram;
 use rtgboard::{ModeDescriptor, RtgBoard};
 
 /// Size in bytes of the chip RAM region, `$000000`-`$1FFFFF` (2 MB).
@@ -248,11 +250,11 @@ pub trait GuestMemory {
 /// `machine-hosted`'s `screenshot.rs`/`introspect.rs`/`pktvol.rs` — all
 /// of which just want "is this a RAM address" — need no change.
 pub struct GuestRam<'a> {
-    chip_ram: &'a mut [u8; CHIP_RAM_SIZE],
+    chip_ram: Ram<'a, [u8; CHIP_RAM_SIZE]>,
     /// Fast RAM (`fastram`), when the board layer has attached some via
     /// [`MachineBus::with_fast_ram`]. See that method's doc comment for
     /// why a machine with none attached is completely unaffected.
-    fast_ram: Option<&'a mut [u8]>,
+    fast_ram: Option<Ram<'a, [u8]>>,
     /// AUTOCONFIG chain index fast RAM's single board landed at, once
     /// [`MachineBus::with_fast_ram`] has registered it.
     fast_ram_board: Option<usize>,
@@ -286,7 +288,7 @@ pub struct GuestRam<'a> {
 impl<'a> GuestRam<'a> {
     fn new(chip_ram: &'a mut [u8; CHIP_RAM_SIZE]) -> Self {
         Self {
-            chip_ram,
+            chip_ram: Ram::new(chip_ram),
             fast_ram: None,
             fast_ram_board: None,
             fast_ram_at: None,
@@ -602,6 +604,8 @@ pub struct MachineBus<'a> {
     /// instrumenting them would cost every guest memory write a
     /// `pending_level()` call for no observable benefit.
     boundary_request: bool,
+    /// See [`Self::map_generation`].
+    map_generation: u64,
 
     /// For [`Self::prefetched_word`]: where fast RAM was before RESET, and whether the
     /// ROM overlay was mapped.
@@ -705,6 +709,7 @@ impl<'a> MachineBus<'a> {
             // than duplicated here.
             next_event_clocks: 1,
             boundary_request: false,
+            map_generation: ram::new_generation(),
             before_reset: None,
         };
         bus.recompute_next_event();
@@ -722,6 +727,7 @@ impl<'a> MachineBus<'a> {
     /// than threading a generation counter through `AutoConfig`, keeps
     /// the cache exactly as fresh as the placement it mirrors.
     fn refresh_windows(&mut self) {
+        self.map_generation = ram::new_generation();
         self.ram.fast_ram_clash = None;
         self.ram.fast_window = match (self.ram.fast_ram_at, self.ram.fast_ram.as_deref()) {
             (Some(base), Some(mem)) => {
@@ -890,7 +896,7 @@ impl<'a> MachineBus<'a> {
         self.ram.fast_ram_board = self
             .autoconfig
             .add_board(fastram::autoconfig_board_spec(mem.len() as u32));
-        self.ram.fast_ram = Some(mem);
+        self.ram.fast_ram = Some(Ram::new(mem));
         // Not yet placed (that happens later, through a guest AUTOCONFIG
         // write) so this is a no-op today, but keeps `fast_window` in
         // sync with `fast_ram_board` at every mutation site rather than
@@ -917,7 +923,7 @@ impl<'a> MachineBus<'a> {
         );
         assert!(self.ram.fast_ram.is_none(), "fast RAM attached twice");
         self.ram.fast_ram_at = Some(base);
-        self.ram.fast_ram = Some(mem);
+        self.ram.fast_ram = Some(Ram::new(mem));
         self.refresh_windows();
         self
     }
@@ -1513,7 +1519,7 @@ impl<'a> MachineBus<'a> {
         self.cia_b.reset();
         self.blitter = Blitter::new();
         self.floppy = FloppyDrive::new(self.floppy.presence());
-        self.overlay = true;
+        self.set_overlay(true);
         self.recompute_next_event();
         // No `boundary_request`: the CPU has the next instruction already, and must run
         // it before it looks for more (`docs/warm-reset.md`).
@@ -1999,6 +2005,58 @@ impl<'a> MachineBus<'a> {
         None
     }
 
+    fn set_overlay(&mut self, on: bool) {
+        if self.overlay != on {
+            self.overlay = on;
+            self.map_generation = ram::new_generation();
+        }
+    }
+
+    /// Says which memory map this is: it changes whenever a page that [`Self::lend_page`] lent may no longer be what
+    /// is at its address. No two maps have the same one, not even of two machines.
+    #[inline]
+    pub fn map_generation(&self) -> u64 {
+        self.map_generation
+    }
+
+    /// The page of the guest's memory that has `address` in it, for the CPU core to use without asking again until
+    /// [`Self::map_generation`] changes. Only what an access through the bus would find there with no device
+    /// noticing: chip RAM, fast RAM, and ROM to read. `None` for all else, and for a page that is not all there.
+    pub fn lend_page(&self, address: u32) -> Option<ram::Page> {
+        let address = address & !(ram::PAGE_SIZE as u32 - 1);
+        if (CHIP_RAM_BASE..CHIP_RAM_END).contains(&address) {
+            if self.overlay && address < OVERLAY_END {
+                return None; // reads and writes go to different places
+            }
+            let memory = self.ram.chip_ram.page((address - CHIP_RAM_BASE) as usize)?;
+            return Some(ram::Page {
+                memory,
+                writable: true,
+            });
+        }
+        if let Some((base, len)) = self.ram.fast_window {
+            let page = ram::PAGE_SIZE as u32;
+            if address >= base && address - base < len {
+                let offset = address - base;
+                let whole = offset.checked_add(page).is_some_and(|end| end <= len);
+                let memory = self.ram.fast_ram.as_ref()?.page(offset as usize);
+                return memory.filter(|_| whole).map(|memory| ram::Page {
+                    memory,
+                    writable: true,
+                });
+            }
+        }
+        if self.rom.len() == ROM_WINDOW_SIZE && (ROM_BASE..ROM_END).contains(&address) {
+            let offset = (address - ROM_BASE) as usize;
+            let page = self.rom.get(offset..offset + ram::PAGE_SIZE)?;
+            return Some(ram::Page {
+                memory: core::ptr::NonNull::from(page).cast(),
+                writable: false,
+            });
+        }
+        None
+    }
+
     /// `N` bytes of the RTG board's memory, for a read of a word or a longword. `None` if `address` is
     /// elsewhere, its registers included.
     fn rtg_vram<const N: usize>(&self, address: u32) -> Option<[u8; N]> {
@@ -2274,7 +2332,7 @@ impl<'a> MachineBus<'a> {
             self.cia_a.write(reg, value);
             // PRA bit 0 drives the ROM overlay; re-read it after every
             // CIA-A write rather than special-casing the register.
-            self.overlay = self.cia_a.ovl_asserted();
+            self.set_overlay(self.cia_a.ovl_asserted());
         } else {
             // Capture PRB's value before the write so the floppy model
             // can edge-detect SELECT/MOTOR/STEP transitions between old
@@ -2373,7 +2431,7 @@ impl<'a> MachineBus<'a> {
         // second, necessary recording point), so it needs its own
         // handle into the same log.
         let log = self.ram.write_log.as_mut();
-        if self.blitter.execute_logged(self.ram.chip_ram, log) {
+        if self.blitter.execute_logged(&mut self.ram.chip_ram, log) {
             self.chipset.raise_int(chipset::intbit::BLIT);
         }
     }
@@ -6134,5 +6192,51 @@ mod tests {
             !bus.take_boundary_request(),
             "chip RAM writes must never request a boundary"
         );
+    }
+
+    #[test]
+    fn ram_and_rom_are_lent_until_the_map_changes() {
+        use crate::autoconfig::{ec, AUTOCONFIG_BASE};
+        let mut ram = boxed_chip_ram();
+        let mut rom = std::vec![0u8; ROM_WINDOW_SIZE];
+        rom[0x1234] = 42;
+        let mut fast = std::vec![0u8; 16 * 1024 * 1024];
+        let mut bus = MachineBus::new(&mut ram, &rom).with_fast_ram(&mut fast);
+        let read = |page: ram::Page, offset: usize| {
+            // SAFETY: just lent, and the bus is not in use.
+            unsafe { page.memory.add(offset).read() }
+        };
+
+        assert_eq!(bus.lend_page(0x100), None, "the overlay is on");
+        let page = bus.lend_page(ROM_BASE + 0x1234).unwrap();
+        assert!(!page.writable);
+        assert_eq!(read(page, 0x234), 42);
+        assert_eq!(bus.lend_page(CIA_BASE), None);
+        assert_eq!(bus.lend_page(CUSTOM_BASE), None);
+
+        let before = bus.map_generation();
+        bus.write_byte(0x00BF_E001, 0); // the overlay goes
+        assert_ne!(bus.map_generation(), before);
+        bus.write_byte(0x1005, 7);
+        let page = bus.lend_page(0x1FFF).unwrap();
+        assert!(page.writable);
+        assert_eq!(read(page, 5), 7);
+        let same = bus.map_generation();
+        bus.write_byte(0x00BF_E001, 0);
+        assert_eq!(bus.map_generation(), same, "nothing changed");
+
+        assert_eq!(bus.lend_page(0x4000_0000), None);
+        bus.write_byte(AUTOCONFIG_BASE + ec::Z3_BASEADDRESS, 0x40);
+        bus.write_byte(AUTOCONFIG_BASE + ec::Z3_BASEADDRESS + 1, 0);
+        assert_ne!(bus.map_generation(), same);
+        let base = bus.fast_ram_window().unwrap().0;
+        bus.write_byte(base + 0x2003, 9);
+        assert_eq!(read(bus.lend_page(base + 0x2000).unwrap(), 3), 9);
+
+        let placed = bus.map_generation();
+        bus.reset_devices();
+        assert_ne!(bus.map_generation(), placed);
+        assert_eq!(bus.lend_page(base + 0x2000), None);
+        assert_eq!(bus.lend_page(0x1000), None);
     }
 }

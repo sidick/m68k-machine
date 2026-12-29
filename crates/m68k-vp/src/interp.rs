@@ -323,7 +323,8 @@ pub struct VpRunResult {
 }
 
 pub struct VpCore<'a> {
-    pub cpu: VpCpu,
+    /// Borrowed, as some 15 KB is much for the stack that a PC's firmware gives.
+    pub cpu: &'a mut VpCpu,
     pub cache: BlockCache<'a>,
 }
 
@@ -334,11 +335,8 @@ pub(crate) enum Flow {
 }
 
 impl<'a> VpCore<'a> {
-    pub fn new(cache: BlockCache<'a>) -> Self {
-        VpCore {
-            cpu: VpCpu::new(),
-            cache,
-        }
+    pub fn new(cpu: &'a mut VpCpu, cache: BlockCache<'a>) -> Self {
+        VpCore { cpu, cache }
     }
 
     pub fn flush_cache(&mut self) {
@@ -348,6 +346,7 @@ impl<'a> VpCore<'a> {
     /// Run whole blocks until at least `budget` instructions have retired.
     /// `watch` addresses are checked before the block starting there runs.
     pub fn run<B: VpBus>(&mut self, bus: &mut B, budget: u32, watch: &[u32]) -> VpRunResult {
+        self.cpu.mmu.see_map(bus.map_generation());
         let mut counted = 0;
         let r = self.run_blocks(bus, budget, watch, &mut counted);
         self.cache.ran(r.instructions - counted);
@@ -569,7 +568,7 @@ impl<'a> VpCore<'a> {
             if self.cpu.pc & 1 != 0 {
                 self.address_error(bus);
                 n += 1;
-                if !hook(&mut self.cpu, bus) || bus.take_boundary_request() {
+                if !hook(self.cpu, bus) || bus.take_boundary_request() {
                     return VpRunResult {
                         instructions: n,
                         exit: VpExit::BoundaryRequested,
@@ -582,6 +581,8 @@ impl<'a> VpCore<'a> {
             let mut undo = if on { Undo::new(cpu) } else { Undo::NONE };
             let block = if on {
                 let (sup, pc, sp) = (cpu.supervisor(), cpu.pc, cpu.r[15]);
+                // The hook has the bus as well.
+                cpu.mmu.see_map(bus.map_generation());
                 cpu.mmu.begin_instruction(sup, pc, sp);
                 let mut t = MmuBus {
                     bus,
@@ -679,6 +680,7 @@ impl<'a> VpCore<'a> {
                 }
                 if on {
                     undo = Undo::new(cpu);
+                    cpu.mmu.see_map(bus.map_generation());
                     let (sup, pc, sp) = (cpu.supervisor(), cpu.pc, cpu.r[15]);
                     cpu.mmu.begin_instruction(sup, pc, sp);
                 }

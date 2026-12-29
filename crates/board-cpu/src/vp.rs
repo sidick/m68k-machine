@@ -3,7 +3,7 @@
 use core::mem::MaybeUninit;
 
 use m68k_vp::cpu::{VEC_ALINE, VEC_FLINE, VEC_ILLEGAL, VEC_TRAP};
-use m68k_vp::{BlockCache, BlockSlot, IrInstr, VpBus, VpCore, VpExit};
+use m68k_vp::{BlockCache, BlockSlot, HostPage, IrInstr, VpBus, VpCore, VpCpu, VpExit};
 
 use machine_core::MachineBus;
 
@@ -37,6 +37,18 @@ impl VpBus for Bus<'_> {
     fn reset_devices(&mut self) {
         self.reset(MachineBus::reset_devices);
     }
+    fn lend_page(&mut self, addr: u32) -> Option<HostPage> {
+        let page = self.0.lend_page(addr)?;
+        // SAFETY: `MachineBus` lends whole pages of what it borrows for longer than it lives, says so with a number
+        // that is never used again, and has no reference to them while the CPU runs. (A PC's disk or
+        // network card may write there meanwhile, as it does on any computer: a driver waits for it to say
+        // that it is done.)
+        Some(unsafe { HostPage::new(page.memory, page.writable) })
+    }
+    #[inline(always)]
+    fn map_generation(&self) -> u64 {
+        self.0.map_generation()
+    }
     #[inline]
     fn take_boundary_request(&mut self) -> bool {
         self.boundary_request()
@@ -54,9 +66,10 @@ const CLOCKS_PER_LINE: u32 =
 const SLOTS: usize = 8 * 1024;
 const OPS: usize = 256 * 1024;
 
-/// Too large for a stack: make it a `static`. Uninitialised, so that costs
+/// Too large for a stack, the CPU's own state included: make it a `static`. Uninitialised, so that costs
 /// the image nothing.
 pub struct Storage {
+    cpu: MaybeUninit<VpCpu>,
     slots: [MaybeUninit<BlockSlot>; SLOTS],
     ops: [MaybeUninit<IrInstr>; OPS],
 }
@@ -65,6 +78,7 @@ impl Storage {
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
         Storage {
+            cpu: MaybeUninit::uninit(),
             slots: [const { MaybeUninit::uninit() }; SLOTS],
             ops: [const { MaybeUninit::uninit() }; OPS],
         }
@@ -80,6 +94,16 @@ fn fill<T: Copy>(storage: &mut [MaybeUninit<T>], value: T) -> &mut [T] {
     unsafe { &mut *(storage as *mut [MaybeUninit<T>] as *mut [T]) }
 }
 
+/// Copied from the image, and never on the stack: a debug build of the UEFI board has a few KB of that left here.
+fn start(cpu: &mut MaybeUninit<VpCpu>) -> &mut VpCpu {
+    const NEW: &VpCpu = &VpCpu::new();
+    // SAFETY: `cpu` has room for one, and `VpCpu` owns nothing, so a copy of its bytes is a second one.
+    unsafe {
+        cpu.as_mut_ptr().copy_from_nonoverlapping(NEW, 1);
+        cpu.assume_init_mut()
+    }
+}
+
 pub struct Cpu<'a> {
     core: VpCore<'a>,
     /// Clocks owed to the machine, in units of 1/INSTRUCTIONS_PER_LINE.
@@ -92,7 +116,7 @@ impl<'a> Cpu<'a> {
     pub fn new(storage: &'a mut Storage) -> Self {
         let slots = fill(&mut storage.slots, BlockSlot::EMPTY);
         let ops = fill(&mut storage.ops, IrInstr::EMPTY);
-        let mut core = VpCore::new(BlockCache::new(slots, ops));
+        let core = VpCore::new(start(&mut storage.cpu), BlockCache::new(slots, ops));
         core.cpu.set_mmu_present(true);
         Cpu { core, owed: 0 }
     }

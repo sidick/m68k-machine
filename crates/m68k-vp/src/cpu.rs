@@ -210,6 +210,7 @@ impl VpCpu {
         if !self.mmu.on {
             return plain(cpu, bus);
         }
+        self.mmu.see_map(bus.map_generation());
         self.mmu.begin(cpu.supervisor());
         let mut t = MmuBus {
             bus,

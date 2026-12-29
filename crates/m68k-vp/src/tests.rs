@@ -88,7 +88,7 @@ fn new_vp_mem(buf: &mut [u8]) -> VpMemory<'_> {
 }
 
 fn prepare_vp(core: &mut VpCore, kernel: &KernelMeta, iterations: u32) {
-    core.cpu = crate::VpCpu::new();
+    *core.cpu = crate::VpCpu::new();
     core.cpu.cacr = crate::cpu::CACR_IE;
     core.cpu.flush_pending = true;
     core.cpu.pc = kernel.entry;
@@ -610,4 +610,161 @@ fn a_traced_reset_is_traced_before_the_next_instruction() {
     assert!(mem.1);
     assert_eq!(core.cpu.r[0], 0, "MOVEQ has not run");
     assert_eq!(core.cpu.pc, 0xA04);
+}
+
+/// Two memories at one address, and a write to `SWITCH` changes over, as AUTOCONFIG and the overlay do. The
+/// bus counts the accesses that the core did not do itself.
+struct Switched<'a> {
+    memories: [VpMemory<'a>; 2],
+    now: usize,
+    /// Going to ROM's page: it may be read, and writes come here to be dropped.
+    rom: u32,
+    data: std::vec::Vec<u32>,
+}
+
+const SWITCH: u32 = 0x9000;
+
+impl Switched<'_> {
+    fn write(&mut self, addr: u32, bytes: &[u8]) {
+        self.data.push(addr);
+        if addr == SWITCH {
+            self.now ^= 1;
+        } else if addr & !0xFFF != self.rom {
+            self.memories[self.now].load(addr, bytes);
+        }
+    }
+}
+
+impl crate::VpBus for Switched<'_> {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.data.push(addr);
+        self.memories[self.now].read_u8(addr)
+    }
+    fn read16(&mut self, addr: u32) -> u16 {
+        self.data.push(addr);
+        self.memories[self.now].read_u16(addr)
+    }
+    fn read32(&mut self, addr: u32) -> u32 {
+        self.data.push(addr);
+        self.memories[self.now].read_u32(addr)
+    }
+    fn fetch16(&mut self, addr: u32) -> u16 {
+        self.memories[0].read_u16(addr)
+    }
+    fn write8(&mut self, addr: u32, v: u8) {
+        self.write(addr, &[v]);
+    }
+    fn write16(&mut self, addr: u32, v: u16) {
+        self.write(addr, &v.to_be_bytes());
+    }
+    fn write32(&mut self, addr: u32, v: u32) {
+        self.write(addr, &v.to_be_bytes());
+    }
+    fn lend_page(&mut self, addr: u32) -> Option<crate::HostPage> {
+        if addr & !0xFFF == SWITCH {
+            return None;
+        }
+        let mut page = self.memories[self.now].lend_page(addr)?;
+        if addr & !0xFFF == self.rom {
+            page.write = None;
+        }
+        Some(page)
+    }
+    fn map_generation(&self) -> u64 {
+        self.memories[self.now].map_generation()
+    }
+}
+
+fn mapped(core: &mut VpCore) {
+    core.cpu.set_mmu_present(true);
+    core.cpu.tc = 0x8000;
+    // All addresses are what they are, for data and for code.
+    core.cpu.ttr = [0x00FF_C000; 4];
+    core.cpu.mmu_pending = true;
+}
+
+#[test]
+fn a_page_goes_back_when_the_memory_map_changes() {
+    // MOVE.L (A0),D0; MOVE.L D7,(A0); MOVE.W D7,(A1); MOVE.L (A0),D1; MOVE.L D7,4(A0); STOP #$2700
+    let code = [
+        0x2010u16, 0x2087, 0x3287, 0x2210, 0x2147, 0x0004, 0x4E72, 0x2700,
+    ];
+    for hooked in [false, true] {
+        let mut buf = [std::vec![0u8; 0x10000], std::vec![0u8; 0x10000]];
+        for (i, w) in code.iter().enumerate() {
+            buf[0][i * 2..][..2].copy_from_slice(&w.to_be_bytes());
+        }
+        buf[0][0x2000..0x2004].copy_from_slice(&[1; 4]);
+        buf[1][0x2000..0x2004].copy_from_slice(&[2; 4]);
+        let [a, b] = &mut buf;
+        let mut bus = Switched {
+            memories: [VpMemory::new(a), VpMemory::new(b)],
+            now: 0,
+            rom: 1,
+            data: std::vec::Vec::new(),
+        };
+        let mut store = Storage::new();
+        let mut core = store.core();
+        mapped(&mut core);
+        core.cpu.r[7] = 0x7777_7777;
+        core.cpu.r[8] = 0x2000;
+        core.cpu.r[9] = SWITCH;
+        if hooked {
+            core.run_hooked(&mut bus, 100, |_, _| true);
+        } else {
+            core.run(&mut bus, 100, &[]);
+        }
+        assert_eq!(core.cpu.r[..2], [0x0101_0101, 0x0202_0202], "{hooked}");
+        // The first of each page is a search and goes to the bus, whose first page is then lent.
+        assert_eq!(bus.data, [0x2000, SWITCH, 0x2000], "{hooked}");
+        assert_eq!(
+            buf[0][0x2000..0x2008],
+            [7, 7, 7, 7, 0, 0, 0, 0].map(|v| v * 0x11)
+        );
+        assert_eq!(buf[1][0x2000..0x2008], [2, 2, 2, 2, 0x77, 0x77, 0x77, 0x77]);
+    }
+}
+
+#[test]
+fn a_page_lent_to_read_is_not_written() {
+    // MOVE.L (A0),D0; MOVE.L D7,(A0); MOVE.L (A0),D1; STOP #$2700
+    let code = [0x2010u16, 0x2087, 0x2210, 0x4E72, 0x2700];
+    let mut buf = std::vec![0u8; 0x10000];
+    for (i, w) in code.iter().enumerate() {
+        buf[i * 2..][..2].copy_from_slice(&w.to_be_bytes());
+    }
+    let mut other = std::vec![0u8; 0x10000];
+    let mut bus = Switched {
+        memories: [VpMemory::new(&mut buf), VpMemory::new(&mut other)],
+        now: 0,
+        rom: 0x2000,
+        data: std::vec::Vec::new(),
+    };
+    let mut store = Storage::new();
+    let mut core = store.core();
+    mapped(&mut core);
+    core.cpu.r[7] = 0x7777_7777;
+    core.cpu.r[8] = 0x2000;
+    core.run(&mut bus, 100, &[]);
+    assert_eq!(core.cpu.r[1], 0);
+    assert_eq!(bus.data, [0x2000, 0x2000], "a read, then the write");
+}
+
+/// Pages of the first memory must not serve the second, though the core and the addresses are the same.
+#[test]
+fn a_core_that_is_given_another_bus_forgets_the_first_ones_pages() {
+    let mut store = Storage::new();
+    let mut core = store.core();
+    mapped(&mut core);
+    for value in [1u8, 2] {
+        // MOVE.L (A0),D0 twice; STOP #$2700
+        let mut buf = std::vec![0u8; 0x4000];
+        buf[..8].copy_from_slice(&[0x20, 0x10, 0x20, 0x10, 0x4E, 0x72, 0x27, 0]);
+        buf[0x2000..0x2004].fill(value);
+        core.cpu.stopped = false;
+        core.cpu.pc = 0;
+        core.cpu.r[8] = 0x2000;
+        core.run(&mut VpMemory::new(&mut buf), 3, &[]);
+        assert_eq!(core.cpu.r[0], u32::from(value) * 0x0101_0101);
+    }
 }
