@@ -68,7 +68,8 @@ draws. With `FakeNativeModes` (`FAKE_NATIVE=1 scripts/patch-rtgboard-hdf.sh`) na
 `FAKE_NATIVE=1 scripts/test-rtgboard-native-screens.sh` opens the same four screens, all of
 which are seen in the right colours, changes after drawing included; the interlaced one, higher than the display, scrolls.
 
-- Still not scaled: a 320x256 screen has the top left corner of 640x480.
+- Still not scaled: a 320x256 screen has the top left corner of 640x480. Since 2026-12-29 the PCs' boards have a mode of 320x256, and
+  scale it; `FakeNativeModes` with that is not tried.
 - Programs that use the chips or the bitplanes themselves are not helped.
 - Not tried: real old programs, the mouse pointer on such a screen, dragging it, and HAM or half-brite colours.
 

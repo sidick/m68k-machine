@@ -195,7 +195,18 @@ A switch is slower here because the real library does it: about 4,900 PowerPC in
 
 They found no fault in the PowerPC, but one in `pktport`'s handler (`pktport-protocol.md`, "Handler faults").
 
-**Not tried:** a WarpOS program with a window or a screen, such as a game or a datatype. PowerPC code that draws to the graphics board directly.
+**WarpOS programs that draw, 2026-12-29**, on `rtgboard` with Picasso96 and its `cybergraphics.library`:
+
+- PPCjpeg 1.22: a picture in a window on a 16-bit Workbench.
+- AThrust, a game, with keyboard and `rtgmaster.library`: title, demo and play, on an 8-bit screen. The PowerPC writes to the board's memory itself.
+  The title is the 68k build's, but for one step in four colours. That is `(int)(255 * pow(x, 1))` in two C libraries: the 68k's
+  computes in 80 bits and returns a double, for which exact arithmetic gives the same values as our FPU.
+- `mandelppc` from rtgmaster's archive.
+
+AThrust asks for 320 by 200 to 256 and no more, which our board did not offer. It does now (`rtgboard-protocol.md`).
+`scripts/warpos-graphics.sh` makes the images, and `real_rom.rs` looks at the pictures. Minislug 1.01 starts and stops again, as its archive lacks the levels.
+
+**Not tried:** Warp3D and MiniGL, for which there is no driver here; AHI sound from the PowerPC; a datatype. All of this on a PC's board.
 
 ## 6. Order of work
 
