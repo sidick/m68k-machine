@@ -1,7 +1,7 @@
 # PowerPC support: notes (not scheduled)
 
 Status: research, 2026-12-14, rewritten 2026-12-27 after volamos got a PowerPC interpreter and Emu68's
-`powerpc.library` became public. Since 2026-12-29 there is a processor, `crates/ppc-vp` (`ppc-vp.md`), and nothing else: the machine does not use it. The first version planned a
+`powerpc.library` became public. Since 2026-12-29 there is a processor, `crates/ppc-vp` (`ppc-vp.md`), with its supervisor mode, and nothing else: the machine does not use it. The first version planned a
 library of our own, called through the host; section 3 says why that is no longer the plan.
 
 ## 1. Goal
@@ -48,15 +48,15 @@ PowerPC with a small kernel in it (tasks, semaphores, exceptions). They exchange
 memory and interrupt each other. It is MPL-2.0, with parts by Dennis van der Boon under MIT: read, never copied, and
 its built binaries may be run as they are.
 
-No release of the library exists, and it changed on the day this was written. The newest Emu68 1.1 release is a beta of
-2026-09-01, older than most of it.
+Emu68 26.0 of 2026-12-27, the release after 1.0.7, has the library with it, says its announcement. Not looked at yet.
 
 ## 3. Direction: run Emu68's library as it is
 
 What it asks of the machine is little, so the plan is to provide that and use the built library, unmodified. That
 gives the same behaviour as on PiStorm without writing a kernel. It has **not been tried**.
 
-Facts, read at `powerpc.library` `f65d062` and Emu68 `0136c8b` (both 2026-12-27). Check them again before building on them:
+Facts, read at `powerpc.library` `f65d062` and Emu68 `0136c8b` (both 2026-12-27). Check them again before building on them. Those of the
+PowerPC's side were on 2026-12-29, at `798fa6a` and `3428f78`, and `ppc-vp` is built on them:
 
 | Needed | Detail |
 |---|---|
@@ -105,7 +105,7 @@ does not become a multiprocessor system.
 
 | Part | Work |
 |---|---|
-| Supervisor mode in the interpreter | Moderate |
+| Supervisor mode in the interpreter | Done |
 | Doorbells, ROM, shared area | Small |
 | A second thread in the hosted runner | Small |
 | A second processor on the boards | Moderate. None starts one today. UEFI has MP Services, Limine a request for it; on ARM, PSCI is the other way |
@@ -129,8 +129,8 @@ does not become a multiprocessor system.
 
 ## 5. Order of work
 
-1. Wait for a release of Emu68's library, and for volamos to finish its own PowerPC work.
-2. ~~A processor that is `no_std`~~: done, `ppc-vp`, made from `volamos-ppc`. Then its supervisor mode: exceptions, the
+1. ~~Wait for a release of Emu68's library~~: Emu68 26.0.
+2. ~~A processor that is `no_std`~~: done, `ppc-vp`, made from `volamos-ppc`. Its supervisor mode too: exceptions, the
    decrementer, the registers of section 3.
 3. Start Emu68's library in the hosted runner with both processors **taking turns on one thread**. That is repeatable,
    so it is where bugs are found, and it stays as the mode for tests.

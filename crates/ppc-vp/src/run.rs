@@ -9,7 +9,7 @@ use core::ops::Range;
 
 use crate::cache::BlockCache;
 use crate::decode::{decode, Insn, Op};
-use crate::fpu::{self, Arithmetic, FI, FPRF, FPRF_SHIFT, FR, RN, XX};
+use crate::fpu::{self, Arithmetic, EXCEPTIONS, FEX, FI, FPRF, FPRF_SHIFT, FR, RN, VX, XX};
 use crate::host;
 use crate::ir::{IrInstr, Kind};
 use crate::{Bus, PpcState, Stop, XER_CA};
@@ -37,6 +37,9 @@ pub struct Ppc<'a> {
     stubs: Range<u32>,
     /// Whether the host has a fused multiply-add.
     fused: bool,
+    /// Whether an enabled floating-point exception stops the program, with
+    /// [`Stop::FloatException`]: a processor's `MSR[FE0]` and `MSR[FE1]`.
+    pub float_traps: bool,
 }
 
 fn not_nan(bits: u64) -> bool {
@@ -78,7 +81,8 @@ impl PpcState {
         exact: impl FnOnce() -> bool,
     ) -> bool {
         let zero = exact_zero && value == 0.0;
-        if self.fpscr & RN != 0 || !(normal || zero) {
+        // With FEX set `exec.rs` has to find out whose exception it is.
+        if self.fpscr & (RN | FEX) != 0 || !(normal || zero) {
             return false;
         }
         if self.fpscr & XX == 0 && !zero && !exact() {
@@ -126,6 +130,9 @@ impl PpcState {
     /// `fctiwz`.
     #[inline(always)]
     fn accept_word(&mut self, d: usize, value: f64) -> bool {
+        if self.fpscr & FEX != 0 {
+            return false;
+        }
         // Not for a NaN.
         if !(value > -2_147_483_649.0 && value < 2_147_483_648.0) {
             return false;
@@ -180,6 +187,7 @@ impl<'a> Ppc<'a> {
             cache,
             stubs: 0..0,
             fused: host::FLOAT && host::available(),
+            float_traps: false,
         }
     }
 
@@ -188,6 +196,12 @@ impl<'a> Ppc<'a> {
     pub fn set_stubs(&mut self, stubs: Range<u32>) {
         self.stubs = stubs;
         self.cache.flush(); // no block goes on into them
+    }
+
+    /// Whether the program may use the FPRs, a processor's `MSR[FP]`. It may to
+    /// begin with. If not, it stops with [`Stop::NoFloat`].
+    pub fn set_float(&mut self, float: bool) {
+        self.cache.set_float(float);
     }
 
     /// To be called when code was changed by anyone but the program.
@@ -224,7 +238,15 @@ impl<'a> Ppc<'a> {
                 continue;
             }
             let ops = self.cache.ops(slot);
-            let (count, end) = block(&mut self.state, &mut owed, bus, ops, slot.insns, self.fused);
+            let (count, end) = block(
+                &mut self.state,
+                &mut owed,
+                bus,
+                ops,
+                slot.insns,
+                self.fused,
+                self.float_traps,
+            );
             done += u64::from(count);
             self.cache.ran(count);
             match end {
@@ -247,7 +269,14 @@ impl<'a> Ppc<'a> {
         }
         let insn = Insn(bus.fetch(pc).ok_or(Stop::NoMemory)?);
         let op = decode(insn).ok_or(Stop::Illegal(insn))?;
-        self.state.execute(bus, op, insn)?;
+        if !self.cache.float() && insn.needs_float() {
+            return Err(Stop::NoFloat);
+        }
+        if self.float_traps && matches!(insn.0 >> 26, 59 | 63) {
+            slow_trapping(&mut self.state, bus, op, insn)?;
+        } else {
+            self.state.execute(bus, op, insn)?;
+        }
         if op == Op::Icbi {
             self.cache.flush();
         }
@@ -271,6 +300,37 @@ fn slow<B: Bus>(state: &mut PpcState, bus: &mut B, op: Op, insn: Insn) -> Result
     state.execute(bus, op, insn)
 }
 
+/// The exceptions in `fpscr` that it enables, VX to XX: the bits that do so are
+/// VE to XE, in the same order.
+fn enabled(fpscr: u32) -> u32 {
+    fpscr & fpscr << 22 & (VX | VX >> 1 | VX >> 2 | VX >> 3 | XX)
+}
+
+/// [`slow`] for arithmetic, if exceptions stop the program. Which ones are this
+/// instruction's cannot be seen in FPSCR if they were there before: so it is
+/// executed without those first.
+#[cold]
+#[inline(never)]
+fn slow_trapping<B: Bus>(
+    state: &mut PpcState,
+    bus: &mut B,
+    op: Op,
+    insn: Insn,
+) -> Result<(), Stop> {
+    let pc = state.pc;
+    let mut alone = state.clone();
+    alone.fpscr &= !(EXCEPTIONS | VX | FEX);
+    alone.execute(bus, op, insn)?;
+    let before = state.fpscr;
+    state.execute(bus, op, insn)?;
+    // Or it has enabled one that was there.
+    if alone.fpscr & FEX != 0 || enabled(state.fpscr) & !enabled(before) != 0 {
+        state.pc = pc;
+        return Err(Stop::FloatException);
+    }
+    Ok(())
+}
+
 /// Runs the block `ops`, of `insns` instructions, which is at PC. Returns how
 /// many were executed, and sets PC.
 #[inline(always)]
@@ -281,6 +341,7 @@ fn block<B: Bus>(
     ops: &[IrInstr],
     insns: u16,
     fused: bool,
+    float_traps: bool,
 ) -> (u32, End) {
     let pc = state.pc;
     for ir in ops {
@@ -304,7 +365,14 @@ fn block<B: Bus>(
         macro_rules! slow_float {
             () => {{
                 state.settle(owed);
-                slow!();
+                if float_traps {
+                    state.pc = at();
+                    if let Err(stop) = slow_trapping(state, bus, ir.op, ir.insn) {
+                        return (u32::from(ir.at), End::Stop(stop));
+                    }
+                } else {
+                    slow!();
+                }
             }};
         }
         macro_rules! go {

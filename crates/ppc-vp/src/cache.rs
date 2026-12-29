@@ -17,11 +17,15 @@ pub const MAX_OPS: usize = 2 * MAX_INSNS as usize;
 /// may go on running as it was.
 pub const EPOCH: u32 = 1 << 14;
 
+/// In a slot's key, where an address has 0: the block ends before the first
+/// instruction that needs the FPRs.
+const NO_FLOAT: u64 = 1;
+
 /// Where a decoded block lives in the arena.
 #[derive(Clone, Copy, Debug)]
 pub struct BlockSlot {
-    /// The block's address, and above it the epoch in which its source was
-    /// last known to be unchanged. No epoch is 0, which marks an empty slot.
+    /// The block's address, with [`NO_FLOAT`] if it is for that, and above it
+    /// the epoch in which its source was last known to be unchanged. No epoch is 0, which marks an empty slot.
     key: u64,
     start: u32,
     /// Of what it was decoded from.
@@ -59,7 +63,8 @@ pub struct BlockCache<'a> {
     slots: &'a mut [BlockSlot],
     ops: &'a mut [IrInstr],
     used: usize,
-    /// Counts from 1, in the upper half: a slot's key less its address.
+    /// Counts from 1, in the upper half, and [`NO_FLOAT`]: a slot's key less its
+    /// address.
     epoch: u64,
     /// Instructions run in this epoch.
     age: u32,
@@ -95,6 +100,16 @@ impl<'a> BlockCache<'a> {
         }
     }
 
+    /// Whether blocks from now on may have instructions on the FPRs. Those that
+    /// were decoded for the other case are kept.
+    pub(crate) fn set_float(&mut self, float: bool) {
+        self.epoch = self.epoch & !NO_FLOAT | if float { 0 } else { NO_FLOAT };
+    }
+
+    pub(crate) fn float(&self) -> bool {
+        self.epoch & NO_FLOAT == 0
+    }
+
     /// Drops everything.
     pub fn flush(&mut self) {
         if self.used != 0 {
@@ -121,7 +136,7 @@ impl<'a> BlockCache<'a> {
             Some(epoch) => epoch,
             None => {
                 self.flush(); // or slots would seem to be from this epoch
-                1 << 32
+                1 << 32 | self.epoch & NO_FLOAT
             }
         };
     }
@@ -156,10 +171,11 @@ impl<'a> BlockCache<'a> {
         i: usize,
         stubs: &Range<u32>,
     ) -> Result<BlockSlot, Stop> {
+        let key = self.epoch | u64::from(pc);
         let slot = &mut self.slots[i];
-        if slot.key as u32 == pc && slot.key >> 32 != 0 {
+        if slot.key as u32 == key as u32 && slot.key >> 32 != 0 {
             if source_hash(bus, pc, slot.insns) == Some(slot.hash) {
-                slot.key = self.epoch | u64::from(pc);
+                slot.key = key;
                 return Ok(*slot);
             }
             self.stale += 1;
@@ -197,6 +213,9 @@ impl<'a> BlockCache<'a> {
             let Some(op) = decode(insn) else {
                 break Stop::Illegal(insn);
             };
+            if !self.float() && insn.needs_float() {
+                break Stop::NoFloat;
+            }
             let (first, second) = lower(op, insn, at, insns as u8);
             if end == start || !fuse(&mut self.ops[end - 1], &first) {
                 self.ops[end] = first;

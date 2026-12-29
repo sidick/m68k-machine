@@ -1,5 +1,5 @@
-//! `ppc-vp`: a fast 32-bit, big-endian, user-mode PowerPC
-//! (`docs/ppc-vp.md`).
+//! `ppc-vp`: a fast 32-bit, big-endian PowerPC (`docs/ppc-vp.md`): [`Ppc`] runs
+//! programs in user mode, [`System`] a whole system with its exceptions.
 //!
 //! It began as `volamos-ppc`, the interpreter of the owner's
 //! [volamos](https://github.com/sidick/volamos) (MIT OR Apache-2.0, as here), at
@@ -33,11 +33,13 @@ mod fpu;
 mod host;
 mod ir;
 mod run;
+pub mod system;
 
 pub use cache::{BlockCache, BlockSlot};
 pub use decode::{decode, Insn, Op};
 pub use ir::IrInstr;
 pub use run::Ppc;
+pub use system::{Event, System};
 
 /// `XER[SO]`, summary overflow: set with OV, cleared only by `mtspr` and
 /// `mcrxr` (PEM 2.1.5).
@@ -120,6 +122,8 @@ pub struct PpcState {
     /// `None` when another task has run, as an operating system does: it may
     /// have written there.
     pub reservation: Option<u32>,
+    /// The word `lwarx` found there.
+    pub reserved: u32,
     /// The processor version register, which a program can only read. Strictly
     /// a supervisor's, but programs do ask.
     pub pvr: u32,
@@ -127,6 +131,9 @@ pub struct PpcState {
     /// `mfmsr`, and `mfspr` of HID0 and HID1, which are 0. The others are
     /// still [`Stop::Unsupported`].
     pub supervisor: bool,
+    /// Whether `mfpvr` is only for a supervisor, as on a processor. [`System`]
+    /// sets it.
+    pub strict: bool,
 }
 
 /// Why [`Ppc::run`] returned. In each case [`PpcState::pc`] is the instruction
@@ -166,6 +173,12 @@ pub enum Stop {
     /// A supervisor's instruction in user mode: a processor's privileged
     /// instruction exception.
     Privileged(Op, Insn),
+    /// An instruction on the FPRs, which [`Ppc::set_float`] does not allow.
+    NoFloat,
+    /// An instruction had a floating-point exception that FPSCR enables, and
+    /// [`Ppc::float_traps`] is set. Unlike in the other cases it has been
+    /// executed, as far as FPSCR lets it be.
+    FloatException,
     /// An instruction this interpreter doesn't execute.
     Unsupported(Op, Insn),
 }

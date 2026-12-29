@@ -481,7 +481,7 @@ impl PpcState {
                     SPR_CTR => self.ctr,
                     SPR_TBL => bus.time_base() as u32,
                     SPR_TBU => (bus.time_base() >> 32) as u32,
-                    SPR_PVR => self.pvr,
+                    SPR_PVR if !self.strict => self.pvr,
                     SPR_HID0 | SPR_HID1 if self.supervisor => 0,
                     _ => return Err(self.no_such_spr(op, insn)),
                 }
@@ -595,6 +595,7 @@ impl PpcState {
             Op::Lwarx => {
                 self.load::<false>(insn, ea_x, |ea| bus.read32(ea))?;
                 self.reservation = Some(ea_x);
+                self.reserved = self.gpr[d];
             }
             // With a reservation for another address, whether it stores is
             // undefined; here it does not.

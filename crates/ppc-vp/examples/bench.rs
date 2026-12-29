@@ -10,7 +10,7 @@
 use std::time::Instant;
 
 use ppc_vp::cache::MAX_OPS;
-use ppc_vp::{BlockCache, BlockSlot, IrInstr, Ppc};
+use ppc_vp::{BlockCache, BlockSlot, IrInstr, Ppc, System};
 use volamos_ppc as reference;
 
 const IMAGE: &[u8] = include_bytes!("../bench/bench.bin");
@@ -188,4 +188,37 @@ fn main() {
         }
         println!();
     }
+    system_calls();
+}
+
+/// How long a program's `sc` takes with a kernel that only saves and restores
+/// what it must: 5 instructions of a supervisor's on the way.
+fn system_calls() {
+    let mut memory = Memory::new();
+    let handler = [
+        0x7C73_43A6u32, // mtsprg 3,r3
+        0x7C7A_02A6,    // mfsrr0 r3
+        0x7C7A_03A6,    // mtsrr0 r3
+        0x7C73_42A6,    // mfsprg r3,3
+        0x4C00_0064,    // rfi
+    ];
+    // sc; b .-4
+    for (at, code) in [(0xC00, &handler[..]), (0x1000, &[0x4400_0002, 0x4BFF_FFFC])] {
+        for (at, &word) in (at..).step_by(4).zip(code) {
+            memory.write(at, word.to_be_bytes()).unwrap();
+        }
+    }
+    let (mut slots, mut ops) = (
+        vec![BlockSlot::EMPTY; 4096],
+        vec![IrInstr::EMPTY; 256 * MAX_OPS],
+    );
+    let mut system = System::new(BlockCache::new(&mut slots, &mut ops), 0);
+    system.set_msr(ppc_vp::system::msr::PR);
+    system.ppc.state.pc = 0x1000;
+    // The exception, the handler's and the branch.
+    let calls = 1_000_000;
+    let start = Instant::now();
+    system.run(&mut memory, 7 * calls);
+    let each = start.elapsed().as_secs_f64() / calls as f64;
+    println!("\nA system call and back: {:.0} ns", each * 1e9);
 }

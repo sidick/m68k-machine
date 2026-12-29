@@ -137,6 +137,20 @@ impl Insn {
         (self.0 & 0xFFFC) as i16 as u32
     }
 
+    /// Whether it is one that `MSR[FP]` has to allow: arithmetic, and all that
+    /// load or store an FPR.
+    pub(crate) fn needs_float(self) -> bool {
+        match self.0 >> 26 {
+            48..=55 | 59 | 63 => true,
+            // lfsx, lfsux, lfdx, lfdux, their stores, and stfiwx
+            31 => matches!(
+                self.field(21, 10),
+                535 | 567 | 599 | 631 | 663 | 695 | 727 | 759 | 983
+            ),
+            _ => false,
+        }
+    }
+
     /// `spr`: its two halves are swapped in the instruction.
     #[inline]
     pub(crate) fn spr(self) -> u32 {
