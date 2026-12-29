@@ -229,7 +229,8 @@ real target and x86-64 is where the gain is in doubt.
 - At every instruction boundary the pinned registers are the guest's and the PC is a constant of the exit. Flags that
   liveness found dead are not computed, exactly the limit `cpu-core-c2.md` records for an access error's frame.
 - Trace bits send `run` to `run_hooked` (`interp.rs:368`); that stays. Privileged instructions end
-  their blocks and go back to the run loop (section 5.5). Blocks do not depend on S; the TLB's tags do, as now.
+  their blocks and go back to the run loop (section 5.5). RESET alone does not end its block: a block with one is never translated,
+  so the interpreter runs it and the instruction after it together (`cpu-core-c2.md`), as a reboot needs. Blocks do not depend on S; the TLB's tags do, as now.
 
 ### 5.7 Floating point
 
