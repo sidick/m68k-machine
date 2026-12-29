@@ -249,7 +249,10 @@ fn a_loop_does_not_keep_the_decrementer_waiting() {
         memory.step = 1;
         assert!(matches!(
             system.run(memory, 1_000_000).0,
-            Event::Wait { word: None, .. }
+            Event::Wait {
+                word: Some(0x900),
+                ..
+            }
         ));
         assert_eq!(system.ppc.state.pc, 0x900);
         assert!(system.ppc.state.gpr[3] < 100_000);
@@ -291,7 +294,7 @@ fn the_decrementer_counts_on_and_is_not_forgotten() {
             system.run(memory, 1_000_000).0,
             Event::Wait {
                 until: 103 + 5001,
-                word: None
+                word: Some(0x1010)
             }
         );
         memory.time = 5104;
@@ -303,7 +306,7 @@ fn the_decrementer_counts_on_and_is_not_forgotten() {
             system.run(memory, 1_000_000).0,
             Event::Wait {
                 until: 5104 + (1 << 32),
-                word: None
+                word: Some(0x1010)
             }
         );
     });
@@ -552,5 +555,26 @@ fn an_inexact_result_is_an_exception_each_time() {
             system.run(memory, 2); // so that it is a block
             assert_eq!(system.ppc.state.pc, 0x700, "{inexact:x}");
         }
+    });
+}
+
+#[test]
+fn a_branch_to_itself_sleeps_until_something_can_get_it_out() {
+    with_system(|system, memory| {
+        // Not an interrupt that is not allowed.
+        start(system, memory, 0, &[HERE]);
+        system.external = true;
+        for _ in 0..3 {
+            memory.time += 1 << 32;
+            let (event, _) = system.run(memory, 1_000_000);
+            assert!(
+                matches!(event, Event::Wait { word: Some(0x1000), until } if until > memory.time)
+            );
+        }
+        // Another instruction there.
+        memory.code(0x1000, &[ADDI_R3, HERE]);
+        system.ppc.flush_cache();
+        system.run(memory, 1);
+        assert_eq!(system.ppc.state.gpr[3], 1);
     });
 }

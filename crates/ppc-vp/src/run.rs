@@ -300,6 +300,12 @@ fn slow<B: Bus>(state: &mut PpcState, bus: &mut B, op: Op, insn: Insn) -> Result
     state.execute(bus, op, insn)
 }
 
+/// The exceptions in `fpscr` that it enables, VX to XX: the bits that do so are
+/// VE to XE, in the same order.
+fn enabled(fpscr: u32) -> u32 {
+    fpscr & fpscr << 22 & (VX | VX >> 1 | VX >> 2 | VX >> 3 | XX)
+}
+
 /// [`slow`] for arithmetic, if exceptions stop the program. Which ones are this
 /// instruction's cannot be seen in FPSCR if they were there before: so it is
 /// executed without those first.
@@ -317,7 +323,8 @@ fn slow_trapping<B: Bus>(
     alone.execute(bus, op, insn)?;
     let before = state.fpscr;
     state.execute(bus, op, insn)?;
-    if (alone.fpscr | state.fpscr & !before) & FEX != 0 {
+    // Or it has enabled one that was there.
+    if alone.fpscr & FEX != 0 || enabled(state.fpscr) & !enabled(before) != 0 {
         state.pc = pc;
         return Err(Stop::FloatException);
     }

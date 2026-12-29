@@ -95,7 +95,8 @@ pub enum Event {
     Wait {
         /// When the decrementer will end it, by [`Bus::time_base`], if it can.
         until: u64,
-        /// The word whose change ends it too, for `waitrsv`.
+        /// The word whose change ends it too: the reserved one for `waitrsv`, and
+        /// the instruction for `b .`.
         word: Option<u32>,
     },
     /// The program reached an address of [`Ppc::set_stubs`].
@@ -143,7 +144,18 @@ struct Waiting {
     /// Where. The caller may have made it go on elsewhere.
     pc: u32,
     since: u64,
-    for_reservation: bool,
+    on: On,
+}
+
+/// What a program waits for, by how it does.
+#[derive(Debug, Clone, Copy)]
+enum On {
+    /// `wait`.
+    Interrupt,
+    /// `waitrsv`.
+    Reservation,
+    /// `b .`: an interrupt it has allowed, or another instruction there.
+    Itself,
 }
 
 impl<'a> System<'a> {
@@ -263,15 +275,26 @@ impl<'a> System<'a> {
                 self.expires += ((now - self.expires) & !0xFFFF_FFFF) + (1 << 32);
             }
             if let Some(waiting) = self.waiting {
-                // An interrupt that is not allowed ends it too, or a program that
-                // looks for one itself would sleep on.
-                let interrupted = self.external || self.expired || self.ppc.state.pc != waiting.pc;
-                if !(interrupted || waiting.for_reservation && self.reservation_lost(bus)) {
+                let pc = self.ppc.state.pc;
+                let interrupt = self.external || self.expired;
+                let over = match waiting.on {
+                    _ if pc != waiting.pc => true,
+                    // An interrupt that is not allowed ends it too, or a program
+                    // that looks for one itself would sleep on.
+                    On::Interrupt => interrupt,
+                    On::Reservation => interrupt || self.reservation_lost(bus),
+                    // It does not get a program out of this one.
+                    On::Itself => {
+                        interrupt && self.msr & EE != 0 || bus.fetch(pc) != Some(BRANCH_TO_ITSELF)
+                    }
+                };
+                if !over {
                     break Event::Wait {
                         until: self.expires,
-                        word: match waiting.for_reservation {
-                            true => self.ppc.state.reservation,
-                            false => None,
+                        word: match waiting.on {
+                            On::Interrupt => None,
+                            On::Reservation => self.ppc.state.reservation,
+                            On::Itself => Some(pc),
                         },
                     };
                 }
@@ -337,9 +360,9 @@ impl<'a> System<'a> {
         let next = pc.wrapping_add(4);
         match stop {
             Stop::Limit => {
-                // Nothing but an interrupt gets it out of there.
+                // An endless loop is only a way to wait.
                 if bus.fetch(pc) == Some(BRANCH_TO_ITSELF) {
-                    self.wait(bus, false);
+                    self.wait(bus, On::Itself);
                 }
             }
             Stop::Stub => return Some(Event::Stub),
@@ -367,7 +390,11 @@ impl<'a> System<'a> {
             Stop::Illegal(Insn(word @ (WAIT | WAITRSV))) => {
                 self.ppc.state.pc = next;
                 self.executed += 1;
-                self.wait(bus, word == WAITRSV);
+                let on = match word {
+                    WAITRSV => On::Reservation,
+                    _ => On::Interrupt,
+                };
+                self.wait(bus, on);
             }
             Stop::Illegal(insn) => {
                 let user = self.msr & PR != 0;
@@ -384,11 +411,11 @@ impl<'a> System<'a> {
         None
     }
 
-    fn wait<B: Bus>(&mut self, bus: &mut B, for_reservation: bool) {
+    fn wait<B: Bus>(&mut self, bus: &mut B, on: On) {
         self.waiting = Some(Waiting {
             pc: self.ppc.state.pc,
             since: bus.time_base(),
-            for_reservation,
+            on,
         });
     }
 

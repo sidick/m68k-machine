@@ -45,7 +45,7 @@ its code is the same that is compared with volamos-ppc.
 |---|---|
 | `Limit` | Runs it again |
 | `Doorbell` | Interrupts the 68k |
-| `Wait` | Runs it again after an interrupt, at the time given (the decrementer), or when the word given has changed |
+| `Wait` | Runs it again after an interrupt, at the time given (the decrementer), or when the word given has changed (it may be the instruction, `b .`) |
 | `Stub` | Only if it has set stubs |
 
 To interrupt the PowerPC, the caller sets `external`. It is taken when `MSR[EE]` allows it, and that clears it.
@@ -100,7 +100,7 @@ Keeping decoded instructions gains nothing if they are then run by volamos-ppc's
   multiply-add). `PPC_FUZZ` and `PPC_SEED` run more. Also with `FLOAT` off, and without the fused multiply-add.
 - Bugs put in on purpose: 31 in user mode, of which the tests found 30 (the other one only made it check code more often), and 31 for supervisor
   mode, all found, eight of them only after tests were added for them.
-- `tests/system.rs`, supervisor mode: a program of 69 cases provokes the exceptions and logs what its handlers find (`SRR0`, `SRR1`, `MSR`, `DAR`, `DSISR`, FPSCR). The log
+- `tests/system.rs`, supervisor mode: a program of 70 cases provokes the exceptions and logs what its handlers find (`SRR0`, `SRR1`, `MSR`, `DAR`, `DSISR`, FPSCR). The log
   is the same as on QEMU's 750, but for four cases and two fields that the test names. `tools/ppc-system-qemu.py` makes that log. The rest is tests of our own:
   waiting, the doorbell, the external interrupt, Emu68's registers.
 - `tests/fuzz.rs` again, without the FPRs or with floating-point exceptions on: blocks against one instruction at a time, as volamos-ppc has neither.

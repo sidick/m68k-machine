@@ -217,6 +217,9 @@ start:
         case    PR|FP|FE0|FE1, "mtfsb1 24", "fsub 1, 1, 2", "fmul 1, 1, 3"
         case    FP|FE0|FE1, "mtfsb1 28", "fdiv 1, 1, 3"
         case    FP|FE0|FE1, "mtfsb1 27", "fdiv 1, 1, 3"
+        # One that is enabled after it was there, beside another that was.
+        # (FX by hand: on QEMU `mtfsb1` of an exception does not set it.)
+        case    FP, "mtfsb1 27; mtfsb1 5; mtfsb1 7; mtfsb1 0", "ori 7, 30, FP|FE0; mtmsr 7; isync", "mtfsb1 24"
         # What an MSR keeps, and SRR1 of one.
         case    0, "li 7, 0x3032", "mtmsr 7", "mfmsr 3"
         case    0, "li 7, 0x3932", "mtmsr 7", "sc"
