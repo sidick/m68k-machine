@@ -73,6 +73,8 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
   IR, interpreter, MMU, FPU), the default since 2026-12-23
   (`docs/cpu-core-c2.md`). m68k-rs is the backup: `--cpu-core m68k-rs`, the
   boards' `m68k-rs` feature, and whatever needs cycle counts (`--cpu-speed cycle`). `src/fpu/soft/` is adapted from m68k-rs (MIT). `fuzz.rs` checks it against m68k-rs.
+- `crates/ppc-vp` — `#![no_std]`: a fast user-mode PowerPC made from volamos' `volamos-ppc`, which its fuzz compares it with
+  (`docs/ppc-vp.md`). The machine does not use it yet.
 - `crates/board-cpu` — `#![no_std]`: either CPU core behind one interface
   for the board crates, chosen at build time.
 - `crates/machine-hosted` — std runner: boots real ROMs, hosts the

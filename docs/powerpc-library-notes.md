@@ -1,7 +1,7 @@
 # PowerPC support: notes (not scheduled)
 
 Status: research, 2026-12-14, rewritten 2026-12-27 after volamos got a PowerPC interpreter and Emu68's
-`powerpc.library` became public. Nothing is built here and nothing is on the roadmap. The first version planned a
+`powerpc.library` became public. Since 2026-12-29 there is a processor, `crates/ppc-vp` (`ppc-vp.md`), and nothing else: the machine does not use it. The first version planned a
 library of our own, called through the host; section 3 says why that is no longer the plan.
 
 ## 1. Goal
@@ -32,8 +32,8 @@ dependencies, and all it takes from `std` is also in `core`. Its results are com
 - **Missing for us:** supervisor mode. Those instructions decode, and stop the run. A reservation (`lwarx`) is only an address
   kept in the registers, which is enough for one processor and not for two.
 - **Speed**, from one run of two small loops on the owner's Mac, 2026-12-27: about 200 million integer and 77 million
-  floating-point instructions a second. It decodes each instruction every time. Keeping decoded blocks, as `m68k-vp`
-  does, is the obvious first gain.
+  floating-point instructions a second. It decodes each instruction every time. `ppc-vp`, which is made from it, is 2 to 7
+  times as fast (`ppc-vp.md`).
 
 How volamos *runs* PowerPC code does not carry over. A 68k task and its PowerPC half are one entry in its scheduler
 and take turns, and the library's functions are Rust on the host. Here there is a real Kickstart, so the library
@@ -130,13 +130,14 @@ does not become a multiprocessor system.
 ## 5. Order of work
 
 1. Wait for a release of Emu68's library, and for volamos to finish its own PowerPC work.
-2. Make `volamos-ppc` a crate that both projects use: `no_std`, with supervisor mode as an option.
+2. ~~A processor that is `no_std`~~: done, `ppc-vp`, made from `volamos-ppc`. Then its supervisor mode: exceptions, the
+   decrementer, the registers of section 3.
 3. Start Emu68's library in the hosted runner with both processors **taking turns on one thread**. That is repeatable,
    so it is where bugs are found, and it stays as the mode for tests.
 4. Show with a small stress test that the design for shared RAM holds, on x86 and ARM. Then give the PowerPC its
    own thread.
 5. Start the second processor on the boards.
-6. Speed: decoded blocks, then perhaps a JIT.
+6. ~~Speed: decoded blocks~~: done with step 2. Then perhaps a JIT.
 
 Step 4 has the most risk: its bugs would be rare and depend on timing.
 

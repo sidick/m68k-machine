@@ -43,6 +43,14 @@ jobs:
           cargo clippy -p m68k-vp -p board-cpu --all-targets -- -D warnings
           cargo test -p m68k-vp -p board-cpu
 
+      # Its fuzz compares it with volamos-ppc. --nocapture: the log says whether
+      # this machine has a fused multiply-add, which only it can try on x86.
+      - name: clippy and test ppc-vp
+        run: |
+          cargo clippy -p ppc-vp --all-targets -- -D warnings
+          cargo clippy -p ppc-vp --target x86_64-unknown-none -- -D warnings
+          PPC_FUZZ=20 cargo test --release -p ppc-vp -- --nocapture
+
       - name: cargo clippy -p board-qemu-virt (aarch64-unknown-none)
         run: cargo clippy -p board-qemu-virt --target aarch64-unknown-none -- -D warnings
 

@@ -1,0 +1,192 @@
+# Integer, condition register and branch instructions: see ../vectors.rs.
+#
+#   instruction ; its word ; registers before ; registers it changes
+#
+# in hex, but for the instruction's own operands. Before, rN is N in each of
+# its bytes, and the others are 0. The instruction is at 4020, and unless `pc`
+# is given goes on to 4024. Results are from the manual's (PEM chapter 8)
+# definitions, and tools/compare_ppc_qemu.py checks them against QEMU; it also
+# writes in the words (--fill).
+
+# add, subtract
+addi 3,4,-2 ; 3864fffe ; r4=1 ; r3=ffffffff
+addi 3,0,-2 ; 3860fffe ; r0=55 ; r3=fffffffe
+addis 3,4,0x8000 ; 3c648000 ; r4=80000001 ; r3=1
+addis 3,0,0x1234 ; 3c601234 ; r0=55 ; r3=12340000
+addic 3,4,-1 ; 3064ffff ; r4=1 ; r3=0 xer=20000000
+addic 3,4,1 ; 30640001 ; r4=1 xer=e0000000 ; r3=2 xer=c0000000
+addic. 3,4,-1 ; 3464ffff ; r4=1 xer=80000000 ; r3=0 xer=a0000000 cr=30000000
+subfic 3,4,5 ; 20640005 ; r4=3 ; r3=2 xer=20000000
+subfic 3,4,5 ; 20640005 ; r4=6 xer=20000000 ; r3=ffffffff xer=0
+subfic 3,4,-1 ; 2064ffff ; r4=0 ; r3=ffffffff xer=20000000
+add 3,4,5 ; 7c642a14 ; r4=7fffffff r5=1 xer=20000000 ; r3=80000000
+add. 3,4,5 ; 7c642a15 ; r4=7fffffff r5=1 cr=ffffffff ; r3=80000000 cr=8fffffff
+addo 3,4,5 ; 7c642e14 ; r4=7fffffff r5=1 ; r3=80000000 xer=c0000000
+addo. 3,4,5 ; 7c642e15 ; r4=80000000 r5=80000000 ; r3=0 xer=c0000000 cr=30000000
+addo. 3,4,5 ; 7c642e15 ; r4=1 r5=2 xer=c0000000 ; r3=3 xer=80000000 cr=50000000
+addc 3,4,5 ; 7c642814 ; r4=ffffffff r5=1 ; r3=0 xer=20000000
+addco 3,4,5 ; 7c642c14 ; r4=80000000 r5=ffffffff ; r3=7fffffff xer=e0000000
+adde 3,4,5 ; 7c642914 ; r4=ffffffff r5=0 xer=20000000 ; r3=0
+adde 3,4,5 ; 7c642914 ; r4=ffffffff r5=0 ; r3=ffffffff
+addeo. 3,4,5 ; 7c642d15 ; r4=7fffffff r5=0 xer=20000000 ; r3=80000000 xer=c0000000 cr=90000000
+addme 3,4 ; 7c6401d4 ; r4=0 ; r3=ffffffff
+addme 3,4 ; 7c6401d4 ; r4=0 xer=20000000 ; r3=0
+addmeo 3,4 ; 7c6405d4 ; r4=80000000 ; r3=7fffffff xer=e0000000
+addze. 3,4 ; 7c640195 ; r4=ffffffff xer=20000000 ; r3=0 cr=20000000
+addzeo 3,4 ; 7c640594 ; r4=7fffffff xer=20000000 ; r3=80000000 xer=c0000000
+subf 3,4,5 ; 7c642850 ; r4=3 r5=10 xer=20000000 ; r3=d
+subf. 3,4,5 ; 7c642851 ; r4=10 r5=3 ; r3=fffffff3 cr=80000000
+subfo 3,4,5 ; 7c642c50 ; r4=1 r5=80000000 ; r3=7fffffff xer=c0000000
+subfc 3,4,5 ; 7c642810 ; r4=3 r5=3 ; r3=0 xer=20000000
+subfc 3,4,5 ; 7c642810 ; r4=4 r5=3 xer=20000000 ; r3=ffffffff xer=0
+subfco 3,4,5 ; 7c642c10 ; r4=80000000 r5=0 ; r3=80000000 xer=c0000000
+subfe 3,4,5 ; 7c642910 ; r4=3 r5=10 xer=20000000 ; r3=d
+subfe 3,4,5 ; 7c642910 ; r4=3 r5=10 ; r3=c xer=20000000
+subfeo. 3,4,5 ; 7c642d11 ; r4=0 r5=80000000 ; r3=7fffffff xer=e0000000 cr=50000000
+subfme 3,4 ; 7c6401d0 ; r4=0 xer=20000000 ; r3=ffffffff
+subfme 3,4 ; 7c6401d0 ; r4=ffffffff ; r3=ffffffff xer=0
+subfmeo 3,4 ; 7c6405d0 ; r4=7fffffff ; r3=7fffffff xer=e0000000
+subfze 3,4 ; 7c640190 ; r4=0 xer=20000000 ; r3=0
+subfze 3,4 ; 7c640190 ; r4=0 ; r3=ffffffff
+subfzeo 3,4 ; 7c640590 ; r4=80000000 xer=20000000 ; r3=80000000 xer=c0000000
+neg 3,4 ; 7c6400d0 ; r4=1 xer=20000000 ; r3=ffffffff
+neg. 3,4 ; 7c6400d1 ; r4=ffffffff ; r3=1 cr=40000000
+nego. 3,4 ; 7c6404d1 ; r4=80000000 ; r3=80000000 xer=c0000000 cr=90000000
+nego 3,4 ; 7c6404d0 ; r4=0 xer=c0000000 ; r3=0 xer=80000000
+
+# multiply, divide
+mulli 3,4,-3 ; 1c64fffd ; r4=5 ; r3=fffffff1
+mulli 3,4,0x7fff ; 1c647fff ; r4=10000001 ; r3=f0007fff
+mullw 3,4,5 ; 7c6429d6 ; r4=10000 r5=10001 ; r3=10000
+mullw. 3,4,5 ; 7c6429d7 ; r4=ffffffff r5=7 ; r3=fffffff9 cr=80000000
+mullwo 3,4,5 ; 7c642dd6 ; r4=10000 r5=8000 ; r3=80000000 xer=c0000000
+mullwo. 3,4,5 ; 7c642dd7 ; r4=ffff0000 r5=8000 xer=40000000 ; r3=80000000 xer=0 cr=80000000
+mulhw 3,4,5 ; 7c642896 ; r4=ffffffff r5=1 ; r3=ffffffff
+mulhw. 3,4,5 ; 7c642897 ; r4=80000000 r5=80000000 ; r3=40000000 cr=40000000
+mulhwu 3,4,5 ; 7c642816 ; r4=ffffffff r5=ffffffff ; r3=fffffffe
+mulhwu. 3,4,5 ; 7c642817 ; r4=ffffffff r5=ffffffff ; r3=fffffffe cr=80000000
+divw 3,4,5 ; 7c642bd6 ; r4=fffffff9 r5=2 ; r3=fffffffd
+divw. 3,4,5 ; 7c642bd7 ; r4=7 r5=fffffffe ; r3=fffffffd cr=80000000
+divwo 3,4,5 ; 7c642fd6 ; r4=7 r5=2 xer=40000000 ; r3=3 xer=0
+divwu 3,4,5 ; 7c642b96 ; r4=fffffff9 r5=2 ; r3=7ffffffc
+divwu. 3,4,5 ; 7c642b97 ; r4=fffffff9 r5=1 ; r3=fffffff9 cr=80000000
+divwuo 3,4,5 ; 7c642f96 ; r4=1 r5=2 xer=e0000000 ; r3=0 xer=a0000000
+
+# compare
+cmpwi 0,4,-1 ; 2c04ffff ; r4=ffffffff ; cr=20000000
+cmpwi 7,4,1 ; 2f840001 ; r4=80000000 cr=ffffffff xer=80000000 ; cr=fffffff9
+cmpwi 1,4,-2 ; 2c84fffe ; r4=ffffffff ; cr=4000000
+cmplwi 2,4,0xffff ; 2904ffff ; r4=ffffffff ; cr=400000
+cmplwi 0,4,5 ; 28040005 ; r4=4 ; cr=80000000
+cmpw 3,4,5 ; 7d842800 ; r4=ffffffff r5=0 ; cr=80000
+cmpw 0,4,5 ; 7c042800 ; r4=7 r5=7 xer=80000000 ; cr=30000000
+cmplw 6,4,5 ; 7f042840 ; r4=ffffffff r5=0 ; cr=40
+
+# logical
+ori 3,4,0x8001 ; 60838001 ; r4=70000 ; r3=78001
+oris 3,4,0x8001 ; 64838001 ; r4=7 ; r3=80010007
+xori 3,4,0xffff ; 6883ffff ; r4=ffffffff ; r3=ffff0000
+xoris 3,4,0xffff ; 6c83ffff ; r4=ffffffff ; r3=ffff
+andi. 3,4,0xff00 ; 7083ff00 ; r4=ffff1234 xer=80000000 ; r3=1200 cr=50000000
+andis. 3,4,0xff00 ; 7483ff00 ; r4=8000ffff ; r3=80000000 cr=80000000
+andi. 3,4,1 ; 70830001 ; r4=2 ; r3=0 cr=20000000
+and 3,4,5 ; 7c832838 ; r4=ff00ff00 r5=f0f0f0f0 ; r3=f000f000
+and. 3,4,5 ; 7c832839 ; r4=ff00ff00 r5=ff00ff ; r3=0 cr=20000000
+andc 3,4,5 ; 7c832878 ; r4=ff00ff00 r5=f0f0f0f0 ; r3=f000f00
+or 3,4,5 ; 7c832b78 ; r4=ff00ff00 r5=f0f0f0f0 ; r3=fff0fff0
+or. 3,4,4 ; 7c832379 ; r4=1 ; r3=1 cr=40000000
+orc 3,4,5 ; 7c832b38 ; r4=ff00ff00 r5=f0f0f0f0 ; r3=ff0fff0f
+xor 3,4,5 ; 7c832a78 ; r4=ff00ff00 r5=f0f0f0f0 ; r3=ff00ff0
+eqv 3,4,5 ; 7c832a38 ; r4=ff00ff00 r5=f0f0f0f0 ; r3=f00ff00f
+nand 3,4,5 ; 7c832bb8 ; r4=ff00ff00 r5=f0f0f0f0 ; r3=fff0fff
+nor 3,4,5 ; 7c8328f8 ; r4=ff00ff00 r5=f0f0f0f0 ; r3=f000f
+nor. 3,4,4 ; 7c8320f9 ; r4=0 ; r3=ffffffff cr=80000000
+extsb 3,4 ; 7c830774 ; r4=12345680 ; r3=ffffff80
+extsb. 3,4 ; 7c830775 ; r4=ffffff7f ; r3=7f cr=40000000
+extsh 3,4 ; 7c830734 ; r4=12348000 ; r3=ffff8000
+extsh 3,4 ; 7c830734 ; r4=ffff7fff ; r3=7fff
+cntlzw 3,4 ; 7c830034 ; r4=0 ; r3=20
+cntlzw. 3,4 ; 7c830035 ; r4=80000000 ; r3=0 cr=20000000
+cntlzw 3,4 ; 7c830034 ; r4=1ffff ; r3=f
+
+# rotate, shift
+rlwinm 3,4,8,24,31 ; 5483463e ; r4=12345678 ; r3=12
+rlwinm. 3,4,4,0,27 ; 54832037 ; r4=92345678 ; r3=23456780 cr=40000000
+rlwinm 3,4,0,28,3 ; 54830706 ; r4=ffffffff ; r3=f000000f
+rlwinm 3,4,31,1,0 ; 5483f840 ; r4=1 ; r3=80000000
+rlwinm 3,4,1,31,31 ; 54830ffe ; r4=80000000 ; r3=1
+rlwnm 3,4,5,0,31 ; 5c83283e ; r4=12345678 r5=24 ; r3=23456781
+rlwnm. 3,4,5,16,31 ; 5c832c3f ; r4=12345678 r5=0 ; r3=5678 cr=40000000
+rlwimi 3,4,16,0,15 ; 5083801e ; r3=aaaabbbb r4=ccccdddd ; r3=ddddbbbb
+rlwimi. 3,4,0,24,7 ; 5083060f ; r3=11223344 r4=aabbccdd ; r3=aa2233dd cr=80000000
+slw 3,4,5 ; 7c832830 ; r4=f0000001 r5=4 ; r3=10
+slw 3,4,5 ; 7c832830 ; r4=ffffffff r5=1f ; r3=80000000
+slw. 3,4,5 ; 7c832831 ; r4=ffffffff r5=20 ; r3=0 cr=20000000
+slw 3,4,5 ; 7c832830 ; r4=1 r5=43 ; r3=8
+srw 3,4,5 ; 7c832c30 ; r4=f0000001 r5=4 ; r3=f000000
+srw 3,4,5 ; 7c832c30 ; r4=ffffffff r5=3f ; r3=0
+srw. 3,4,5 ; 7c832c31 ; r4=ffffffff r5=40 ; r3=ffffffff cr=80000000
+sraw 3,4,5 ; 7c832e30 ; r4=fffffff0 r5=4 xer=20000000 ; r3=ffffffff xer=0
+sraw 3,4,5 ; 7c832e30 ; r4=fffffff1 r5=4 ; r3=ffffffff xer=20000000
+sraw 3,4,5 ; 7c832e30 ; r4=7fffffff r5=20 xer=20000000 ; r3=0 xer=0
+sraw. 3,4,5 ; 7c832e31 ; r4=80000000 r5=20 ; r3=ffffffff xer=20000000 cr=80000000
+sraw 3,4,5 ; 7c832e30 ; r4=80000001 r5=40 ; r3=80000001
+srawi 3,4,1 ; 7c830e70 ; r4=ffffffff ; r3=ffffffff xer=20000000
+srawi. 3,4,1 ; 7c830e71 ; r4=fffffffe xer=20000000 ; r3=ffffffff xer=0 cr=80000000
+srawi 3,4,0 ; 7c830670 ; r4=ffffffff xer=20000000 ; r3=ffffffff xer=0
+srawi 3,4,31 ; 7c83fe70 ; r4=7fffffff ; r3=0
+
+# condition register
+crand 0,4,8 ; 4c044202 ; cr=8800000 ; cr=88800000
+crand 0,4,8 ; 4c044202 ; cr=88000000 ; cr=8000000
+crandc 31,4,8 ; 4fe44102 ; cr=8000000 ; cr=8000001
+creqv 6,6,6 ; 4cc63242 ;  ; cr=2000000
+creqv 0,4,8 ; 4c044242 ; cr=88000000 ; cr=8000000
+crnand 0,4,8 ; 4c0441c2 ; cr=8800000 ; cr=8800000
+crnand 0,4,8 ; 4c0441c2 ;  ; cr=80000000
+crnor 0,4,8 ; 4c044042 ;  ; cr=80000000
+crnor 0,4,8 ; 4c044042 ; cr=80800000 ; cr=800000
+cror 2,1,0 ; 4c410382 ; cr=40000000 ; cr=60000000
+crorc 0,4,8 ; 4c044342 ;  ; cr=80000000
+crorc 0,4,8 ; 4c044342 ; cr=80800000 ; cr=800000
+crxor 6,6,6 ; 4cc63182 ; cr=ffffffff ; cr=fdffffff
+crxor 0,4,8 ; 4c044182 ; cr=800000 ; cr=80800000
+mcrf 0,7 ; 4c1c0000 ; cr=12345678 ; cr=82345678
+mcrf 6,1 ; 4f040000 ; cr=12345678 ; cr=12345628
+mcrxr 2 ; 7d000400 ; cr=ffffffff xer=e0000005 ; cr=ffefffff xer=5
+mfcr 3 ; 7c600026 ; cr=12345678 ; r3=12345678
+mtcrf 0xff,4 ; 7c8ff120 ; r4=12345678 ; cr=12345678
+mtcrf 0x81,4 ; 7c881120 ; r4=12345678 cr=ffffffff ; cr=1ffffff8
+
+# LR, CTR, XER
+mfxer 3 ; 7c6102a6 ; xer=e0000011 ; r3=e0000011
+mflr 3 ; 7c6802a6 ; lr=12345679 ; r3=12345679
+mfctr 3 ; 7c6902a6 ; ctr=12345678 ; r3=12345678
+mtxer 4 ; 7c8103a6 ; r4=e000007f ; xer=e000007f
+mtlr 4 ; 7c8803a6 ; r4=12345679 ; lr=12345679
+mtctr 4 ; 7c8903a6 ; r4=12345678 ; ctr=12345678
+
+# branch
+b .+8 ; 48000008 ;  ; pc=4028
+bl .-16 ; 4bfffff1 ;  ; pc=4010 lr=4024
+ba 0x4004 ; 48004006 ;  ; pc=4004
+bla 0x400c ; 4800400f ;  ; pc=400c lr=4024
+bc 12,2,.+12 ; 4182000c ; cr=20000000 ; pc=402c
+bc 12,2,.+12 ; 4182000c ; cr=dfffffff ;
+bc 4,31,.-4 ; 409ffffc ; cr=fffffffe ; pc=401c
+bcl 4,31,.-4 ; 409ffffd ; cr=1 ; lr=4024
+bc 16,0,.+8 ; 42000008 ; ctr=2 ; ctr=1 pc=4028
+bc 16,0,.+8 ; 42000008 ; ctr=1 ; ctr=0
+bc 16,0,.+8 ; 42000008 ; ctr=0 ; ctr=ffffffff pc=4028
+bc 18,0,.+8 ; 42400008 ; ctr=1 ; ctr=0 pc=4028
+bc 8,0,.+8 ; 41000008 ; ctr=2 cr=80000000 ; ctr=1 pc=4028
+bc 8,0,.+8 ; 41000008 ; ctr=2 ; ctr=1
+bc 2,0,.+8 ; 40400008 ; ctr=1 ; ctr=0 pc=4028
+bcl 20,31,.+4 ; 429f0005 ;  ; lr=4024
+blr ; 4e800020 ; lr=400b ; pc=4008
+blrl ; 4e800021 ; lr=4008 ; pc=4008 lr=4024
+bclr 12,0 ; 4d800020 ; lr=4008 ;
+bclrl 16,0 ; 4e000021 ; lr=4008 ctr=5 ; pc=4008 lr=4024 ctr=4
+bctr ; 4e800420 ; ctr=4033 ; pc=4030
+bctrl ; 4e800421 ; ctr=4030 ; pc=4030 lr=4024
+bcctrl 4,0 ; 4c800421 ; ctr=4030 cr=80000000 ; lr=4024
