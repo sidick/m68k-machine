@@ -147,6 +147,9 @@ fn run_file(text: &str) -> (usize, String) {
         };
         expected.pc = PC + 4;
         let expected_stop = assign(&mut expected, &mut expected_memory, after);
+        if insn.starts_with("lwarx") && expected.reservation.is_some() {
+            expected.reserved = expected.gpr[3]; // which the files do not say
+        }
 
         ppc.state.pc = PC;
         let (stop, _) = ppc.run(&mut memory, 1);

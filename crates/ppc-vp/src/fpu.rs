@@ -32,9 +32,9 @@ use crate::PpcState;
 /// FPSCR bits (PEM table 3-9). Any exception, since it was last cleared.
 const FX: u32 = 1 << 31;
 /// An enabled exception.
-const FEX: u32 = 1 << 30;
+pub(crate) const FEX: u32 = 1 << 30;
 /// Any of the invalid operations.
-const VX: u32 = 1 << 29;
+pub(crate) const VX: u32 = 1 << 29;
 const OX: u32 = 1 << 28;
 const UX: u32 = 1 << 27;
 const ZX: u32 = 1 << 26;
@@ -67,7 +67,7 @@ pub(crate) const RN: u32 = 3;
 
 const INVALID: u32 = VXSNAN | VXISI | VXIDI | VXZDZ | VXIMZ | VXVC | VXSOFT | VXSQRT | VXCVI;
 /// All that `mcrfs` clears.
-const EXCEPTIONS: u32 = FX | OX | UX | ZX | XX | INVALID;
+pub(crate) const EXCEPTIONS: u32 = FX | OX | UX | ZX | XX | INVALID;
 
 const SIGN: u64 = 1 << 63;
 const INFINITY: u64 = 0x7FF0_0000_0000_0000;

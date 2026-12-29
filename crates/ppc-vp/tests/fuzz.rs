@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use ppc_vp::cache::MAX_OPS;
-use ppc_vp::{decode, BlockCache, BlockSlot, Insn, IrInstr, Op, Ppc, PpcState};
+use ppc_vp::{decode, BlockCache, BlockSlot, Insn, IrInstr, Op, Ppc, PpcState, Stop};
 use volamos_ppc as reference;
 
 const CODE: u32 = 0x1_0000;
@@ -248,6 +248,66 @@ impl Programs {
     }
 }
 
+/// A new start: from most places a program soon stops for good.
+fn randomize(random: &mut Random, state: &mut PpcState) {
+    state.pc = CODE + 4 * random.below(CODE_WORDS) as u32;
+    state.lr = CODE + 4 * random.below(CODE_WORDS) as u32;
+    state.ctr = match random.one_in(2) {
+        true => random.below(20) as u32,
+        false => CODE + 4 * random.below(CODE_WORDS) as u32,
+    };
+    state.cr = random.next() as u32;
+    for gpr in &mut state.gpr {
+        *gpr = random.word();
+    }
+    for fpr in &mut state.fpr {
+        *fpr = random.double();
+    }
+    // Bits a program can set, the two that sum up the others left out,
+    // and mostly those that most programs have.
+    state.fpscr = match random.below(4) {
+        0 => 0,
+        1 | 2 => 0x8200_0000,
+        _ => {
+            let bits = random.next() as u32 & 0x9FF7_F0FF;
+            bits & !0x01F8_0700 & !(bits << 22 & 0x1E00_0000) // none enabled is set
+        }
+    };
+}
+
+impl Programs {
+    /// A program.
+    fn code(&self, random: &mut Random) -> Vec<u32> {
+        let mostly_float = random.one_in(2);
+        let mut code: Vec<u32> = (0..CODE_WORDS)
+            .map(|at| self.instruction(random, at, mostly_float))
+            .collect();
+        // Comparisons with a branch after them, mostly one that depends on them.
+        for at in (0..CODE_WORDS - 1)
+            .filter(|_| random.one_in(6))
+            .collect::<Vec<_>>()
+        {
+            let compare = [Op::Cmpi, Op::Cmpli, Op::Cmp, Op::Cmpl, Op::AndiDot, Op::Add];
+            let compare = compare[random.below(compare.len())];
+            let (_, word) = self.all.iter().find(|(op, _)| *op == compare).unwrap();
+            let field = random.below(8) as u32;
+            code[at] = match compare {
+                Op::AndiDot | Op::Add => word | random.next() as u32 & 0x00E7_3800 | 1,
+                _ => word | field << 23 | random.next() as u32 & 0x0007_3807,
+            };
+            let field = match compare {
+                _ if random.one_in(8) => random.below(8) as u32,
+                Op::AndiDot | Op::Add => 0,
+                _ => field,
+            };
+            let (bo, bit) = ([4, 12][random.below(2)], 4 * field + random.below(4) as u32);
+            let to = (random.below(CODE_WORDS) as i32 - at as i32 - 1) * 4;
+            code[at + 1] = 16 << 26 | bo << 21 | bit << 16 | to as u32 & 0xFFFC;
+        }
+        code
+    }
+}
+
 /// The registers of `ours` in the reference's type.
 fn converted(ours: &PpcState) -> reference::PpcState {
     reference::PpcState {
@@ -281,32 +341,7 @@ fn random_programs_run_as_on_volamos_ppc() {
     let mut executed = 0;
     let mut stops = BTreeMap::new();
     for number in 0..3000 * setting("PPC_FUZZ", 1) {
-        let mostly_float = random.one_in(2);
-        let mut code: Vec<u32> = (0..CODE_WORDS)
-            .map(|at| programs.instruction(&mut random, at, mostly_float))
-            .collect();
-        // Comparisons with a branch after them, mostly one that depends on them.
-        for at in (0..CODE_WORDS - 1)
-            .filter(|_| random.one_in(6))
-            .collect::<Vec<_>>()
-        {
-            let compare = [Op::Cmpi, Op::Cmpli, Op::Cmp, Op::Cmpl, Op::AndiDot, Op::Add];
-            let compare = compare[random.below(compare.len())];
-            let (_, word) = programs.all.iter().find(|(op, _)| *op == compare).unwrap();
-            let field = random.below(8) as u32;
-            code[at] = match compare {
-                Op::AndiDot | Op::Add => word | random.next() as u32 & 0x00E7_3800 | 1,
-                _ => word | field << 23 | random.next() as u32 & 0x0007_3807,
-            };
-            let field = match compare {
-                _ if random.one_in(8) => random.below(8) as u32,
-                Op::AndiDot | Op::Add => 0,
-                _ => field,
-            };
-            let (bo, bit) = ([4, 12][random.below(2)], 4 * field + random.below(4) as u32);
-            let to = (random.below(CODE_WORDS) as i32 - at as i32 - 1) * 4;
-            code[at + 1] = 16 << 26 | bo << 21 | bit << 16 | to as u32 & 0xFFFC;
-        }
+        let code = programs.code(&mut random);
         let mut memory = Memory {
             code,
             data: (0..DATA_SIZE).map(|_| random.next() as u8).collect(),
@@ -322,31 +357,8 @@ fn random_programs_run_as_on_volamos_ppc() {
             theirs.set_stubs(stub..stub + 8);
         }
         for _ in 0..30 {
-            // A new start: from most places a program soon stops for good.
+            randomize(&mut random, &mut ours.state);
             let state = &mut ours.state;
-            state.pc = CODE + 4 * random.below(CODE_WORDS) as u32;
-            state.lr = CODE + 4 * random.below(CODE_WORDS) as u32;
-            state.ctr = match random.one_in(2) {
-                true => random.below(20) as u32,
-                false => CODE + 4 * random.below(CODE_WORDS) as u32,
-            };
-            state.cr = random.next() as u32;
-            for gpr in &mut state.gpr {
-                *gpr = random.word();
-            }
-            for fpr in &mut state.fpr {
-                *fpr = random.double();
-            }
-            // Bits a program can set, the two that sum up the others left out,
-            // and mostly those that most programs have.
-            state.fpscr = match random.below(4) {
-                0 => 0,
-                1 | 2 => 0x8200_0000,
-                _ => {
-                    let bits = random.next() as u32 & 0x9FF7_F0FF;
-                    bits & !0x01F8_0700 & !(bits << 22 & 0x1E00_0000) // none enabled is set
-                }
-            };
             let before = state.clone();
             theirs.state = converted(state);
             for _ in 0..1 + random.below(3) {
@@ -394,4 +406,71 @@ fn listing(code: &[u32]) -> String {
         format!("{:x}: {word:08x} {name}\n", CODE as usize + 4 * i)
     };
     code.iter().enumerate().map(line).collect()
+}
+
+/// With what a kernel can ask for: no FPRs, or that enabled exceptions stop the
+/// program. The reference has neither, so blocks are compared with one
+/// instruction at a time, which goes through the exact code only.
+#[test]
+fn blocks_stop_where_single_steps_do() {
+    let programs = Programs::new();
+    let mut random = Random(0xD1B5_4A32_D192_ED03 ^ setting("PPC_SEED", 0) << 1);
+    let mut stops = BTreeMap::new();
+    let mut executed = 0;
+    for number in 0..1000 * setting("PPC_FUZZ", 1) {
+        let mut memory = Memory {
+            code: programs.code(&mut random),
+            data: (0..DATA_SIZE).map(|_| random.next() as u8).collect(),
+            time: random.next(),
+        };
+        let mut memory_there = memory.clone();
+        let mut storage = [(); 2].map(|()| {
+            (
+                vec![BlockSlot::EMPTY; 64],
+                vec![IrInstr::EMPTY; 8 * MAX_OPS],
+            )
+        });
+        let [mut blocks, mut steps] = storage
+            .each_mut()
+            .map(|(slots, ops)| Ppc::new(BlockCache::new(slots, ops)));
+        for _ in 0..30 {
+            randomize(&mut random, &mut blocks.state);
+            steps.state = blocks.state.clone();
+            let (float, traps) = (!random.one_in(4), !random.one_in(4));
+            for ppc in [&mut blocks, &mut steps] {
+                ppc.set_float(float);
+                ppc.float_traps = traps;
+            }
+            let limit = random.below(300) as u64;
+            let (stop, count) = blocks.run(&mut memory, limit);
+            let mut there = 0;
+            let stop_there = loop {
+                if there == limit {
+                    break Stop::Limit;
+                }
+                match steps.run(&mut memory_there, 1) {
+                    (Stop::Limit, 1) => there += 1,
+                    (stop, _) => break stop,
+                }
+            };
+            assert!(
+                blocks.state == steps.state
+                    && memory == memory_there
+                    && (stop, count) == (stop_there, there),
+                "program {number}, float {float}, traps {traps}\n{stop:x?} {count}, not \
+                 {stop_there:x?} {there}\nis     {:x?}\nshould {:x?}\n{}",
+                blocks.state,
+                steps.state,
+                listing(&memory.code)
+            );
+            executed += count;
+            let kind = format!("{stop:?}");
+            let kind = kind.split(['(', ' ']).next().unwrap().to_owned();
+            *stops.entry(kind).or_insert(0) += 1;
+        }
+    }
+    println!("{executed} instructions, {stops:?}");
+    for stop in ["Limit", "NoFloat", "FloatException"] {
+        assert!(stops.contains_key(stop), "no {stop} in {stops:?}");
+    }
 }
