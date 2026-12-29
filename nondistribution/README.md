@@ -42,6 +42,7 @@ skipped forever while still reporting success.
 | `ppc/powerpc.library`, `ppc/ppc.rom` | Both halves of Emu68's `powerpc.library` (MPL-2.0 and MIT), from its release 26.0 | `scripts/fetch-powerpc-library.sh` (checks the SHA-256s). Their work, run as-is, never part of this repository (`docs/powerpc-library-notes.md`) |
 | `m68k-machine-ppcprobe.hdf` | `m68k-machine.hdf` running `PPCProbe` at boot | `scripts/patch-ppcprobe-hdf.sh` |
 | `m68k-machine-warpos.hdf`, `warpos-work.hdf` | WarpOS programs from Aminet and volamos' issue 739, on a volume for `--pktvol`, and `m68k-machine.hdf` running them at boot | `scripts/warpos-programs.sh` (checks the SHA-256s). Their authors' work, run as-is, never part of this repository |
+| `m68k-machine-warpos-graphics.hdf`, `warpos-graphics-work.hdf` | The same for WarpOS programs that draw, with `rtgmaster.library`, and Picasso96's `cybergraphics.library` from your own archive | `scripts/warpos-graphics.sh` (checks the downloads' SHA-256s) |
 | `usb/` | `xhci.device` (GPL, built with two changes), rondoval's USB stack Neptune as released, the files of both that start before DOS in `boot/`, and our `UsbTest` | `scripts/build-usb.sh` (`docs/usb.md`) |
 | `m68k-machine-listdt.hdf` | `m68k-machine.hdf` running that tool once at boot into `SYS:listdt.log` | `scripts/patch-listdt-hdf.sh` |
 

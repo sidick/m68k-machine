@@ -6147,6 +6147,105 @@ fn kickstart_3_2_2_a1200_runs_warpos_programs() {
     std::fs::remove_file(work).unwrap();
 }
 
+/// WarpOS programs that draw (`scripts/warpos-graphics.sh`): PPCjpeg in a window on Workbench, through
+/// Picasso96's `cybergraphics.library`, and the game AThrust, which writes to our graphics board's memory
+/// itself. The game asks for a screen of 320 by 200 to 256, so the board has to offer one. Its title is the
+/// one that its build for the 68k shows, but for one step in some colours: with `(int)(255 * pow(x, 1))`
+/// the two builds' C libraries differ.
+#[test]
+fn kickstart_3_2_2_a1200_runs_warpos_programs_that_draw() {
+    let rom = kickstart_a1200();
+    let hd = fixture(
+        "M68K_TEST_WARPOS_GRAPHICS_HDF",
+        "m68k-machine-warpos-graphics.hdf",
+    );
+    let programs = fixture(
+        "M68K_TEST_WARPOS_GRAPHICS_WORK_HDF",
+        "warpos-graphics-work.hdf",
+    );
+    let library = fixture("M68K_TEST_PPC_LIBRARY", "ppc/powerpc.library");
+    let ppc_rom = fixture("M68K_TEST_PPC_ROM", "ppc/ppc.rom");
+    if !have_fixtures(&[&rom, &hd, &programs, &library, &ppc_rom]) {
+        return;
+    }
+    // "Use" in rtgmaster.library's requester, with the mode that it proposes; the PowerPC's game; Q; and
+    // the same for the 68k's.
+    let use_mode = "SLEEP 20\nBUTTONDOWN LEFT\nSLEEP 6\nBUTTONUP LEFT\n";
+    let script = std::env::temp_dir().join(format!("warpos-graphics-{}.input", std::process::id()));
+    std::fs::write(
+        &script,
+        format!(
+            "SLEEP 1100\nMOVE 316 342\n{use_mode}SLEEP 700\nKEYDOWN 0x10\nSLEEP 5\nKEYUP 0x10\n\
+             SLEEP 400\nMOVE 317 342\n{use_mode}"
+        ),
+    )
+    .unwrap();
+    // Each run is the same up to its frame.
+    let shot = |name: &str, frame: u32| {
+        let path = screenshot_path(name);
+        let args = [
+            "--rom",
+            &rom,
+            "--hostblk",
+            &hd,
+            "--pktvol",
+            &programs,
+            "--fast-ram-mb",
+            "128",
+            "--dtboard",
+            "--pcibridge=pcie",
+            "--boot-module",
+            &library,
+            "--ppc-rom",
+            &ppc_rom,
+            "--rtgboard",
+            "640x480",
+            "--rtgboard-format",
+            "all",
+            "--input-script",
+            script.to_str().unwrap(),
+            "--cpu-speed",
+            "fixed",
+            "--max-instructions",
+            "0",
+            "--max-frames",
+            &(frame + 5).to_string(),
+            "--screenshot",
+            path.to_str().unwrap(),
+            "--screenshot-frame",
+            &frame.to_string(),
+        ];
+        let (status, stdout) = run(&args).unwrap();
+        eprintln!("exit: {status:?}\n{stdout}");
+        assert!(!stdout.contains("ppc: Exception"), "a crash");
+        let picture = decode_png(&path);
+        let _ = std::fs::remove_file(&path);
+        (picture, stdout)
+    };
+
+    let ((w, h, window), _) = shot("warpos-window", 790);
+    assert_eq!((w, h), (640, 480));
+    // The script's picture, from the left and top edges of the window's inside.
+    for (x, y) in [(5, 5), (250, 5), (128, 96), (5, 185), (250, 185)] {
+        let at = ((y + 111) * 640 + x + 104) * 4;
+        for (is, should) in window[at..at + 3].iter().zip([x, y, 255 - x]) {
+            // JPEG, and then 5 bits of colour.
+            assert!(should.abs_diff(*is as usize) <= 14, "{is} at {x},{y}");
+        }
+    }
+
+    let ((w, h, ppc), _) = shot("warpos-game", 1700);
+    assert_eq!((w, h), (320, 256));
+    let (bright, _) = ppc.as_chunks::<4>();
+    let bright = bright.iter().filter(|p| p[0] > 200).count();
+    assert!(bright > 5000, "{bright} bright pixels in the title");
+    let ((w, h, m68k), stdout) = shot("warpos-game-68k", 3200);
+    assert!(stdout.contains("AThrust, PowerPC: return code 0"));
+    assert_eq!((w, h), (320, 256));
+    assert!(ppc.iter().zip(&m68k).all(|(a, b)| a.abs_diff(*b) <= 1));
+    std::fs::remove_file(script).unwrap();
+}
+
 /// `--ppc-rom` with what cannot have it: refused, and not run without.
 #[test]
 fn a_powerpc_is_refused_where_it_cannot_be() {

@@ -202,7 +202,7 @@ The driver sets it to `0` in `InitCard`. So the boot stays in sight until the fi
 `board-qemu-q35` in interactive mode and `board-pc` attach the board, as the last one, unless `M68K.CFG` has `rtgboard = no`, there is no display, or
 the display's card is for a driver of the guest's (`display = guest`). It has 15 MB.
 
-- **The catalog** (`rtgboard::Catalog`): the display's own size and that divided by 2, 3 and 4, then 640x480, 800x600, 1024x768, 1280x720, 1280x1024 and
+- **The catalog** (`rtgboard::Catalog`): the display's own size and that divided by 2, 3 and 4, then 320x200, 320x240 and 320x256 (for games, many of which ask for no larger screen: `powerpc-library-notes.md` §5), 640x480, 800x600, 1024x768, 1280x720, 1280x1024 and
   1920x1080 as far as they fit; each in `CLUT_8`, `RGB_565` and `BGRX_8888`, as far as VRAM has room. A display of 3840x2160 has its own size
   with 8 bits only.
 - **Drawing** (`board_cpu::picture`, for both boards): the largest whole factor that fits, in the middle, black around it, as for the chipset's

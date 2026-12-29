@@ -248,7 +248,11 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    const SIZES: [(u32, u32); 6] = [
+    /// The three small ones are for games, which ask for a screen of 320 by 200 to 256 and no larger.
+    const SIZES: [(u32, u32); 9] = [
+        (320, 200),
+        (320, 240),
+        (320, 256),
         (640, 480),
         (800, 600),
         (1024, 768),
@@ -1253,9 +1257,15 @@ mod tests {
             }
             (sizes, c.len())
         };
-        assert_eq!(sizes(800, 600), (std::vec![(800, 600), (640, 480)], 6));
+        assert_eq!(
+            sizes(800, 600),
+            (
+                std::vec![(800, 600), (320, 200), (320, 240), (320, 256), (640, 480)],
+                15
+            )
+        );
         // One that is on its side.
-        assert_eq!(sizes(1200, 1920).0[..2], [(1200, 1920), (640, 480)]);
+        assert_eq!(sizes(1200, 1920).0[..2], [(1200, 1920), (320, 200)]);
         // 32 bits have no room at 3840x2160, nor have 16.
         let (uhd, n) = sizes(3840, 2160);
         assert_eq!(
@@ -1264,7 +1274,7 @@ mod tests {
         );
         assert_eq!(n, 1 + 3 * (uhd.len() - 1));
         // Its quarter has no room either.
-        assert_eq!(sizes(16384, 16384).0[0], (640, 480));
+        assert_eq!(sizes(16384, 16384).0[0], (320, 200));
         assert_eq!(sizes(0, 0).1, 0);
     }
 }
