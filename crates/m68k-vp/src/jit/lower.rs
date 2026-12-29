@@ -12,7 +12,7 @@ use core::mem::offset_of;
 
 use vp_jit::a64::{cond, Asm, Rr, Rrr, Width, R, SP, ZR};
 
-use super::{Block, Context, CpuState, Jump, Stubs, JUMP_BITS, LEFT, SIDE};
+use super::{Block, Context, CpuState, Jump, Stubs, JUMP_BITS, LEFT, SIDE, SLOW};
 use crate::ir::*;
 use crate::mmu::{NativeEntry, NATIVE_BITS};
 
@@ -1454,6 +1454,7 @@ pub(super) fn stubs(words: &mut [u32]) -> (Stubs, usize) {
     ] {
         let at = a.at();
         a.push_pairx(ZR, T3);
+        a.subi(BUDGET, BUDGET, SLOW);
         a.load(Width::X, T2, CONTEXT, CPU);
         store_regs(&mut a, T2);
         if flags {

@@ -355,14 +355,33 @@ impl<'a> VpCore<'a> {
         }
     }
 
-    /// Run whole blocks until at least `budget` instructions have retired.
+    /// Run whole blocks until at least `budget` instructions have retired, or as many as [`Self::cost`] makes of it.
     /// `watch` addresses are checked before the block starting there runs.
     pub fn run<B: VpBus>(&mut self, bus: &mut B, budget: u32, watch: &[u32]) -> VpRunResult {
         self.cpu.mmu.see_map(bus.map_generation());
         let mut counted = 0;
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        if let Some(jit) = &mut self.jit {
+            jit.begin_run();
+        }
         let r = self.run_blocks(bus, budget, watch, &mut counted);
         self.cache.ran(r.instructions - counted);
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        if let Some(jit) = &mut self.jit {
+            jit.end_run(r.instructions - counted);
+        }
         r
+    }
+
+    /// What a [`Self::run`] so far, or the last one, has taken of its budget: its `n` instructions, but with a JIT those of
+    /// the interpreter count for several.
+    #[inline(always)]
+    pub fn cost(&self, n: u32) -> u32 {
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        if let Some(jit) = &self.jit {
+            return jit.cost(n);
+        }
+        n
     }
 
     #[inline(always)]
@@ -377,13 +396,13 @@ impl<'a> VpCore<'a> {
         let mut n = 0u32;
         loop {
             // Tracing needs instruction boundaries.
-            if self.cpu.sys & (SR_T1 | SR_T0) != 0 && n < budget {
+            if self.cpu.sys & (SR_T1 | SR_T0) != 0 && self.cost(n) < budget {
                 let r = self.run_hooked(bus, 1, |_, _| true);
                 *counted += r.instructions;
                 self.cache.set_liveness(true);
                 n += r.instructions;
                 match r.exit {
-                    VpExit::BudgetExhausted if n < budget => continue,
+                    VpExit::BudgetExhausted if self.cost(n) < budget => continue,
                     exit => {
                         return VpRunResult {
                             instructions: n,
@@ -405,7 +424,7 @@ impl<'a> VpCore<'a> {
                     exit: VpExit::WatchedPc(pc),
                 };
             }
-            if n >= budget {
+            if self.cost(n) >= budget {
                 return VpRunResult {
                     instructions: n,
                     exit: VpExit::BudgetExhausted,
@@ -418,12 +437,19 @@ impl<'a> VpCore<'a> {
             }
             #[cfg(all(feature = "jit", target_arch = "aarch64"))]
             if self.jit.is_some() && self.cache.keep && watch.is_empty() {
-                if let Some(run) = self.run_native(bus, budget - n) {
+                if let Some(run) = self.run_native(bus, budget - self.cost(n)) {
                     n += run.instructions;
                     if let Some(exit) = run.exit {
                         return VpRunResult {
                             instructions: n,
                             exit,
+                        };
+                    }
+                    // From a called instruction that ended in an exception.
+                    if bus.take_boundary_request() {
+                        return VpRunResult {
+                            instructions: n,
+                            exit: VpExit::BoundaryRequested,
                         };
                     }
                     continue;
@@ -559,6 +585,10 @@ impl<'a> VpCore<'a> {
         let mut counted = 0;
         let r = self.run_instructions(bus, budget, hook, &mut counted);
         self.cache.ran(r.instructions - counted);
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        if let Some(jit) = &mut self.jit {
+            jit.end_hooked_run(r.instructions);
+        }
         r
     }
 

@@ -15,6 +15,8 @@
 //! - It uses the pages in `Mmu::native` and no other memory of the guest's.
 
 mod lower;
+#[cfg(test)]
+mod tests;
 
 use core::mem::MaybeUninit;
 use core::ptr::addr_of_mut;
@@ -39,6 +41,10 @@ const BLOCK_WORDS: usize = 1 << 14;
 
 /// Instructions between two looks at whether code has changed without a flush. Old native code can run on for as long.
 pub const EPOCH: u32 = 1 << 18;
+/// What the slow ways of running cost, against one native instruction: an instruction by the interpreter, called from native
+/// code or not, looking for a page, and entering native code. Roughly, as measured on the development Mac: a run's
+/// budget is time to whoever gives it, and should not last ten times as long for a guest that has turned to cold code.
+pub const SLOW: u32 = 12;
 /// How often a block is interpreted before it is translated.
 pub const HOT: u8 = 16;
 
@@ -85,7 +91,7 @@ struct Context {
     jumps: *const Jump,
     miss: Helper,
     call: Helper,
-    /// Instructions that may still run, less 1.
+    /// Instructions that may still run, less 1. Each call of a helper is [`SLOW`] of them.
     budget: i32,
 
     // The rest but `valid` is the helpers'.
@@ -212,6 +218,9 @@ pub struct Jit<'a> {
     syncs: u64,
     mapped: bool,
     age: u32,
+    /// Native instructions of the present run, and what its slow ways cost.
+    native: u32,
+    slow: u32,
     /// The next block is the interpreter's, or it would be the same side exit again.
     pass: bool,
     pub hot: u8,
@@ -240,6 +249,8 @@ impl<'a> Jit<'a> {
             syncs: 0,
             mapped: false,
             age: 0,
+            native: 0,
+            slow: 0,
             pass: false,
             hot: HOT,
             stats: JitStats::default(),
@@ -490,9 +501,31 @@ impl<'a> Jit<'a> {
         self.memory.written(site, site + 1);
     }
 
+    pub(crate) fn begin_run(&mut self) {
+        (self.native, self.slow) = (0, 0);
+    }
+
+    /// A run is over, after `n` instructions but for those of [`Self::end_hooked_run`]. The native ones have been counted.
+    pub(crate) fn end_run(&mut self, n: u32) {
+        self.count(n - self.native);
+    }
+
+    /// `n` instructions have run by the interpreter alone, perhaps in the middle of a run.
+    pub(crate) fn end_hooked_run(&mut self, n: u32) {
+        self.count(n);
+    }
+
+    /// What the present run has cost, or the last one that was not hooked, with `n` instructions in all.
+    #[inline(always)]
+    pub(crate) fn cost(&self, n: u32) -> u32 {
+        (n - self.native)
+            .saturating_mul(SLOW)
+            .saturating_add(self.native)
+            .saturating_add(self.slow)
+    }
+
     /// `n` instructions have run.
-    fn ran(&mut self, n: u32) {
-        self.stats.instructions += u64::from(n);
+    fn count(&mut self, n: u32) {
         self.age = self.age.saturating_add(n);
         if self.age >= EPOCH {
             self.invalidate();
@@ -524,7 +557,10 @@ impl VpCore<'_> {
         jit.sync(mmu);
         let (pc, sup) = (cpu.pc, cpu.supervisor());
         let jump = &jit.t.jumps[sup as usize][(pc >> 1) as usize & ((1 << JUMP_BITS) - 1)];
-        let known = jump.pc == pc && jit.t.context.valid[jump.block as usize] != 0;
+        // An empty entry has address 0, where the guest may be as well.
+        let known = jump.pc == pc
+            && jump.code != jit.address(jit.stubs.leave)
+            && jit.t.context.valid[jump.block as usize] != 0;
         let code = if known {
             jump.code
         } else {
@@ -547,6 +583,7 @@ impl VpCore<'_> {
         c.mmu = mmu;
         c.bus = (bus as *mut B).cast();
         c.ops = jit.t.ops.as_ptr();
+        let helped = c.calls + c.misses;
         // SAFETY: `stubs` made a function of this type there.
         let enter = unsafe {
             core::mem::transmute::<*const u32, extern "C" fn(*mut Context, u64) -> u32>(
@@ -559,8 +596,13 @@ impl VpCore<'_> {
         jit.pass = why == SIDE;
         jit.stats.entries += 1;
         jit.stats.side_exits += u64::from(why == SIDE);
-        let instructions = budget.wrapping_sub(left) as u32;
-        jit.ran(instructions);
+        // The helpers' part of the budget is not instructions.
+        let slow = (c.calls + c.misses - helped) as u32 * SLOW;
+        let instructions = (budget.wrapping_sub(left) as u32).wrapping_sub(slow);
+        jit.native += instructions;
+        jit.slow = jit.slow.saturating_add(slow + SLOW);
+        jit.stats.instructions += u64::from(instructions);
+        jit.count(instructions);
         Some(NativeRun { instructions, exit })
     }
 }

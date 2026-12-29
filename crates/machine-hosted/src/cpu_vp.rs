@@ -126,9 +126,10 @@ pub struct VpGuest {
 }
 
 impl VpGuest {
-    fn batch_result(&mut self, r: VpRunResult, bus: &mut Bus) -> GuestBatchResult {
+    /// `units` is what the run took of its budget.
+    fn batch_result(&mut self, r: VpRunResult, units: u32, bus: &mut Bus) -> GuestBatchResult {
         GuestBatchResult {
-            cycles: r.instructions as i32,
+            cycles: units.min(i32::MAX as u32) as i32,
             instructions: r.instructions,
             exit: self.map_exit(r.exit, bus),
         }
@@ -264,13 +265,13 @@ impl GuestCpu for VpGuest {
             }
             hook(cpu, bus, 1) == HookControl::Continue
         });
-        self.batch_result(r, bus)
+        self.batch_result(r, r.instructions, bus)
     }
 
     fn run_for_cycles(&mut self, bus: &mut Bus, cycle_budget: i32) -> GuestBatchResult {
         let r = self.core.run(bus, cycle_budget.max(0) as u32, &[]);
         self.retired += u64::from(r.instructions);
-        self.batch_result(r, bus)
+        self.batch_result(r, self.core.cost(r.instructions), bus)
     }
 
     fn report(&self) -> Option<String> {

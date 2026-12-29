@@ -327,6 +327,7 @@ CoreMark is only 100 iterations here, 11 ms, which is short for a measurement; w
 What was built differs from section 5 in this: a page that is not in the TLB is looked up by a call and the access tried again, and only what is no plain memory leaves
 native code; the TLB of native code is a table of its own, one for user and one for supervisor, of 1,024 pages each; the jump table is by S too;
 and the lowering is written against an aarch64 assembler, not yet against the common layer that section 5.1 wants, which is for step 4.
+Section 5.5's units are one number, `SLOW` (12): that many for an instruction by the interpreter, for a call from native code and for entering it, and one for a native instruction.
 
 How a lent page is taken back: each memory map has a number (`map_generation`) that no other has or had, on any machine. The core compares it whenever it comes
 back from the bus, and at the start of a run, and forgets its pages when it is another. Tests cover a map that changes between two
