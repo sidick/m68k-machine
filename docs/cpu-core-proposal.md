@@ -120,6 +120,8 @@ Straightforward threaded interpreter over the IR with lazy flag evaluation. Two 
 
 ### 4.5 Template JIT
 
+*The JIT's present plan is `jit-plan.md` (2026-12-29); its section 9 says what of sections 4.5 to 4.9 still holds.*
+
 One emitter per host ISA, implementing a small trait — approximately: emit load/store, emit ALU op with flag mask, emit compare-and-branch, emit call-out, emit block prologue/epilogue, patch chain target. Each emitter is mostly a table from IR op to a fixed instruction sequence with operands patched in.
 
 Host-specific model:
