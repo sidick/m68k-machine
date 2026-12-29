@@ -175,7 +175,25 @@ A switch is slower here because the real library does it: about 4,900 PowerPC in
 `RunPPC`. volamos has a function on the host instead. There is no figure of a PiStorm or a card to compare with yet
 ([volamos issue 742](https://github.com/sidick/volamos/issues/742) collects them).
 
-**Not tried:** a real WarpOS program, such as a game or a datatype. PowerPC code that draws to the graphics board directly.
+**WarpOS programs of others, 2026-12-29.** All run, and each file they write is the one they write under volamos, in `max` and in `fixed`:
+
+- bzip2 0.9.5d (built with vbcc) and 1.0.0 (gcc); the JPEG group's `cjpeg`, `djpeg` and `jpegtran` (StormC), with integers and floating point.
+- vbcc 0.9h's own WarpOS build: the compilers for PowerPC and 68k, the assemblers, the linker, and the program they make here.
+- gcc-built programs from [volamos issue 739](https://github.com/sidick/volamos/issues/739): C++ exceptions, mutexes, condition variables, threads.
+- Four at once, three of them started with `Run`.
+
+`scripts/warpos-programs.sh` fetches them and makes the images, and `real_rom.rs` runs them in `fixed`. Seconds in `max`, one run each:
+
+| | here | volamos |
+|---|---|---|
+| bzip2 0.9.5d, 1.5 MB of text | 2.7 | 9.9 |
+| the same program for the 68k | 6.0 | 31.8 |
+| bzip2 1.0.0, the same text | 1.5 | 5.5 |
+| `cjpeg`, 640x480, floating point | 0.5 | 2.0 |
+
+They found no fault in the PowerPC, but one in `pktport`'s handler (`pktport-protocol.md`, "Handler faults").
+
+**Not tried:** a WarpOS program with a window or a screen, such as a game or a datatype. PowerPC code that draws to the graphics board directly.
 
 ## 6. Order of work
 
@@ -191,7 +209,7 @@ A switch is slower here because the real library does it: about 4,900 PowerPC in
 
 Step 4 has the most risk: its bugs would be rare and depend on timing.
 
-## 6. Other engines
+## 7. Other engines
 
 Surveyed 2026-12-14, when no published Rust crate ran PowerPC code. None is needed now.
 

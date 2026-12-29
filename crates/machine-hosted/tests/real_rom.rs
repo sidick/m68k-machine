@@ -6064,6 +6064,89 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
     assert_eq!(boot("fixed"), boot("fixed"));
 }
 
+/// WarpOS programs that others built, with vbcc, gcc and StormC (`scripts/warpos-programs.sh`), and
+/// one that is compiled, assembled and linked here by PowerPC programs. What they write is what they
+/// write under volamos, which has its own `powerpc.library`: the script's `--volamos` prints this table.
+///
+/// Their files are on a `pktport` volume. If its handler has exec free something that is not exec's,
+/// each lock costs the ten seconds of an alert, and the frames here do not suffice.
+#[test]
+fn kickstart_3_2_2_a1200_runs_warpos_programs() {
+    #[rustfmt::skip]
+    const OUTPUTS: [(&str, usize, u64); 17] = [
+        ("68k.asm", 7358, 0x2770b057b4ce59ed),
+        ("68k.o", 2036, 0x82b1f41d43395cfc),
+        ("a.jpg", 7490, 0x4bbbf1e173d8b6c2),
+        ("a.ppm", 230415, 0xb6c57c0127848d0c),
+        ("b.jpg", 11176, 0xe6bce8d57139f77d),
+        ("b.ppm", 230415, 0xc56ce0e87f904aa7),
+        ("c.jpg", 7112, 0xee46d98c8f40d976),
+        ("compiled", 32580, 0x7c6a395b1d38e4dc),
+        ("gcc.bz2", 49361, 0x5b258abbca40f480),
+        ("hello", 6, 0x922513e07c5a21d3),
+        ("messages", 2967, 0x7be93516ada46e17),
+        ("messages68k", 2155, 0xbdccb153f3ad59ff),
+        ("ppc.asm", 6258, 0x219a6e4e7cb07d4e),
+        ("ppc.o", 2168, 0xb22777d771115b35),
+        ("results", 1849, 0xed17f1c8081eb002),
+        ("text", 267641, 0x03c2ff4be053350a),
+        ("vbcc.bz2", 49361, 0x5b258abbca40f480),
+    ];
+    let rom = kickstart_a1200();
+    let hd = fixture("M68K_TEST_WARPOS_HDF", "m68k-machine-warpos.hdf");
+    let programs = fixture("M68K_TEST_WARPOS_WORK_HDF", "warpos-work.hdf");
+    let library = fixture("M68K_TEST_PPC_LIBRARY", "ppc/powerpc.library");
+    let ppc_rom = fixture("M68K_TEST_PPC_ROM", "ppc/ppc.rom");
+    if !have_fixtures(&[&rom, &hd, &programs, &library, &ppc_rom]) {
+        return;
+    }
+    let work =
+        std::env::temp_dir().join(format!("machine-hosted-warpos-{}.hdf", std::process::id()));
+    std::fs::copy(&programs, &work).expect("copy the programs' volume");
+    let work = work.to_str().unwrap();
+    // `fixed`, so that a slow host does not run out of frames.
+    let args = [
+        "--rom",
+        &rom,
+        "--hostblk",
+        &hd,
+        "--pktvol",
+        work,
+        "--pktvol-writable",
+        "--fast-ram-mb",
+        "128",
+        "--dtboard",
+        "--pcibridge=pcie",
+        "--boot-module",
+        &library,
+        "--ppc-rom",
+        &ppc_rom,
+        "--cpu-speed",
+        "fixed",
+        "--max-instructions",
+        "0",
+        "--max-frames",
+        "8000",
+    ];
+    let (status, stdout) = run(&args).unwrap();
+    eprintln!("exit: {status:?}\n{stdout}");
+    assert!(stdout.contains("WARPOS done"), "not all programs ended");
+    assert!(!stdout.contains("ppc: Exception"), "a crash");
+    let codes = (stdout.lines()).filter(|l| l.contains("WARPOS ") && l.contains("return code"));
+    let (own, others): (Vec<_>, Vec<_>) = codes.partition(|l| l.contains("out/compiled"));
+    assert!(own.len() == 1 && own[0].ends_with("return code 7"));
+    assert_eq!(others.len(), 15);
+    assert!(others.iter().all(|l| l.ends_with("return code 0")));
+    for (name, bytes, sum) in OUTPUTS {
+        let data = xdftool_read_bytes(work, &format!("out/{name}"));
+        let fnv = data.iter().fold(0xcbf2_9ce4_8422_2325_u64, |sum, &byte| {
+            (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+        assert_eq!((data.len(), fnv), (bytes, sum), "{name}");
+    }
+    std::fs::remove_file(work).unwrap();
+}
+
 /// `--ppc-rom` with what cannot have it: refused, and not run without.
 #[test]
 fn a_powerpc_is_refused_where_it_cannot_be() {

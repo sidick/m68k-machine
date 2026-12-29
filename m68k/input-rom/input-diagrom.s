@@ -794,6 +794,7 @@ RtInit:
         rts
 
 .fail_freestate:
+        move.l  a3,a1
         move.l  #ST_SIZE,d0
         jsr     _LVOFreeMem(a6)
 .fail:

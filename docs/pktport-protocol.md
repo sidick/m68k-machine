@@ -343,3 +343,11 @@ the instruction cache after the transfer and before running it
 The handler does not flush. Today that is left to the loader: dos.library's
 `LoadSeg()` flushes after relocating.
 (`cpu-core-proposal.md` §4.7.)
+
+## Handler faults
+
+Until 2026-12-29 the handler's `ACTION_FREE_LOCK` passed exec's `FreeMem` the address in A0, not A1. Exec then showed a recoverable
+alert (`0100 000F`, a bad address) for each lock freed, and everything stood still until it went by itself, after 10.8 seconds. It also
+lost the lock on its way to the host, which got 0 and kept the lock for ever. The end-to-end scripts had not noticed: the files were right.
+`real_rom.rs`'s `kickstart_3_2_2_a1200_runs_warpos_programs` now fails if it comes back. The same mistake was in this handler's and the input
+ROM's way out when memory is short.
