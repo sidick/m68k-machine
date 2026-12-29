@@ -742,7 +742,8 @@ impl<'a> MachineBus<'a> {
                 .ram
                 .fast_ram_board
                 .and_then(|idx| self.autoconfig.placement(idx))
-                .map(|p| (p.base, p.size_bytes)),
+                // The guest may put it where its end would be past the last address.
+                .map(|p| (p.base, p.size_bytes.min(u32::MAX - p.base))),
         };
         self.rtg_window = self
             .rtg_board
