@@ -94,7 +94,8 @@ Three things to know:
 - The two halves have to be from the same build. The 68k's passes the hash of its source at the start, and the PowerPC's goes on
   waiting, without a word, if it is not its own.
 - Those addresses are fixed by the library, not placed by AUTOCONFIG. That is the one exception to the rule that no address
-  is a constant. They answer after all boards, and before the PCI memory of `pcibridge-protocol.md` §5c.
+  is a constant. They answer after all boards, and
+  the PCI memory of `pcibridge-protocol.md` §5c ends below them, with a PowerPC or without.
 - `version` tells every driver of the Emu68 family that this is an Emu68 of that version. So it is there only with a
   PowerPC. On 2026-12-29 no other looked at it: not rondoval's `emu68-common`, `68040.library`, or AmigaPorts' `apic.intc` and `timer.device`.
 

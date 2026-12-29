@@ -10,8 +10,9 @@
 /// `MachineBus` stops offering these ranges.
 pub const BASE: u32 = 0x8000_0000;
 
-/// The last 64 KB stay free, so that no range ends at 2^32.
-const END: u64 = 0xFFFF_0000;
+/// What is above is a PowerPC's ([`crate::ppc`]), and stays free without one too. On a PC firmware is
+/// there, and no card.
+const END: u64 = crate::ppc::SHARED_BASE as u64;
 
 /// Ranges start and end at multiples of this.
 const PAGE: u64 = 0x1_0000;
@@ -125,6 +126,17 @@ impl DirectMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_range_is_over_what_a_powerpc_has() {
+        let mut map = DirectMap::default();
+        let end = END as u32;
+        assert_eq!(map.map(END - 0x1_0000, 0x1_0000), Some(end - 0x1_0000));
+        for pci in [END - 0x2_0000, END, 0xFFFE_0000] {
+            let at = map.map(pci, 0x3_0000 - 1).unwrap();
+            assert!(at < end - 0x3_0000, "{pci:x} at {at:x}");
+        }
+    }
 
     #[test]
     fn a_range_is_at_its_own_address_if_it_can_be() {
