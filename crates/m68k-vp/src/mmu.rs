@@ -13,10 +13,16 @@
 //! setting `mode` to a value no tag can hold, so the fast path misses and
 //! costs nothing for the possibility.
 //!
+//! For a page that the bus lends (`VpBus::lend_page`) the entry has the host's address as well, and an access that
+//! hits it does not call the bus. Whatever does call it may have changed the memory map (AUTOCONFIG, the overlay),
+//! so all of that goes through `MmuBus`'s `out` or `translate`, which look at the map's generation.
+//!
 //! Semantics are the MC68040 User's Manual's chapter 3; m68k-rs (MIT) is
 //! the differential oracle (`fuzz.rs`).
 
-use crate::bus::VpBus;
+use core::ptr::NonNull;
+
+use crate::bus::{HostPage, VpBus};
 use crate::cpu::CpuState;
 
 /// TLB granularity. An 8 KB guest page simply takes two entries.
@@ -48,12 +54,15 @@ struct Entry {
     read: u32,
     write: u32,
     phys: u32,
+    /// Only a data entry's, and only as good as `Mmu::generation`.
+    host: Option<HostPage>,
 }
 
 const EMPTY: Entry = Entry {
     read: 0,
     write: 0,
     phys: 0,
+    host: None,
 };
 
 /// An access the MMU refused, with what the format 7 frame reports: the
@@ -150,6 +159,8 @@ pub struct Mmu {
     ttr: [u32; 4],
     data: [Entry; DATA_ENTRIES],
     code: [Entry; CODE_ENTRIES],
+    /// The memory map that the pages in `data` were lent under.
+    generation: u64,
 
     mode: u32,
     supervisor: bool,
@@ -198,6 +209,7 @@ impl Mmu {
             ttr: [0; 4],
             data: [EMPTY; DATA_ENTRIES],
             code: [EMPTY; CODE_ENTRIES],
+            generation: 0,
             mode: NEVER,
             supervisor: true,
             space: None,
@@ -229,6 +241,22 @@ impl Mmu {
         self.data.fill(EMPTY);
         self.code.fill(EMPTY);
         was != self.on
+    }
+
+    /// The memory map is `generation`'s now, and pages lent under another go back.
+    #[inline(always)]
+    pub(crate) fn see_map(&mut self, generation: u64) {
+        if generation != self.generation {
+            self.forget_pages(generation);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn forget_pages(&mut self, generation: u64) {
+        self.generation = generation;
+        // Not `host` alone: a hit would then go to the bus for good.
+        self.data.fill(EMPTY);
     }
 
     fn set_mode(&mut self) {
@@ -500,6 +528,14 @@ pub(crate) struct MmuBus<'a, B> {
 }
 
 impl<B: VpBus> MmuBus<'_, B> {
+    /// Call the bus for an access that may be a device's.
+    #[inline(always)]
+    fn out<T>(&mut self, f: impl FnOnce(&mut B) -> T) -> T {
+        let v = f(self.bus);
+        self.mmu.see_map(self.bus.map_generation());
+        v
+    }
+
     /// Physical address for one access that lies within a page.
     fn translate(&mut self, addr: u32, write: bool, sup: bool, code: bool) -> Option<u32> {
         let tag = addr & !PAGE | if sup { VALID | SUPER } else { VALID };
@@ -520,9 +556,13 @@ impl<B: VpBus> MmuBus<'_, B> {
                 read: tag,
                 write: if ttr & W == 0 { tag } else { 0 },
                 phys: addr & !PAGE,
+                host: None,
             }
         } else {
-            let w = walk(self.bus, self.mmu, addr, sup, write)?;
+            let w = walk(self.bus, self.mmu, addr, sup, write);
+            // It writes, and a guest can have its tables anywhere.
+            self.mmu.see_map(self.bus.map_generation());
+            let w = w?;
             if write && w.protected || !sup && w.desc & S != 0 {
                 return None;
             }
@@ -535,12 +575,17 @@ impl<B: VpBus> MmuBus<'_, B> {
                     0
                 },
                 phys: (w.desc & !mask | addr & mask) & !PAGE,
+                host: None,
             }
         };
         if code {
             self.mmu.code[i % CODE_ENTRIES] = entry;
         } else {
-            self.mmu.data[i % DATA_ENTRIES] = entry;
+            // `see_map` has been called since the bus was: `lend_page` is of the map that the entries are.
+            self.mmu.data[i % DATA_ENTRIES] = Entry {
+                host: self.bus.lend_page(entry.phys),
+                ..entry
+            };
         }
         Some(entry.phys | addr & PAGE)
     }
@@ -616,9 +661,9 @@ impl<B: VpBus> MmuBus<'_, B> {
         }
         let v = match (self.operand(addr, size, false, 0), size) {
             (None, _) => return 0,
-            (Some(p), 1) => self.bus.read8(p) as u32,
-            (Some(p), 2) => self.bus.read16(p) as u32,
-            (Some(p), _) => self.bus.read32(p),
+            (Some(p), 1) => self.out(|b| b.read8(p)) as u32,
+            (Some(p), 2) => self.out(|b| b.read16(p)) as u32,
+            (Some(p), _) => self.out(|b| b.read32(p)),
         };
         if self.mmu.live.is_some() {
             self.mmu.before_absorbed(addr, size, v)
@@ -677,9 +722,9 @@ impl<B: VpBus> MmuBus<'_, B> {
 
     fn store(&mut self, p: u32, v: u32, size: u32) {
         match size {
-            1 => self.bus.write8(p, v as u8),
-            2 => self.bus.write16(p, v as u16),
-            _ => self.bus.write32(p, v),
+            1 => self.out(|b| b.write8(p, v as u8)),
+            2 => self.out(|b| b.write16(p, v as u16)),
+            _ => self.out(|b| b.write32(p, v)),
         }
     }
 
@@ -715,12 +760,23 @@ impl<B: VpBus> MmuBus<'_, B> {
         self.store(p, v, size);
     }
 
-    /// Fast path: both ends of the access are in the page the entry holds.
+    /// Fast path: both ends of the access are in the page the entry holds. The physical address, and the host's if
+    /// the page is lent.
     #[inline(always)]
-    fn hit(&self, addr: u32, last: u32, write: bool) -> Option<u32> {
+    fn hit(&self, addr: u32, last: u32, write: bool) -> Option<(u32, Option<NonNull<u8>>)> {
         let e = &self.mmu.data[(addr >> 12) as usize % DATA_ENTRIES];
         let tag = if write { e.write } else { e.read };
-        (tag == addr.wrapping_add(last) & !PAGE | self.mmu.mode).then_some(e.phys | addr & PAGE)
+        if tag != addr.wrapping_add(last) & !PAGE | self.mmu.mode {
+            return None;
+        }
+        let page = match e.host {
+            Some(page) if write => page.write,
+            Some(page) => Some(page.read),
+            None => None,
+        };
+        // SAFETY: `addr & PAGE` is within the page.
+        let host = page.map(|p| unsafe { p.add((addr & PAGE) as usize) });
+        Some((e.phys | addr & PAGE, host))
     }
 
     /// Physical address of an instruction word, or `None` with the fault
@@ -749,42 +805,54 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     #[inline(always)]
     fn read8(&mut self, addr: u32) -> u8 {
         match self.hit(addr, 0, false) {
-            Some(p) => self.bus.read8(p),
+            // SAFETY: `hit` says that all of it is in a page that is lent now.
+            Some((_, Some(p))) => unsafe { p.read() },
+            Some((p, None)) => self.out(|b| b.read8(p)),
             None => self.slow_read(addr, 1) as u8,
         }
     }
     #[inline(always)]
     fn read16(&mut self, addr: u32) -> u16 {
         match self.hit(addr, 1, false) {
-            Some(p) => self.bus.read16(p),
+            // SAFETY: `hit` says that all of it is in a page that is lent now.
+            Some((_, Some(p))) => u16::from_be_bytes(unsafe { p.cast().read_unaligned() }),
+            Some((p, None)) => self.out(|b| b.read16(p)),
             None => self.slow_read(addr, 2) as u16,
         }
     }
     #[inline(always)]
     fn read32(&mut self, addr: u32) -> u32 {
         match self.hit(addr, 3, false) {
-            Some(p) => self.bus.read32(p),
+            // SAFETY: `hit` says that all of it is in a page that is lent now.
+            Some((_, Some(p))) => u32::from_be_bytes(unsafe { p.cast().read_unaligned() }),
+            Some((p, None)) => self.out(|b| b.read32(p)),
             None => self.slow_read(addr, 4),
         }
     }
     #[inline(always)]
     fn write8(&mut self, addr: u32, value: u8) {
         match self.hit(addr, 0, true) {
-            Some(p) => self.bus.write8(p, value),
+            // SAFETY: as in `read8`.
+            Some((_, Some(p))) => unsafe { p.write(value) },
+            Some((p, None)) => self.out(|b| b.write8(p, value)),
             None => self.slow_write(addr, value as u32, 1),
         }
     }
     #[inline(always)]
     fn write16(&mut self, addr: u32, value: u16) {
         match self.hit(addr, 1, true) {
-            Some(p) => self.bus.write16(p, value),
+            // SAFETY: as in `read8`.
+            Some((_, Some(p))) => unsafe { p.cast().write_unaligned(value.to_be_bytes()) },
+            Some((p, None)) => self.out(|b| b.write16(p, value)),
             None => self.slow_write(addr, value as u32, 2),
         }
     }
     #[inline(always)]
     fn write32(&mut self, addr: u32, value: u32) {
         match self.hit(addr, 3, true) {
-            Some(p) => self.bus.write32(p, value),
+            // SAFETY: as in `read8`.
+            Some((_, Some(p))) => unsafe { p.cast().write_unaligned(value.to_be_bytes()) },
+            Some((p, None)) => self.out(|b| b.write32(p, value)),
             None => self.slow_write(addr, value, 4),
         }
     }
@@ -820,16 +888,16 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     }
 
     fn interrupt_acknowledge(&mut self, level: u8) -> Option<u8> {
-        self.bus.interrupt_acknowledge(level)
+        self.out(|b| b.interrupt_acknowledge(level))
     }
     fn read_control(&mut self, reg: u16) -> Option<u32> {
-        self.bus.read_control(reg)
+        self.out(|b| b.read_control(reg))
     }
     fn write_control(&mut self, reg: u16, value: u32) {
-        self.bus.write_control(reg, value);
+        self.out(|b| b.write_control(reg, value));
     }
     fn reset_devices(&mut self) {
-        self.bus.reset_devices();
+        self.out(|b| b.reset_devices());
     }
     fn take_boundary_request(&mut self) -> bool {
         self.bus.take_boundary_request()
@@ -883,7 +951,9 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
         if self.mmu.transparent(addr, sup, fc & 3 == 2).is_some() {
             return T | R;
         }
-        match walk(self.bus, self.mmu, addr, sup, write) {
+        let w = walk(self.bus, self.mmu, addr, sup, write);
+        self.mmu.see_map(self.bus.map_generation());
+        match w {
             Some(w) => {
                 let protect = if w.protected { W } else { 0 };
                 w.desc & !PAGE | w.desc & FIELDS | protect | R

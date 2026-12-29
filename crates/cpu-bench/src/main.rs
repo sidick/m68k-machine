@@ -162,6 +162,7 @@ fn new_vp_buf() -> Vec<u8> {
 
 /// Backing storage for one `m68k-vp` block cache; the core only borrows it.
 struct VpStorage {
+    cpu: m68k_vp::VpCpu,
     slots: Vec<BlockSlot>,
     ops: Vec<IrInstr>,
 }
@@ -169,12 +170,16 @@ struct VpStorage {
 impl VpStorage {
     fn new() -> Self {
         VpStorage {
+            cpu: m68k_vp::VpCpu::new(),
             slots: vec![BlockSlot::EMPTY; 1024],
             ops: vec![IrInstr::EMPTY; 16 * 1024],
         }
     }
     fn core(&mut self) -> VpCore<'_> {
-        let mut core = VpCore::new(BlockCache::new(&mut self.slots, &mut self.ops));
+        let core = VpCore::new(
+            &mut self.cpu,
+            BlockCache::new(&mut self.slots, &mut self.ops),
+        );
         // With the instruction cache off there are no blocks.
         core.cpu.cacr = 0x8000;
         core.cpu.flush_pending = true;

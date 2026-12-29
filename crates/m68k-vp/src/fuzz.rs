@@ -208,6 +208,7 @@ struct Oracle {
 }
 
 pub(super) struct Storage {
+    cpu: crate::VpCpu,
     slots: Vec<BlockSlot>,
     ops: Vec<IrInstr>,
 }
@@ -215,12 +216,17 @@ pub(super) struct Storage {
 impl Storage {
     pub(super) fn new() -> Self {
         Storage {
+            cpu: crate::VpCpu::new(),
             slots: vec![BlockSlot::EMPTY; 256],
             ops: vec![IrInstr::EMPTY; 4096],
         }
     }
     pub(super) fn core(&mut self) -> VpCore<'_> {
-        VpCore::new(BlockCache::new(&mut self.slots, &mut self.ops))
+        self.cpu = crate::VpCpu::new();
+        VpCore::new(
+            &mut self.cpu,
+            BlockCache::new(&mut self.slots, &mut self.ops),
+        )
     }
 }
 
@@ -345,7 +351,7 @@ impl Case {
     fn load(&self, core: &mut VpCore, mem: &mut [u8]) {
         fill(mem, self);
         core.flush_cache();
-        core.cpu = VpCpu::new();
+        *core.cpu = VpCpu::new();
         // With the instruction cache off there are no blocks.
         core.cpu.cacr = CACR_IE;
         core.cpu.flush_pending = true;

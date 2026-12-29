@@ -5,6 +5,33 @@
 //! The MMU does refuse accesses, but records that on the side (`mmu.rs`)
 //! rather than threading a result through every one of them.
 
+use core::ptr::NonNull;
+
+/// What [`VpBus::lend_page`] lends at a time.
+pub const PAGE_SIZE: usize = 4096;
+
+/// A page of guest memory that the core may use without asking the bus.
+#[derive(Clone, Copy, Debug)]
+pub struct HostPage {
+    pub(crate) read: NonNull<u8>,
+    pub(crate) write: Option<NonNull<u8>>,
+}
+
+impl HostPage {
+    /// # Safety
+    ///
+    /// `memory` has [`PAGE_SIZE`] bytes that may be read, and written if `writable`. That holds, and what is there
+    /// is what the bus would find at the page's address, until [`VpBus::map_generation`] gives another
+    /// number. No bus that a core is ever run with may give the same number for another map. While the core
+    /// runs no reference to the memory is live, and nothing else in the program writes to it.
+    pub unsafe fn new(memory: NonNull<u8>, writable: bool) -> Self {
+        HostPage {
+            read: memory,
+            write: writable.then_some(memory),
+        }
+    }
+}
+
 /// Guest address space as the core sees it. All values are big-endian at
 /// the guest level and native in the arguments; addresses may be unaligned.
 pub trait VpBus {
@@ -42,6 +69,18 @@ pub trait VpBus {
 
     /// The RESET instruction's external reset line.
     fn reset_devices(&mut self) {}
+
+    /// The page with `addr` in it, if it is plain memory: no device sees what is read or written there. The core
+    /// takes it for accesses, not for the instruction stream, and only with translation on.
+    fn lend_page(&mut self, addr: u32) -> Option<HostPage> {
+        let _ = addr;
+        None
+    }
+
+    /// Which memory map this is. A change takes back every page lent. The top bit is for [`crate::VpMemory`].
+    fn map_generation(&self) -> u64 {
+        0
+    }
 
     /// Polled at block boundaries: the host wants control back.
     fn take_boundary_request(&mut self) -> bool {

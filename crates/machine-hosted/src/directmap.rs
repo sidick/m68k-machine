@@ -136,9 +136,10 @@
 
 use std::ptr::NonNull;
 
+use machine_core::ram::{Page, PAGE_SIZE};
 use machine_core::{
     autoconfig, rom as rom_module, MachineBus, CHIP_RAM_BASE, CHIP_RAM_END, CHIP_RAM_SIZE,
-    CIA_BASE, CIA_END, CUSTOM_BASE, OVERLAY_END, ROM_BASE, ROM_WINDOW_SIZE,
+    CIA_BASE, CIA_END, CUSTOM_BASE, OVERLAY_END, ROM_BASE, ROM_END, ROM_WINDOW_SIZE,
 };
 
 /// Bits of a guest address that select a 64 KiB page.
@@ -562,6 +563,8 @@ pub struct DirectMap {
     fast_alias: Option<(u32, u32)>,
     rom_is_full_window: bool,
     fingerprint: Fingerprint,
+    /// See [`Self::generation`].
+    generation: u64,
 }
 
 // SAFETY: single-threaded use only (module docs, condition 1); the raw
@@ -618,6 +621,7 @@ impl DirectMap {
             // does the first rebuild unconditionally by construction
             // (see its own doc comment), so what this starts as does
             // not matter.
+            generation: machine_core::ram::new_generation(),
             fingerprint: Fingerprint {
                 overlay: false,
                 placements: [None; autoconfig::MAX_BOARDS],
@@ -748,6 +752,27 @@ impl DirectMap {
         }
         self.rebuild(bus);
         self.fingerprint = fp;
+        self.generation = machine_core::ram::new_generation();
+    }
+
+    /// Changes whenever the pages do. No other map has or had the same.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The page with `addr` in it, if it is RAM or ROM: there until [`Self::generation`] changes.
+    pub fn lend_page(&self, addr: u32) -> Option<Page> {
+        let writable = match self.page_type(addr) {
+            PageType::Ram => true,
+            PageType::Rom => false,
+            PageType::Io | PageType::OpenBus => return None,
+        };
+        let page = self.reservation_ptr(addr & !(PAGE_SIZE as u32 - 1));
+        Some(Page {
+            memory: NonNull::new(page)?,
+            writable,
+        })
     }
 
     /// Map fast RAM where it is now, and take away where it was.
@@ -762,7 +787,10 @@ impl DirectMap {
             // is left `Io` by `rebuild` and served through
             // `MachineBus` instead.
             let mapped_len = len - (len % (1 << PAGE_BITS));
-            if mapped_len > 0 {
+            // Where it is, the guest says. Past the reservation is the host's own memory, and over chip RAM or
+            // ROM it would take their pages along when it goes.
+            let clear = base >= ROM_END && base.checked_add(mapped_len).is_some();
+            if mapped_len > 0 && clear {
                 if let Err(e) = self.alias(fd, base, mapped_len) {
                     eprintln!(
                         "direct map: aliasing fast RAM at {base:#010x} ({mapped_len} bytes) \
@@ -1063,6 +1091,45 @@ mod tests {
         assert_eq!(dm.page_type_at(base + 256 * 1024 - 1), PageType::Ram);
         assert_eq!(dm.page_type_at(base + 256 * 1024), PageType::OpenBus);
         assert!(matches!(dm.read_word(base + 2), ReadOutcome::Ram(0x1234)));
+    }
+
+    /// The guest chooses the address of a Zorro III board, whatever it is.
+    #[test]
+    fn fast_ram_is_mapped_over_nothing_else() {
+        use machine_core::autoconfig::{ec, AUTOCONFIG_BASE};
+        const LEN: usize = 16 * 1024 * 1024;
+        // Clear of all; cut off at the last address; over the ROM.
+        for (high, low, mapped) in [(0x40u8, 0, true), (0xFF, 0x80, true), (0x00, 0xF0, false)] {
+            let mut rom = synthetic_rom();
+            rom[0x100] = 0x5A;
+            let mut chip = ShmRegion::create(CHIP_RAM_SIZE).unwrap();
+            let chip_fd = chip.fd();
+            let mut fast = ShmRegion::create(LEN).unwrap();
+            let fast_fd = fast.fd();
+            // SAFETY: test-only, single-threaded, `fast` outlives `bus`.
+            let fast_slice: &mut [u8] = unsafe { fast.as_mut_slice() };
+            let mut bus = new_chip_and_bus(&mut chip, &rom).with_fast_ram(fast_slice);
+            let mut dm = DirectMap::new(chip_fd, Some(fast_fd), &rom, &bus).unwrap();
+            bus.write_byte(AUTOCONFIG_BASE + ec::Z3_BASEADDRESS, high);
+            bus.write_byte(AUTOCONFIG_BASE + ec::Z3_BASEADDRESS + 1, low);
+            dm.sync(&bus);
+            let base = u32::from(high) << 24 | u32::from(low) << 16;
+            assert_eq!(bus.fast_ram_window().unwrap().0, base);
+            assert_eq!(dm.lend_page(base).is_some(), mapped, "{base:#x}");
+            assert_eq!(dm.fast_alias.is_some(), mapped, "{base:#x}");
+            let end = dm
+                .fast_alias
+                .map_or(0, |(base, len)| u64::from(base) + u64::from(len));
+            assert!(end < 1 << 32, "past the reservation");
+            // It goes, and what is below is still there.
+            bus.reset_devices();
+            dm.sync(&bus);
+            assert!(dm.lend_page(base).is_none_or(|page| !page.writable));
+            assert!(matches!(
+                dm.read_byte(ROM_BASE + 0x100),
+                ReadOutcome::Ram(0x5A)
+            ));
+        }
     }
 
     /// Degradation path (a) from the review that found this bug: fast

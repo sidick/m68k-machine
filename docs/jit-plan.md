@@ -1,6 +1,6 @@
 # A JIT for `m68k-vp` and `ppc-vp`: plan
 
-**Status:** plan, 2026-12-29. Nothing is built. A throwaway emitter was run against the real interpreter to get the
+**Status:** accepted 2026-12-29 with the defaults of section 10. Step 1 is built (section 7); there is no native code yet. A throwaway emitter was run against the real interpreter to get the
 numbers in section 3; it is not in the repository.
 **Relates to:** `cpu-core-proposal.md` §4.5-§4.8 (the earlier sketch, checked in section 9), `cpu-core-c2.md`,
 `ppc-vp.md`, `direct-mapping.md`, ADR 0006.
@@ -244,6 +244,13 @@ real target and x86-64 is where the gain is in doubt.
 The core takes a region and an object that can open it for writing and close it again over a range. Both come from the
 caller, like the block cache's storage. There is no allocator.
 
+**Where it is.** Out of the guest's reach: the region is in no page that the bus lends, so no 68k instruction can read or write it.
+Emu68 has its own above what the Amiga can address, which guards against one thing more: a card that the Amiga side's drivers
+give an address to, as there is no IOMMU between. So a board takes the region above 4 GB where the computer has memory there, which a 32-bit card
+cannot reach and the Amiga does not miss, and anywhere else where it has not. A card that takes 64-bit addresses can still reach it, as it can all
+of the host.
+Calls from native code to the host's go through a register, as the two may be more than 2 GB apart. In the hosted runner the operating system decides, and no card is involved.
+
 | Host | How | Checked |
 |---|---|---|
 | macOS arm64 | `mmap` with `MAP_JIT`, `pthread_jit_write_protect_np` around writes, `sys_icache_invalidate` | measured: the prototype, in cargo's ad-hoc signed binary, no entitlement |
@@ -259,12 +266,11 @@ caller, like the block cache's storage. There is no allocator.
 - `crates/vp-jit`, `no_std`: the only place that writes and enters native code. The assemblers are safe code that
   fills a byte slice. `m68k-vp` and `ppc-vp` each gain one module behind a `jit` feature, with the lowering (safe)
   and the thunks that native code calls (unsafe: they turn a pointer back into the CPU state and the bus). Without
-  the feature both crates are as they are, with no `unsafe` (`ppc-vp` keeps `host.rs`).
+  the feature both crates are as they are: the only `unsafe` in `m68k-vp` is `mmu.rs`'s use of a lent page, and in `ppc-vp` `host.rs`.
 - `exec` is private and generic over the bus. The thunk is a generic `extern "C"` function, so each bus type gets its own.
-- **On the boards RAM is a `&mut [u8]` inside `MachineBus`.** Native code writing the same bytes through a raw
-  pointer is undefined behaviour however well it is ordered. The hosted runner avoids that with a second mapping
-  (`directmap.rs`). So `machine-core` needs RAM held behind a raw pointer with safe accessors, and one bus method that
-  lends a page. This is the largest change outside the CPU crates.
+- **RAM behind a raw pointer** (built, step 1). RAM was a `&mut [u8]` inside `MachineBus`, and native code writing the same bytes through a raw
+  pointer would have been undefined behaviour however well it is ordered. `machine-core`'s `ram.rs` keeps the address, and makes a reference for as long as one
+  access takes. It reads as a slice, so no device changed. `MachineBus::lend_page` lends 4 KB of RAM or ROM; the hosted runner lends its direct map's.
 - **The switch:** `--jit auto|on|off` in the hosted runner, `jit =` in `M68K.CFG`, the same words. `auto` is on where
   the host has an emitter and memory to run code from. Off by default until step 3's gates pass. The `cpu-core vp:`
   line reports blocks translated, side exits and revalidations.
@@ -295,13 +301,23 @@ whole core).
 
 | | What | Alone it is | Exit | Size |
 |---|---|---|---|---|
-| 1 | Seams, no native code: the TLB holds host addresses and the interpreter uses them; RAM behind a raw pointer in `machine-core`; `exec` callable through a thunk; hot counts; validity bytes with the longer epoch; exact budgets | harmless, and perhaps faster (bus calls are 10% of bzip2) | every test and lockstep as before; CoreMark in the guest not below 786 by more than 2% | the direct map |
-| 2 | `vp-jit` with aarch64; lowering of the 70 shapes; chaining, side exits, calls; hosted macOS; `--jit on` | opt-in | **the gate**: CoreMark in the guest at 2,400 or more, and bzip2 of 1.5 MB in 1.9 s or less (5.7 now; what m68k-rs' JIT needs); fuzz and lockstep clean with ten seeded bugs caught, among them a remapped code page and an RTE with an interrupt waiting; real-ROM tests pass with it on. Under twice: stop | `ppc-vp` steps 1 and 2 together |
+| 1 | **Built 2026-12-29.** Seams, no native code: RAM behind a raw pointer, pages lent by the bus, and their host addresses in the TLB, which the interpreter uses | harmless, and a little faster | every test and lockstep as before; CoreMark in the guest not below 786 by more than 2% | less than the direct map |
+| 2 | `vp-jit` with aarch64; `exec` callable through a thunk, hot counts, validity bytes with the longer epoch; lowering of the 70 shapes; chaining, side exits, calls; hosted macOS; `--jit on` | opt-in | **the gate**: CoreMark in the guest at 2,400 or more, and bzip2 of 1.5 MB in 1.9 s or less (5.7 now; what m68k-rs' JIT needs); fuzz and lockstep clean with ten seeded bugs caught, among them a remapped code page and an RTE with an interrupt waiting; real-ROM tests pass with it on. Under twice: stop | `ppc-vp` steps 1 and 2 together |
 | 3 | Coverage by a histogram of Kickstart and Workbench; device sites as calls; `fixed` with the JIT; replay; tuning | `auto` becomes the hosted default on aarch64 | all three test layers; no side exit among the ten most frequent in a Workbench session | the MMU |
 | 4 | x86-64: its assembler, register choice, flags; Linux hosted | opt-in on x86-64 | **second gate**, on a real PC: 2.5 times the interpreter there, or stop and keep ARM | step 2 or more |
 | 5 | Boards: executable memory for UEFI, `board-pc`, `board-qemu-virt`; `jit = check`; smoke tests | `jit =` in `M68K.CFG` | Kickstart to Workbench on each under QEMU with it on, the same picture; one real PC | the UEFI board's interrupts |
 | 6 | PowerPC lowering on the same back end, hosted | opt-in | `tests/fuzz.rs` through both tiers; the WarpOS programs' files unchanged; bzip2 for the PowerPC measured | step 2 |
 | 7 | If wanted: the store filter, blocks that go on past a branch, flags dead across blocks, the host's MMU on boards | | each by its own measurement | |
+
+**Step 1, measured** (development Mac, `max`, runs of the old and the new taken in turn): bzip2 of 1.5 MB is 3 to 5% faster (5.74 s and 5.53 with the Mac
+idle; 6.16 and 5.84 with a load average of 5 to 8, for the code as merged), `mem_copy` 7 to 9%, and CoreMark is the same within its noise (802 and 809 idle).
+It was smaller than planned: the thunk, the hot counts and the validity bytes would have had no
+user yet, so they come with step 2, and exact budgets with step 3's `fixed`. One thing was not planned: the TLB's host addresses made the
+CPU's state 6 KB larger, and a debug build of the ARM UEFI board ran out of the firmware's 128 KB of stack. So `VpCore` borrows that
+state now, as it does the block cache, and it stays at one address, which native code wants anyway.
+How a lent page is taken back: each memory map has a number (`map_generation`) that no other has or had, on any machine. The core compares it whenever it comes
+back from the bus, and at the start of a run, and forgets its pages when it is another. Tests cover a map that changes between two
+instructions, a second bus, and ROM; they fail without the comparison, and Miri finds nothing in them.
 
 ## 8. Risks
 
@@ -317,7 +333,6 @@ whole core).
 - **Firmware that will not run code from allocated memory.** Not checked anywhere. The interpreter remains.
 - **`Pace`'s rate** when speed varies tenfold between native and interpreted code: device time could run late within
   a chunk. Units per tier are the planned answer; not tried.
-- **The raw pointer in `machine-core`** touches every device that reads guest RAM.
 - **Port cost.** Two ports of Emu68 rewrote the translator. Ours rewrites a macro assembler; that is a claim until
   step 4.
 
