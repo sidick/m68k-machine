@@ -495,3 +495,29 @@ fn settings_are_read_as_written() {
         [Some(true), Some(true), Some(false), Some(false), None, None]
     );
 }
+
+/// A CPU whose instructions take more than one unit of its budget each, as the interpreter's do beside a JIT. On a late
+/// host it gets its share before the next raster line in one run, not in ever smaller ones.
+#[test]
+fn a_share_is_instructions_whatever_they_cost() {
+    for price in [1, 12, 40] {
+        level(|bus, pace| {
+            pace.limit_budget(100_000);
+            NOW.set(1_000 * US);
+            // It finds out what they cost.
+            pace.budget(bus);
+            pace.ran(bus, 100, 100 * price);
+            for _ in 0..50 {
+                NOW.set(NOW.get() + 74 * US);
+                let line = bus.read_byte(0x00DF_F006);
+                let budget = pace.budget(bus);
+                pace.ran(bus, budget.div_ceil(price), budget);
+                assert_eq!(
+                    bus.read_byte(0x00DF_F006),
+                    line.wrapping_add(1),
+                    "{price} {budget}"
+                );
+            }
+        });
+    }
+}
