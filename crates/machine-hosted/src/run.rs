@@ -2245,7 +2245,10 @@ fn run_guest_max<C: GuestCpu>(
         // last chunk and whatever the host has fed the devices since.
         cpu.set_irq(bus.0.pending_irq_level());
         let (machine, pace) = max_mode_parts(bus);
-        let budget = pace.budget(machine);
+        let mut budget = pace.budget(machine);
+        if let Some(most) = second.as_deref().and_then(PpcCpu::patience) {
+            budget = budget.min(most);
+        }
         // The budget is in whatever the back end counts, and `Pace` learns its
         // speed in the same unit. `run_batch_instructions` reports no cycles.
         // It is also the one `GuestCpu` method that is not required of a

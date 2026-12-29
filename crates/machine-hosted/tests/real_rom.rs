@@ -6017,7 +6017,7 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
     if !have_fixtures(&[&rom, &hd, &library, &ppc_rom]) {
         return;
     }
-    let boot = |speed: &str| {
+    let boot = |speed: &str, jit: &str| {
         let args = [
             "--rom",
             &rom,
@@ -6033,6 +6033,8 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
             &ppc_rom,
             "--cpu-speed",
             speed,
+            "--jit",
+            jit,
             "--max-instructions",
             "0",
             "--max-frames",
@@ -6059,9 +6061,13 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
         );
         stdout
     };
-    boot("max");
+    boot("max", "off");
+    // A 68k this fast is done with the PowerPC's start before the PowerPC would have had a turn.
+    if cfg!(target_arch = "aarch64") {
+        boot("max", "on");
+    }
     // And the same each time, when the host's clock has no say.
-    assert_eq!(boot("fixed"), boot("fixed"));
+    assert_eq!(boot("fixed", "off"), boot("fixed", "off"));
 }
 
 /// WarpOS programs that others built, with vbcc, gcc and StormC (`scripts/warpos-programs.sh`), and

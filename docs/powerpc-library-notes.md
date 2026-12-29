@@ -148,6 +148,11 @@ machine-hosted --rom A1200.rom --hostblk workbench.hdf --fast-ram-mb 128 --dtboa
 - **Turns, on one thread** (`machine-hosted`'s `ppc.rs`). The PowerPC has one of up to 20 µs after each chunk of the 68k's, at
   once if the 68k rings, and all the time in which the 68k sleeps. Its own ends when it rings. With
   `--cpu-speed fixed` it runs as many instructions in a raster line as the 68k, by device time, and each run is the same.
+- **The start is one turn.** After the 68k's half has given the PowerPC its start-up record, a helper task of its ends, and that rings
+  the PowerPC. If the ring comes before the PowerPC has begun, it is taken in the few instructions between the PowerPC's allowing interrupts and
+  its reply, the reply is never sent, and the 68k's half waits for it for good (`RunPPC` works all the same). Processors that run together are
+  hardly ever that far apart, but native 68k code (`--jit on`) got there in one turn. So the 68k's turns are short while the PowerPC waits for a word to change, and when
+  it has, the PowerPC goes on up to its first wait for an interrupt.
 - **Time base and decrementer** count as the machine's timer does (`timer.md`), 14.19 MHz.
 - What either half says goes to the runner's output, after `ppc:`. That includes the library's report of a crash.
 
