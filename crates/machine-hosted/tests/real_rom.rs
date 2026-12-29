@@ -6003,6 +6003,85 @@ fn run_dtprobe(label: &str, extra: &[&str], hd: &str) -> String {
     std::fs::read_to_string(&log).unwrap_or_else(|e| panic!("read serial log {log:?}: {e}"))
 }
 
+/// Emu68's `powerpc.library`, both halves as released (`scripts/fetch-powerpc-library.sh`), on our PowerPC:
+/// `PPCProbe` calls PowerPC code, is called by it, and has both processors run at once
+/// (`docs/powerpc-library-notes.md` section 5; the image is `scripts/patch-ppcprobe-hdf.sh`'s). With the MMU
+/// on, as `68040.library` has it.
+#[test]
+#[ignore = "requires a user-supplied Kickstart ROM, the PPCProbe HDF and Emu68's powerpc.library on disk; run with --ignored"]
+fn kickstart_3_2_2_a1200_runs_powerpc_code() {
+    let rom = kickstart_a1200();
+    let hd = fixture("M68K_TEST_PPCPROBE_HDF", "m68k-machine-ppcprobe.hdf");
+    let library = fixture("M68K_TEST_PPC_LIBRARY", "ppc/powerpc.library");
+    let ppc_rom = fixture("M68K_TEST_PPC_ROM", "ppc/ppc.rom");
+    if !have_fixtures(&[&rom, &hd, &library, &ppc_rom]) {
+        return;
+    }
+    let boot = |speed: &str| {
+        let args = [
+            "--rom",
+            &rom,
+            "--hostblk",
+            &hd,
+            "--fast-ram-mb",
+            "128",
+            "--dtboard",
+            "--pcibridge=pcie",
+            "--boot-module",
+            &library,
+            "--ppc-rom",
+            &ppc_rom,
+            "--cpu-speed",
+            speed,
+            "--max-instructions",
+            "0",
+            "--max-frames",
+            "900",
+        ];
+        let (status, stdout) = run(&args).unwrap();
+        eprintln!("exit: {status:?}\n{stdout}");
+        for marker in [
+            "devicetree.resource: announced 65536 bytes at $FFEF0000",
+            "ppc: [PPC] Boot message received",
+            "ppc: [PPC.m68k] Interrupt received",
+            "PPCPROBE what went back and forth: PASS",
+            "PPCPROBE it runs beside the 68k: PASS",
+            "PPCPROBE result: ALL PASS",
+            "PPCProbe: return code 0",
+        ] {
+            assert!(stdout.contains(marker), "{speed}: no {marker:?}");
+        }
+        assert!(!stdout.contains("ppc: Exception"), "{speed}: a crash");
+        assert_eq!(
+            stdout.matches("Booting Emu68-PowerPC Kernel").count(),
+            1,
+            "{speed}: the machine was reset"
+        );
+        stdout
+    };
+    boot("max");
+    // And the same each time, when the host's clock has no say.
+    assert_eq!(boot("fixed"), boot("fixed"));
+}
+
+/// `--ppc-rom` with what cannot have it: refused, and not run without.
+#[test]
+fn a_powerpc_is_refused_where_it_cannot_be() {
+    let file = std::env::temp_dir().join(format!("machine-hosted-ppc-{}", std::process::id()));
+    std::fs::write(&file, vec![0u8; 512 * 1024]).unwrap();
+    let file = file.to_str().unwrap();
+    for (extra, reason) in [
+        (&["--cpu-core", "m68k-rs"][..], "needs --cpu-core vp"),
+        (&["--cpu-speed", "cycle"][..], "needs --cpu-core vp"),
+    ] {
+        let mut args = vec!["--rom", file, "--dtboard", "--ppc-rom", file];
+        args.extend(extra);
+        let (status, stdout) = run(&args).unwrap();
+        assert!(!status.success() && stdout.contains(reason), "{stdout}");
+    }
+    std::fs::remove_file(file).unwrap();
+}
+
 /// The resource, read by a real Kickstart, against facts the guest learns
 /// separately (exec's MaxLocMem, the fast-RAM ConfigDev, AttnFlags, the
 /// bridge's raw registers). Three machines: no bridge, a bridge on the legacy
@@ -6274,6 +6353,7 @@ fn dt_good_blob() -> Vec<u8> {
         pci: None,
         timer: None,
         i8042: None,
+        emu68_version: None,
     };
     let mut buf = vec![0u8; MACHINE_TREE_MAX];
     let n = build_machine_tree(&desc, &mut buf).unwrap();

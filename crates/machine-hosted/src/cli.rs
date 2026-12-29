@@ -563,6 +563,14 @@ pub struct Args {
     #[arg(long, value_name = "FILE", requires = "pcibridge")]
     pub boot_module: Vec<PathBuf>,
 
+    /// Put a PowerPC beside the 68k, with this file as its ROM: the PowerPC's half of Emu68's
+    /// `powerpc.library`, for WarpOS programs (`docs/powerpc-library-notes.md`). The 68k's half
+    /// is a `--boot-module`, and has to be of the same build: `scripts/fetch-powerpc-library.sh`
+    /// gets both. They take turns on one thread. Not with `--cpu-speed cycle` or `m68k-rs`,
+    /// nor recorded.
+    #[arg(long, value_name = "FILE", requires = "dtboard", conflicts_with_all = ["record", "replay", "dtboard_blob"])]
+    pub ppc_rom: Option<PathBuf>,
+
     /// Record a `docs/cpu-core-proposal.md` §5.3 replay log of this run to
     /// `PATH` (`docs/replay-log.md`). Requires `--cpu-speed fixed` (the
     /// only mode fixed enough to apply a logged IPL/classification event

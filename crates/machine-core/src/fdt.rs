@@ -524,6 +524,10 @@ pub struct PciDesc {
 /// The property of a memory node that `devicetree.resource` is to add to exec's memory.
 pub const ADD_MEMORY: &str = "m68k,add-memory";
 
+/// The property of what no board announces and is no memory for exec either: `devicetree.resource`
+/// adds a `ConfigDev` for it, or `68040.library` would not map it.
+pub const ANNOUNCE: &str = "m68k,announce";
+
 /// The machine, from the live memory map. Never constants: the caller reads
 /// every value from `MachineBus`.
 #[derive(Clone, Copy, Debug)]
@@ -544,6 +548,8 @@ pub struct MachineDesc<'a> {
     pub timer: Option<u32>,
     /// Where the guest finds port 0 of the PC, if it has the PS/2 controller.
     pub i8042: Option<u32>,
+    /// Which Emu68 to pass for: only with a PowerPC ([`crate::ppc`]).
+    pub emu68_version: Option<[u32; 3]>,
 }
 
 /// The property of a device whose interrupt is the Amiga's `INT2`, shared with others.
@@ -627,7 +633,19 @@ pub fn build_machine_tree(desc: &MachineDesc<'_>, buf: &mut [u8]) -> Result<usiz
     // Without it they take them for the host's, and use none.
     w.begin_node("emu68");
     w.prop_cells("guest-ranges", &[1]);
+    if let Some(version) = &desc.emu68_version {
+        w.prop_cells("version", version);
+    }
     w.end_node();
+
+    if desc.emu68_version.is_some() {
+        use crate::ppc::{SHARED_BASE, SHARED_BYTES};
+        w.begin_node(unit_name("ppc-shared@", SHARED_BASE, &mut name));
+        w.prop_str("compatible", "m68k-machine,ppc-shared");
+        w.prop_cells("reg", &[SHARED_BASE, SHARED_BYTES as u32]);
+        w.prop_flag(ANNOUNCE);
+        w.end_node();
+    }
 
     if let Some(timer) = desc.timer {
         w.begin_node(unit_name("timer@", timer, &mut name));
@@ -708,6 +726,7 @@ mod tests {
             pci: None,
             timer: Some(0x4104_0000),
             i8042: None,
+            emu68_version: None,
         }
     }
 
@@ -866,6 +885,24 @@ mod tests {
             [0x4340_0060, 1, 0x4340_0064, 1]
         );
         assert_eq!(get("/keyboard@43400060", INT2), Some(&[][..]));
+    }
+
+    #[test]
+    fn it_passes_for_an_emu68_only_with_a_powerpc() {
+        let none = build(&desc());
+        let none = Fdt::new(&none).unwrap();
+        assert!(none.find_property("/emu68", "version").is_none());
+        assert!(none.find_property("/ppc-shared@ffef0000", "reg").is_none());
+        let blob = build(&MachineDesc {
+            emu68_version: Some([26, 0, 0]),
+            ..desc()
+        });
+        let t = Fdt::new(&blob).unwrap();
+        let get = |path, prop| t.find_property(path, prop);
+        assert_eq!(cells(get("/emu68", "version").unwrap()), [26, 0, 0]);
+        let shared = "/ppc-shared@ffef0000";
+        assert_eq!(cells(get(shared, "reg").unwrap()), [0xFFEF_0000, 0x1_0000]);
+        assert_eq!(get(shared, ANNOUNCE), Some(&[][..]));
     }
 
     #[test]

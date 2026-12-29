@@ -1,7 +1,7 @@
 # `ppc-vp`: a fast PowerPC
 
-**Status:** user mode and supervisor mode, 2026-12-29. Nothing in the machine uses it yet. `powerpc-library-notes.md` has what it is for and
-what is missing before an Amiga program can run on it.
+**Status:** user mode and supervisor mode, 2026-12-29. The hosted runner uses it for Emu68's `powerpc.library` (`--ppc-rom`); the boards do not. `powerpc-library-notes.md` has what it is for, and
+what came of it.
 
 `crates/ppc-vp` is a 32-bit PowerPC, `no_std` and without an allocator. It is `volamos-ppc` from
 [volamos](https://github.com/sidick/volamos) (the owner's, MIT/Apache-2.0) at `3bd684c`, made faster in the way of `m68k-vp`.
@@ -53,7 +53,7 @@ To interrupt the PowerPC, the caller sets `external`. It is taken when `MSR[EE]`
 **What is there**
 
 - Exceptions: reset, data and instruction access, external, alignment, program, floating point not available, decrementer, system call, trace.
-  Vectors at 0 or, after a reset, at `$FFF00000`.
+  Vectors at 0 or, after a reset, at `$FFF00000`. With `System::high_vectors` always there, as `powerpc.library` needs it.
 - `MSR`: EE, PR, FP, ME, FE0, SE, BE, FE1, IP, IR, DR, RI. The others read as 0.
 - `wait`, `waitrsv`, and `b .`, which sleeps too.
 - Emu68's special registers: 900-906, 916-921 and 944. Emu68 describes them in its `docs/internals/PowerPCControlRegisters.md`; read at `3428f78`. The

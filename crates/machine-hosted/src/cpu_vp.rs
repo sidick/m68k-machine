@@ -47,6 +47,12 @@ impl VpBus for Bus<'_> {
             vector => Some(vector as u8),
         }
     }
+    fn read_control(&mut self, reg: u16) -> Option<u32> {
+        self.0.read_control(reg)
+    }
+    fn write_control(&mut self, reg: u16, value: u32) {
+        self.0.write_control(reg, value);
+    }
     fn reset_devices(&mut self) {
         self.reset(machine_core::MachineBus::reset_devices);
     }

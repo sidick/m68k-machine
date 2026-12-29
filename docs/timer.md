@@ -16,7 +16,7 @@ timer, or the HPET that PCs have. This is the second for them.
 
 Both are there whenever the system board has its place. `intel,ce4100-hpet` is the name that Linux has for an HPET.
 `guest-ranges` says that the addresses at the root of the tree are the 68k's. Without it those drivers take them for addresses of the host,
-as older versions of Emu68 had them there, and use none. Nothing else is in `/emu68`: this is not Emu68, and the node says nothing that is not so.
+as older versions of Emu68 had them there, and use none. Nothing else is in `/emu68`: this is not Emu68, and the node says nothing that is not so. The one exception is `version`, for Emu68's `powerpc.library`, only with a PowerPC (`powerpc-library-notes.md` §3).
 
 ## 2. The registers
 

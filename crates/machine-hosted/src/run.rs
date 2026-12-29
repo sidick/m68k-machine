@@ -106,14 +106,15 @@ use std::time::{Duration, Instant};
 
 use machine_core::block::BlockDevice;
 use machine_core::pace::Pace;
-use machine_core::{pci, GuestMemory, MachineBus, CHIP_RAM_SIZE};
+use machine_core::{pci, timer, GuestMemory, MachineBus, CHIP_RAM_SIZE};
 
 use crate::bus::Bus;
-use crate::cli::Args;
+use crate::cli::{Args, CpuCoreKind, CpuSpeed};
 use crate::console::Console;
 use crate::cpu::{GuestCpu, GuestExit, HookControl, HookCpu, M68kRsCore};
 use crate::hd_image::FileBlockDevice;
 use crate::input_script::InputScript;
+use crate::ppc::{PpcCpu, Turn};
 use crate::rom_image;
 use crate::serial_script::SerialScript;
 use crate::serial_tcp::SerialTcpBridge;
@@ -1252,6 +1253,22 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     } else {
         machine_bus
     };
+    let mut second = None;
+    let machine_bus = match &args.ppc_rom {
+        Some(_) if args.core() != CpuCoreKind::Vp || args.cpu_speed == CpuSpeed::Cycle => {
+            let reason = "--ppc-rom needs --cpu-core vp, and --cpu-speed max or fixed";
+            return setup_error(console, reason.into());
+        }
+        Some(path) => match crate::ppc::load(path) {
+            Ok(side) => {
+                console.diag(&format!("ppc: beside the 68k, ROM {}", path.display()));
+                second = Some(PpcCpu::new());
+                machine_bus.with_ppc(side)
+            }
+            Err(e) => return setup_error(console, e),
+        },
+        None => machine_bus,
+    };
     let machine_bus = with_hostblk_disk(machine_bus, hostblk_last);
     let machine_bus = match &mut iso_device {
         Some(dev) => machine_bus.with_hostblk_cd(1, dev),
@@ -1562,6 +1579,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
                     input_script.as_mut(),
                     serial_tcp.as_ref(),
                     &guest_frames,
+                    second.as_mut(),
                 )
             } else if args.cpu_speed == crate::cli::CpuSpeed::Fixed {
                 run_guest_fixed(
@@ -1573,6 +1591,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
                     input_script.as_mut(),
                     serial_tcp.as_ref(),
                     &guest_frames,
+                    second.as_mut(),
                 )
             } else {
                 run_guest(
@@ -1588,6 +1607,9 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             };
             if let Some(line) = cpu.report() {
                 console.diag(&line);
+            }
+            if let Some(ppc) = &second {
+                console.diag(&ppc.report());
             }
             report
         }};
@@ -2155,6 +2177,7 @@ fn run_guest_max<C: GuestCpu>(
     mut input_script: Option<&mut InputScript>,
     serial_tcp: Option<&SerialTcpBridge>,
     guest_frames: &std::cell::Cell<u64>,
+    mut second: Option<&mut PpcCpu>,
 ) -> Report {
     let max_instructions = args.instruction_limit();
     let mut total_instructions: u64 = 0;
@@ -2235,6 +2258,10 @@ fn run_guest_max<C: GuestCpu>(
             pace.ran(machine, result.instructions, units);
         }
         total_instructions += u64::from(result.instructions);
+        let mut rang = false;
+        if let Some(ppc) = second.as_deref_mut() {
+            rang = ppc.turn(bus, console) == Turn::Rang;
+        }
         drain_serial(bus, console, serial_tcp);
 
         // "With the CPU not stopped" (ADR 0006): a `Stopped` exit
@@ -2355,10 +2382,21 @@ fn run_guest_max<C: GuestCpu>(
             // while stopped.
             loop {
                 let (machine, pace) = max_mode_parts(bus);
-                let Some(due) = pace.wait_until(machine) else {
-                    break;
+                let Some(due) = pace.wait_until(machine).filter(|_| !rang) else {
+                    break; // also if the PowerPC has rung since the CPU stopped
                 };
-                let wait = Duration::from_nanos(due - host_nanos().min(due));
+                let mut wait = Duration::from_nanos(due - host_nanos().min(due));
+                match second.as_deref_mut().map(|ppc| ppc.turn(bus, console)) {
+                    None => {}
+                    Some(Turn::Busy) => continue,
+                    Some(Turn::Rang) => break,
+                    Some(Turn::Asleep(until)) => {
+                        let ticks = until.saturating_sub(bus.0.time());
+                        // More than a second is long enough.
+                        let nanos = ticks.min(timer::HZ) * HOST_HZ / timer::HZ;
+                        wait = wait.min(Duration::from_nanos(nanos));
+                    }
+                }
                 if let Some(bridge) = serial_tcp {
                     if bus.0.chipset.serial_in_has_room() {
                         if let Some(byte) = bridge.try_recv_host_byte() {
@@ -2494,6 +2532,7 @@ fn run_guest_fixed<C: GuestCpu>(
     mut input_script: Option<&mut InputScript>,
     serial_tcp: Option<&SerialTcpBridge>,
     guest_frames: &std::cell::Cell<u64>,
+    mut second: Option<&mut PpcCpu>,
 ) -> Report {
     let instructions_per_line = args.instructions_per_line.max(1);
     let n64 = instructions_per_line as u64;
@@ -2760,6 +2799,10 @@ fn run_guest_fixed<C: GuestCpu>(
             // when RESET ends the line, the instruction after it has run
             // too (`docs/warm-reset.md`), and may have been a trap.
             instr_this_line = 0;
+            // As many instructions of the PowerPC's in a line as of the 68k's.
+            if let Some(ppc) = second.as_deref_mut() {
+                ppc.run(bus, console, n64);
+            }
         }
 
         match result.exit {
@@ -2802,6 +2845,9 @@ fn run_guest_fixed<C: GuestCpu>(
                     rec.advance_ordinal();
                 }
                 bus.0.tick(ONE_LINE_CLOCKS);
+                if let Some(ppc) = second.as_deref_mut() {
+                    ppc.run(bus, console, n64);
+                }
                 cpu.set_irq(bus.0.pending_irq_level());
                 if bus.6.is_some() {
                     let level = bus.0.pending_irq_level();

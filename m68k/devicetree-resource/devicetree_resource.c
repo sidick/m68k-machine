@@ -36,12 +36,12 @@
 #define SysBase (*(struct ExecBase **)4UL)
 
 #define DT_VERSION  1
-#define DT_REVISION 3
+#define DT_REVISION 4
 #define DT_PRIORITY 100
 
 static const char name_dt[] = "devicetree.resource";
 static const char id_dt[] =
-    "$VER: devicetree.resource 1.3 (26.12.2026) m68k-machine\r\n";
+    "$VER: devicetree.resource 1.4 (29.12.2026) m68k-machine\r\n";
 static const char exp_name[] = "expansion.library";
 static const char null_str[] = "(null)";
 static const char mem_name[] = "Fast Memory";
@@ -520,6 +520,45 @@ static void add_memory(struct DtBase *b)
     }
 }
 
+/* Put what the tree marks into expansion's list, as if a board were there (section 4b).
+ * 68040.library maps what is in that list and exec's memory, and all other addresses to one
+ * page of RAM, without a word. It comes after this. */
+static void announce(struct DtBase *b)
+{
+    struct Library *ExpansionBase = OpenLibrary((CONST_STRPTR)exp_name, 36);
+    struct DtNode *n;
+
+    if (!ExpansionBase)
+        return;
+    for (n = L_GetChild(b->root, NULL, b); n; n = L_GetChild(b->root, n, b)) {
+        struct DtProp *reg = L_FindProperty(n, "reg", b);
+        struct ConfigDev *cd = NULL;
+        const ULONG *v;
+
+        if (!L_FindProperty(n, "m68k,announce", b))
+            continue;
+        v = reg && L_GetPropLen(reg, b) == 8 ? (const ULONG *)L_GetPropValue(reg, b) : NULL;
+        if (!v || v[0] < MEM_HIGHEST || (v[0] & 0xFFF) || !v[1] || (v[1] & 0xFFF) ||
+            v[1] - 1 > 0xFFFFFFFFUL - v[0]) {
+            dbg("devicetree.resource: NOT announced: reg is not whole pages above 2 GB\n");
+            continue;
+        }
+        if (!(cd = AllocConfigDev())) {
+            dbg("devicetree.resource: NOT announced: out of memory\n");
+            continue;
+        }
+        cd->cd_Rom.er_Type = ERT_ZORROIII;
+        cd->cd_Rom.er_Product = DTB_ANNOUNCED_PRODUCT;
+        cd->cd_Rom.er_Flags = ERFF_ZORRO_III;
+        cd->cd_Rom.er_Manufacturer = DTBOARD_MANUFACTURER;
+        cd->cd_BoardAddr = (APTR)v[0];
+        cd->cd_BoardSize = v[1];
+        AddConfigDev(cd);
+        dbg("devicetree.resource: announced %ld bytes at $%08lx\n", (LONG)v[1], v[0]);
+    }
+    CloseLibrary(ExpansionBase);
+}
+
 /* CONTRACT with the board-ROM loader (the same one pcie.library keeps):
  * returns a base whose lib_IdString points into this image (started), the
  * base of a resource that was already present (shared), or NULL
@@ -659,6 +698,7 @@ static struct Library *init_resident(APTR seglist REG(a0),
         (LONG)nodes, (LONG)props, props == 1 ? "y" : "ies", (LONG)len);
     found->cd_Driver = b;
     add_memory(b);
+    announce(b);
 #undef DECLINE
     return &b->lib;
 }

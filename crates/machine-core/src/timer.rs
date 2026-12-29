@@ -65,6 +65,11 @@ impl Timer {
         });
     }
 
+    /// The count, which is `clocks` if it is not the host's.
+    pub fn count(&self, clocks: u64) -> u64 {
+        self.host.as_ref().map_or(clocks, Host::count)
+    }
+
     /// All registers are little-endian, as on a PC. `clocks` is the count if it is not the host's.
     pub fn read(&mut self, offset: u32, clocks: u64) -> u8 {
         let lane = (offset & 3) as usize;
