@@ -177,7 +177,7 @@ real target and x86-64 is where the gain is in doubt.
 - **Big-endian** is a byte swap after a load and before a store (`rev`, `rev16`; `bswap`, or `movbe` where CPUID has
   it), left out when a value is only copied and its flags are dead.
 - **No guest address is in the code.** The bus says where a page is; when the map changes (AUTOCONFIG, the overlay,
-  RESET) the TLB is emptied and no code is. Rejected: the proposal's classification of absolute addresses at
+  RESET) the TLB is emptied, and the validity bytes and the jump table are cleared (section 5.4). Rejected: the proposal's classification of absolute addresses at
   translation time and its fault-patched sites, which tie code to the map; and host faults for I/O (1.8 µs each on
   macOS, `direct-mapping.md`; no signal handler on a board; no way to express the 68040's MMU). On a board that owns
   its page tables the check's quarter could later be had back from the host's MMU.
@@ -191,6 +191,12 @@ real target and x86-64 is where the gain is in doubt.
   again. That is Emu68's and Amiberry's check on reuse, and it answers the proposal's three open items: chained blocks
   are checked (item 1), a flush costs a hash for each block used again and not a translation (item 2; measured: 626
   flushes in 5.6 s of boot and bzip2), and code that changes the block it is in is still missed, correctly (item 3).
+- **A jump to another page is looked up, not patched.** The interpreter compares a block's physical page each time it enters one
+  with translation on (`interp.rs:210`), and a patched jump would skip that. So blocks are patched to each other only within one
+  guest page; any other jump, and every entry from the run loop, goes through the jump table, whose entries carry the
+  page's mapping and S as they were checked. PFLUSH, and a change of TC, a root pointer or a transparent
+  translation register, empty that table. A block in two pages is never patched to. Then a block that is running is always one
+  whose page was allowed and where it was. What the lookups cost is not measured; the prototype patched across pages.
 - The epoch for native blocks must be longer, or hashing eats the gain: default **2^18** instructions. Old code can
   then run that much longer than now.
 - DMA into code is caught by the same hash within an epoch. Drivers should still flush.
@@ -213,15 +219,17 @@ real target and x86-64 is where the gain is in doubt.
 - **`fixed`, record and replay stay on the interpreter.** With the exact budget, `fixed` could run native code a
   raster line at a time and must then give the same picture: a test mode, in step 3. Replaying a log with the JIT
   also needs the player to say when its next event is; it is told after every instruction today (`replay.rs:933`).
-- STOP ends its block and is the interpreter's, as every op in `Op::ends_block`'s privileged half.
+- **An op that can change SR, CACR or the MMU goes back to the run loop**, and never on to the next native block: STOP, RTE,
+  MOVE, ANDI, ORI and EORI to SR, MOVEC, CINV, CPUSH, PFLUSH, and any op whose call ended in an exception. An RTE that lowers the mask lets an interrupt in that
+  is already waiting, and nothing else would say so. `boundary` (`interp.rs:718`) and the test for trace bits then run as they do now.
 
 ### 5.6 Exceptions and state inside a block
 
 - Every exception is raised by interpreter code: from a call to `exec`, or after a side exit. Native code raises none.
 - At every instruction boundary the pinned registers are the guest's and the PC is a constant of the exit. Flags that
   liveness found dead are not computed, exactly the limit `cpu-core-c2.md` records for an access error's frame.
-- Trace bits send `run` to `run_hooked` (`interp.rs:368`); that stays. Privileged instructions are calls and end
-  their blocks. Blocks do not depend on S; the TLB's tags do, as now.
+- Trace bits send `run` to `run_hooked` (`interp.rs:368`); that stays. Privileged instructions end
+  their blocks and go back to the run loop (section 5.5). Blocks do not depend on S; the TLB's tags do, as now.
 
 ### 5.7 Floating point
 
@@ -242,7 +250,7 @@ caller, like the block cache's storage. There is no allocator.
 | Linux | read, write and execute at once; two mappings of one memfd where a policy forbids that; on aarch64 the cache instructions, which EL0 may use | not checked |
 | UEFI, x86-64 and aarch64 | pages of type `LOADER_CODE`; boot services are still running (the board never leaves them). Firmware that enforces no-execute or W^X needs the memory attribute protocol | not checked on any firmware |
 | `board-pc` | it owns its page tables (`memory.rs:1`): map the region itself | not checked |
-| `board-qemu-virt` | never turns the MMU on (`ramfb.rs:289`), so no permissions | not checked |
+| `board-qemu-virt` | never turns the MMU on (`ramfb.rs:289`), so no permissions. But without it an aarch64 CPU treats data as device memory, where a misaligned load or store faults, and 68k longs are often misaligned: the board has to turn the MMU on, with normal memory, before step 5 | not checked |
 | any ARM | after writing or patching: clean the data cache and invalidate the instruction cache over the range, then synchronize | the hosted call only |
 
 ### 5.9 `unsafe`, crates, the switch, a hostile guest
@@ -287,7 +295,7 @@ whole core).
 | | What | Alone it is | Exit | Size |
 |---|---|---|---|---|
 | 1 | Seams, no native code: the TLB holds host addresses and the interpreter uses them; RAM behind a raw pointer in `machine-core`; `exec` callable through a thunk; hot counts; validity bytes with the longer epoch; exact budgets | harmless, and perhaps faster (bus calls are 10% of bzip2) | every test and lockstep as before; CoreMark in the guest not below 786 by more than 2% | the direct map |
-| 2 | `vp-jit` with aarch64; lowering of the 70 shapes; chaining, side exits, calls; hosted macOS; `--jit on` | opt-in | **the gate**: CoreMark in the guest at 2,400 or more, and bzip2 of 1.5 MB in 1.9 s or less (5.7 now; what m68k-rs' JIT needs); fuzz and lockstep clean with ten seeded bugs caught; real-ROM tests pass with it on. Under twice: stop | `ppc-vp` steps 1 and 2 together |
+| 2 | `vp-jit` with aarch64; lowering of the 70 shapes; chaining, side exits, calls; hosted macOS; `--jit on` | opt-in | **the gate**: CoreMark in the guest at 2,400 or more, and bzip2 of 1.5 MB in 1.9 s or less (5.7 now; what m68k-rs' JIT needs); fuzz and lockstep clean with ten seeded bugs caught, among them a remapped code page and an RTE with an interrupt waiting; real-ROM tests pass with it on. Under twice: stop | `ppc-vp` steps 1 and 2 together |
 | 3 | Coverage by a histogram of Kickstart and Workbench; device sites as calls; `fixed` with the JIT; replay; tuning | `auto` becomes the hosted default on aarch64 | all three test layers; no side exit among the ten most frequent in a Workbench session | the MMU |
 | 4 | x86-64: its assembler, register choice, flags; Linux hosted | opt-in on x86-64 | **second gate**, on a real PC: 2.5 times the interpreter there, or stop and keep ARM | step 2 or more |
 | 5 | Boards: executable memory for UEFI, `board-pc`, `board-qemu-virt`; `jit = check`; smoke tests | `jit =` in `M68K.CFG` | Kickstart to Workbench on each under QEMU with it on, the same picture; one real PC | the UEFI board's interrupts |
@@ -300,6 +308,7 @@ whole core).
 - **The machine is not flat memory.** The prototype's 8.5 times has no bus, no faults and no checks behind it. The
   gate at step 2 is in the guest for that reason.
 - **Short programs.** An Amiga user runs many. Translating must cost less than it saves: the hot count, and the report line above.
+- **Jumps between pages.** Library calls are nearly all such jumps, and CoreMark has few. The gate's bzip2 and step 3's Workbench session measure it.
 - **Side exits in real software**: programs that poll a device in a loop, or write beside their code once the store
   filter exists. Counted in the report line from step 2.
 - **A bug that only the JIT has, in software nobody tried.** Both tiers come from one IR, so a decoder bug is
