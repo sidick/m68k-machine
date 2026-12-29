@@ -20,7 +20,7 @@
 | 1 — Blind boot | **Done** |
 | 2 — Visible Workbench | **Done** |
 | 3 — The m68k stack under emulation | **Exit met 2026-09-15**, in the hosted runner |
-| (unplanned) Speed work, own CPU core | **Done:** `m68k-vp` is the default core everywhere since 2026-12-23 (`cpu-core-c2.md`). A JIT only if it falls short |
+| (unplanned) Speed work, own CPU core | **Done:** `m68k-vp` is the default core everywhere since 2026-12-23 (`cpu-core-c2.md`). A JIT is planned, not begun (`jit-plan.md`) |
 | 4 — Real hardware via KVM + AROS gate | **Under way.** All that QEMU can show is built: real PCIe, interrupts, and 68k drivers for disks, USB, network, sound and PS/2. What needs physical machines (KVM on Linux, VFIO, the period-card rig, Rock 5B numbers) has not started |
 | 5 — Standalone machine | **Prepared, in QEMU:** one USB stick image for PCs with UEFI or only a BIOS and for ARM64 with UEFI (`usb-image.md`), which starts AROS, or AmigaOS with the user's files. It has not been on a real machine |
 | 6 — Comfort and depth | Some items done early (host-side filesystems, sound by a driver of AmigaPorts'), the rest untouched |
