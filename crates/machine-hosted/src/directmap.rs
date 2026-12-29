@@ -478,6 +478,11 @@ pub fn build_page_table(
         pages[page_of(machine_core::pcidirect::BASE)..].fill(PageType::Io);
     }
 
+    // A PowerPC's ROM, and the RAM it shares with the 68k.
+    if bus.has_ppc() {
+        pages[page_of(machine_core::ppc::SHARED_BASE)..].fill(PageType::Io);
+    }
+
     // AUTOCONFIG-placed boards: iterate every configured slot, never
     // a constant. The board whose base matches
     // `bus.fast_ram_window()` is fast RAM; every other placed board

@@ -32,15 +32,7 @@ LIB="$SRC_DIR/pcie.library"
 OUT_DIR="$REPO_ROOT/assets/pcie-rom"
 OUT="$OUT_DIR/pcie-diagrom.bin"
 
-VASM="${VASM:-vasmm68k_mot}"
-if ! command -v "$VASM" >/dev/null 2>&1; then
-    if [ -x /opt/amiga/bin/vasmm68k_mot ]; then
-        VASM=/opt/amiga/bin/vasmm68k_mot
-    else
-        echo "error: vasmm68k_mot not found; set \$VASM" >&2
-        exit 1
-    fi
-fi
+. "$REPO_ROOT/scripts/lib/vasm.sh"
 [ -f "$LIB" ] || { echo "error: $LIB not found; run scripts/build-pcie-library.sh" >&2; exit 1; }
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/build-pcie-rom.XXXXXX")"

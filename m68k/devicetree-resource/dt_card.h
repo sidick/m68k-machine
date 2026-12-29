@@ -11,6 +11,7 @@
 #define DT_CARD_H
 
 #define DTBOARD_MANUFACTURER 0x07DB
+#define DTB_ANNOUNCED_PRODUCT 12      /* no board has it: what the tree has us announce */
 #define DTBOARD_PRODUCT      10       /* the system board (docs/system-board.md) ... */
 #define DTBOARD_AT           0x10000UL /* ... and where on it the registers below are */
 #define DTBOARD_SIZE         0x10000UL

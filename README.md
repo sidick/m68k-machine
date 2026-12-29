@@ -76,7 +76,7 @@ for each place it runs:
 |---|---|
 | `crates/machine-core` | The machine: bus, the little of the chipset that is needed, Zorro III boards, the PCI bridge. No allocator, no dependencies |
 | `crates/m68k-vp` | The project's own 68040. The [`m68k`](https://crates.io/crates/m68k) crate, in a fork, is the backup (`--cpu-core m68k-rs`) |
-| `crates/ppc-vp` | A PowerPC for later. The machine does not use it yet (`docs/ppc-vp.md`) |
+| `crates/ppc-vp` | A PowerPC (`docs/ppc-vp.md`). In the hosted runner it can run beside the 68k, for WarpOS programs (`docs/powerpc-library-notes.md`) |
 | `crates/board-qemu-q35` | The UEFI board, for x86-64 and ARM64. The name is from its beginnings |
 | `crates/board-pc` | The board for PCs with only a BIOS, started by the Limine boot loader, with nothing of the firmware left running |
 | `crates/board-qemu-virt` | An early board for bare ARM64, kept as a test |

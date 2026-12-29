@@ -157,6 +157,9 @@ Generated, never hand-written addresses. A conservative, honest subset:
                        m68k,add-memory                           (no board announces it)
   chosen               (empty; reserved for later)
   emu68                guest-ranges=<1>: the addresses here are the 68k's (docs/timer.md)
+                       version=<26 0 0>: only with a PowerPC (docs/powerpc-library-notes.md)
+  ppc-shared@ffef0000  the same; compatible="m68k-machine,ppc-shared" reg=<base 0x10000>
+                       m68k,announce                             (no board announces it: §4b)
   timer@<base>         compatible="m68k-machine,timer","intel,ce4100-hpet"   (docs/timer.md)
                        reg=<base 0x400>
   pci                  only when a pcibridge is attached:
@@ -216,6 +219,14 @@ finds the first, and take it for memory they can hand to a device without transl
 The card stands before `pcibridge` in the AUTOCONFIG chain. Kickstart starts board ROMs in the order
 of the boards, whatever priority they have, and drivers that the bridge's ROM starts
 look for the resource and for memory.
+
+### 4b. What is no memory for exec, and that the MMU has to map
+
+Since 2026-12-29 (revision 4). `68040.library` maps exec's memory and what is in `expansion.library`'s list, and all other addresses to one
+page of RAM. So for each node of the root with the empty property `m68k,announce` the resource adds a `ConfigDev`: manufacturer `$07DB`,
+product `12`, which no board has. It comes from a board's ROM, so that is before `SetPatch`. The node has one `reg` of 8 bytes, whole 4 KB
+pages from 2 GB up; for anything else there is a line on the serial port, and no `ConfigDev`. `pcie.library` does the same for
+its own ranges (`pcie-library.md` §14.9).
 
 ## 5. Hostile input
 

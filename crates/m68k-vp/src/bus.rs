@@ -28,6 +28,18 @@ pub trait VpBus {
         None
     }
 
+    /// MOVEC from a control register that the 68040 does not have, but the
+    /// machine around it. `None`: neither has it.
+    fn read_control(&mut self, reg: u16) -> Option<u32> {
+        let _ = reg;
+        None
+    }
+
+    /// MOVEC to such a register, one that can be read.
+    fn write_control(&mut self, reg: u16, value: u32) {
+        let _ = (reg, value);
+    }
+
     /// The RESET instruction's external reset line.
     fn reset_devices(&mut self) {}
 

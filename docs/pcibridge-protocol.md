@@ -372,7 +372,7 @@ address = DIRECT_GUEST;                 /* 0: refused */
   if that is there and free, elsewhere otherwise. The guest takes what it is told.
 - **Not as a larger board:** that would have to be as large as the largest card's memory, at a power of two, in the 1 GB that
   Kickstart has for all boards.
-- Ranges are whole 64 KB, at most 32 of them. A range within one that is there already gets no new one. `RESET` forgets them.
+- Ranges are whole 64 KB, at most 32 of them, and end at or below `$FFEF0000`: what is above is for a PowerPC (`powerpc-library-notes.md` §3). A range within one that is there already gets no new one. `RESET` forgets them.
 - Widths and byte order are the aperture's (§5), and what is not in the host's windows reads as all-ones there too.
 - **A write there does not ask for interrupts at once,** as one to the aperture does: that can mean to read the config space of
   every function, and took 1.4 µs for each pixel. A card's interrupt is seen on the next raster line.

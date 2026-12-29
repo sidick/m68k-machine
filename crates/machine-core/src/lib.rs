@@ -15,6 +15,7 @@
 //! | `$DFF000`-`$DFFFFF` | Custom chip registers, [`chipset`] |
 //! | `$E00000`-`$E7FFFF` | AROS extended ROM, when a pair is loaded |
 //! | `$F80000`-`$FFFFFF` | 512 KB Kickstart ROM window, read-only |
+//! | `$FFEF0000`-`$FFFFFFFF` | A PowerPC's ROM and what it shares with the 68k, if there is one: [`ppc`] |
 //! | everything else | open bus |
 //!
 //! Zorro II/III board space (MIRAGE, `hostblk`, Graffity, and now fast
@@ -69,6 +70,7 @@ pub mod pci_ecam;
 pub mod pcibridge;
 pub mod pcidirect;
 pub mod pktport;
+pub mod ppc;
 pub mod render;
 pub mod rom;
 pub mod rtgboard;
@@ -536,6 +538,7 @@ pub struct MachineBus<'a> {
     /// the board layer attached one via [`Self::with_dtboard`], and the CPU
     /// model text its tree names.
     dtboard: Option<dtboard::Dtboard<'a>>,
+    ppc: Option<ppc::PpcSide<'a>>,
     dtboard_cpu: &'static str,
     /// For the drivers that look for a clock in the tree, so there whenever that is.
     timer: timer::Timer,
@@ -687,6 +690,7 @@ impl<'a> MachineBus<'a> {
             pcibridge_board: None,
             pcibridge_window: None,
             dtboard: None,
+            ppc: None,
             dtboard_cpu: "68000",
             timer: timer::Timer::default(),
             clocks: 0,
@@ -1130,6 +1134,49 @@ impl<'a> MachineBus<'a> {
         self.timer.by_host(now, hz, count);
     }
 
+    /// How long the machine has been running, at [`timer::HZ`]: the count of [`timer`].
+    pub fn time(&self) -> u64 {
+        self.timer
+            .count(self.clocks + u64::from(self.pending_clocks))
+    }
+
+    /// Attach what a PowerPC beside the 68k needs ([`ppc`]). The caller runs that processor.
+    pub fn with_ppc(mut self, side: ppc::PpcSide<'a>) -> Self {
+        self.ppc = Some(side);
+        self
+    }
+
+    pub fn has_ppc(&self) -> bool {
+        self.ppc.is_some()
+    }
+
+    pub fn ppc(&mut self) -> Option<&mut ppc::PpcSide<'a>> {
+        self.ppc.as_mut()
+    }
+
+    /// The PowerPC asks for an interrupt of the 68k.
+    pub fn ppc_rings(&mut self) {
+        if let Some(ppc) = &mut self.ppc {
+            ppc.to_68k = true;
+            self.chipset.raise_int(chipset::intbit::PORTS);
+        }
+    }
+
+    /// A `MOVEC` from a register that is the machine's and not the CPU's, or `None` if there is
+    /// no such register.
+    pub fn read_control(&self, register: u16) -> Option<u32> {
+        let ppc = self.ppc.as_ref().filter(|_| register == ppc::DOORBELL)?;
+        Some(ppc.doorbell())
+    }
+
+    /// A `MOVEC` to such a register.
+    pub fn write_control(&mut self, register: u16, value: u32) {
+        if let Some(ppc) = self.ppc.as_mut().filter(|_| register == ppc::DOORBELL) {
+            // The other processor's turn.
+            self.boundary_request |= ppc.write_doorbell(value);
+        }
+    }
+
     /// Describe this machine as it is *now*: RAM from the real backing
     /// stores and the placement AUTOCONFIG gave fast RAM, PCI from what the
     /// bridge actually publishes. Every address is read off the live bus.
@@ -1143,6 +1190,7 @@ impl<'a> MachineBus<'a> {
             pci: None,
             timer: self.timer_base(),
             i8042: None,
+            emu68_version: self.ppc.as_ref().map(|_| ppc::EMU68_VERSION),
         };
         for r in regions.iter().filter(|r| r.len != 0) {
             desc.memory[desc.memory_count] = (r.guest_base, r.len);
@@ -1453,6 +1501,9 @@ impl<'a> MachineBus<'a> {
         }
         if let Some(card) = &mut self.clock {
             card.reset();
+        }
+        if let Some(ppc) = &mut self.ppc {
+            ppc.reset();
         }
         self.autoconfig.reset();
         self.refresh_windows();
@@ -1766,6 +1817,9 @@ impl<'a> MachineBus<'a> {
                 self.chipset.raise_int(chipset::intbit::PORTS);
             }
         }
+        if self.ppc.as_ref().is_some_and(|p| p.to_68k) {
+            self.chipset.raise_int(chipset::intbit::PORTS);
+        }
         // A message that came while the guest served another one.
         if let Some(bridge) = &self.pcibridge {
             if bridge.message_irq_pending() {
@@ -2013,6 +2067,8 @@ impl<'a> MachineBus<'a> {
                 self.boundary_request = true;
             }
             value
+        } else if let Some(byte) = self.ppc.as_ref().and_then(|p| p.read(address)) {
+            byte
         } else if let Some(dev) = self.pcibridge.as_mut().filter(|d| d.is_direct(address)) {
             dev.read(address)
         } else {
@@ -2180,19 +2236,23 @@ impl<'a> MachineBus<'a> {
         card.takes_sized(offset).then_some(offset)
     }
 
-    /// Decode a CIA access. CIA-A occupies odd addresses, CIA-B even
-    /// ones, and the register index comes from address bits 8-12.
-    fn cia_select(address: u32) -> (bool, u8) {
+    /// Decode a CIA access. CIA-A occupies odd addresses and is selected by address bit 12
+    /// being 0, CIA-B even ones and by bit 13; the register index comes from bits 8-11.
+    /// `None` where the chip on that half of the bus is not selected, as at `$BFFxxx`.
+    fn cia_select(address: u32) -> Option<(bool, u8)> {
         let is_cia_a = address & 1 != 0;
+        let select = if is_cia_a { 1 << 12 } else { 1 << 13 };
         let reg = ((address >> 8) & 0x0F) as u8;
-        (is_cia_a, reg)
+        (address & select == 0).then_some((is_cia_a, reg))
     }
 
     fn read_cia(&mut self, address: u32) -> u8 {
         // Every CIA register (timer, TOD, ICR) can change from ticking
         // alone -- catch up before reading, step 4's whole point.
         self.flush();
-        let (is_cia_a, reg) = Self::cia_select(address);
+        let Some((is_cia_a, reg)) = Self::cia_select(address) else {
+            return OPEN_BUS_BYTE;
+        };
         if is_cia_a {
             self.cia_a.read(reg)
         } else {
@@ -2206,8 +2266,10 @@ impl<'a> MachineBus<'a> {
         // after (not just when `flush` itself applied clocks -- this
         // write can retarget a running timer, or start/stop/reload one,
         // any of which moves `next_event_clocks` on its own).
+        let Some((is_cia_a, reg)) = Self::cia_select(address) else {
+            return;
+        };
         self.flush();
-        let (is_cia_a, reg) = Self::cia_select(address);
         if is_cia_a {
             self.cia_a.write(reg, value);
             // PRA bit 0 drives the ROM overlay; re-read it after every
@@ -2532,6 +2594,8 @@ impl<'a> MachineBus<'a> {
                     self.reassert_level_irqs();
                 }
             }
+        } else if let Some(ppc) = (self.ppc.as_mut()).filter(|_| address >= ppc::SHARED_BASE) {
+            ppc.write(address, value);
         } else if let Some(dev) = self.pcibridge.as_mut().filter(|d| d.is_direct(address)) {
             // Nobody asks for an interrupt here, nor in the wider writes: that can mean to read the
             // config space of every function, for each pixel. `tick_exact` asks on every line.
@@ -2616,6 +2680,11 @@ impl<'a> MachineBus<'a> {
                     }
                 }
                 return;
+            }
+        }
+        if address == ppc::LOG {
+            if let Some(ppc) = &mut self.ppc {
+                return ppc.log(value, |at| Some(self.ram.ram_slice(at, 1)?[0]));
             }
         }
         self.write_word(address, (value >> 16) as u16);

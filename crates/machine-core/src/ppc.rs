@@ -1,0 +1,302 @@
+//! What a PowerPC beside the 68k needs of the machine, for Emu68's `powerpc.library`
+//! (`docs/powerpc-library-notes.md` section 3).
+//!
+//! The processor is not here: whoever runs the machine runs it too, and hands the interrupts
+//! over. Both processors have the same memory. Beside it there is the PowerPC's ROM, a
+//! little RAM below that, and a doorbell in each direction.
+//!
+//! These addresses are the library's own, written into both of its halves. AUTOCONFIG has no
+//! say in them, and places nothing that high.
+
+/// Where the RAM is in which the two halves find each other. The PowerPC's boot stack is in it too.
+pub const SHARED_BASE: u32 = 0xFFEF_0000;
+/// How much of it there is.
+pub const SHARED_BYTES: usize = 0x1_0000;
+/// Where the PowerPC's ROM is, the vectors of a PowerPC after a reset.
+pub const ROM_BASE: u32 = SHARED_BASE + SHARED_BYTES as u32;
+/// The most there is room for.
+pub const ROM_MAX: usize = 0x10_0000;
+
+/// The 68k's `MOVEC` register with the doorbells.
+pub const DOORBELL: u16 = 0x1E0;
+/// Written to [`DOORBELL`]: interrupt the PowerPC.
+const RING_PPC: u32 = 1 << 31;
+/// Read from it: the PowerPC has asked for an interrupt. Written: that was seen.
+const FROM_PPC: u32 = 1 << 30;
+
+/// A longword written here is the address of text for the log, up to a 0. Both halves
+/// write some. The CIAs are not selected at this address on a real Amiga.
+pub const LOG: u32 = 0x00BF_FF04;
+/// The most of one text.
+const LOG_LINE: usize = 256;
+
+/// The version of Emu68 in the device tree, without which the library declines. It is that of
+/// the release its files are taken from (`scripts/fetch-powerpc-library.sh`).
+pub const EMU68_VERSION: [u32; 3] = [26, 0, 0];
+
+/// See the module's documentation.
+pub struct PpcSide<'a> {
+    shared: &'a mut [u8],
+    rom: &'a [u8],
+    to_ppc: bool,
+    pub(crate) to_68k: bool,
+    restart: bool,
+    log: &'a mut [u8],
+    logged: usize,
+    lost: bool,
+}
+
+impl<'a> PpcSide<'a> {
+    /// `None` if `shared`, which is [`SHARED_BYTES`], or `rom` does not fit where it belongs. `log`
+    /// keeps text until it is fetched. More is lost, which is said.
+    ///
+    /// All of it is the caller's: a board puts its [`crate::MachineBus`] together on the
+    /// firmware's stack, with copies, and has no room there for a buffer in it.
+    pub fn new(shared: &'a mut [u8], rom: &'a [u8], log: &'a mut [u8]) -> Option<Self> {
+        let fits = shared.len() == SHARED_BYTES && !rom.is_empty() && rom.len() <= ROM_MAX;
+        fits.then_some(PpcSide {
+            shared,
+            rom,
+            to_ppc: false,
+            to_68k: false,
+            restart: true,
+            log,
+            logged: 0,
+            lost: false,
+        })
+    }
+
+    /// The Amiga was reset. The PowerPC starts again too, and no interrupt from before is
+    /// left. The RAM stays as it is.
+    pub fn reset(&mut self) {
+        self.to_ppc = false;
+        self.to_68k = false;
+        self.restart = true;
+    }
+
+    pub(crate) fn read(&self, address: u32) -> Option<u8> {
+        let offset = address.checked_sub(SHARED_BASE)? as usize;
+        match offset.checked_sub(SHARED_BYTES) {
+            None => self.shared.get(offset).copied(),
+            Some(offset) => self.rom.get(offset).copied(),
+        }
+    }
+
+    pub(crate) fn write(&mut self, address: u32, value: u8) {
+        let offset = address.wrapping_sub(SHARED_BASE) as usize;
+        if let Some(byte) = self.shared.get_mut(offset) {
+            *byte = value;
+        }
+    }
+
+    /// A whole longword of the ROM or the RAM here, for the PowerPC, which has its stack and
+    /// its tables in them. `None`: ask the bus.
+    #[inline]
+    pub fn read_long(&self, address: u32) -> Option<u32> {
+        let offset = address.checked_sub(SHARED_BASE)? as usize;
+        let (memory, offset) = match offset.checked_sub(SHARED_BYTES) {
+            None => (&*self.shared, offset),
+            Some(offset) => (self.rom, offset),
+        };
+        let bytes = memory.get(offset..)?.first_chunk()?;
+        Some(u32::from_be_bytes(*bytes))
+    }
+
+    /// Writes one to the RAM. Whether it was there.
+    #[inline]
+    pub fn write_long(&mut self, address: u32, value: u32) -> bool {
+        let offset = address.wrapping_sub(SHARED_BASE) as usize;
+        let slot = (self.shared.get_mut(offset..)).and_then(|m| m.first_chunk_mut());
+        slot.map(|slot| *slot = value.to_be_bytes()).is_some()
+    }
+
+    /// The 68k reads [`DOORBELL`].
+    pub(crate) fn doorbell(&self) -> u32 {
+        if self.to_68k {
+            FROM_PPC
+        } else {
+            0
+        }
+    }
+
+    /// The 68k writes it. Whether it rings.
+    pub(crate) fn write_doorbell(&mut self, value: u32) -> bool {
+        if value & FROM_PPC != 0 {
+            self.to_68k = false;
+        }
+        self.to_ppc |= value & RING_PPC != 0;
+        value & RING_PPC != 0
+    }
+
+    /// Whether the PowerPC is to get an external interrupt. Asking takes it.
+    pub fn take_interrupt(&mut self) -> bool {
+        core::mem::take(&mut self.to_ppc)
+    }
+
+    /// Whether the PowerPC is to start at its reset vector. Asking takes it.
+    pub fn take_restart(&mut self) -> bool {
+        core::mem::take(&mut self.restart)
+    }
+
+    /// Takes the text at `at` for the log, up to a 0. `ram` reads the machine's RAM: it is
+    /// there, or on the PowerPC's boot stack here.
+    #[cold]
+    pub(crate) fn log(&mut self, at: u32, ram: impl Fn(u32) -> Option<u8>) {
+        for i in 0..LOG_LINE as u32 {
+            let address = at.wrapping_add(i);
+            let byte = ram(address).or_else(|| self.read(address)).unwrap_or(0);
+            if byte == 0 {
+                break;
+            }
+            match self.log.get_mut(self.logged) {
+                Some(slot) => {
+                    *slot = byte;
+                    self.logged += 1;
+                }
+                None => self.lost = true,
+            }
+        }
+    }
+
+    /// Gives what has been logged to `text`, and whether some was lost after it.
+    pub fn take_log(&mut self, text: impl FnOnce(&[u8], bool)) {
+        if self.logged != 0 {
+            text(&self.log[..self.logged], self.lost);
+            self.logged = 0;
+            self.lost = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{chipset, cia, MachineBus, CHIP_RAM_SIZE, OPEN_BUS_BYTE};
+    use std::vec;
+
+    const LOG_BYTES: usize = 1000;
+
+    fn with_bus(rom: &[u8], test: impl FnOnce(&mut MachineBus)) {
+        let mut chip = vec![0u8; CHIP_RAM_SIZE];
+        let mut shared = vec![0u8; SHARED_BYTES];
+        let mut log = [0; LOG_BYTES];
+        let side = PpcSide::new(&mut shared, rom, &mut log).unwrap();
+        let mut bus =
+            MachineBus::new((&mut chip[..]).try_into().unwrap(), &[0; 4096]).with_ppc(side);
+        test(&mut bus);
+    }
+
+    fn ports(bus: &MachineBus) -> bool {
+        bus.chipset.intreq & (1 << chipset::intbit::PORTS) != 0
+    }
+
+    #[test]
+    fn only_what_fits_is_taken() {
+        let mut shared = [0u8; SHARED_BYTES];
+        assert!(PpcSide::new(&mut shared, &[], &mut []).is_none());
+        assert!(PpcSide::new(&mut shared[1..], &[1], &mut []).is_none());
+        assert!(PpcSide::new(&mut shared, &vec![0; ROM_MAX + 1], &mut []).is_none());
+        assert!(PpcSide::new(&mut shared, &vec![0; ROM_MAX], &mut []).is_some());
+    }
+
+    #[test]
+    fn the_rom_and_the_shared_ram_are_where_the_library_looks() {
+        with_bus(&[1, 2, 3, 4, 5, 6], |bus| {
+            assert_eq!(bus.read_long(ROM_BASE), 0x0102_0304);
+            // What the ROM does not fill, and a write to it.
+            assert_eq!(bus.read_long(ROM_BASE + 4), 0x0506_FFFF);
+            bus.write_long(ROM_BASE, 0);
+            assert_eq!(bus.read_long(ROM_BASE), 0x0102_0304);
+            bus.write_long(SHARED_BASE, 0x1122_3344);
+            bus.write_long(ROM_BASE - 4, 0x5566_7788);
+            assert_eq!(bus.read_word(SHARED_BASE + 2), 0x3344);
+            assert_eq!(bus.read_long(ROM_BASE - 2), 0x7788_0102);
+            let side = bus.ppc().unwrap();
+            assert_eq!(side.read_long(ROM_BASE), Some(0x0102_0304));
+            assert_eq!(side.read_long(ROM_BASE - 4), Some(0x5566_7788));
+            for elsewhere in [SHARED_BASE - 4, ROM_BASE - 2, ROM_BASE + 4, u32::MAX] {
+                assert_eq!(side.read_long(elsewhere), None);
+            }
+            assert!(side.write_long(ROM_BASE - 4, 9) && !side.write_long(ROM_BASE - 2, 9));
+            assert!(!side.write_long(SHARED_BASE - 4, 9));
+            assert_eq!(bus.read_long(ROM_BASE - 4), 9);
+            assert_eq!(bus.read_byte(SHARED_BASE - 1), OPEN_BUS_BYTE);
+        });
+    }
+
+    #[test]
+    fn the_doorbells_ring_until_they_are_answered() {
+        with_bus(&[0], |bus| {
+            assert_eq!(bus.read_control(DOORBELL + 1), None);
+            assert_eq!(bus.read_control(DOORBELL), Some(0));
+            bus.take_boundary_request();
+            bus.write_control(DOORBELL, RING_PPC);
+            assert!(bus.take_boundary_request());
+            let side = bus.ppc().unwrap();
+            assert!(side.take_interrupt() && !side.take_interrupt());
+
+            bus.ppc_rings();
+            assert_eq!(bus.read_control(DOORBELL), Some(FROM_PPC));
+            // It is a level: clearing Paula's bit alone does not do.
+            bus.write_word(0x00DF_F09C, 1 << chipset::intbit::PORTS);
+            bus.tick(100_000);
+            assert!(ports(bus));
+            bus.write_control(DOORBELL, FROM_PPC);
+            bus.write_word(0x00DF_F09C, 1 << chipset::intbit::PORTS);
+            bus.tick(100_000);
+            assert!(!ports(bus));
+            assert_eq!(bus.read_control(DOORBELL), Some(0));
+        });
+    }
+
+    #[test]
+    fn a_reset_restarts_it_and_forgets_the_interrupts() {
+        with_bus(&[0], |bus| {
+            assert!(bus.ppc().unwrap().take_restart());
+            assert!(!bus.ppc().unwrap().take_restart());
+            bus.write_control(DOORBELL, RING_PPC);
+            bus.ppc_rings();
+            bus.reset_devices();
+            assert_eq!(bus.read_control(DOORBELL), Some(0));
+            let side = bus.ppc().unwrap();
+            assert!(side.take_restart() && !side.take_interrupt());
+        });
+    }
+
+    #[test]
+    fn text_for_the_log_comes_from_ram_and_ends() {
+        with_bus(b"rom\0", |bus| {
+            for (i, &byte) in b"chip\0no".iter().enumerate() {
+                bus.write_byte(0x1000 + i as u32, byte);
+            }
+            bus.write_long(LOG, 0x1000);
+            bus.write_long(LOG, ROM_BASE);
+            bus.write_long(LOG, 0x7000_0000); // nothing there
+            bus.ppc()
+                .unwrap()
+                .take_log(|text, lost| assert_eq!((text, lost), (&b"chiprom"[..], false)));
+            for at in 0x1000..0x1400 {
+                bus.write_byte(at, b'x');
+            }
+            for _ in 0..LOG_BYTES / LOG_LINE + 1 {
+                bus.write_long(LOG, 0x1000);
+            }
+            let side = bus.ppc().unwrap();
+            side.take_log(|text, lost| assert_eq!((text.len(), lost), (LOG_BYTES, true)));
+            side.take_log(|_, _| panic!("it was taken"));
+        });
+    }
+
+    #[test]
+    fn neither_cia_is_at_the_address_of_the_log() {
+        let mut chip = vec![0u8; CHIP_RAM_SIZE];
+        let mut bus = MachineBus::new((&mut chip[..]).try_into().unwrap(), &[0; 4096]);
+        let crb = u32::from(cia::reg::CRB) << 8;
+        bus.write_byte(0x00BF_E001 + crb, 0x08);
+        bus.write_byte(0x00BF_D000 + crb, 0x08);
+        bus.write_long(LOG, 0xFFFF_FFFF);
+        assert_eq!(bus.read_long(LOG), 0xFFFF_FFFF);
+        assert_eq!(bus.read_byte(0x00BF_E001 + crb), 0x08);
+        assert_eq!(bus.read_byte(0x00BF_D000 + crb), 0x08);
+    }
+}

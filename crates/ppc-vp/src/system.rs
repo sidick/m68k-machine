@@ -126,6 +126,10 @@ pub struct System<'a> {
     pub external: bool,
     /// What [`Bus::time_base`] counts at, in Hz, for a program to read.
     pub frequency: u32,
+    /// `MSR[IP]` stays set whatever a program writes, so all vectors are in the ROM at
+    /// `$FFF00000`. For a machine that has nothing at the low ones, and for programs made for
+    /// Emu68: its `mtmsr` sets the bit and its `sc` does not look at it.
+    pub high_vectors: bool,
     msr: u32,
     kept: Kept,
     /// What the time base will be when the decrementer has gone below 0.
@@ -165,6 +169,7 @@ impl<'a> System<'a> {
             ppc: Ppc::new(cache),
             external: false,
             frequency: 0,
+            high_vectors: false,
             msr: 0,
             kept: Kept::default(),
             expires: 0,
@@ -206,7 +211,7 @@ impl<'a> System<'a> {
 
     /// Sets the machine state register, or those of its bits that there are.
     pub fn set_msr(&mut self, value: u32) {
-        self.msr = value & msr::ALL;
+        self.msr = value & msr::ALL | if self.high_vectors { IP } else { 0 };
         self.ppc.set_float(self.msr & FP != 0);
         self.ppc.float_traps = self.msr & (FE0 | FE1) != 0;
     }

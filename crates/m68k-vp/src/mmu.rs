@@ -822,6 +822,12 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     fn interrupt_acknowledge(&mut self, level: u8) -> Option<u8> {
         self.bus.interrupt_acknowledge(level)
     }
+    fn read_control(&mut self, reg: u16) -> Option<u32> {
+        self.bus.read_control(reg)
+    }
+    fn write_control(&mut self, reg: u16, value: u32) {
+        self.bus.write_control(reg, value);
+    }
     fn reset_devices(&mut self) {
         self.bus.reset_devices();
     }

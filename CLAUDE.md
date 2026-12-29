@@ -41,7 +41,7 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
   Re-run these after touching `machine-core`; `cargo test` does not
   cover the boards, and they have silently broken before.
 - m68k guest code (`m68k/*/`): built by the matching
-  `scripts/build-*.sh` (amiga-gcc + vasm at `/opt/amiga/bin`, NDK 3.2
+  `scripts/build-*.sh` (amiga-gcc + vasm at `/opt/amiga/bin`, vasm no newer than 2.0f: `scripts/lib/vasm.sh`; NDK 3.2
   headers at `~/src/amiga-gcc/projects/NDK3.2/Include_H`). Built
   binaries are committed (see each script's verification steps).
 - Test boot images: built by amibake
@@ -74,7 +74,7 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
   (`docs/cpu-core-c2.md`). m68k-rs is the backup: `--cpu-core m68k-rs`, the
   boards' `m68k-rs` feature, and whatever needs cycle counts (`--cpu-speed cycle`). `src/fpu/soft/` is adapted from m68k-rs (MIT). `fuzz.rs` checks it against m68k-rs.
 - `crates/ppc-vp` — `#![no_std]`: a fast PowerPC (`Ppc` user mode, `System` with supervisor mode) made from volamos' `volamos-ppc`, which its fuzz compares it with
-  (`docs/ppc-vp.md`), and `tools/ppc-system-qemu.py` its exceptions with QEMU's 750. The machine does not use it yet.
+  (`docs/ppc-vp.md`), and `tools/ppc-system-qemu.py` its exceptions with QEMU's 750. `machine-hosted --ppc-rom` runs it beside the 68k for Emu68's `powerpc.library` (`machine-core`'s `ppc.rs`, `docs/powerpc-library-notes.md` section 5); the boards do not.
 - `crates/board-cpu` — `#![no_std]`: either CPU core behind one interface
   for the board crates, chosen at build time.
 - `crates/machine-hosted` — std runner: boots real ROMs, hosts the

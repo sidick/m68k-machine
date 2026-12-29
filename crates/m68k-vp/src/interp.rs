@@ -1965,10 +1965,13 @@ fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Flow {
         Op::Movec { ext, to_ctl } => {
             privileged!(cpu, bus, i);
             let (reg, ctl) = (ext >> 12, ext & 0xFFF);
-            let Some(v) = cpu.read_control(ctl) else {
+            let own = cpu.read_control(ctl);
+            let Some(v) = own.or_else(|| bus.read_control(ctl)) else {
                 return Flow::Exit(VpExit::Illegal);
             };
-            if to_ctl {
+            if to_ctl && own.is_none() {
+                bus.write_control(ctl, r!(cpu, reg));
+            } else if to_ctl {
                 cpu.write_control(ctl, r!(cpu, reg));
                 // Turning the caches off or on is a point where software
                 // may have changed code underneath us.

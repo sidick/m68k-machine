@@ -30,15 +30,7 @@ OUT="$SRC_DIR/CPUBench"
 KERNELS_S="$SRC_DIR/kernels.s"
 KERNELS_BIN="$SRC_DIR/kernels.bin"
 
-VASM="${VASM:-vasmm68k_mot}"
-if ! command -v "$VASM" >/dev/null 2>&1; then
-    if [ -x /opt/amiga/bin/vasmm68k_mot ]; then
-        VASM=/opt/amiga/bin/vasmm68k_mot
-    else
-        echo "error: vasmm68k_mot not found on PATH or at /opt/amiga/bin; set \$VASM" >&2
-        exit 1
-    fi
-fi
+. "$REPO_ROOT/scripts/lib/vasm.sh"
 
 CC="${M68K_CC:-m68k-amigaos-gcc}"
 if ! command -v "$CC" >/dev/null 2>&1; then

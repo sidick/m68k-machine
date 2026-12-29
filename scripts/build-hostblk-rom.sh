@@ -24,15 +24,7 @@ SRC="$REPO_ROOT/m68k/hostblk-rom/hostblk-diagrom.s"
 OUT_DIR="$REPO_ROOT/assets/hostblk-rom"
 OUT="$OUT_DIR/hostblk-diagrom.bin"
 
-VASM="${VASM:-vasmm68k_mot}"
-if ! command -v "$VASM" >/dev/null 2>&1; then
-    if [ -x /opt/amiga/bin/vasmm68k_mot ]; then
-        VASM=/opt/amiga/bin/vasmm68k_mot
-    else
-        echo "error: vasmm68k_mot not found on PATH or at /opt/amiga/bin; set \$VASM" >&2
-        exit 1
-    fi
-fi
+. "$REPO_ROOT/scripts/lib/vasm.sh"
 
 mkdir -p "$OUT_DIR"
 

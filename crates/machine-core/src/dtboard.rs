@@ -228,6 +228,7 @@ mod tests {
             pci: None,
             timer: None,
             i8042: None,
+            emu68_version: None,
         }
     }
 

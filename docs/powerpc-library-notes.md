@@ -1,8 +1,9 @@
-# PowerPC support: notes (not scheduled)
+# PowerPC support: notes
 
 Status: research, 2026-12-14, rewritten 2026-12-27 after volamos got a PowerPC interpreter and Emu68's
-`powerpc.library` became public. Since 2026-12-29 there is a processor, `crates/ppc-vp` (`ppc-vp.md`), with its supervisor mode, and nothing else: the machine does not use it. The first version planned a
-library of our own, called through the host; section 3 says why that is no longer the plan.
+`powerpc.library` became public. Since 2026-12-29 there is a processor, `crates/ppc-vp` (`ppc-vp.md`), and **the hosted runner runs Emu68's `powerpc.library`
+with it, as released, under Kickstart 3.2** (section 5). It is off by default, and the boards do not have it. The first version
+planned a library of our own, called through the host; section 3 says why that is no longer the plan.
 
 ## 1. Goal
 
@@ -17,8 +18,8 @@ There are two systems for it, and their names are easily swapped:
 | PowerUP (phase5) | `ppc.library` | ELF objects |
 
 - **WarpOS first**, because it is what PiStorm's Emu68 implements, and software that works there should work here.
-- **PowerUP later**, perhaps by `ppclibemu` (Aminet `util/libs/ppclibemu`), which puts `ppc.library` on top of WarpOS.
-  Its archive states no licence.
+- **PowerUP is open.** `ppclibemu` (Aminet `util/libs/ppclibemu`) puts `ppc.library` on top of WarpOS, but its author does not
+  allow it to be used in projects that use AI, such as this one. So it is not an option.
 - **OS4 Classic is not a goal.** It needs an MMU and the hardware of a real card.
 
 ## 2. What exists
@@ -48,15 +49,15 @@ PowerPC with a small kernel in it (tasks, semaphores, exceptions). They exchange
 memory and interrupt each other. It is MPL-2.0, with parts by Dennis van der Boon under MIT: read, never copied, and
 its built binaries may be run as they are.
 
-Emu68 26.0 of 2026-12-27, the release after 1.0.7, has the library with it, says its announcement. Not looked at yet.
+Emu68 26.0 of 2026-12-27, the release after 1.0.7, has both halves in it, as they are, from the same source (`ad05f6f`): in
+`Emu68-pistorm.gz` of `Emu68-pistorm.zip`. The one for a bare Raspberry Pi has the PowerPC's half only.
 
 ## 3. Direction: run Emu68's library as it is
 
-What it asks of the machine is little, so the plan is to provide that and use the built library, unmodified. That
-gives the same behaviour as on PiStorm without writing a kernel. It has **not been tried**.
+What it asks of the machine is little, so the machine provides that and uses the built library, unmodified. That
+gives the same behaviour as on PiStorm without writing a kernel.
 
-Facts, read at `powerpc.library` `f65d062` and Emu68 `0136c8b` (both 2026-12-27). Check them again before building on them. Those of the
-PowerPC's side were on 2026-12-29, at `798fa6a` and `3428f78`, and `ppc-vp` is built on them:
+Facts, read at `powerpc.library` `ad05f6f` and Emu68 `3428f78`, which are those of release 26.0:
 
 | Needed | Detail |
 |---|---|
@@ -67,10 +68,13 @@ PowerPC's side were on 2026-12-29, at `798fa6a` and `3428f78`, and `ppc-vp` is b
 | PowerPC counter frequency | SPR 904, read only: what the time base and the decrementer count at, in Hz. Read when the kernel starts |
 | PowerPC waiting | `$7C20007C` (`waitrsv`): sleep until the reservation is lost. The boot wait uses it after an `lwarx`, so a plain store by the 68k has to end it. `$7C00007C` (`wait`): sleep until an interrupt. The idle task uses it. Neither is an instruction of a real G3 |
 | PowerPC interrupt | External interrupt, vector `$500`. Delivery clears it |
-| PowerPC ROM | At `$FFF00000`; starts at the reset vector, `$FFF00100` |
-| Shared area | Below the ROM. `$FFEFFF80`: the PowerPC waits there for the address of a start-up record from the 68k. `$FFEFFFFC`: the library's base. The boot stack is at `$FFEFFF00`, going down |
+| PowerPC vectors | Always those at `$FFF00000`. The library starts its tasks with `MSR[IP]` clear, and their first act is a system call, which on a 750 would go to `$C00`. On Emu68 `sc` does not look at the bit, and `mtmsr` sets it. So `ppc-vp` has a setting that keeps it set (`System::high_vectors`) |
+| PowerPC ROM | At `$FFF00000`, 64 KB; starts at the reset vector, `$FFF00100`. An Amiga reset starts the PowerPC there again |
+| Text for the log | A longword written to `$BFFF04`, by either processor: the address of text up to a 0, to be read at once. On an Amiga neither CIA is selected there (`A12` and `A13` are both 1) |
+| Shared area | The 64 KB below the ROM. `$FFEFFF80`: the PowerPC waits there for the address of a start-up record from the 68k. `$FFEFFFFC`: the library's base. The boot stack is at `$FFEFFF00`, going down |
 | Processor | Supervisor mode, exceptions, the decrementer, the time base, floating point. No AltiVec, and it is built without BATs and segments, so no MMU |
-| Device tree | `devicetree.resource`, and `/emu68` with a `version` of three cells. We have the node, without `version` |
+| Device tree | `devicetree.resource`, and `/emu68` with a `version` of three cells |
+| 68k's MMU | Off, or with the shared area mapped to itself. Emu68 has no such translation; here `68040.library` has it on (section 5) |
 | Fences | On the 68k, `NOP` is a full memory barrier. On the PowerPC, `sync` and `lwsync` |
 
 **Which processor.** Amiga cards had a 603e or 604e. Emu68 presents a later one, a G3 (750), and so should we:
@@ -85,14 +89,15 @@ PowerPC's side were on 2026-12-29, at `798fa6a` and `3428f78`, and `ppc-vp` is b
 Emu68 describes its PowerPC registers in its `docs/internals/PowerPCControlRegisters.md`, with more than the library uses. One it does not
 know raises a program exception, as on a 750.
 
-Three things to look at when it comes to it:
+Three things to know:
 
 - The two halves have to be from the same build. The 68k's passes the hash of its source at the start, and the PowerPC's goes on
   waiting, without a word, if it is not its own.
-- Those addresses are fixed by the library, not placed by AUTOCONFIG. The machine has to keep boards and PCI
-  windows away from them.
-- `version` tells every driver of the Emu68 family that this is an Emu68 of that version, not only this library. Check
-  what the others do with it first.
+- Those addresses are fixed by the library, not placed by AUTOCONFIG. That is the one exception to the rule that no address
+  is a constant. They answer after all boards, and
+  the PCI memory of `pcibridge-protocol.md` §5c ends below them, with a PowerPC or without.
+- `version` tells every driver of the Emu68 family that this is an Emu68 of that version. So it is there only with a
+  PowerPC. On 2026-12-29 no other looked at it: not rondoval's `emu68-common`, `68040.library`, or AmigaPorts' `apic.intc` and `timer.device`.
 
 If this fails, or the library goes a way we cannot follow, the fallback is a library of our own, written from
 Haage & Partner's documentation (Aminet `misc/os/WarpUP_V51Upd`).
@@ -106,7 +111,7 @@ does not become a multiprocessor system.
 | Part | Work |
 |---|---|
 | Supervisor mode in the interpreter | Done |
-| Doorbells, ROM, shared area | Small |
+| Doorbells, ROM, shared area | Done in the hosted runner |
 | A second thread in the hosted runner | Small |
 | A second processor on the boards | Moderate. None starts one today. UEFI has MP Services, Limine a request for it; on ARM, PSCI is the other way |
 | RAM shared by two processors | **The hard part** |
@@ -127,12 +132,57 @@ does not become a multiprocessor system.
 
 **Sleep.** An idle 68k puts the host's processor to sleep. A doorbell has to wake it, and the PowerPC's has to sleep too.
 
-## 5. Order of work
+## 5. In the hosted runner
+
+```sh
+scripts/fetch-powerpc-library.sh      # both halves, from Emu68's release, to nondistribution/ppc
+machine-hosted --rom A1200.rom --hostblk workbench.hdf --fast-ram-mb 128 --dtboard --pcibridge=pcie \
+    --boot-module nondistribution/ppc/powerpc.library --ppc-rom nondistribution/ppc/ppc.rom
+```
+
+- **The 68k's half** is a resident, and starts from the bridge's ROM like the drivers (`boot-modules.md`). It waits for DOS, wakes the
+  PowerPC and patches `LoadSeg`. Nothing is installed on the disk.
+- **`machine-core`'s `ppc.rs`** has the ROM, the shared area, the doorbells and the log. No access of the 68k's to RAM or a board got any slower.
+- **The core** asks the machine about a `MOVEC` register that a 68040 does not have (`VpBus::read_control`). Only `m68k-vp` does, so there is no
+  PowerPC with `m68k-rs`, `--cpu-speed cycle`, or in a recording.
+- **Turns, on one thread** (`machine-hosted`'s `ppc.rs`). The PowerPC has one of up to 20 µs after each chunk of the 68k's, at
+  once if the 68k rings, and all the time in which the 68k sleeps. Its own ends when it rings. With
+  `--cpu-speed fixed` it runs as many instructions in a raster line as the 68k, by device time, and each run is the same.
+- **Time base and decrementer** count as the machine's timer does (`timer.md`), 14.19 MHz.
+- What either half says goes to the runner's output, after `ppc:`. That includes the library's report of a crash.
+
+**The MMU, again.** `68040.library` maps exec's memory and the boards of `expansion.library`'s list, and all other addresses to one page of
+RAM. The library's process starts after that, so its first message went there and the PowerPC never saw it, without a
+word from anyone. The shared area is now a node of the device tree with `m68k,announce`, and `devicetree.resource` adds a
+`ConfigDev` for it (`devicetree-resource.md` §4b). The PowerPC has no MMU: it sees physical addresses. As `68040.library` maps RAM to
+itself, that is the same, but a tool that moves pages, such as `MuFastZero`, makes the two differ.
+
+**Checked, 2026-12-29:**
+
+- `PPCProbe` (`m68k/ppcprobe`, `scripts/patch-ppcprobe-hdf.sh`): registers and floating point through `RunPPC`, 256 KB
+  read and written by both, 1,000 calls of `Run68K`, and an asynchronous call in which each processor waits for the other. All
+  pass, and the output is volamos' (`--cpu 68040 --ppc=emu68`), line for line. `real_rom.rs` has it as a test, for `max` and `fixed`.
+- volamos' `switchprobe`, all of it: 860,000 interrupts each way, no error. Times in µs, best of five:
+
+| | here | volamos |
+|---|---|---|
+| `RunPPC` of an empty function | 36 | 1.1 |
+| `Run68K` of one | 33 | 0.6 |
+| 68k writes to 32 KB | 32 | 190 |
+| PowerPC writes to 512 KB | 114 | 453 |
+
+A switch is slower here because the real library does it: about 4,900 PowerPC instructions of its kernel and 900 of the 68k's for a
+`RunPPC`. volamos has a function on the host instead. There is no figure of a PiStorm or a card to compare with yet
+([volamos issue 742](https://github.com/sidick/volamos/issues/742) collects them).
+
+**Not tried:** a real WarpOS program, such as a game or a datatype. PowerPC code that draws to the graphics board directly.
+
+## 6. Order of work
 
 1. ~~Wait for a release of Emu68's library~~: Emu68 26.0.
 2. ~~A processor that is `no_std`~~: done, `ppc-vp`, made from `volamos-ppc`. Its supervisor mode too: exceptions, the
    decrementer, the registers of section 3.
-3. Start Emu68's library in the hosted runner with both processors **taking turns on one thread**. That is repeatable,
+3. ~~Start Emu68's library in the hosted runner with both processors **taking turns on one thread**~~: done (section 5). That is repeatable,
    so it is where bugs are found, and it stays as the mode for tests.
 4. Show with a small stress test that the design for shared RAM holds, on x86 and ARM. Then give the PowerPC its
    own thread.

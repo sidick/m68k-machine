@@ -173,6 +173,8 @@ fn exceptions_are_as_on_qemus_750() {
 const NOP: u32 = 0x6000_0000;
 const HERE: u32 = 0x4800_0000; // b .
 const RFI: u32 = 0x4C00_0064;
+const MTMSR_R5: u32 = 0x7CA0_0124;
+const MFMSR_R6: u32 = 0x7CC0_00A6;
 const SC: u32 = 0x4400_0002;
 const WAIT: u32 = 0x7C00_007C;
 const WAITRSV: u32 = 0x7C20_007C;
@@ -503,6 +505,23 @@ fn the_machine_state_has_the_bits_it_has() {
         system.run(memory, 1);
         assert_eq!((system.msr(), system.ppc.state.pc), (ME | IP, 0xFFF0_0C00));
         assert_eq!(memory.read32(0xFFF0_1000), Some(SC));
+    });
+}
+
+#[test]
+fn the_vectors_stay_high_if_the_machine_says_so() {
+    with_system(|system, memory| {
+        system.high_vectors = true;
+        // By `mtmsr`, and by `rfi` to a program that then makes a system call.
+        memory.code(0x2000, &[SC]);
+        let code = [MTMSR_R5, MFMSR_R6, mtspr(26, 9), mtspr(27, 8), RFI];
+        start(system, memory, 0, &code);
+        system.ppc.state.gpr[5] = 0;
+        system.ppc.state.gpr[8] = PR;
+        system.ppc.state.gpr[9] = 0x2000;
+        system.run(memory, 6);
+        assert_eq!(system.ppc.state.gpr[6], IP);
+        assert_eq!((system.msr(), system.ppc.state.pc), (IP, 0xFFF0_0C00));
     });
 }
 
