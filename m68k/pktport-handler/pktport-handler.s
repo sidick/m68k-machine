@@ -588,10 +588,12 @@ startup_fail_common:
         ; cleanup beyond replying the startup packet with failure" --
         ; startup failure is a one-shot, at-boot event, not a case this
         ; project's review conventions have asked to be made leak-free).
+        move.l  d1,-(sp)                       ; the error code
         move.l  4.w,a6
-        move.l  a4,a0
+        move.l  a4,a1
         move.l  #ST_SIZE,d0
         jsr     _LVOFreeMem(a6)
+        move.l  (sp)+,d1
         bra     startup_fail_reply
 
 startup_fail_no_state:
@@ -829,18 +831,14 @@ hp_free_lock:
                                                 ; wire round trip below
         move.l  d5,d0
         bsr     xlate_lock
-        bsr     clear_desc_args
-        move.l  ST_DESC(a4),a0
-        move.l  #ACT_FREE_LOCK,DESC_ACTION(a0)
-        move.l  d0,DESC_ARG1(a0)
-        bsr     submit_and_wait                ; result deliberately ignored
+        bsr     free_lock_wire                 ; result deliberately ignored
                                                 ; -- see this file's header
         tst.l   d5
         beq.s   .no_struct
         move.l  d5,d0
         lsl.l   #2,d0
-        move.l  d0,a0
-        move.l  #FL_SIZE,d1
+        move.l  d0,a1                          ; FreeMem(a1 = memory, d0 = size)
+        move.l  #FL_SIZE,d0
         move.l  4.w,a6
         jsr     _LVOFreeMem(a6)
 .no_struct:
@@ -1478,7 +1476,7 @@ alloc_filelock_or_fail:
 * free_lock_wire -- best-effort ACTION_FREE_LOCK submit with no guest-side
 * struct involved; used both by ACTION_FREE_LOCK itself and by
 * alloc_filelock_or_fail's OOM cleanup path. Input: d0 = host handle
-* (nonzero). Result deliberately ignored. Clobbers d0/a0/a1 and (via
+* or 0. Result deliberately ignored. Clobbers d0/d1/a0/a1 and (via
 * submit_and_wait) sets d3/d4.
 *-----------------------------------------------------------------------------
 free_lock_wire:
