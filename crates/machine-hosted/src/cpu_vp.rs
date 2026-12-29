@@ -14,6 +14,9 @@ use crate::cpu::{GuestBatchResult, GuestCpu, GuestExit, HookControl, HookCpu};
 /// Translation storage: 8,192 lookup slots over 256 Ki ops.
 const SLOTS: usize = 8 * 1024;
 const OPS: usize = 256 * 1024;
+/// Native code: 16 MB.
+#[cfg(target_arch = "aarch64")]
+const CODE_WORDS: usize = 4 * 1024 * 1024;
 
 impl VpBus for Bus<'_> {
     #[inline]
@@ -207,6 +210,22 @@ impl GuestCpu for VpGuest {
         self.core.cpu.set_mmu_present(on);
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
+    fn start_jit(&mut self) -> Result<(), &'static str> {
+        Err("--jit on needs an aarch64 host")
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn start_jit(&mut self) -> Result<(), &'static str> {
+        use m68k_vp::jit::{Jit, JitTables};
+        // Leaked like the rest of the core's storage.
+        let memory = vp_jit::hosted::HostedCode::new(CODE_WORDS)
+            .ok_or("--jit on: this system gives no memory to run code from")?;
+        let tables = JitTables::new(Box::leak(Box::new_uninit()));
+        self.core.jit = Jit::new(Box::leak(Box::new(memory)), tables);
+        Ok(())
+    }
+
     fn reset(&mut self, bus: &mut Bus) {
         self.core.cpu.reset(bus);
         self.retired = 0;
@@ -255,13 +274,18 @@ impl GuestCpu for VpGuest {
     }
 
     fn report(&self) -> Option<String> {
-        Some(format!(
+        let line = format!(
             "cpu-core vp: {} blocks decoded, {} cache flushes, {} changed without one, TC={:#06x}",
             self.core.cache.decodes,
             self.core.cache.flushes,
             self.core.cache.stale,
             self.core.cpu.tc,
-        ))
+        );
+        #[cfg(target_arch = "aarch64")]
+        if let Some(jit) = &self.core.jit {
+            return Some(format!("{line}\njit: {:?}", jit.stats()));
+        }
+        Some(line)
     }
 }
 

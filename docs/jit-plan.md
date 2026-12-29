@@ -1,6 +1,6 @@
 # A JIT for `m68k-vp` and `ppc-vp`: plan
 
-**Status:** accepted 2026-12-29 with the defaults of section 10. Step 1 is built (section 7); there is no native code yet. A throwaway emitter was run against the real interpreter to get the
+**Status:** accepted 2026-12-29 with the defaults of section 10. Step 1 is built, and step 2 begun: `--jit on` runs native code in the hosted runner on aarch64 (section 7). A throwaway emitter was run against the real interpreter to get the
 numbers in section 3; it is not in the repository.
 **Relates to:** `cpu-core-proposal.md` §4.5-§4.8 (the earlier sketch, checked in section 9), `cpu-core-c2.md`,
 `ppc-vp.md`, `direct-mapping.md`, ADR 0006.
@@ -315,6 +315,19 @@ It was smaller than planned: the thunk, the hot counts and the validity bytes wo
 user yet, so they come with step 2, and exact budgets with step 3's `fixed`. One thing was not planned: the TLB's host addresses made the
 CPU's state 6 KB larger, and a debug build of the ARM UEFI board ran out of the firmware's 128 KB of stack. So `VpCore` borrows that
 state now, as it does the block cache, and it stays at one address, which native code wants anyway.
+**Step 2, first measurement** (2026-12-29, the same Mac, `max`, `--jit off` and `on` in turn, load average 5 to 8; not finished, so not yet the gate's decision):
+
+| | Interpreter | Native | |
+|---|---|---|---|
+| CoreMark in the guest | 746 | 8,650 to 9,290, and 4,051 in the first run | 12 times (first run 5) |
+| bzip2 of 1.5 MB, by the host's clock | 5.7 s | 0.44 s | 13 times |
+
+The files that bzip2 wrote are the host's bzip2's, byte for byte, CoreMark's checksums are right, and the picture of a booted Workbench is the interpreter's.
+CoreMark is only 100 iterations here, 11 ms, which is short for a measurement; why its first run was slower is not known. CPUBench's other numbers mean nothing at this speed: it counts instructions in 32 bits, and they overflow.
+What was built differs from section 5 in this: a page that is not in the TLB is looked up by a call and the access tried again, and only what is no plain memory leaves
+native code; the TLB of native code is a table of its own, one for user and one for supervisor, of 1,024 pages each; the jump table is by S too;
+and the lowering is written against an aarch64 assembler, not yet against the common layer that section 5.1 wants, which is for step 4.
+
 How a lent page is taken back: each memory map has a number (`map_generation`) that no other has or had, on any machine. The core compares it whenever it comes
 back from the bus, and at the start of a run, and forgets its pages when it is another. Tests cover a map that changes between two
 instructions, a second bus, and ROM; they fail without the comparison, and Miri finds nothing in them.

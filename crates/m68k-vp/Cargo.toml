@@ -13,8 +13,14 @@ publish = false
 # exists for callers that want std-only debug helpers outside of `cargo
 # test` (none exist yet); it pulls in nothing extra today.
 std = []
+# Native code for hot blocks (docs/jit-plan.md). Does something on aarch64 only so far.
+jit = ["dep:vp-jit"]
+
+[dependencies]
+vp-jit = { path = "../vp-jit", optional = true }
 
 [dev-dependencies]
+vp-jit = { path = "../vp-jit", features = ["hosted"] }
 # The reference oracle for this crate's mandatory differential
 # correctness gate (src/tests.rs) -- never a runtime dependency of the
 # library itself (the lib target stays genuinely no_std; only tests need

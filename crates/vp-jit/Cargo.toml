@@ -1,0 +1,17 @@
+[package]
+name = "vp-jit"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "What the JITs of m68k-vp and ppc-vp share: an assembler and memory to run code from. no_std, no allocator (docs/jit-plan.md)."
+publish = false
+
+[features]
+# `hosted`: memory to run code from, from the operating system.
+hosted = ["dep:libc"]
+
+[dependencies]
+libc = { version = "0.2", optional = true }
+
+[lints.clippy]
+all = "warn"

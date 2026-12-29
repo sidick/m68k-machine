@@ -34,7 +34,10 @@ machine-core = { path = "../machine-core" }
 m68k = { workspace = true }
 
 # The project's own core, selected with `--cpu-core vp` (docs/cpu-core-c2.md).
-m68k-vp = { path = "../m68k-vp" }
+m68k-vp = { path = "../m68k-vp", features = ["jit"] }
+
+# Memory to run native code from, for `--jit on` (docs/jit-plan.md).
+vp-jit = { path = "../vp-jit", features = ["hosted"] }
 
 # The PowerPC beside it (`--ppc-rom`, docs/ppc-vp.md).
 ppc-vp = { path = "../ppc-vp" }

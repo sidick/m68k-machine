@@ -178,6 +178,11 @@ pub trait GuestCpu: HookCpu {
     /// `set_cpu_model` and before `reset`.
     fn set_mmu(&mut self, on: bool);
 
+    /// Run hot code as native code from here on.
+    fn start_jit(&mut self) -> Result<(), &'static str> {
+        Err("--jit on needs --cpu-core vp")
+    }
+
     /// One end-of-run diagnostic line, for a core with something to say.
     fn report(&self) -> Option<String> {
         None

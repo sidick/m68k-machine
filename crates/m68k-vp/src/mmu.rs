@@ -58,6 +58,26 @@ struct Entry {
     host: Option<HostPage>,
 }
 
+/// What native code looks in: all it needs of a page of plain memory that it may use, for one of user and supervisor.
+/// 1, which no page's address is, stands for an access it may not make.
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub(crate) struct NativeEntry {
+    pub(crate) read: u32,
+    pub(crate) write: u32,
+    /// The host's address less the guest's.
+    pub(crate) offset: u64,
+}
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+const NO_NATIVE: NativeEntry = NativeEntry {
+    read: 1,
+    write: 1,
+    offset: 0,
+};
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+pub(crate) const NATIVE_BITS: u32 = 10;
+
 const EMPTY: Entry = Entry {
     read: 0,
     write: 0,
@@ -160,7 +180,13 @@ pub struct Mmu {
     data: [Entry; DATA_ENTRIES],
     code: [Entry; CODE_ENTRIES],
     /// The memory map that the pages in `data` were lent under.
-    generation: u64,
+    pub(crate) generation: u64,
+    /// By S. Emptied whenever `data` is, and otherwise independent of it.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    pub(crate) native: [[NativeEntry; 1 << NATIVE_BITS]; 2],
+    /// Counts what empties `code`: whatever changes what an address means.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    pub(crate) syncs: u64,
 
     mode: u32,
     supervisor: bool,
@@ -210,6 +236,10 @@ impl Mmu {
             data: [EMPTY; DATA_ENTRIES],
             code: [EMPTY; CODE_ENTRIES],
             generation: 0,
+            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+            native: [[NO_NATIVE; 1 << NATIVE_BITS]; 2],
+            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+            syncs: 0,
             mode: NEVER,
             supervisor: true,
             space: None,
@@ -238,8 +268,12 @@ impl Mmu {
         let was = self.on;
         self.on = cpu.mmu_present && cpu.tc & TC_E != 0;
         (self.tc, self.urp, self.srp, self.ttr) = (cpu.tc, cpu.urp, cpu.srp, cpu.ttr);
-        self.data.fill(EMPTY);
+        self.forget_data();
         self.code.fill(EMPTY);
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        {
+            self.syncs += 1;
+        }
         was != self.on
     }
 
@@ -256,7 +290,19 @@ impl Mmu {
     fn forget_pages(&mut self, generation: u64) {
         self.generation = generation;
         // Not `host` alone: a hit would then go to the bus for good.
+        self.forget_data();
+    }
+
+    fn forget_data(&mut self) {
         self.data.fill(EMPTY);
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        self.native.iter_mut().for_each(|t| t.fill(NO_NATIVE));
+    }
+
+    /// The next instruction may continue one that an access error interrupted.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    pub(crate) fn armed(&self) -> bool {
+        self.armed.is_some()
     }
 
     fn set_mode(&mut self) {
@@ -588,6 +634,44 @@ impl<B: VpBus> MmuBus<'_, B> {
             };
         }
         Some(entry.phys | addr & PAGE)
+    }
+
+    /// Let native code use the page that `addr` is in. False if it may not, or it is not plain memory: then the
+    /// interpreter makes the access, with all that belongs to it.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    pub(crate) fn fill_native(&mut self, addr: u32, write: bool, sup: bool) -> bool {
+        let page = addr & !PAGE;
+        let generation = self.mmu.generation;
+        let (host, writable) = if self.mmu.on {
+            if self.translate(addr, write, sup, false).is_none() {
+                return false;
+            }
+            let e = &self.mmu.data[(addr >> 12) as usize % DATA_ENTRIES];
+            (e.host, e.write & !PAGE == page && e.write & VALID != 0)
+        } else {
+            (self.bus.lend_page(page), true)
+        };
+        // The search for the page writes, and may have changed the memory map.
+        let Some(host) = host.filter(|_| self.mmu.generation == generation) else {
+            return false;
+        };
+        let writable = writable && host.write.is_some();
+        let i = (addr >> 12) as usize % (1 << NATIVE_BITS);
+        self.mmu.native[sup as usize][i] = NativeEntry {
+            read: page,
+            write: if writable { page } else { 1 },
+            offset: (host.read.as_ptr() as u64).wrapping_sub(u64::from(page)),
+        };
+        writable || !write
+    }
+
+    /// Where the instruction at `pc` is in physical memory, if it may be run. Nothing is recorded if not.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    pub(crate) fn find_code(&mut self, pc: u32, sup: bool) -> Option<u32> {
+        if !self.mmu.on {
+            return Some(pc);
+        }
+        self.translate(pc, false, sup, true)
     }
 
     /// Translate a data access, recording the fault if it is refused.

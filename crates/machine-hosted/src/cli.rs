@@ -128,6 +128,11 @@ pub struct Args {
     #[arg(long)]
     pub cpu_core: Option<CpuCoreKind>,
 
+    /// Run hot code of the guest as native code (`docs/jit-plan.md`): only
+    /// for `--cpu-core vp` at `--cpu-speed max`, on an aarch64 host.
+    #[arg(long, default_value = "off")]
+    pub jit: JitSwitch,
+
     /// Leave 68040 address translation out: TC and the root pointers still
     /// read back as written, but every address is physical and no
     /// descriptor's U or M bit is set. 68030-form MMU instructions, which
@@ -821,6 +826,13 @@ impl Args {
             },
         )
     }
+}
+
+/// `--jit`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JitSwitch {
+    On,
+    Off,
 }
 
 /// `--cpu-core`'s choices.

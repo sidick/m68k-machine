@@ -14,6 +14,8 @@ use std::vec::Vec;
 use std::{format, vec};
 
 mod fp;
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+mod jit;
 use fp::FpRegs;
 
 use crate::bus::VpBus;
