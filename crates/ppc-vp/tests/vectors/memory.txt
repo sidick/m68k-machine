@@ -1,0 +1,107 @@
+# Loads, stores, cache instructions and traps: see ../vectors.rs, and
+# integer.txt for the form. Also:
+#
+#   m5004=1234      two bytes of memory from 5004 on. It has 5000-50ff, where
+#                   each byte is the last two digits of its address.
+#   reserved=5004   there is a reservation, as after an lwarx; 0: there is none.
+#   stop=...        it does not complete: `program` (illegal, or a trap),
+#                   `align`, or `sc`.
+
+# loads
+lwz 3,4(4) ; 80640004 ; r4=5000 ; r3=4050607
+lwz 3,-4(4) ; 8064fffc ; r4=5085 ; r3=81828384
+lwz 3,0x5010(0) ; 80605010 ; r0=1234 ; r3=10111213
+lwz 4,0(4) ; 80840000 ; r4=5000 ; r4=10203
+lwz 3,1(4) ; 80640001 ; r4=5000 ; r3=1020304
+lwzu 3,8(4) ; 84640008 ; r4=5000 ; r3=8090a0b r4=5008
+lwzx 3,4,5 ; 7c64282e ; r4=5000 r5=10 ; r3=10111213
+lwzx 3,0,5 ; 7c60282e ; r0=1234 r5=5010 ; r3=10111213
+lwzx 3,4,0 ; 7c64002e ; r0=10 r4=5000 ; r3=10111213
+lwzx 3,4,5 ; 7c64282e ; r4=ffffffff r5=5011 ; r3=10111213
+lwzux 3,4,5 ; 7c64286e ; r4=5000 r5=10 ; r3=10111213 r4=5010
+lwzux 3,4,3 ; 7c64186e ; r3=10 r4=5000 ; r3=10111213 r4=5010
+lbz 3,0(4) ; 88640000 ; r4=5080 ; r3=80
+lbzu 3,1(4) ; 8c640001 ; r4=5080 ; r3=81 r4=5081
+lbzx 3,4,5 ; 7c6428ae ; r4=5000 r5=ff ; r3=ff
+lbzux 3,4,5 ; 7c6428ee ; r4=5000 r5=ff ; r3=ff r4=50ff
+lhz 3,0(4) ; a0640000 ; r4=5080 ; r3=8081
+lhz 3,1(4) ; a0640001 ; r4=5080 ; r3=8182
+lhzu 3,2(4) ; a4640002 ; r4=5080 ; r3=8283 r4=5082
+lhzx 3,4,5 ; 7c642a2e ; r4=5000 r5=fe ; r3=feff
+lhzux 3,4,5 ; 7c642a6e ; r4=5000 r5=fe ; r3=feff r4=50fe
+lha 3,0(4) ; a8640000 ; r4=5080 ; r3=ffff8081
+lha 3,0(4) ; a8640000 ; r4=5010 ; r3=1011
+lhau 3,2(4) ; ac640002 ; r4=5080 ; r3=ffff8283 r4=5082
+lhax 3,4,5 ; 7c642aae ; r4=5000 r5=fe ; r3=fffffeff
+lhaux 3,4,5 ; 7c642aee ; r4=5000 r5=fe ; r3=fffffeff r4=50fe
+lwbrx 3,4,5 ; 7c642c2c ; r4=5000 r5=80 ; r3=83828180
+lhbrx 3,4,5 ; 7c642e2c ; r4=5000 r5=80 ; r3=8180
+lmw 29,0(4) ; bba40000 ; r4=5000 ; r29=10203 r30=4050607 r31=8090a0b
+lmw 31,2(4) ; bbe40002 ; r4=5000 ; r31=2030405
+
+# stores
+stw 3,4(4) ; 90640004 ; r3=aabbccdd r4=5000 ; m5004=aabbccdd
+stw 3,0x5010(0) ; 90605010 ; r0=1234 r3=aabbccdd ; m5010=aabbccdd
+stw 3,1(4) ; 90640001 ; r3=aabbccdd r4=5000 ; m5001=aabbccdd
+stwu 3,-8(4) ; 9464fff8 ; r3=aabbccdd r4=5010 ; m5008=aabbccdd r4=5008
+stwu 4,-8(4) ; 9484fff8 ; r4=5010 ; m5008=00005010 r4=5008
+stwx 3,4,5 ; 7c64292e ; r3=aabbccdd r4=5000 r5=10 ; m5010=aabbccdd
+stwux 3,4,5 ; 7c64296e ; r3=aabbccdd r4=5000 r5=10 ; m5010=aabbccdd r4=5010
+stb 3,3(4) ; 98640003 ; r3=aabbccdd r4=5000 ; m5003=dd
+stbu 3,3(4) ; 9c640003 ; r3=aabbccdd r4=5000 ; m5003=dd r4=5003
+stbx 3,4,5 ; 7c6429ae ; r3=aabbccdd r4=5000 r5=ff ; m50ff=dd
+stbux 3,4,5 ; 7c6429ee ; r3=aabbccdd r4=5000 r5=ff ; m50ff=dd r4=50ff
+sth 3,3(4) ; b0640003 ; r3=aabbccdd r4=5000 ; m5003=ccdd
+sthu 3,2(4) ; b4640002 ; r3=aabbccdd r4=5000 ; m5002=ccdd r4=5002
+sthx 3,4,5 ; 7c642b2e ; r3=aabbccdd r4=5000 r5=fe ; m50fe=ccdd
+sthux 3,4,5 ; 7c642b6e ; r3=aabbccdd r4=5000 r5=fe ; m50fe=ccdd r4=50fe
+stwbrx 3,4,5 ; 7c642d2c ; r3=aabbccdd r4=5000 r5=10 ; m5010=ddccbbaa
+sthbrx 3,4,5 ; 7c642f2c ; r3=aabbccdd r4=5000 r5=10 ; m5010=ddcc
+stmw 30,4(4) ; bfc40004 ; r4=5000 ; m5004=1e1e1e1e1f1f1f1f
+
+# strings
+lswi 5,4,4 ; 7ca424aa ; r4=5001 ; r5=1020304
+lswi 5,4,6 ; 7ca434aa ; r4=5000 ; r5=10203 r6=4050000
+lswi 31,4,5 ; 7fe42caa ; r4=5000 ; r31=10203 r0=4000000
+lswi 5,4,0 ; 7ca404aa ; r4=5000 ; r5=10203 r6=4050607 r7=8090a0b r8=c0d0e0f r9=10111213 r10=14151617 r11=18191a1b r12=1c1d1e1f
+lswx 5,3,4 ; 7ca3242a ; r3=5000 r4=80 xer=7 ; r5=80818283 r6=84858600
+lswx 5,3,4 ; 7ca3242a ; r3=5000 r4=1 xer=e0000001 ; r5=1000000
+stswi 5,4,3 ; 7ca41daa ; r4=5000 r5=aabbccdd ; m5000=aabbcc
+stswi 31,4,6 ; 7fe435aa ; r0=11223344 r4=5001 r31=aabbccdd ; m5001=aabbccdd1122
+stswi 5,4,0 ; 7ca405aa ; r4=5000 ; m5000=0505050506060606070707070808080809090909 m5014=0a0a0a0a0b0b0b0b0c0c0c0c
+stswx 5,3,4 ; 7ca3252a ; r3=5000 r4=80 r5=aabbccdd xer=5 ; m5080=aabbccdd06
+stswx 5,3,4 ; 7ca3252a ; r3=5000 r4=80 xer=0 ;
+
+# lwarx, stwcx.
+lwarx 3,4,5 ; 7c642828 ; r4=5000 r5=10 ; r3=10111213 reserved=5010
+lwarx 3,0,5 ; 7c602828 ; r5=5012 ; stop=align
+stwcx. 3,4,5 ; 7c64292d ; r3=aabbccdd r4=5000 r5=10 reserved=5010 ; m5010=aabbccdd cr=20000000 reserved=0
+stwcx. 3,4,5 ; 7c64292d ; r4=5000 r5=10 xer=80000000 cr=ffffffff ; cr=1fffffff
+stwcx. 3,4,5 ; 7c64292d ; r4=5000 r5=10 reserved=5014 ; cr=0 reserved=0
+stwcx. 3,0,5 ; 7c60292d ; r5=5011 reserved=5010 ; stop=align
+
+# caches: a block is 32 bytes
+dcbz 4,5 ; 7c042fec ; r4=5000 r5=3f ; m5020=0000000000000000000000000000000000000000000000000000000000000000
+dcbz 0,5 ; 7c002fec ; r0=1 r5=5000 ; m5000=0000000000000000000000000000000000000000000000000000000000000000
+dcbst 4,5 ; 7c04286c ; r4=5000 r5=3f ;
+dcbf 4,5 ; 7c0428ac ; r4=5000 r5=3f ;
+dcbt 4,5 ; 7c042a2c ; r4=5000 r5=3f ;
+dcbtst 4,5 ; 7c0429ec ; r4=5000 r5=3f ;
+icbi 4,5 ; 7c042fac ; r4=5000 r5=3f ;
+sync ; 7c0004ac ;  ;
+isync ; 4c00012c ;  ;
+eieio ; 7c0006ac ;  ;
+
+# traps
+tw 16,4,5 ; 7e042808 ; r4=ffffffff r5=0 ; stop=program
+tw 15,4,5 ; 7de42808 ; r4=5 r5=6 ; stop=program
+tw 12,4,5 ; 7d842808 ; r4=5 r5=6 ;
+tw 8,4,5 ; 7d042808 ; r4=0 r5=ffffffff ; stop=program
+tw 4,4,5 ; 7c842808 ; r4=7 r5=7 ; stop=program
+tw 27,4,5 ; 7f642808 ; r4=7 r5=7 ;
+tw 2,4,5 ; 7c442808 ; r4=0 r5=ffffffff ; stop=program
+tw 1,4,5 ; 7c242808 ; r4=ffffffff r5=0 ; stop=program
+tw 0,4,5 ; 7c042808 ; r4=1 r5=2 ;
+twi 4,4,-1 ; 0c84ffff ; r4=ffffffff ; stop=program
+twi 6,4,0 ; 0cc40000 ; r4=1 ;
+sc ; 44000002 ;  ; stop=sc
