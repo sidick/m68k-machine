@@ -29,12 +29,14 @@ use core::ptr::addr_of_mut;
 
 use board_cpu::config::ISO;
 use board_cpu::paced::{self, Host};
+use board_cpu::picture::Turn;
 use board_cpu::{Bus, Cpu, Exit, Storage};
 use config::Config;
 use machine_core::block::MemoryCd;
 use machine_core::clock::TimeSource;
 use machine_core::iso::{find_kickstart, KICKSTART_SIZE};
 use machine_core::pcibridge::Personality;
+use machine_core::rtgboard::{Catalog, MAX_VRAM};
 use machine_core::{bootmod, fdt, rom, MachineBus, CHIP_RAM_SIZE};
 
 /// Started where there is no `KICKSTART.ROM`. Free to give away (`assets/aros/PROVENANCE.md`).
@@ -106,6 +108,9 @@ fn run() -> Result<(), &'static str> {
         let mem = sizes.find_map(|mb| ram.below_4g((mb << 20) as usize))?;
         Some((None, mem))
     });
+    let vram = (config.rtgboard && screen::size().is_some())
+        .then(|| ram.anywhere(MAX_VRAM))
+        .flatten();
     let mut clock = pc::Clock::new().ok_or("the PC has no clock that runs")?;
     say!("processor clock: {} MHz", clock.hz() / 1_000_000);
 
@@ -117,6 +122,7 @@ fn run() -> Result<(), &'static str> {
     clock.rest();
 
     let mut tree = vec![0; fdt::MACHINE_TREE_MAX];
+    let catalog;
     let mut machine = match kickstart {
         Some(rom) => MachineBus::new(chip, rom),
         None => MachineBus::new(chip, AROS_ROM).with_ext_rom(AROS_EXT_ROM),
@@ -159,6 +165,19 @@ fn run() -> Result<(), &'static str> {
         warn!("clock: NO date for the Amiga, as the PC's battery clock has none");
     }
     machine = machine.with_clock(&mut battery_clock);
+    match (vram, screen::size()) {
+        (Some(vram), Some(panel)) => {
+            // The last board, as on the UEFI board.
+            let (w, h) = config.rotate.size(panel);
+            catalog = Catalog::new(w as u32, h as u32, vram.len());
+            machine = machine.with_rtgboard(vram, &catalog);
+            say!("rtgboard: graphics board attached, for a display of {w}x{h}");
+        }
+        _ if config.rtgboard => {
+            warn!("rtgboard: NOT attached, as there is no display or no memory for it");
+        }
+        _ => {}
+    }
     let mut bus = Bus::new(machine);
     // SAFETY: the only use, and no other processor runs.
     let mut cpu = Cpu::new(unsafe { &mut *addr_of_mut!(CPU_STORAGE) });
@@ -171,7 +190,7 @@ fn run() -> Result<(), &'static str> {
             clock.wait_until(until);
         }
     }
-    run_guest(&mut cpu, &mut bus, clock);
+    run_guest(&mut cpu, &mut bus, clock, config.rotate);
     Err("the guest halted")
 }
 
@@ -317,8 +336,8 @@ fn modules(config: &Config) -> Vec<u8> {
     store
 }
 
-fn run_guest(cpu: &mut Cpu, bus: &mut Bus, mut clock: pc::Clock) {
-    let mut screen = screen::Screen::open();
+fn run_guest(cpu: &mut Cpu, bus: &mut Bus, mut clock: pc::Clock, rotate: Turn) {
+    let mut screen = screen::Screen::open(rotate);
     let mut line = String::with_capacity(256);
     let (mut shown, mut told, mut instructions) = (bus.0.frames(), 0, 0);
     paced::start(bus, &clock);
@@ -347,7 +366,7 @@ fn run_guest(cpu: &mut Cpu, bus: &mut Bus, mut clock: pc::Clock) {
         }
         shown = frame;
         if let Some(screen) = &mut screen {
-            screen.show(&bus.0);
+            screen.show(&mut bus.0);
         }
         if frame >= told + PROGRESS_FRAMES {
             told = frame;

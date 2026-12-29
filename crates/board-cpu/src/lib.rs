@@ -6,7 +6,7 @@
 //! larger seam, chosen at run time: `docs/cpu-core-trait.md`.)
 //!
 //! What else the boards have in common is here too: the run loop's pace ([`paced`]), a PC's
-//! interrupt lines ([`pic`]), and how their settings are written ([`config`]).
+//! interrupt lines ([`pic`]), the picture on the display ([`picture`]), and how their settings are written ([`config`]).
 #![no_std]
 
 use machine_core::pace::{tells_time, Pace};
@@ -16,6 +16,7 @@ pub mod config;
 pub mod m68k_rs;
 pub mod paced;
 pub mod pic;
+pub mod picture;
 pub mod vp;
 
 #[cfg(feature = "m68k-rs")]

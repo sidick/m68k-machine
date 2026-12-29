@@ -21,13 +21,12 @@ Classic .info (icon.library GetDiskObject) on-disk format, big-endian:
     Image(20) + planar image data   (Gadget.GadgetRender)
     ToolTypes block                 (DiskObject.ToolTypes)
 
-Usage: make_monitor_info.py <output-path.info> [boardtype]
+Usage: make_monitor_info.py <output-path.info> [boardtype] [FakeNativeModes]
 
 boardtype (default rtgboard) replaces the BOARDTYPE= value, so the same
 icon serves another board's driver: scripts/patch-virtiogfx-hdf.sh passes
-virtiogfx for AmigaPorts' virtiogfx.card. The other ToolTypes are
-harmless for such a board (SettingsFile names a file it has no entries
-in; the rest are inactive).
+virtiogfx for AmigaPorts' virtiogfx.card. The word FakeNativeModes turns
+that ToolType on.
 """
 import struct
 import sys
@@ -47,28 +46,12 @@ ICON_H = 22
 #
 # BOARDTYPE=rtgboard is what makes rtg.library load LIBS:Picasso96/
 # rtgboard.card for this monitor (docs/rtgboard-driver-scope.md §4).
-# SettingsFile points it at our static settings file rather than the
-# default Devs:Picasso96Settings location's implicit lookup -- being
-# explicit here matches this board's whole mode-provisioning story (§3):
-# there is exactly one blessed mode, and it lives in one named file.
-# FakeNativeModes=Yes is the same mechanism the amibake Graffity image
-# uses (tools/amibake/m68k-machine.toml's `fake-native-modes = true`
-# comment: "replaces the chip-set screen modes with a 640x480 chunky
-# mode on the board, so Workbench opens on RTG from first boot with no
-# screenmode-prefs step" -- P96 forcibly enables this on hardware with
-# no native Amiga output, which this machine is). Everything amirfb-
-# specific (FBID/FBWIDTH/FBPIXEL/PASSWORD/PORT/MAXMEM -- all about a
-# software framebuffer/RFB transport this board doesn't have) is
-# dropped; BORDERBLANK/IGNOREMASK are kept as inactive documentation
-# entries the same way amirfb's icon carries them.
+# FakeNativeModes=Yes would put native screens on the card's 8-bit modes. It is
+# off, as rtgboard gives the display to the chipset for those, which shows
+# them all, and at their size (docs/native-screens.md).
 TOOLTYPES = [
     "BOARDTYPE=rtgboard",
-    "SettingsFile=SYS:Devs/Picasso96Settings",
-    # Native modes become 8-bit modes with a palette, which this board has since
-    # 2026-12-27 (docs/native-screens.md). Workbench is steered onto the 16-bit mode
-    # by ENVARC:Sys/ScreenMode.prefs (tools/rtgboard/make_screenmode_prefs.py).
-    # Inactive for any other BOARDTYPE, see the end of this file.
-    "FakeNativeModes=Yes",
+    "(FakeNativeModes=Yes)",
     "(BORDERBLANK=Yes)",
     "(IGNOREMASK=Yes)",
 ]
@@ -162,12 +145,12 @@ def build():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3):
+    if len(sys.argv) not in (2, 3, 4) or sys.argv[3:] not in ([], ["FakeNativeModes"]):
         raise SystemExit(__doc__)
-    if len(sys.argv) == 3:
+    if len(sys.argv) > 2:
         TOOLTYPES[0] = f"BOARDTYPE={sys.argv[2]}"
-        if sys.argv[2] != "rtgboard":
-            TOOLTYPES[TOOLTYPES.index("FakeNativeModes=Yes")] = "(FakeNativeModes=Yes)"
+    if len(sys.argv) > 3:
+        TOOLTYPES[TOOLTYPES.index("(FakeNativeModes=Yes)")] = "FakeNativeModes=Yes"
     data = build()
     with open(sys.argv[1], "wb") as f:
         f.write(data)

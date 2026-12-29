@@ -1501,7 +1501,7 @@ fn kickstart_3_2_2_a1200_rtg_workbench_desktop_is_grey_not_blank_or_corrupt() {
 /// built-in Cirrus emulation (`--graphics`). Verified 2026-09-15.
 ///
 /// The fixture is `scripts/patch-rtgboard-hdf.sh`'s output: it installs
-/// `Libs/Picasso96/rtgboard.card`, replaces `Devs/Picasso96Settings`,
+/// `Libs/Picasso96/rtgboard.card`, removes `Devs/Picasso96Settings`,
 /// clones the P96 monitor stub as `Devs/Monitors/rtgboard` with a
 /// `BOARDTYPE=rtgboard` icon, removes the Graffity monitor pair, and writes
 /// `Prefs/Env-Archive/Sys/ScreenMode.prefs` steering Workbench to

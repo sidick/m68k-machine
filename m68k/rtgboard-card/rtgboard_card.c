@@ -15,11 +15,11 @@
  * SysBase-must-be-defined-not-just-declared reasoning (no startup code
  * exists under -nostdlib), same "CardBase.SegList is APTR, not BPTR" note.
  *
- * Increment 2 (this file): real FindCard/InitCard and every BoardInfo
- * vector docs/rtgboard-protocol.md SS2 lists as mandatory (fourteen
- * vectors) plus amirfb's never-leave-NULL stub set for the rest. This
+ * Every BoardInfo vector that docs/rtgboard-protocol.md SS2 lists as
+ * mandatory, plus amirfb's never-leave-NULL stub set for the rest. The
  * board carries no accelerator (SS2) -- zero render/sprite-render vectors
- * are wired, P96's own *Default CPU renderers draw everything.
+ * are wired, P96's own *Default CPU renderers draw everything. The modes are
+ * the board's catalog, registered here (add_resolutions).
  *
  * Register access sizes (design note A): CONFIRMED against crates/
  * machine-core/src/rtgboard.rs's `read`/`write`, which are byte-granular
@@ -30,7 +30,7 @@
  * correctly (the bus decomposes it into four consecutive byte accesses in
  * address order, matching the register's four big-endian byte lanes), and
  * a byte-wide register (MODE_INDEX/SET_FORMAT/COMMIT/STATUS/CUR_FORMAT/
- * MODE_FORMAT) only responds at the LOW byte of its 4-byte slot (offset
+ * MODE_FORMAT/OUTPUT) only responds at the LOW byte of its 4-byte slot (offset
  * +3) -- the other three offsets in the slot discard writes and read as
  * 0. rtg_reg_write8/read8 below fold that "+3" in once, here, rather than
  * asking every call site to remember it.
@@ -47,6 +47,7 @@
 #include <clib/debug_protos.h>
 
 #include <boardinfo.h>
+#include <settings.h>
 
 #include "rtgboard_card.h"
 
@@ -63,10 +64,10 @@ struct ExpansionBase *ExpansionBase;
 /* ---- identity ------------------------------------------------------------ */
 
 const char LibName[] = "rtgboard.card";
-static const char LibIdString[] = "$VER: rtgboard.card 0.3 (27.12.2026)\r\n";
+static const char LibIdString[] = "$VER: rtgboard.card 0.4 (28.12.2026)\r\n";
 
 #define LIBVERSION  0
-#define LIBREVISION 3
+#define LIBREVISION 4
 
 /* ---- register accessors (design note A) -----------------------------------
  * volatile accessors over bi->RegisterBase -- see the file-top comment for
@@ -97,9 +98,27 @@ static inline void rtg_reg_write8(struct BoardInfo *bi, ULONG off, UBYTE val)
 /* Shared by SetGC/SetPanning (the board's SET_STRIDE) and
  * CalculateBytesPerRow (P96's own query), so that they agree. This driver
  * never asks for padding. */
-static UWORD rtg_row_bytes(UWORD width, BOOL clut)
+static ULONG rtg_row_bytes(UWORD width, UBYTE format)
 {
-    return clut ? width : (UWORD)(width * 2);
+    return format == RTG_FMT_CLUT_8 ? width
+         : format == RTG_FMT_RGB_565 ? (ULONG)width * 2 : (ULONG)width * 4;
+}
+
+/* The board has one format of each depth. */
+static UBYTE format_of_depth(struct BoardInfo *bi, UBYTE depth)
+{
+    return depth <= 8 ? RTG_FMT_CLUT_8
+         : depth <= 16 ? RTG_FMT_RGB_565
+         : bi->RGBFormats & RGBFF_B8G8R8A8 ? RTG_FMT_BGRX_8888 : RTG_FMT_RGBX_8888;
+}
+
+/* The board's for one of Picasso96's. */
+static UBYTE board_format(RGBFTYPE format)
+{
+    return format == RGBFB_CLUT ? RTG_FMT_CLUT_8
+         : format == RGBFB_R5G6B5 ? RTG_FMT_RGB_565
+         : format == RGBFB_B8G8R8A8 ? RTG_FMT_BGRX_8888
+         : format == RGBFB_R8G8B8A8 ? RTG_FMT_RGBX_8888 : RTG_FMT_INVALID;
 }
 
 /* The format of the last SetGC, or RTG_FMT_INVALID if the board refused it:
@@ -207,12 +226,20 @@ static BOOL FindCard(struct BoardInfo *bi __asm("a0"),
  * per docs/rtgboard-protocol.md SS2 -- this board carries no accelerator,
  * so nothing beyond these fourteen-plus-stubs is required) -------------- */
 
-/* No physical monitor cable to switch between Amiga and RTG output. */
+/* One display for the board and the chipset: Picasso96 says whose picture it
+ * has, and calls this when a native screen comes to the front. A board from
+ * before OUTPUT discards the write. */
 static BOOL RtgSetSwitch(struct BoardInfo *bi __asm("a0"),
                          BOOL enable __asm("d0"))
 {
-    (void)bi; (void)enable;
-    return TRUE;
+    BOOL before = (BOOL)bi->MoniSwitch;
+
+    bi->MoniSwitch = enable ? 1 : 0;
+    rtg_reg_write8(bi, RTG_REG_OUTPUT, enable ? 1 : 0);
+    if (!before != !enable)
+        KPrintF((CONST_STRPTR)"rtgboard: SetSwitch: the display has %s picture\n",
+                (ULONG)(enable ? "the board's" : "the chipset's"));
+    return before;
 }
 
 /* bi->CLUT is P96's; its components have bi->BitsPerCannon (8) bits. */
@@ -246,20 +273,20 @@ static void RtgSetGC(struct BoardInfo *bi __asm("a0"),
                      BOOL border __asm("d0"))
 {
     ULONG stride;
-    UBYTE status;
-    BOOL clut;
+    UBYTE status, format;
 
-    (void)border;
+    bi->Border = border;
 
     if (!mi || mi->Width == 0 || mi->Height == 0)
         return;
 
-    clut = mi->Depth <= 8;
-    stride = rtg_row_bytes(mi->Width, clut);
+    bi->ModeInfo = mi;
+    format = format_of_depth(bi, mi->Depth);
+    stride = rtg_row_bytes(mi->Width, format);
 
     rtg_reg_write32(bi, RTG_REG_SET_WIDTH, mi->Width);
     rtg_reg_write32(bi, RTG_REG_SET_HEIGHT, mi->Height);
-    rtg_reg_write8(bi, RTG_REG_SET_FORMAT, clut ? RTG_FMT_CLUT_8 : RTG_FMT_RGB_565);
+    rtg_reg_write8(bi, RTG_REG_SET_FORMAT, format);
     rtg_reg_write32(bi, RTG_REG_SET_STRIDE, stride);
     /* Not the offset of the screen before: a 16-bit picture can lack the room
      * where an 8-bit one had it. SetPanning follows with the real one. */
@@ -267,8 +294,7 @@ static void RtgSetGC(struct BoardInfo *bi __asm("a0"),
 
     rtg_reg_write8(bi, RTG_REG_COMMIT, 1);
     status = rtg_reg_read8(bi, RTG_REG_STATUS);
-    WANTED_FORMAT(bi) = !(status & RTG_STATUS_APPLIED) ? RTG_FMT_INVALID
-                      : clut ? RTG_FMT_CLUT_8 : RTG_FMT_RGB_565;
+    WANTED_FORMAT(bi) = status & RTG_STATUS_APPLIED ? format : RTG_FMT_INVALID;
 
     if (status & RTG_STATUS_APPLIED)
         KPrintF((CONST_STRPTR)"rtgboard: SetGC %ldx%ld committed: "
@@ -291,9 +317,10 @@ static void RtgSetGC(struct BoardInfo *bi __asm("a0"),
  * bitmap's rightmost valid column (width-1), unrelated to height, and
  * unused here for the same reason amirfb leaves it unused.
  *
- * SetGC comes first within one activation (amirfb confirmed this live,
- * 2026-08-11), so the size is the board's current one, and the format is
- * what SetGC left in WANTED_FORMAT. Without one there is no commit. */
+ * The size is the board's current one, and the format is what SetGC left in
+ * WANTED_FORMAT. Without one there is no commit, and neither with another
+ * than the bitmap's: Picasso96 can call this for a new screen already before
+ * its SetGC, and then does so again after it. */
 static void RtgSetPanning(struct BoardInfo *bi __asm("a0"),
                           UBYTE *memory __asm("a1"),
                           UWORD width __asm("d0"),
@@ -305,9 +332,8 @@ static void RtgSetPanning(struct BoardInfo *bi __asm("a0"),
     ULONG wanted = WANTED_FORMAT(bi);
     ULONG offset, stride;
     UBYTE status;
-    BOOL clut;
 
-    (void)max_x; (void)format;
+    (void)max_x;
 
     /* Documented driver obligation: copy d1/d2 into bi->XOffset/YOffset,
      * or sprite positioning breaks (p96-driver-development skill,
@@ -320,6 +346,9 @@ static void RtgSetPanning(struct BoardInfo *bi __asm("a0"),
                 "refused it -- not committing\n");
         return;
     }
+
+    if (wanted != board_format(format))
+        return;
 
     if (!memory) {
         KPrintF((CONST_STRPTR)"rtgboard: SetPanning: NULL memory -- not "
@@ -354,9 +383,8 @@ static void RtgSetPanning(struct BoardInfo *bi __asm("a0"),
 
     /* The bitmap can be larger than the mode: `width` is the bitmap's, and
      * so is the stride. COMMIT checks that the picture is within VRAM. */
-    clut = wanted == RTG_FMT_CLUT_8;
-    stride = rtg_row_bytes(width, clut);
-    offset += (ULONG)yoffset * stride + rtg_row_bytes((UWORD)xoffset, clut);
+    stride = rtg_row_bytes(width, (UBYTE)wanted);
+    offset += (ULONG)yoffset * stride + rtg_row_bytes((UWORD)xoffset, (UBYTE)wanted);
 
     rtg_reg_write32(bi, RTG_REG_SET_WIDTH, rtg_reg_read32(bi, RTG_REG_CUR_WIDTH));
     rtg_reg_write32(bi, RTG_REG_SET_HEIGHT, rtg_reg_read32(bi, RTG_REG_CUR_HEIGHT));
@@ -391,9 +419,12 @@ static UWORD RtgCalculateBytesPerRow(struct BoardInfo *bi __asm("a0"),
                                      struct ModeInfo *mi __asm("a1"),
                                      RGBFTYPE format __asm("d7"))
 {
+    ULONG bytes;
+
     (void)bi; (void)height_331; (void)mi;
 
-    return rtg_row_bytes(width, format == RGBFB_CLUT);
+    bytes = rtg_row_bytes(width, board_format(format));
+    return bytes <= 0xFFFF ? (UWORD)bytes : 0;
 }
 
 /* No alignment requirement (BIF_NEEDSALIGNMENT is not set) -- identity. */
@@ -447,10 +478,8 @@ static ULONG RtgGetPixelClock(struct BoardInfo *bi __asm("a0"),
     if (mi)
         return RTG_PIXELCLOCK(mi->Width, mi->Height);
     /* No ModeInfo to derive a real value from -- the nominal blessed-mode
-     * clock (640x480@60), computed with the same shared formula so it can
-     * never drift from the mi-driven answer above (RTG_PIXELCLOCK's own
-     * comment, amirfb issue #51). */
-    return RTG_PIXELCLOCK(RTG_BLESSED_WIDTH, RTG_BLESSED_HEIGHT);
+     * clock (640x480@60). */
+    return RTG_PIXELCLOCK(640, 480);
 }
 
 /* No real PLL to load -- ResolvePixelClock already recorded the (fixed)
@@ -630,18 +659,176 @@ static APTR RtgAllocCardMemAbs(struct BoardInfo *bi __asm("a0"),
 
 /* ---- InitCard ----------------------------------------------------------- */
 
-static BOOL has_mode(struct BoardInfo *bi, UBYTE format)
+/* The next size of the board's catalog that no entry before `*index` has,
+ * and in `*formats` a bit for each format it comes in. */
+static BOOL next_size(struct BoardInfo *bi, ULONG *index, ULONG *w, ULONG *h, ULONG *formats)
 {
-    ULONG i, count = rtg_reg_read32(bi, RTG_REG_MODE_COUNT);
+    ULONG count = rtg_reg_read32(bi, RTG_REG_MODE_COUNT);
 
-    for (i = 0; i < count && i < 256; i++) { /* MODE_INDEX is a byte */
-        rtg_reg_write8(bi, RTG_REG_MODE_INDEX, (UBYTE)i);
-        if (rtg_reg_read8(bi, RTG_REG_MODE_FORMAT) == format &&
-            rtg_reg_read32(bi, RTG_REG_MODE_WIDTH) == RTG_BLESSED_WIDTH &&
-            rtg_reg_read32(bi, RTG_REG_MODE_HEIGHT) == RTG_BLESSED_HEIGHT)
+    if (count > 256)
+        count = 256; /* MODE_INDEX is a byte */
+    for (; *index < count; ++*index) {
+        ULONG i;
+        BOOL seen = FALSE;
+
+        rtg_reg_write8(bi, RTG_REG_MODE_INDEX, (UBYTE)*index);
+        *w = rtg_reg_read32(bi, RTG_REG_MODE_WIDTH);
+        *h = rtg_reg_read32(bi, RTG_REG_MODE_HEIGHT);
+        *formats = 0;
+        for (i = 0; i < count; i++) {
+            UBYTE format;
+
+            rtg_reg_write8(bi, RTG_REG_MODE_INDEX, (UBYTE)i);
+            if (rtg_reg_read32(bi, RTG_REG_MODE_WIDTH) != *w ||
+                rtg_reg_read32(bi, RTG_REG_MODE_HEIGHT) != *h)
+                continue;
+            seen |= i < *index;
+            format = rtg_reg_read8(bi, RTG_REG_MODE_FORMAT);
+            if (format < 32)
+                *formats |= 1UL << format;
+        }
+        if (!seen && *w && *h && *w <= RTG_MAX_BITMAP && *h <= RTG_MAX_BITMAP) {
+            ++*index;
             return TRUE;
+        }
     }
     return FALSE;
+}
+
+static BOOL id_is_free(struct BoardInfo *bi, ULONG id)
+{
+    struct Node *node = (struct Node *)bi->ResolutionsList.mlh_Head;
+
+    for (; node->ln_Succ; node = node->ln_Succ)
+        if (((struct LibResolution *)node)->DisplayID == id)
+            return FALSE;
+    return TRUE;
+}
+
+/* A mode's number is saved by Workbench's ScreenMode, so it goes by the size
+ * alone: with another display, or more sizes, it is the same. The low half
+ * is Picasso96's; 640x480 has the number of this driver's versions before. */
+static ULONG display_id(struct BoardInfo *bi, ULONG w, ULONG h)
+{
+    ULONG n = w == 640 && h == 480 ? 0 : 1 + (w * 5 + h * 3) % 0xFFF, i;
+
+    for (i = 0; i < 0x1000; i++) {
+        ULONG id = 0x60001000UL | ((n + i) % 0x1000) << 16;
+
+        if (id_is_free(bi, id))
+            return id;
+    }
+    return 0;
+}
+
+static struct ModeInfo *make_mode(ULONG w, ULONG h, UBYTE depth)
+{
+    struct ModeInfo *mi = AllocVec(sizeof *mi, MEMF_PUBLIC | MEMF_CLEAR);
+
+    if (!mi)
+        return NULL;
+    /* Nominal timing, as amirfb's: there is no monitor to be driven. */
+    mi->Active = TRUE;
+    mi->Width = (UWORD)w;
+    mi->Height = (UWORD)h;
+    mi->Depth = depth;
+    mi->Flags = GMF_HPOLARITY | GMF_VPOLARITY;
+    mi->HorTotal = (UWORD)(w + 8);
+    mi->HorSyncStart = mi->HorSyncSize = 2;
+    mi->VerTotal = (UWORD)(h + 8);
+    mi->VerSyncStart = mi->VerSyncSize = 2;
+    mi->pll2.ClockDivide = 1;
+    mi->PixelClock = RTG_PIXELCLOCK(w, h);
+    return mi;
+}
+
+/* "rtgboard:1280x800", at most 17 of the 22 characters. */
+static void name_size(char *to, ULONG w, ULONG h)
+{
+    const char *from = "rtgboard:";
+    ULONG n;
+
+    while (*from)
+        *to++ = *from++;
+    for (n = 0; n < 2; n++) {
+        ULONG v = n ? h : w, unit = 1000;
+
+        for (; unit > 1 && v < unit; unit /= 10)
+            ;
+        for (; unit; unit /= 10)
+            *to++ = (char)('0' + v / unit % 10);
+        *to++ = n ? 0 : 'x';
+    }
+}
+
+/* Every size in the board's catalog as a resolution of Picasso96's, which
+ * looks into this list after InitCard: so the user needs no settings file, and has the modes of the display that is there. Returns the
+ * formats, as RGBFF_. */
+static ULONG add_resolutions(struct BoardInfo *bi)
+{
+    ULONG index = 0, w, h, formats, all = 0;
+    /* Only one of these two can be offered, as both have 32 bits. */
+    ULONG skip = 0;
+
+    while (next_size(bi, &index, &w, &h, &formats))
+        if (formats & 1UL << RTG_FMT_BGRX_8888)
+            skip = 1UL << RTG_FMT_RGBX_8888;
+
+    for (index = 0; next_size(bi, &index, &w, &h, &formats);) {
+        struct LibResolution *res = AllocVec(sizeof *res, MEMF_PUBLIC | MEMF_CLEAR);
+        ULONG i, id = display_id(bi, w, h);
+
+        if (!res || !id) {
+            FreeVec(res);
+            break;
+        }
+        formats &= ~skip;
+        if (formats & 1UL << RTG_FMT_CLUT_8)
+            res->Modes[CHUNKY] = make_mode(w, h, 8);
+        if (formats & 1UL << RTG_FMT_RGB_565)
+            res->Modes[HICOLOR] = make_mode(w, h, 16);
+        if (formats & (1UL << RTG_FMT_BGRX_8888 | 1UL << RTG_FMT_RGBX_8888))
+            res->Modes[TRUEALPHA] = make_mode(w, h, 32);
+        for (i = 0; i < MAXMODES && !res->Modes[i]; i++)
+            ;
+        if (i == MAXMODES) {
+            FreeVec(res);
+            continue;
+        }
+        CopyMem((APTR)"P96-0:", res->P96ID, sizeof res->P96ID);
+        res->P96ID[4] += (char)bi->BoardNum;
+        name_size(res->Name, w, h);
+        res->Node.ln_Name = res->P96ID;
+        res->DisplayID = id;
+        res->Width = (UWORD)w;
+        res->Height = (UWORD)h;
+        res->Flags = P96F_PUBLIC;
+        res->BoardInfo = bi;
+        AddTail((struct List *)&bi->ResolutionsList, &res->Node);
+        KPrintF((CONST_STRPTR)"rtgboard: InitCard: %ldx%ld, id 0x%lx, formats 0x%lx\n",
+                w, h, id, formats);
+
+        /* MaxHorValue/MaxVerValue are with the blanking, and have to be
+         * more than the picture: nominal, as above. */
+        for (; i < MAXMODES; i++) {
+            if (!res->Modes[i])
+                continue;
+            if (bi->MaxHorResolution[i] < w) {
+                bi->MaxHorResolution[i] = (UWORD)w;
+                bi->MaxHorValue[i] = (UWORD)(w + 40);
+            }
+            if (bi->MaxVerResolution[i] < h) {
+                bi->MaxVerResolution[i] = (UWORD)h;
+                bi->MaxVerValue[i] = (UWORD)(h + 28);
+            }
+            bi->PixelClockCount[i] = 1;
+        }
+        all |= formats;
+    }
+    return (all & 1UL << RTG_FMT_CLUT_8 ? RGBFF_CLUT : 0) |
+           (all & 1UL << RTG_FMT_RGB_565 ? RGBFF_R5G6B5 : 0) |
+           (all & 1UL << RTG_FMT_RGBX_8888 ? RGBFF_R8G8B8A8 : 0) |
+           (all & 1UL << RTG_FMT_BGRX_8888 ? RGBFF_B8G8R8A8 : 0);
 }
 
 static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
@@ -649,7 +836,6 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
                      struct CardBase *base __asm("a6"))
 {
     int i;
-    BOOL clut, hicolor;
     UWORD rtg_version = 0;
 
     (void)toolTypes;
@@ -677,47 +863,25 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
 
     bi->BoardName = (char *)LibName;
 
-    /* BT_uaegfx masquerade, deliberate stand-in, not a placeholder left
-     * over from testing (environment facts; amirfb issue #28): a card
-     * registered under an unrecognised BoardType can never get a
-     * Devs:Picasso96Settings file attached to it (AttachSettings/
-     * Picasso96Mode both gate on a hardcoded BoardType-name whitelist),
-     * and without a settings-attached mode the entire mode-timing/
-     * display-activation vector group (SetGC/SetPanning/
-     * ResolvePixelClock/GetPixelClock/SetClock) never fires at all --
-     * confirmed dead under BT_Prototype7 on both the free P96 40.x
-     * baseline and a real iComp P96 3.6.2 install. BT_uaegfx is on that
-     * whitelist and is the same masquerade Emu68's VideoCore.card itself
-     * uses (precedent, not guesswork) -- same 0x07DB manufacturer-ID
-     * stand-in reasoning as rtgboard_card.h's own RTG_BOARD_MANUFACTURER
-     * comment. */
-    bi->BoardType = BT_uaegfx;
+    /* No type of its own, as a type is for the settings file that belongs to
+     * it: this board has none (add_resolutions). */
+    bi->BoardType = BT_Prototype7;
 
-    /* PCT_S3ViRGE/GCT_S3ViRGE, matching Emu68's VideoCore.card, which
-     * pairs its own BT_uaegfx masquerade with these same two fields
-     * (amirfb issue #47) -- uaegfx is a fully virtual board with no real
-     * RAMDAC/chip of its own, so there's no more "authentic" choice here
-     * than Emu68's. */
-    bi->PaletteChipType        = PCT_S3ViRGE;
-    bi->GraphicsControllerType = GCT_S3ViRGE;
+    bi->PaletteChipType        = PCT_Unknown;
+    bi->GraphicsControllerType = GCT_Unknown;
 
     bi->BitsPerCannon = 8;
-    bi->Flags         = 0;   /* no hardware sprite/interrupt/blitter */
-    bi->MoniSwitch    = 1;
+    /* The low half is what the hardware has: no sprite, blitter or interrupt.
+     * The upper has the user's wishes from the icon. Without BIF_INTERNALMODESONLY,
+     * although all modes are the driver's: with it Picasso96 ignores
+     * FakeNativeModes (docs/native-screens.md). */
+    bi->Flags         = (bi->Flags & 0xFFFF0000UL) | BIF_INDISPLAYCHAIN |
+                        BIF_GRANTDIRECTACCESS | BIF_NOBLITTER;
+    /* The chipset's picture until Picasso96 opens a screen here. */
+    bi->MoniSwitch    = 0;
+    rtg_reg_write8(bi, RTG_REG_OUTPUT, 0);
     bi->ChipFlags     = 0;
     bi->CardFlags     = 0;
-
-    /* What the board's catalog has of the two. No 32bpp yet. */
-    clut = has_mode(bi, RTG_FMT_CLUT_8);
-    hicolor = has_mode(bi, RTG_FMT_RGB_565);
-    if (!clut && !hicolor) {
-        KPrintF((CONST_STRPTR)"rtgboard: InitCard: the board has neither "
-                "%ldx%ld RGB_565 nor CLUT_8\n",
-                (LONG)RTG_BLESSED_WIDTH, (LONG)RTG_BLESSED_HEIGHT);
-        return FALSE;
-    }
-    bi->RGBFormats      = (hicolor ? RGBFF_R5G6B5 : 0) | (clut ? RGBFF_CLUT : 0);
-    bi->SoftSpriteFlags = bi->RGBFormats;
 
     for (i = 0; i < MAXMODES; i++) {
         bi->MaxHorValue[i]      = 0;
@@ -727,17 +891,15 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
         bi->PixelClockCount[i]  = 0;
     }
 
-    /* MaxHorValue/MaxVerValue are the max TOTAL (including blanking),
-     * which must exceed the displayable MaxHorResolution/MaxVerResolution
-     * -- a nominal ~5% overhead for sync/blanking, not a real CRTC total
-     * since this board has no real CRTC (amirfb's own reasoning, same
-     * +40/+28 nominal figures). */
-    for (i = clut ? CHUNKY : HICOLOR; i <= (hicolor ? HICOLOR : CHUNKY); i++) {
-        bi->MaxHorValue[i]      = RTG_BLESSED_WIDTH + 40;
-        bi->MaxVerValue[i]      = RTG_BLESSED_HEIGHT + 28;
-        bi->MaxHorResolution[i] = RTG_BLESSED_WIDTH;
-        bi->MaxVerResolution[i] = RTG_BLESSED_HEIGHT;
-        bi->PixelClockCount[i]  = 1;
+    if (bi->ResolutionsList.mlh_Head != (APTR)&bi->ResolutionsList.mlh_Tail) {
+        KPrintF((CONST_STRPTR)"rtgboard: InitCard: Picasso96 has modes for the board already\n");
+        return FALSE;
+    }
+    bi->RGBFormats      = add_resolutions(bi);
+    bi->SoftSpriteFlags = bi->RGBFormats;
+    if (!bi->RGBFormats) {
+        KPrintF((CONST_STRPTR)"rtgboard: InitCard: the board has no mode of use\n");
+        return FALSE;
     }
 
     /* The largest bitmap: SetPanning shows a part of one larger than the
@@ -779,14 +941,6 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
     bi->SetSplitPosition      = RtgSetSplitPosition;
     bi->ReInitMemory          = RtgReInitMemory;
     bi->AllocCardMemAbs       = RtgAllocCardMemAbs;
-
-    /* No bi->ResolutionsList registration (docs/rtgboard-protocol.md's
-     * own brief and this project's ledger both call this out): modes come
-     * from Devs:Picasso96Settings, never from a card driver's
-     * ResolutionsList -- registering both hangs boot (amirfb confirmed
-     * this live). Nothing to do here; the settings file is generated by
-     * tools/rtgboard/make_settings.py and installed by
-     * scripts/patch-rtgboard-hdf.sh. */
 
     KPrintF((CONST_STRPTR)"rtgboard: InitCard complete\n");
     return TRUE;

@@ -1,6 +1,7 @@
 # Scoping the `rtgboard` P96 `.card` driver
 
-**Status:** scoping note, written 2026-09-15 to open the driver session
+**Status:** history; the driver has its own modes and no settings file since 2026-12-28
+(`docs/rtgboard-protocol.md` §10). Was: scoping note, written 2026-09-15 to open the driver session
 below. Executed the same day: the driver landed and reached first light.
 See `docs/rtgboard-protocol.md` and `docs/device-ledger.md` for the
 verified result; this note is kept as-written for the reasoning that

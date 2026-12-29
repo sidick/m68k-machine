@@ -183,7 +183,7 @@ const ERFF_EXTENDED: u8 = 1 << 5;
 
 /// Where the VRAM aperture starts within this board's own 16 MB
 /// AUTOCONFIG window — 1 MB in, well clear of the register file (which
-/// ends at [`reg::VERSION`], `0x4C`), with room to spare before it for
+/// ends with [`reg::PALETTE`], at `0x800`), with room to spare before it for
 /// the register file to grow, the same reasoning `hostblk::ROM_BASE`
 /// documents for its own DiagArea placement. VRAM runs from here to the
 /// end of the window, so at most `WINDOW_BYTES - VRAM_BASE` (15 MB) is
@@ -237,6 +237,73 @@ pub struct ModeDescriptor {
     pub width: u32,
     pub height: u32,
     pub format: u8,
+}
+
+/// The modes for a display that is at one resolution and stays there. A picture smaller than that is
+/// shown at the largest whole factor, in the middle (`board_cpu::picture`), so the usual sizes are
+/// offered besides the display's own.
+pub struct Catalog {
+    modes: [ModeDescriptor; Self::MOST],
+    len: usize,
+}
+
+impl Catalog {
+    const SIZES: [(u32, u32); 6] = [
+        (640, 480),
+        (800, 600),
+        (1024, 768),
+        (1280, 720),
+        (1280, 1024),
+        (1920, 1080),
+    ];
+    /// The display's own size, and that divided by 2, 3 and 4, which fills it as well.
+    const OWN: u32 = 4;
+    const FORMATS: [u8; 3] = [format::CLUT_8, format::RGB_565, format::BGRX_8888];
+    const MOST: usize = (Self::OWN as usize + Self::SIZES.len()) * Self::FORMATS.len();
+
+    /// For a display of `width` by `height`, as the user looks at it, with `vram` bytes on the board.
+    /// The display's own size comes first, unless the board has no room for it.
+    pub fn new(width: u32, height: u32, vram: usize) -> Catalog {
+        let mut c = Catalog {
+            modes: [ModeDescriptor {
+                width: 0,
+                height: 0,
+                format: format::INVALID,
+            }; Self::MOST],
+            len: 0,
+        };
+        let own = (1..=Self::OWN)
+            .filter(|f| width.is_multiple_of(*f) && height.is_multiple_of(*f))
+            .map(|f| (width / f, height / f))
+            .filter(|&(w, h)| (w, h) == (width, height) || (w >= 640 && h >= 400));
+        let usual = (Self::SIZES.iter().copied()).filter(|&(w, h)| w <= width && h <= height);
+        for (width, height) in own.chain(usual) {
+            if c.iter().any(|m| (m.width, m.height) == (width, height)) {
+                continue;
+            }
+            for format in Self::FORMATS {
+                let size = (format::bytes_per_pixel(format))
+                    .and_then(|b| b.checked_mul(width)?.checked_mul(height));
+                if size.is_some_and(|size| size != 0 && size as usize <= vram.min(MAX_VRAM)) {
+                    c.modes[c.len] = ModeDescriptor {
+                        width,
+                        height,
+                        format,
+                    };
+                    c.len += 1;
+                }
+            }
+        }
+        c
+    }
+}
+
+impl core::ops::Deref for Catalog {
+    type Target = [ModeDescriptor];
+
+    fn deref(&self) -> &[ModeDescriptor] {
+        &self.modes[..self.len]
+    }
 }
 
 /// Register offsets within this board's AUTOCONFIG window. See the
@@ -303,6 +370,9 @@ pub mod reg {
     pub const VRAM_BYTES: u32 = 0x44;
     /// Protocol version; `1` for `docs/rtgboard-protocol.md`. Read-only.
     pub const VERSION: u32 = 0x48;
+    /// Whose picture the display has while a mode is set: this board's (`1`, also after a reset,
+    /// for drivers older than this register) or the chipset's (`0`). Read/write.
+    pub const OUTPUT: u32 = 0x4C;
     /// 256 colours for [`super::format::CLUT_8`], each a u32 `$00RRGGBB`. Read/write, in
     /// effect at once, kept across [`COMMIT`]. Only of use where the catalog has a
     /// `CLUT_8` mode, which is how a driver knows that the board has a palette.
@@ -345,7 +415,19 @@ pub struct RtgBoard<'a> {
     status: u8,
     current: Option<AppliedMode>,
     palette: [u32; 256],
+    output: bool,
+
+    /// The blocks of VRAM written since [`Self::changes_seen`], a bit each.
+    changed: [u64; CHANGE_WORDS],
+    looks: u32,
 }
+
+/// Bytes of VRAM for each bit of [`RtgBoard::changed`]: a line or two of a picture.
+const CHANGE_BLOCK: usize = 4096;
+const CHANGE_WORDS: usize = ((WINDOW_BYTES - VRAM_BASE) as usize).div_ceil(CHANGE_BLOCK * 64);
+
+/// The most VRAM that a guest can reach, so all that is of use.
+pub const MAX_VRAM: usize = (WINDOW_BYTES - VRAM_BASE) as usize;
 
 impl<'a> RtgBoard<'a> {
     /// Build a board over caller-owned VRAM (borrowed, like every other
@@ -366,6 +448,9 @@ impl<'a> RtgBoard<'a> {
             status: 0,
             current: None,
             palette: [0; 256],
+            output: true,
+            changed: [0; CHANGE_WORDS],
+            looks: 0,
         }
     }
 
@@ -380,6 +465,8 @@ impl<'a> RtgBoard<'a> {
         self.status = 0;
         self.current = None;
         self.palette = [0; 256];
+        self.output = true;
+        self.looks = self.looks.wrapping_add(1);
     }
 
     /// The `BoardSpec` this card registers on the AUTOCONFIG chain: one
@@ -422,6 +509,80 @@ impl<'a> RtgBoard<'a> {
             .map(|m| (m.width, m.height, m.format, m.stride, m.fb_offset))
     }
 
+    /// [`Self::current_mode`] while the display has this board's picture: `None` with no mode set, and
+    /// while the driver has given the display to the chipset ([`reg::OUTPUT`]).
+    pub fn shown_mode(&self) -> Option<(u32, u32, u8, u32, u32)> {
+        self.current_mode().filter(|_| self.output)
+    }
+
+    /// Row `y` of the picture as `$FFRRGGBB`, as much of it as `out` has room for. Black where there is none.
+    pub fn draw_row(&self, y: u32, out: &mut [u32]) {
+        let bytes = (self.current)
+            .filter(|m| y < m.height)
+            .and_then(|m| {
+                let start = m.fb_offset as usize + y as usize * m.stride as usize;
+                let len = m.width as usize * format::bytes_per_pixel(m.format)? as usize;
+                self.vram.get(start..start + len)
+            })
+            .unwrap_or(&[]);
+        let format = self.current.map_or(format::INVALID, |m| m.format);
+        draw_pixels(format, bytes, &self.palette, out);
+    }
+
+    /// A number that changes when all of the picture may be another: a mode, a colour or
+    /// [`reg::OUTPUT`] was set. What is drawn into it is told by [`Self::changed_rows`].
+    pub fn looks(&self) -> u32 {
+        self.looks
+    }
+
+    /// The first rows at `from` or below that were drawn into since [`Self::changes_seen`]. They
+    /// can have a few too many.
+    pub fn changed_rows(&self, from: u32) -> Option<core::ops::Range<u32>> {
+        let m = self.current?;
+        let row = m.width as usize * format::bytes_per_pixel(m.format)? as usize;
+        if row == 0 || self.changed.iter().all(|&w| w == 0) {
+            return None;
+        }
+        let changed = |y: &u32| {
+            let start = m.fb_offset as usize + *y as usize * m.stride as usize;
+            (start / CHANGE_BLOCK..=(start + row - 1) / CHANGE_BLOCK).any(|block| {
+                (self.changed.get(block / 64)).is_some_and(|w| w & (1 << (block % 64)) != 0)
+            })
+        };
+        let first = (from..m.height).find(changed)?;
+        let end = (first..m.height).find(|y| !changed(y)).unwrap_or(m.height);
+        Some(first..end)
+    }
+
+    /// All of the picture has been looked at.
+    pub fn changes_seen(&mut self) {
+        self.changed = [0; CHANGE_WORDS];
+    }
+
+    /// `len` bytes of VRAM at `offset` in the board's window, if all are there.
+    pub(crate) fn vram_at(&self, offset: u32, len: usize) -> Option<&[u8]> {
+        let at = offset.checked_sub(VRAM_BASE)? as usize;
+        self.vram.get(at..at + len)
+    }
+
+    /// Write to VRAM at `offset` in the board's window, if there is room for all of it. The address
+    /// is not split up into bytes, which the drawing of a whole screen would feel.
+    pub(crate) fn write_vram(&mut self, offset: u32, bytes: &[u8]) -> bool {
+        let Some(at) = offset.checked_sub(VRAM_BASE).map(|at| at as usize) else {
+            return false;
+        };
+        let Some(slot) = self.vram.get_mut(at..at + bytes.len()) else {
+            return false;
+        };
+        slot.copy_from_slice(bytes);
+        for at in [at, at + bytes.len() - 1] {
+            if let Some(word) = self.changed.get_mut(at / CHANGE_BLOCK / 64) {
+                *word |= 1 << (at / CHANGE_BLOCK % 64);
+            }
+        }
+        true
+    }
+
     /// Validate `(width, height, format, stride, fb_offset)` against the
     /// catalog and this board's real VRAM length, and apply it if valid.
     /// Module docs, "Hostile input" — every check is independent and the
@@ -448,6 +609,7 @@ impl<'a> RtgBoard<'a> {
                 fb_offset: self.set_fb_offset,
             });
             self.status = status::APPLIED;
+            self.looks = self.looks.wrapping_add(1);
         } else {
             self.status = status::REJECTED;
         }
@@ -546,6 +708,7 @@ impl<'a> RtgBoard<'a> {
                 byte_of(self.vram.len() as u32, o - reg::VRAM_BYTES)
             }
             o if in_slot(o, reg::VERSION) => byte_of(PROTOCOL_VERSION, o - reg::VERSION),
+            o if in_slot(o, reg::OUTPUT) => low_byte(o, reg::OUTPUT, self.output as u8),
             o if in_palette(o) => {
                 let at = o - reg::PALETTE;
                 byte_of(self.palette[at as usize / 4], at % 4)
@@ -589,16 +752,20 @@ impl<'a> RtgBoard<'a> {
                 self.status &= !value;
             }
             o if in_slot(o, reg::STATUS) => {}
+            o if in_slot(o, reg::OUTPUT) && o - reg::OUTPUT == 3 => {
+                self.output = value != 0;
+                self.looks = self.looks.wrapping_add(1);
+            }
             o if in_palette(o) => {
                 let at = o - reg::PALETTE;
                 if !at.is_multiple_of(4) {
                     set_byte_of(&mut self.palette[at as usize / 4], at % 4, value);
+                    self.looks = self.looks.wrapping_add(1);
                 }
             }
-            o if (VRAM_BASE..VRAM_BASE.saturating_add(self.vram.len() as u32)).contains(&o) => {
-                self.vram[(o - VRAM_BASE) as usize] = value;
+            o => {
+                self.write_vram(o, &[value]);
             }
-            _ => {}
         }
     }
 
@@ -610,6 +777,32 @@ impl<'a> RtgBoard<'a> {
     fn catalog_entry(&self) -> Option<&ModeDescriptor> {
         self.catalog.get(self.mode_index as usize)
     }
+}
+
+/// The pixels at the start of `bytes`, in the board's [`format`], as `$FFRRGGBB`; black for those of
+/// `out` that `bytes` does not reach, or in no known format.
+pub fn draw_pixels(format: u8, bytes: &[u8], palette: &[u32; 256], out: &mut [u32]) {
+    const BLACK: u32 = 0xFF00_0000;
+    let mut out = out.iter_mut();
+    // By reference, as what is left over is filled below.
+    let to = out.by_ref();
+    match format {
+        format::CLUT_8 => bytes
+            .iter()
+            .zip(to)
+            .for_each(|(&pen, to)| *to = BLACK | palette[pen as usize]),
+        format::RGB_565 => (bytes.as_chunks().0.iter().zip(to)).for_each(|(&b, to)| {
+            let v = u32::from(u16::from_be_bytes(b));
+            let (r, g, b) = (v >> 11, v >> 5 & 0x3F, v & 0x1F);
+            *to = BLACK | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2)
+        }),
+        format::RGBX_8888 => (bytes.as_chunks().0.iter().zip(to))
+            .for_each(|(&[r, g, b, _], to)| *to = u32::from_be_bytes([0xFF, r, g, b])),
+        format::BGRX_8888 => (bytes.as_chunks().0.iter().zip(to))
+            .for_each(|(&[b, g, r, _], to)| *to = u32::from_be_bytes([0xFF, r, g, b])),
+        _ => {}
+    }
+    out.for_each(|to| *to = BLACK);
 }
 
 /// Whether `offset` is one of the 256 colours.
@@ -973,5 +1166,105 @@ mod tests {
             spec.init_diag_vec, 0,
             "no DiagArea yet -- host side only, this increment"
         );
+    }
+
+    #[test]
+    fn a_picture_is_given_to_the_chipset_and_back() {
+        let mut vram = [0u8; 640 * 480 * 4];
+        let mut dev = RtgBoard::new(&mut vram, MODES);
+        assert_eq!(dev.read(reg::OUTPUT + 3), 1);
+        assert_eq!(dev.shown_mode(), None, "no mode is set");
+        stage_and_commit(&mut dev, 640, 480, format::RGBX_8888, 2560, 0);
+        assert!(dev.shown_mode().is_some(), "a driver that knows no OUTPUT");
+        let looks = dev.looks();
+        dev.write(reg::OUTPUT + 3, 0);
+        assert_ne!(dev.looks(), looks);
+        assert_eq!(dev.shown_mode(), None);
+        assert!(dev.current_mode().is_some());
+        assert_eq!(dev.read(reg::OUTPUT + 3), 0);
+        dev.reset();
+        assert_eq!(dev.read(reg::OUTPUT + 3), 1);
+    }
+
+    #[test]
+    fn the_rows_drawn_into_are_told_once() {
+        let mut vram = [0u8; 640 * 480 * 4 + 8192];
+        let mut dev = RtgBoard::new(&mut vram, MODES);
+        stage_and_commit(&mut dev, 640, 480, format::RGBX_8888, 2560, 8192);
+        assert_eq!(dev.changed_rows(0), None);
+        // Not in the picture.
+        assert!(dev.write_vram(VRAM_BASE + 4096, &[1; 4]));
+        assert_eq!(dev.changed_rows(0), None);
+        // Over the end of one block: rows 100 and 101 are in both.
+        let at = VRAM_BASE + 8192 + 100 * 2560;
+        let at = at + (4096 - (at - VRAM_BASE) % 4096) - 2;
+        assert!(dev.write_vram(at, &[1; 4]));
+        dev.write(VRAM_BASE + 8192 + 479 * 2560, 7);
+        let rows = dev.changed_rows(0).unwrap();
+        assert!(
+            rows.contains(&100) && rows.contains(&101) && rows.len() <= 6,
+            "{rows:?}"
+        );
+        let last = dev.changed_rows(rows.end).unwrap();
+        assert!(last.contains(&479) && last.start > 470, "{last:?}");
+        assert_eq!(dev.changed_rows(last.end), None);
+        dev.changes_seen();
+        assert_eq!(dev.changed_rows(0), None);
+    }
+
+    #[test]
+    fn a_write_past_the_end_of_vram_is_none() {
+        let mut vram = [0u8; 4096];
+        let mut dev = RtgBoard::new(&mut vram, MODES);
+        assert!(!dev.write_vram(VRAM_BASE + 4094, &[1; 4]));
+        assert!(!dev.write_vram(VRAM_BASE - 4, &[1; 4]));
+        assert_eq!(dev.vram_at(VRAM_BASE + 4094, 4), None);
+        assert!(dev.vram().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn rows_are_drawn_from_the_offset_and_stride() {
+        let mut vram = [0u8; 800 * 600 * 2 + 1600];
+        let mut dev = RtgBoard::new(&mut vram, MODES);
+        stage_and_commit(&mut dev, 800, 600, format::RGB_565, 1600, 1600);
+        dev.write_vram(VRAM_BASE + 1600 + 2 * 1600 + 2, &[0xF8, 0x00, 0x07, 0xE0]);
+        let mut row = [0; 801];
+        dev.draw_row(2, &mut row);
+        assert_eq!(
+            row[..4],
+            [0xFF00_0000, 0xFFFF_0000, 0xFF00_FF00, 0xFF00_0000]
+        );
+        assert_eq!(row[800], 0xFF00_0000);
+        row.fill(1);
+        dev.draw_row(600, &mut row);
+        assert!(row.iter().all(|&p| p == 0xFF00_0000));
+    }
+
+    #[test]
+    fn the_modes_for_a_display_fit_it_and_the_vram() {
+        let sizes = |w, h| {
+            let c = Catalog::new(w, h, MAX_VRAM);
+            let mut sizes: std::vec::Vec<_> = c.iter().map(|m| (m.width, m.height)).collect();
+            sizes.dedup();
+            for m in c.iter() {
+                assert!(m.width <= w && m.height <= h);
+                let bytes = m.width * m.height * format::bytes_per_pixel(m.format).unwrap();
+                assert!(bytes as usize <= MAX_VRAM);
+            }
+            (sizes, c.len())
+        };
+        assert_eq!(sizes(800, 600), (std::vec![(800, 600), (640, 480)], 6));
+        // One that is on its side.
+        assert_eq!(sizes(1200, 1920).0[..2], [(1200, 1920), (640, 480)]);
+        // 32 bits have no room at 3840x2160, nor have 16.
+        let (uhd, n) = sizes(3840, 2160);
+        assert_eq!(
+            uhd[..4],
+            [(3840, 2160), (1920, 1080), (1280, 720), (960, 540)]
+        );
+        assert_eq!(n, 1 + 3 * (uhd.len() - 1));
+        // Its quarter has no room either.
+        assert_eq!(sizes(16384, 16384).0[0], (640, 480));
+        assert_eq!(sizes(0, 0).1, 0);
     }
 }

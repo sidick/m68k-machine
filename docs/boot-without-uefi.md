@@ -71,6 +71,8 @@ this board from a 64-bit UEFI too, for tests.
 | `module = NAME` | One more driver or set, or another in place of one with that name. `limine.conf` needs a `module_path` line for it: the loader reads the files, and the board has no file system |
 | `iso = NAME`, `iso = no` | The image of a CD. Without the line it is `AMIGA.ISO`, if that is there, with no `module_path`; another name needs one. `ISO=FILE scripts/build-usb-image.sh` puts one on the stick. Without a `KICKSTART.ROM` the Kickstart comes from it, also with `no` (`docs/usb-image.md`) |
 | `internal_disks = no` | The Amiga does not see the controllers of the disks inside the PC (`docs/usb-image.md`) |
+| `rotate = 90`, `180`, `270` | The picture is turned clockwise (`docs/rtgboard-protocol.md` §6b) |
+| `rtgboard = no` | The Amiga does not get the graphics board, which it otherwise has at the display's size |
 | `interrupts = lines` | Every card is taken for one older than PCI 2.3 |
 | `fast_ram = board` | A Zorro board. `xhci.device` and `nvme.device` do not work with that (`docs/pcie-library.md` §15), so not from the stick |
 
@@ -96,6 +98,8 @@ running underneath. What speaks against it for now is section 4, and that the UE
 the disk itself (`hostblk`), which is the way in when a driver of the Amiga's does not know the PC's controller.
 
 ## 8. Checked
+
+`BOARD=pc scripts/test-q35-rtgboard.sh`: Workbench on the graphics board, and screens of the chipset's.
 
 `scripts/test-pc.sh`, in QEMU 1 GB, from one USB stick (`CASE=stick`) and with the Amiga disk elsewhere: Kickstart 47.115 starts from the Amiga's disk, a typed command makes a directory
 on it, Ctrl-Amiga-Amiga restarts, and another command does the same. By hand, SATA from BIOS: Workbench comes with 192 MB

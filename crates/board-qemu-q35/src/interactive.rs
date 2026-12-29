@@ -6,9 +6,9 @@
 //! What it adds to the boot loop in `main.rs`:
 //!
 //! - **Live display.** Every emulated frame, the chipset display is
-//!   rendered from chip RAM ([`MachineBus::chip_ram`]) and blitted to GOP at
-//!   the largest integer scale that fits (`present.rs`'s rule), into a
-//!   region fixed at start-up so the letterbox is painted once.
+//!   rendered from chip RAM ([`MachineBus::chip_ram`]), or taken from the
+//!   graphics board while its driver has the display, and blitted to GOP
+//!   (`board_cpu::picture`).
 //! - **Input.** UEFI's console input (`SimpleTextInput`: PS/2 on q35, a USB
 //!   keyboard elsewhere) and pointer protocols (`AbsolutePointer`, e.g. a
 //!   QEMU `usb-tablet`, preferred; else `SimplePointer`, e.g. `usb-mouse`)
@@ -30,10 +30,11 @@ use core::time::Duration;
 
 use board_cpu::config;
 use board_cpu::paced::Host;
-use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
+use board_cpu::picture::{self, Buffers, Panel, Picture, Rect, Turn};
+use machine_core::display::{MAX_HEIGHT, MAX_WIDTH};
 use machine_core::input::button;
 use machine_core::iso::{find_kickstart, Found, KICKSTART_SIZE};
-use machine_core::render::{DisplayLayout, Renderer};
+use machine_core::render::DisplayLayout;
 use machine_core::MachineBus;
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
 use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput};
@@ -82,6 +83,12 @@ pub struct Config {
     /// `display = guest`: the guest sees the card that the board draws on, and a driver of its
     /// own may claim it. The board then stops drawing (docs/pcie-library.md §14.8).
     pub guest_display: bool,
+    /// `rtgboard = no`: the guest does not get the graphics board (docs/rtgboard-protocol.md),
+    /// whose picture this board shows in place of the chipset's.
+    pub no_rtgboard: bool,
+    /// `rotate = 90`, `180` or `270`: the picture is turned clockwise, for a panel that is mounted
+    /// on its side.
+    pub rotate: Turn,
     /// `module = \SATA.DEVICE`, once for each: 68k drivers on the ESP, name and contents,
     /// that the PCI bridge's ROM starts before DOS (docs/boot-modules.md). Those of the set
     /// `\DRIVERS.ROM` come first, if it is there; `drivers = no` leaves it alone.
@@ -178,6 +185,10 @@ impl Config {
                 ("ps2", "host", _) => cfg.guest_ps2 = false,
                 ("display", "guest", _) => cfg.guest_display = true,
                 ("display", "host", _) => cfg.guest_display = false,
+                ("rtgboard", _, Some(f)) => cfg.no_rtgboard = !f,
+                ("rotate", degrees, _) if Turn::from_degrees(degrees).is_some() => {
+                    cfg.rotate = Turn::from_degrees(degrees).unwrap_or_default();
+                }
                 ("interrupts", "lines", _) => cfg.old_cards = true,
                 ("interrupts", "best", _) => cfg.old_cards = false,
                 ("pci", "prometheus", _) => cfg.prometheus = true,
@@ -186,7 +197,7 @@ impl Config {
                 ("fast_ram", "same" | "same-address", _) => cfg.ram_board = false,
                 (
                     "interactive" | "disk" | "disk_from" | "drivers" | "usb" | "ps2" | "display"
-                    | "interrupts" | "pci" | "fast_ram",
+                    | "rtgboard" | "rotate" | "interrupts" | "pci" | "fast_ram",
                     _,
                     _,
                 ) => print_line(&alloc::format!(
@@ -221,7 +232,7 @@ impl Config {
             }
         }
         print_line(&alloc::format!(
-            "M68K.CFG: interactive {}, disk {}{}{}{}{}{}{}{}{}",
+            "M68K.CFG: interactive {}, disk {}{}{}{}{}{}{}{}{}{}{}",
             cfg.interactive,
             if cfg.guest_disk {
                 "the guest's own"
@@ -254,6 +265,17 @@ impl Config {
                 ", the display the guest's once it wants it"
             } else {
                 ""
+            },
+            if cfg.no_rtgboard {
+                ", no graphics board"
+            } else {
+                ""
+            },
+            match cfg.rotate {
+                Turn::None => "",
+                Turn::Quarter => ", the picture turned by 90 degrees",
+                Turn::Half => ", the picture turned by 180 degrees",
+                Turn::ThreeQuarters => ", the picture turned by 270 degrees",
             },
             if cfg.old_cards {
                 ", every PCI card taken for an old one"
@@ -628,17 +650,60 @@ impl Host for Clock {
 
 // ---- display ------------------------------------------------------------
 
-pub struct Display {
+/// What GOP draws on.
+pub struct Gop {
     gop: ScopedProtocol<GraphicsOutput>,
-    staging: Vec<u32>,
-    blt: Vec<BltPixel>,
-    factor: usize,
-    origin: (usize, usize),
-    dims: (usize, usize),
-    host: (usize, usize),
-    /// The layout of the frame last presented: what the user aimed at, so
-    /// what a pointer is mapped by (`Input::poll`).
-    layout: Option<DisplayLayout>,
+    size: (usize, usize),
+    pub failed: Option<uefi::Status>,
+}
+
+impl Gop {
+    pub fn new(gop: ScopedProtocol<GraphicsOutput>) -> Gop {
+        let size = gop.current_mode_info().resolution();
+        Gop {
+            gop,
+            size,
+            failed: None,
+        }
+    }
+
+    fn blt(&mut self, op: BltOp) {
+        if let Err(e) = self.gop.blt(op) {
+            self.failed = Some(e.status());
+        }
+    }
+}
+
+/// `blt()`, not the framebuffer itself: firmware knows how its pixels are, and there need be none.
+impl Panel for Gop {
+    type Pixel = BltPixel;
+
+    fn blank(&mut self, rect: Rect) {
+        if rect.w != 0 && rect.h != 0 {
+            self.blt(BltOp::VideoFill {
+                color: BltPixel::new(0, 0, 0),
+                dest: (rect.x, rect.y),
+                dims: (rect.w, rect.h),
+            });
+        }
+    }
+
+    fn put(&mut self, rect: Rect, pixels: &[BltPixel]) {
+        self.blt(BltOp::BufferToVideo {
+            buffer: pixels,
+            src: BltRegion::Full,
+            dest: (rect.x, rect.y),
+            dims: (rect.w, rect.h),
+        });
+    }
+}
+
+pub struct Display {
+    pub panel: Gop,
+    pub picture: Picture,
+    canvas: Vec<u32>,
+    rows: Vec<u32>,
+    out: Vec<BltPixel>,
 }
 
 impl Display {
@@ -648,51 +713,43 @@ impl Display {
         boot::get_handle_for_protocol::<GraphicsOutput>().ok()
     }
 
-    pub fn open() -> Option<Display> {
-        let handle = Self::handle()?;
-        let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle).ok()?;
-        let (w, h) = gop.current_mode_info().resolution();
-        let factor = super::present::scale_factor(w, h, MAX_WIDTH, MAX_HEIGHT);
-        let (sw, sh) = ((MAX_WIDTH * factor).min(w), (MAX_HEIGHT * factor).min(h));
-        let origin = ((w - sw) / 2, (h - sh) / 2);
-        // The letterbox, once.
-        let _ = gop.blt(BltOp::VideoFill {
-            color: BltPixel::new(0, 0, 0),
-            dest: (0, 0),
-            dims: (w, h),
-        });
-        print_line(&alloc::format!(
-            "interactive: display {w}x{h}, canvas {MAX_WIDTH}x{MAX_HEIGHT} at {factor}x"
-        ));
-        Some(Display {
-            gop,
-            staging: vec![0u32; MAX_WIDTH * MAX_HEIGHT],
-            blt: vec![BltPixel::new(0, 0, 0); sw * sh],
-            factor,
-            origin,
-            dims: (sw, sh),
-            host: (w, h),
-            layout: None,
-        })
+    /// The panel's size, without taking it from firmware's console.
+    pub fn size() -> Option<(usize, usize)> {
+        let params = OpenProtocolParams {
+            handle: Self::handle()?,
+            agent: boot::image_handle(),
+            controller: None,
+        };
+        // SAFETY: only asked for its mode, while nobody changes that.
+        let gop = unsafe {
+            boot::open_protocol::<GraphicsOutput>(params, OpenProtocolAttributes::GetProtocol)
+        };
+        Some(gop.ok()?.current_mode_info().resolution())
     }
 
-    /// A host display pixel as a canvas pixel (`None` in the letterbox).
-    fn host_to_canvas(&self, hx: i64, hy: i64) -> Option<(i64, i64)> {
-        let (ox, oy) = (self.origin.0 as i64, self.origin.1 as i64);
-        let (cx, cy) = (
-            (hx - ox) / self.factor as i64,
-            (hy - oy) / self.factor as i64,
-        );
-        (hx >= ox && hy >= oy && cx < MAX_WIDTH as i64 && cy < MAX_HEIGHT as i64)
-            .then_some((cx, cy))
+    pub fn open(rotate: Turn) -> Option<Display> {
+        let gop = boot::open_protocol_exclusive::<GraphicsOutput>(Self::handle()?).ok()?;
+        Some(Self::on(gop, rotate))
+    }
+
+    pub fn on(gop: ScopedProtocol<GraphicsOutput>, rotate: Turn) -> Display {
+        let panel = Gop::new(gop);
+        let strip = picture::strip_size(panel.size);
+        Display {
+            picture: Picture::new(panel.size, rotate),
+            canvas: vec![0; picture::CANVAS],
+            rows: vec![0; strip],
+            out: vec![BltPixel::new(0, 0, 0); strip],
+            panel,
+        }
     }
 
     /// Set the display's mode again after another driver has had the card, which may have
     /// left it in any other.
     pub fn restore(&mut self) -> uefi::Result {
-        let current = self.gop.current_mode_info();
-        let mode = self
-            .gop
+        let gop = &mut self.panel.gop;
+        let current = gop.current_mode_info();
+        let mode = gop
             .modes()
             .find(|m| {
                 let info = m.info();
@@ -700,34 +757,41 @@ impl Display {
                     && info.pixel_format() == current.pixel_format()
             })
             .ok_or(uefi::Status::NOT_FOUND)?;
-        self.gop.set_mode(&mode)
+        gop.set_mode(&mode)
     }
 
-    pub fn present(&mut self, bus: &MachineBus) {
-        let Some(mut fb) = Framebuffer::new(&mut self.staging, MAX_WIDTH, MAX_HEIGHT) else {
-            return;
+    pub fn present(&mut self, bus: &mut MachineBus) {
+        let mut buffers = Buffers {
+            canvas: &mut self.canvas,
+            rows: &mut self.rows,
+            out: &mut self.out,
         };
-        self.layout =
-            Some(Renderer::new().render_with_layout(&bus.chipset, bus.chip_ram(), &mut fb));
-        let f = self.factor;
-        let (sw, sh) = self.dims;
-        for dy in 0..sh {
-            let src = &self.staging[(dy / f) * MAX_WIDTH..];
-            let row = &mut self.blt[dy * sw..dy * sw + sw];
-            for (dx, px) in row.iter_mut().enumerate() {
-                *px = BltPixel::from(src[dx / f]);
-            }
+        if self.picture.show(bus, &mut self.panel, &mut buffers) {
+            print_line(&self.describe());
         }
-        let _ = self.gop.blt(BltOp::BufferToVideo {
-            buffer: &self.blt,
-            src: BltRegion::Full,
-            dest: self.origin,
-            dims: (sw, sh),
-        });
+    }
+
+    /// What is on the panel, for the log.
+    pub fn describe(&self) -> String {
+        let (w, h) = self.panel.size;
+        let factor = self.picture.view().factor();
+        match self.picture.board() {
+            Some((bw, bh)) => {
+                alloc::format!(
+                    "interactive: display {w}x{h}, graphics board {bw}x{bh} at {factor}x"
+                )
+            }
+            None => alloc::format!(
+                "interactive: display {w}x{h}, canvas {MAX_WIDTH}x{MAX_HEIGHT} at {factor}x"
+            ),
+        }
     }
 }
 
 // ---- input --------------------------------------------------------------
+
+/// A tablet's position in pixels of the guest's screen, unless it is beside that, and as a fraction.
+type Mapped = (Option<(i32, i32)>, (u16, u16));
 
 enum PointerDev {
     Absolute(ScopedProtocol<AbsolutePointer>),
@@ -745,6 +809,8 @@ pub struct Input {
     pending: Vec<VirtioEvent>,
     x: i32,
     y: i32,
+    /// The size of the screen that `x` and `y` are on.
+    space: (i32, i32),
     buttons: [bool; 2],
     /// Whether the first pointer/key event has been narrated (once each,
     /// so a silent device is told apart from a working one on serial).
@@ -864,6 +930,7 @@ impl Input {
             pending: Vec::new(),
             x: 0,
             y: 0,
+            space: (1, 1),
             buttons: [false; 2],
             seen_pointer: false,
             last_frac: None,
@@ -875,30 +942,52 @@ impl Input {
     pub fn poll(&mut self, bus: &mut MachineBus, display: Option<&Display>) {
         // Map by the frame last presented (the picture the user aimed at);
         // without a display, walk the copper list once for this poll.
+        let picture = display.map(|d| (&d.picture, d.panel.size));
+        let board = picture.and_then(|(p, _)| p.board());
         let fresh;
-        let layout = match display.and_then(|d| d.layout.as_ref()) {
+        let layout = match picture.and_then(|(p, _)| p.layout()) {
             Some(l) => l,
             None => {
                 fresh = DisplayLayout::new(&bus.chipset, bus.chip_ram());
                 &fresh
             }
         };
-        let (w, h) = screen_size(layout);
-        // Where a tablet reading lands on the guest screen, computed before
-        // the card is borrowed out of the bus.
-        let tablet_to_screen = |nx: u64, ny: u64, range: (u64, u64)| -> Option<(i32, i32)> {
-            let d = display?;
-            let hx = scale_reading(nx, d.host.0 as u128, range.0) as i64;
-            let hy = scale_reading(ny, d.host.1 as u128, range.1) as i64;
-            let (cx, cy) = d.host_to_canvas(hx, hy)?;
-            // Display coordinates from the View's origin, the chipset's own
-            // DIWSTRT, held in the layout (docs/input-protocol.md §16).
-            Some(layout.canvas_to_display(cx, cy))
+        let (w, h) = match board {
+            Some((w, h)) => (w as i32, h as i32),
+            None => screen_size(layout),
         };
-        // The same reading as a fraction of the display the user is looking
-        // at: what the guest driver scales to an RTG screen, whose size only
-        // it knows (`docs/input-protocol.md` §16).
-        let fraction = |n: u64, range: u64| scale_reading(n, 65535, range) as u16;
+        if self.space != (w, h) {
+            // The same place on the other screen.
+            let to = |v: i32, from: i32, size: i32| (v as i64 * size as i64 / from as i64) as i32;
+            self.x = to(self.x, self.space.0, w).clamp(0, w - 1);
+            self.y = to(self.y, self.space.1, h).clamp(0, h - 1);
+            self.space = (w, h);
+        }
+        // Where a tablet reading lands on the guest screen, computed before
+        // the card is borrowed out of the bus. The same reading as a fraction
+        // of the display the user is looking at is what the guest driver scales
+        // to an RTG screen (`docs/input-protocol.md` §16). While that is the
+        // graphics board's, its place on the display is known here; one on a card
+        // of the guest's own fills that card's display.
+        let place = |nx: u64, ny: u64, range: (u64, u64)| -> Mapped {
+            let fraction = |n: u64, range: u64| scale_reading(n, 65535, range) as u16;
+            let whole = (fraction(nx, range.0), fraction(ny, range.1));
+            let Some((picture, size)) = picture else {
+                return (None, whole);
+            };
+            let pixel = |n: u64, size: usize, range: u64| {
+                (scale_reading(n, size as u128, range) as i64).min(size as i64 - 1)
+            };
+            let host = (pixel(nx, size.0, range.0), pixel(ny, size.1, range.1));
+            let at = picture.view().at(host);
+            if board.is_some() {
+                let pixels = at.map(|(x, y)| (x as i32, y as i32));
+                return (pixels, picture.view().fraction(host));
+            }
+            // Display coordinates from the View's origin, the chipset's own
+            // DIWSTRT, held in the layout.
+            (at.map(|(x, y)| layout.canvas_to_display(x, y)), whole)
+        };
         let mut abs_target = None;
         let mut rel = (0i64, 0i64, None::<[bool; 2]>);
         for dev in self.pointers.iter_mut() {
@@ -912,9 +1001,10 @@ impl Input {
                             m.absolute_max_x.saturating_sub(m.absolute_min_x),
                             m.absolute_max_y.saturating_sub(m.absolute_min_y),
                         );
+                        let (pixels, frac) = place(nx, ny, range);
                         abs_target = Some((
-                            tablet_to_screen(nx, ny, range),
-                            (fraction(nx, range.0), fraction(ny, range.1)),
+                            pixels,
+                            frac,
                             [st.active_buttons & 1 != 0, st.active_buttons & 2 != 0],
                         ));
                     }
@@ -922,13 +1012,16 @@ impl Input {
                 PointerDev::Relative(p) => {
                     let (rx, ry) = (p.mode().resolution_x, p.mode().resolution_y);
                     if let Ok(Some(st)) = p.read_state() {
-                        // Counts per mm -> roughly 4 guest pixels per mm.
+                        // Counts per mm -> roughly 4 guest pixels per mm, more on
+                        // a screen wider than the chipset's.
+                        let wide = i64::from(w.max(640));
                         let scale = |d: i32, r: u64| {
-                            if r == 0 {
+                            let pixels = if r == 0 {
                                 d as i64
                             } else {
                                 d as i64 * 4 / r as i64
-                            }
+                            };
+                            pixels * wide / 640
                         };
                         rel.0 += scale(st.relative_movement_x, rx);
                         rel.1 += scale(st.relative_movement_y, ry);
@@ -943,17 +1036,12 @@ impl Input {
         }
         // A virtio tablet position, mapped like a UEFI tablet's. Mapped
         // here, before the card is borrowed out of the bus.
-        type Mapped = (Option<(i32, i32)>, (u16, u16));
         let positions: Vec<Option<Mapped>> = self
             .pending
             .iter()
             .map(|ev| match ev {
-                // virtio_input already normalises to 0..=65535: the
-                // position is its own fraction.
-                VirtioEvent::Position(x, y) => Some((
-                    tablet_to_screen(*x as u64, *y as u64, (65535, 65535)),
-                    (*x as u16, *y as u16),
-                )),
+                // virtio_input already normalises to 0..=65535.
+                VirtioEvent::Position(x, y) => Some(place(*x as u64, *y as u64, (65535, 65535))),
                 _ => None,
             })
             .collect();
@@ -1049,10 +1137,14 @@ impl Input {
             self.last_frac = None;
             self.x = (self.x as i64 + rel.0).clamp(0, w as i64 - 1) as i32;
             self.y = (self.y as i64 + rel.1).clamp(0, h as i64 - 1) as i32;
-            // The same position as a fraction of the chipset space, so the
-            // pointer also spans an RTG screen (coarser there).
-            let f = |v: i32, size: i32| scale_reading(v as u64, 65535, (size - 1).max(1) as u64);
-            frac = Some((f(self.x, w) as u16, f(self.y, h) as u16));
+            // The same position as a fraction. Of the chipset space it is for an RTG
+            // screen on a card of the guest's, which the pointer then spans too
+            // (coarser there).
+            let f = |v: i32, size: i32| match board {
+                Some(_) => picture::fraction(v as usize, size as usize),
+                None => scale_reading(v as u64, 65535, (size - 1).max(1) as u64) as u16,
+            };
+            frac = Some((f(self.x, w), f(self.y, h)));
             (true, buttons)
         } else {
             (false, self.buttons)

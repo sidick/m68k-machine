@@ -1503,7 +1503,7 @@ CASE=vga scripts/test-q35-display.sh              # a card whose firmware driver
 **Not there yet:**
 
 - **A real card.** There is room for its memory since the same day (§14.9).
-- **Native screens** after the claim: `docs/native-screens.md`.
+- **Native screens** after the claim: `docs/native-screens.md`. Without the setting `rtgboard` has them (`docs/rtgboard-protocol.md` §6b); with it that board is not attached.
 - **`board-pc`**, where firmware is gone already. It would only have to stop drawing, but has nobody to set the mode again.
 
 ### 14.9 BARs too large for the aperture

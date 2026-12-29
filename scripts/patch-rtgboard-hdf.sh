@@ -7,7 +7,7 @@
 # install loose local files today (tools/amibake/m68k-machine.toml only
 # has package-level `card =`/`fake-native-modes =` knobs for the
 # Graffity-based picasso96-3 package, nothing that drops in an
-# out-of-tree driver binary or a generated settings/icon pair). A local
+# out-of-tree driver binary or a generated icon). A local
 # amibake recipe or manifest-level `files` support is the real fix
 # (docs/rtgboard-driver-scope.md §5.4) and is deliberately deferred; this
 # script exists so the driver can be exercised on a real image today.
@@ -17,6 +17,10 @@
 #   overridable via $M68K_TEST_HDF.
 #   out.hdf defaults to
 #   $REPO_ROOT/nondistribution/m68k-machine-rtgboard.hdf.
+#   FAKE_NATIVE=1 puts native screens on the board's 8-bit modes, instead of
+#   switching the display to the chipset (docs/native-screens.md).
+#   DISPLAY_ID=0x.. and DEPTH=.. for another mode for Workbench than
+#   640x480 with 16 bits.
 #
 # Requires xdftool (amitools) and python3.
 #
@@ -65,7 +69,7 @@ fi
 
 PYTHON3="${PYTHON3:-python3}"
 if ! command -v "$PYTHON3" >/dev/null 2>&1; then
-    echo "error: python3 not found on PATH; needed to run the settings/icon generators" >&2
+    echo "error: python3 not found on PATH; needed to run the icon and prefs generators" >&2
     exit 1
 fi
 
@@ -95,23 +99,21 @@ echo "==> copied $SRC -> $OUT"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/patch-rtgboard-hdf.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
-SETTINGS="$TMP/Picasso96Settings"
 INFO="$TMP/rtgboard.info"
 SCREENMODE="$TMP/ScreenMode.prefs"
 GRAFFITY_STUB="$TMP/Graffity"
+BOARDTYPE=rtgboard
+[ -z "${FAKE_NATIVE:-}" ] || BOARDTYPE="rtgboard FakeNativeModes"
 
-"$PYTHON3" "$SCRIPT_DIR/../tools/rtgboard/make_settings.py" "$SETTINGS" rtgboard
-"$PYTHON3" "$SCRIPT_DIR/../tools/rtgboard/make_monitor_info.py" "$INFO"
-"$PYTHON3" "$SCRIPT_DIR/../tools/rtgboard/make_screenmode_prefs.py" "$SCREENMODE"
-echo "==> generated $SETTINGS, $INFO and $SCREENMODE"
+"$PYTHON3" "$SCRIPT_DIR/../tools/rtgboard/make_monitor_info.py" "$INFO" ${BOARDTYPE}
+"$PYTHON3" "$SCRIPT_DIR/../tools/rtgboard/make_screenmode_prefs.py" "$SCREENMODE" "${DISPLAY_ID:-0x60001102}" "${DEPTH:-16}"
+echo "==> generated $INFO and $SCREENMODE"
 
 # --- Patch the OUTPUT image (never the source) --------------------------
 #
 # 1. drop in the built driver;
-# 2. replace (not add to) Devs/Picasso96Settings -- both monitors sharing
-#    one settings file is exactly the collision docs/rtgboard-driver-
-#    scope.md §4 warns about, so Graffity's entries must not survive
-#    alongside ours;
+# 2. delete Devs/Picasso96Settings: its modes are Graffity's, and this driver
+#    has its own from the board;
 # 3. clone the existing Devs/Monitors/Graffity monitor stub binary as
 #    Devs/Monitors/rtgboard -- the real P96 monitor stub binary is not
 #    redistributable (it's a licensed Village Tronic/iComp artifact), but
@@ -119,23 +121,18 @@ echo "==> generated $SETTINGS, $INFO and $SCREENMODE"
 #    the same reasoning amirfb's own install script uses for AmiRFBMon;
 # 4. drop in our from-scratch icon as Devs/Monitors/rtgboard.info;
 # 5. delete the Graffity monitor entries -- a driver-less Graffity
-#    monitor (no Graffity.card reference left once we've replaced the
-#    settings file) would be a needless variable, and leaving it also
-#    recreates the two-monitors-one-settings-file collision from (2).
+#    monitor would be a needless variable.
 "$XDFTOOL" "$OUT" \
     write "$CARD_SRC" Libs/Picasso96/rtgboard.card \
     + delete Devs/Picasso96Settings \
-    + write "$SETTINGS" Devs/Picasso96Settings \
     + read Devs/Monitors/Graffity "$GRAFFITY_STUB" \
     + write "$GRAFFITY_STUB" Devs/Monitors/rtgboard \
     + write "$INFO" Devs/Monitors/rtgboard.info \
     + delete Devs/Monitors/Graffity \
     + delete Devs/Monitors/Graffity.info \
     + write "$SCREENMODE" Prefs/Env-Archive/Sys/ScreenMode.prefs
-echo "==> wrote rtgboard.card, Picasso96Settings, Devs/Monitors/rtgboard{,.info},"
-echo "==> ScreenMode.prefs (steers Workbench onto the 16-bit mode; native"
-echo "==> modes become the board's 8-bit mode, FakeNativeModes=Yes in the icon);"
-echo "==> removed Graffity monitor"
+echo "==> wrote rtgboard.card, Devs/Monitors/rtgboard{,.info} and ScreenMode.prefs"
+echo "==> (Workbench's mode); removed the Graffity monitor and its settings"
 
 # --- Verify positively. Absence of complaint is never success on this
 # platform: read every changed path back and check concrete evidence. ---
@@ -150,7 +147,6 @@ echo "$DEVS_LISTING"
 
 for pair in \
     "Libs/Picasso96/rtgboard.card:$PICASSO96_LISTING" \
-    "Devs/Picasso96Settings:$DEVS_LISTING" \
     "Devs/Monitors/rtgboard:$MONITORS_LISTING" \
     "Devs/Monitors/rtgboard.info:$MONITORS_LISTING"
 do
@@ -172,7 +168,11 @@ if echo "$MONITORS_LISTING" | grep -qi "Graffity"; then
     echo "error: Graffity monitor entries still present under Devs/Monitors" >&2
     exit 1
 fi
-echo "==>   confirmed: no Graffity monitor entries remain under Devs/Monitors"
+if echo "$DEVS_LISTING" | grep -q "Picasso96Settings"; then
+    echo "error: Devs/Picasso96Settings is still there" >&2
+    exit 1
+fi
+echo "==>   confirmed: no Graffity monitor and no settings file remain"
 
 # The monitor stub deserves more than a listing grep ("rtgboard" in the
 # listing also matches rtgboard.info, so the grep above can't tell a
@@ -195,22 +195,6 @@ if ! cmp -s "$CARD_SRC" "$READBACK_CARD"; then
     exit 1
 fi
 echo "==>   confirmed: read-back rtgboard.card is byte-identical to $CARD_SRC"
-
-# Settings file: read back and check the FORM....P96S IFF magic.
-READBACK_SETTINGS="$TMP/Picasso96Settings.readback"
-"$XDFTOOL" -r "$OUT" read Devs/Picasso96Settings "$READBACK_SETTINGS" >/dev/null
-MAGIC_FORM=$(od -An -c -N 4 "$READBACK_SETTINGS" | tr -s ' ')
-MAGIC_TYPE=$(od -An -c -j 8 -N 4 "$READBACK_SETTINGS" | tr -s ' ')
-SETTINGS_SIZE=$(wc -c < "$READBACK_SETTINGS" | tr -d ' ')
-if [ "$(od -An -t x1 -N 4 "$READBACK_SETTINGS" | tr -d ' \n')" != "464f524d" ]; then
-    echo "error: read-back Picasso96Settings does not start with 'FORM' (magic: $MAGIC_FORM)" >&2
-    exit 1
-fi
-if [ "$(od -An -t x1 -j 8 -N 4 "$READBACK_SETTINGS" | tr -d ' \n')" != "50393653" ]; then
-    echo "error: read-back Picasso96Settings is not IFF type 'P96S' (type: $MAGIC_TYPE)" >&2
-    exit 1
-fi
-echo "==>   confirmed: Picasso96Settings starts with FORM....P96S ($SETTINGS_SIZE bytes)"
 
 # ScreenMode.prefs: read back and byte-compare against what we generated.
 READBACK_SCREENMODE="$TMP/ScreenMode.prefs.readback"

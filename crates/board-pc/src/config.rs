@@ -6,6 +6,7 @@
 use alloc::vec::Vec;
 
 use board_cpu::config::{flag, internal_disks, is_text, iso, settings, ISO};
+use board_cpu::picture::Turn;
 
 use crate::{limine, say, warn};
 
@@ -24,6 +25,10 @@ pub struct Config {
     pub iso: Option<&'static str>,
     /// The last one named, also with `iso = no` after it: the Kickstart can still come from it.
     pub cd: &'static str,
+    /// `rtgboard = no`: the guest does not get the graphics board.
+    pub rtgboard: bool,
+    /// `rotate = 90`, `180` or `270`: the picture is turned clockwise.
+    pub rotate: Turn,
 }
 
 impl Config {
@@ -36,6 +41,8 @@ impl Config {
             ram_board: false,
             iso: Some(ISO),
             cd: ISO,
+            rtgboard: true,
+            rotate: Turn::None,
         };
         let Some(file) = limine::file("M68K.CFG") else {
             say!("M68K.CFG: not there, so all is as it comes");
@@ -71,6 +78,10 @@ impl Config {
                 "interrupts" if is("best") => c.old_cards = false,
                 "fast_ram" if is("board") => c.ram_board = true,
                 "fast_ram" if is("same") || is("same-address") => c.ram_board = false,
+                "rtgboard" if flag(value).is_some() => c.rtgboard = flag(value) == Some(true),
+                "rotate" if Turn::from_degrees(value).is_some() => {
+                    c.rotate = Turn::from_degrees(value).unwrap_or_default();
+                }
                 // As it always is.
                 "interactive" if flag(value) == Some(true) => {}
                 "usb" | "ps2" if is("guest") => {}
@@ -88,7 +99,8 @@ impl Config {
                 "pci" if is("prometheus") => {
                     warn!("    NOT done: the Amiga would have no driver for its disk");
                 }
-                "drivers" | "interrupts" | "fast_ram" | "interactive" | "pci" | "disk_from" => {
+                "drivers" | "interrupts" | "fast_ram" | "interactive" | "pci" | "disk_from"
+                | "rtgboard" | "rotate" => {
                     warn!("    NOT understood, so left as it was");
                 }
                 _ => warn!("    NOT done: there is no such setting"),

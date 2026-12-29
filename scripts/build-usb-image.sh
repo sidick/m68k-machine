@@ -109,7 +109,7 @@ END
 export MTOOLS_SKIP_CHECK=1
 FAT="$OUT@@1M"
 mformat -i "$FAT" -F -v M68K -T $(((MB - 1) * 2048)) -h 255 -s 63 ::
-mmd -i "$FAT" ::/EFI ::/EFI/BOOT ::/LICENSES
+mmd -i "$FAT" ::/EFI ::/EFI/BOOT ::/LICENSES ::/RTGBOARD
 put() { mcopy -i "$FAT" "$1" "::/$2"; }
 x64="$BUILD/x86_64-unknown-uefi/release/board-qemu-q35.efi"
 [ -z "${LIMINE:-}" ] || x64="$LIMINE_DIR/BOOTX64.EFI"
@@ -126,6 +126,10 @@ put "$BUILD/x86_64-unknown-none/release/board-pc" BOARD-PC
 put "$TMP/M68K.CFG" M68K.CFG
 put "$TMP/VERSION.TXT" VERSION.TXT
 put vm/README-USB.TXT README.TXT
+# For the user's own Picasso96: the graphics board's driver, and the icon that starts it.
+put m68k/rtgboard-card/rtgboard.card RTGBOARD/rtgboard.card
+python3 tools/rtgboard/make_monitor_info.py "$TMP/rtgboard.info" >/dev/null
+put "$TMP/rtgboard.info" RTGBOARD/rtgboard.info
 put vm/NOTICE.TXT LICENSES/NOTICE.TXT
 put assets/aros/LICENSE LICENSES/LICENSE-AROS.TXT
 put LICENSE-MIT LICENSES/LICENSE-MIT.TXT

@@ -116,6 +116,26 @@ Install:
    a message about a missing CPU library.
 10. Turn the computer off, and put "iso = no" into M68K.CFG.
 
+A larger desktop
+----------------
+AmigaOS starts with the picture of an Amiga's own chips, in the middle of the
+screen. The machine has a graphics board too, for the display's full size and up to
+16 million colours. AmigaOS needs Picasso96 for it, which is not on this
+stick. The free 2.1b from Aminet and the newer 3.6.2 both work. With Picasso96
+installed (for any card, as this one is not in its list):
+
+1. Copy rtgboard.card from this stick's RTGBOARD drawer to LIBS:Picasso96.
+2. In DEVS:Monitors, copy the monitor that Picasso96 has installed, as rtgboard.
+   In a Shell, if yours is named PicassoIV:
+       Copy DEVS:Monitors/PicassoIV DEVS:Monitors/rtgboard
+3. Copy rtgboard.info from RTGBOARD to DEVS:Monitors, and restart.
+4. Choose one of the rtgboard modes in the ScreenMode preferences.
+
+Programs that open a screen of the old chips' still show it: the display changes
+over and back by itself.
+
+If the picture lies on its side, as on some small laptops, see "rotate" in M68K.CFG.
+
 Floppy disks
 ------------
 There is no floppy drive here, but AmigaOS 3.2 and later can use the image of a

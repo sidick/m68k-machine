@@ -3,65 +3,84 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
-use machine_core::render::Renderer;
+use board_cpu::picture::{self, Buffers, Panel, Picture, Rect, Turn};
+use machine_core::display::{MAX_HEIGHT, MAX_WIDTH};
 use machine_core::MachineBus;
 
 use crate::{console, limine, say};
 
 pub struct Screen {
-    fb: &'static limine::Framebuffer,
-    picture: Vec<u32>,
-    line: Vec<u32>,
-    factor: usize,
+    panel: &'static limine::Framebuffer,
+    picture: Picture,
+    canvas: Vec<u32>,
+    rows: Vec<u32>,
+    out: Vec<u32>,
+}
+
+impl Panel for &'static limine::Framebuffer {
+    type Pixel = u32;
+
+    fn blank(&mut self, rect: Rect) {
+        (rect.y..rect.y + rect.h).for_each(|y| self.fill(rect.x, y, rect.w, 0));
+    }
+
+    fn put(&mut self, rect: Rect, pixels: &[u32]) {
+        for (y, line) in (rect.y..).zip(pixels.chunks(rect.w)) {
+            limine::Framebuffer::put(self, rect.x, y, line);
+        }
+    }
+}
+
+/// The display's size in pixels, if there is one that this board can draw on.
+pub fn size() -> Option<(usize, usize)> {
+    let fb = limine::framebuffer().filter(|fb| fb.usable())?;
+    Some((fb.width as usize, fb.height as usize))
 }
 
 impl Screen {
-    pub fn open() -> Option<Screen> {
-        let Some(fb) = limine::framebuffer() else {
+    pub fn open(rotate: Turn) -> Option<Screen> {
+        let Some(panel) = limine::framebuffer() else {
             say!("display: the boot loader found none");
             return None;
         };
-        if !fb.usable() {
+        let Some(size) = size() else {
             say!(
                 "display: NOT used, as its {} bits per pixel are in another order",
-                fb.bpp
+                panel.bpp
             );
             return None;
-        }
-        let (width, height) = (fb.width as usize, fb.height as usize);
-        // Whole factors only, as on the other boards.
-        let factor = (width / MAX_WIDTH).min(height / MAX_HEIGHT).max(1);
-        say!("display: {width}x{height}, canvas {MAX_WIDTH}x{MAX_HEIGHT} at {factor}x");
-        let screen = Screen {
-            fb,
-            picture: vec![0; MAX_WIDTH * MAX_HEIGHT],
-            line: vec![0; (MAX_WIDTH * factor).min(width)],
-            factor,
         };
+        let strip = picture::strip_size(size);
+        let screen = Screen {
+            panel,
+            picture: Picture::new(size, rotate),
+            canvas: vec![0; picture::CANVAS],
+            rows: vec![0; strip],
+            out: vec![0; strip],
+        };
+        screen.tell();
         console::hide();
-        (0..height).for_each(|y| fb.fill(0, y, width, 0));
         Some(screen)
     }
 
-    pub fn show(&mut self, bus: &MachineBus) {
-        let Some(mut canvas) = Framebuffer::new(&mut self.picture, MAX_WIDTH, MAX_HEIGHT) else {
-            return;
+    fn tell(&self) {
+        let (width, height) = (self.panel.width, self.panel.height);
+        let (what, (w, h)) = match self.picture.board() {
+            Some(size) => ("graphics board", size),
+            None => ("canvas", (MAX_WIDTH, MAX_HEIGHT)),
         };
-        Renderer::new().render(&bus.chipset, bus.chip_ram(), &mut canvas);
-        let (width, height) = (self.fb.width as usize, self.fb.height as usize);
-        let left = (width - self.line.len()) / 2;
-        let lines = (MAX_HEIGHT * self.factor).min(height);
-        let top = (height - lines) / 2;
-        let mut line = core::mem::take(&mut self.line);
-        for (n, row) in self.picture.as_chunks::<MAX_WIDTH>().0.iter().enumerate() {
-            for (group, pixel) in line.chunks_mut(self.factor).zip(row) {
-                group.fill(*pixel);
-            }
-            for y in n * self.factor..((n + 1) * self.factor).min(lines) {
-                self.fb.put(left, top + y, &line);
-            }
+        let factor = self.picture.view().factor();
+        say!("display: {width}x{height}, {what} {w}x{h} at {factor}x");
+    }
+
+    pub fn show(&mut self, bus: &mut MachineBus) {
+        let mut buffers = Buffers {
+            canvas: &mut self.canvas,
+            rows: &mut self.rows,
+            out: &mut self.out,
+        };
+        if self.picture.show(bus, &mut self.panel, &mut buffers) {
+            self.tell();
         }
-        self.line = line;
     }
 }
