@@ -184,12 +184,14 @@ A switch is slower here because the real library does it: about 4,900 PowerPC in
 
 `scripts/warpos-programs.sh` fetches them and makes the images, and `real_rom.rs` runs them in `fixed`. Seconds in `max`, one run each:
 
-| | here | volamos |
-|---|---|---|
-| bzip2 0.9.5d, 1.5 MB of text | 2.7 | 9.9 |
-| the same program for the 68k | 6.0 | 31.8 |
-| bzip2 1.0.0, the same text | 1.5 | 5.5 |
-| `cjpeg`, 640x480, floating point | 0.5 | 2.0 |
+| | here | volamos | volamos `--jit` |
+|---|---|---|---|
+| bzip2 0.9.5d, 1.5 MB of text | 2.7 | 9.9 | 10.1 |
+| the same program for the 68k | 6.0 | 31.8 | 2.7 |
+| bzip2 1.0.0, the same text | 1.5 | 5.5 | |
+| `cjpeg`, 640x480, floating point | 0.5 | 2.0 | |
+
+`--jit` is m68k-rs' translator, and for 68k code only. `m68k-vp` and `ppc-vp` both interpret.
 
 They found no fault in the PowerPC, but one in `pktport`'s handler (`pktport-protocol.md`, "Handler faults").
 
