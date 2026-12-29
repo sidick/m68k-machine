@@ -25,6 +25,8 @@ const VERSION: u32 = 0xEE68_0000;
 /// How long a turn is while the 68k has work too: a third of a raster line, so that device
 /// time keeps up.
 const TURN: Duration = Duration::from_micros(20);
+/// Room for what the library says in one turn of either processor.
+const LOG: usize = 4096;
 /// Instructions between two looks at the clock.
 const SLICE: u64 = 2048;
 
@@ -32,7 +34,8 @@ const SLICE: u64 = 2048;
 pub fn load(path: &std::path::Path) -> Result<PpcSide<'static>, String> {
     let rom = std::fs::read(path).map_err(|e| format!("--ppc-rom {}: {e}", path.display()))?;
     let size = rom.len();
-    PpcSide::new(vec![0; SHARED_BYTES].leak(), rom.leak())
+    let (shared, log) = (vec![0; SHARED_BYTES].leak(), vec![0; LOG].leak());
+    PpcSide::new(shared, rom.leak(), log)
         .ok_or_else(|| format!("--ppc-rom: {size} bytes, not 1 to {ROM_MAX}"))
 }
 

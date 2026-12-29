@@ -29,8 +29,6 @@ const FROM_PPC: u32 = 1 << 30;
 pub const LOG: u32 = 0x00BF_FF04;
 /// The most of one text.
 const LOG_LINE: usize = 256;
-/// What is kept until it is fetched. More is lost, which is said.
-const LOG_BYTES: usize = 4096;
 
 /// The version of Emu68 in the device tree, without which the library declines. It is that of
 /// the release its files are taken from (`scripts/fetch-powerpc-library.sh`).
@@ -43,14 +41,18 @@ pub struct PpcSide<'a> {
     to_ppc: bool,
     pub(crate) to_68k: bool,
     restart: bool,
-    log: [u8; LOG_BYTES],
+    log: &'a mut [u8],
     logged: usize,
     lost: bool,
 }
 
 impl<'a> PpcSide<'a> {
-    /// `None` if either does not fit where it belongs. `shared` is [`SHARED_BYTES`].
-    pub fn new(shared: &'a mut [u8], rom: &'a [u8]) -> Option<Self> {
+    /// `None` if `shared`, which is [`SHARED_BYTES`], or `rom` does not fit where it belongs. `log`
+    /// keeps text until it is fetched. More is lost, which is said.
+    ///
+    /// All of it is the caller's: a board puts its [`crate::MachineBus`] together on the
+    /// firmware's stack, with copies, and has no room there for a buffer in it.
+    pub fn new(shared: &'a mut [u8], rom: &'a [u8], log: &'a mut [u8]) -> Option<Self> {
         let fits = shared.len() == SHARED_BYTES && !rom.is_empty() && rom.len() <= ROM_MAX;
         fits.then_some(PpcSide {
             shared,
@@ -58,7 +60,7 @@ impl<'a> PpcSide<'a> {
             to_ppc: false,
             to_68k: false,
             restart: true,
-            log: [0; LOG_BYTES],
+            log,
             logged: 0,
             lost: false,
         })
@@ -172,10 +174,13 @@ mod tests {
     use crate::{chipset, cia, MachineBus, CHIP_RAM_SIZE, OPEN_BUS_BYTE};
     use std::vec;
 
+    const LOG_BYTES: usize = 1000;
+
     fn with_bus(rom: &[u8], test: impl FnOnce(&mut MachineBus)) {
         let mut chip = vec![0u8; CHIP_RAM_SIZE];
         let mut shared = vec![0u8; SHARED_BYTES];
-        let side = PpcSide::new(&mut shared, rom).unwrap();
+        let mut log = [0; LOG_BYTES];
+        let side = PpcSide::new(&mut shared, rom, &mut log).unwrap();
         let mut bus =
             MachineBus::new((&mut chip[..]).try_into().unwrap(), &[0; 4096]).with_ppc(side);
         test(&mut bus);
@@ -188,10 +193,10 @@ mod tests {
     #[test]
     fn only_what_fits_is_taken() {
         let mut shared = [0u8; SHARED_BYTES];
-        assert!(PpcSide::new(&mut shared, &[]).is_none());
-        assert!(PpcSide::new(&mut shared[1..], &[1]).is_none());
-        assert!(PpcSide::new(&mut shared, &vec![0; ROM_MAX + 1]).is_none());
-        assert!(PpcSide::new(&mut shared, &vec![0; ROM_MAX]).is_some());
+        assert!(PpcSide::new(&mut shared, &[], &mut []).is_none());
+        assert!(PpcSide::new(&mut shared[1..], &[1], &mut []).is_none());
+        assert!(PpcSide::new(&mut shared, &vec![0; ROM_MAX + 1], &mut []).is_none());
+        assert!(PpcSide::new(&mut shared, &vec![0; ROM_MAX], &mut []).is_some());
     }
 
     #[test]
