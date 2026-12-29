@@ -41,7 +41,7 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
   Re-run these after touching `machine-core`; `cargo test` does not
   cover the boards, and they have silently broken before.
 - m68k guest code (`m68k/*/`): built by the matching
-  `scripts/build-*.sh` (amiga-gcc + vasm at `/opt/amiga/bin`, NDK 3.2
+  `scripts/build-*.sh` (amiga-gcc + vasm at `/opt/amiga/bin`, vasm no newer than 2.0f: `scripts/lib/vasm.sh`; NDK 3.2
   headers at `~/src/amiga-gcc/projects/NDK3.2/Include_H`). Built
   binaries are committed (see each script's verification steps).
 - Test boot images: built by amibake

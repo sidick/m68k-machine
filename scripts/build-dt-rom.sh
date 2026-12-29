@@ -34,15 +34,7 @@ RES="$REPO_ROOT/m68k/devicetree-resource/devicetree.resource"
 OUT_DIR="$REPO_ROOT/assets/dt-rom"
 OUT="$OUT_DIR/dt-diagrom.bin"
 
-VASM="${VASM:-vasmm68k_mot}"
-if ! command -v "$VASM" >/dev/null 2>&1; then
-    if [ -x /opt/amiga/bin/vasmm68k_mot ]; then
-        VASM=/opt/amiga/bin/vasmm68k_mot
-    else
-        echo "error: vasmm68k_mot not found; set \$VASM" >&2
-        exit 1
-    fi
-fi
+. "$REPO_ROOT/scripts/lib/vasm.sh"
 [ -f "$RES" ] || { echo "error: $RES not found; run scripts/build-devicetree-resource.sh" >&2; exit 1; }
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/build-dt-rom.XXXXXX")"

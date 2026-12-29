@@ -17,8 +17,8 @@ There are two systems for it, and their names are easily swapped:
 | PowerUP (phase5) | `ppc.library` | ELF objects |
 
 - **WarpOS first**, because it is what PiStorm's Emu68 implements, and software that works there should work here.
-- **PowerUP later**, perhaps by `ppclibemu` (Aminet `util/libs/ppclibemu`), which puts `ppc.library` on top of WarpOS.
-  Its archive states no licence.
+- **PowerUP is open.** `ppclibemu` (Aminet `util/libs/ppclibemu`) puts `ppc.library` on top of WarpOS, but its author does not
+  allow it to be used in projects that use AI, such as this one. So it is not an option.
 - **OS4 Classic is not a goal.** It needs an MMU and the hardware of a real card.
 
 ## 2. What exists
@@ -48,7 +48,8 @@ PowerPC with a small kernel in it (tasks, semaphores, exceptions). They exchange
 memory and interrupt each other. It is MPL-2.0, with parts by Dennis van der Boon under MIT: read, never copied, and
 its built binaries may be run as they are.
 
-Emu68 26.0 of 2026-12-27, the release after 1.0.7, has the library with it, says its announcement. Not looked at yet.
+Emu68 26.0 of 2026-12-27, the release after 1.0.7, has both halves in it, as they are, from the same source (`ad05f6f`): in
+`Emu68-pistorm.gz` of `Emu68-pistorm.zip`. The one for a bare Raspberry Pi has the PowerPC's half only.
 
 ## 3. Direction: run Emu68's library as it is
 
