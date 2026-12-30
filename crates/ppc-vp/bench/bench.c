@@ -3,6 +3,7 @@
  * compare. The caller has set r1 and LR; there is nothing else here. */
 #include "coremark.h"
 
+#ifdef __PPC__ /* the 68k has crates/m68k-vp/bench/start.c instead */
 __asm__(".section .text.start,\"ax\"\n"
         "b bench_coremark\n"
         "b bench_sort\n"
@@ -10,6 +11,7 @@ __asm__(".section .text.start,\"ax\"\n"
         "b bench_mandelbrot\n"
         "b bench_vertices\n"
         ".text\n");
+#endif
 
 typedef unsigned int u32;
 

@@ -130,7 +130,7 @@ pub struct Args {
 
     /// Run hot code of the guest as native code (`docs/jit-plan.md`): only
     /// for `--cpu-core vp` at `--cpu-speed max` or with `--replay`, on an aarch64
-    /// host. `auto` does so at `max` wherever it can and `--direct-map` is on,
+    /// or x86-64 host. `auto` does so at `max` on aarch64 if `--direct-map` is on,
     /// which it is by default in a release build; `on` refuses to run where it cannot.
     #[arg(long, default_value = "auto")]
     pub jit: JitSwitch,

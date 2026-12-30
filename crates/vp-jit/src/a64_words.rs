@@ -85,7 +85,7 @@
     assert_eq!(one(|a| a.b(2)), 0x1400_0002, "b .+8");
     assert_eq!(one(|a| a.bl(2)), 0x9400_0002, "bl .+8");
     assert_eq!(one(|a| a.b_cond(cond::NE, 2)), 0x5400_0041, "b.ne .+8");
-    assert_eq!(one(|a| a.cbz(1, 2)), 0x3400_0041, "cbz w1, .+8");
+    assert_eq!(one(|a| { a.cbz(1, 2); }), 0x3400_0041, "cbz w1, .+8");
     assert_eq!(one(|a| a.cbnz(1, 2)), 0x3500_0041, "cbnz w1, .+8");
     assert_eq!(one(|a| a.b_negative(1, 2)), 0x37F8_0041, "tbnz w1, #31, .+8");
     assert_eq!(one(|a| a.br(1)), 0xD61F_0020, "br x1");

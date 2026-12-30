@@ -106,6 +106,6 @@ serde_json = "1"
 [lints.clippy]
 all = "warn"
 
-[target.'cfg(target_arch = "aarch64")'.dependencies]
+[target.'cfg(any(target_arch = "aarch64", target_arch = "x86_64"))'.dependencies]
 # Memory to run native code from, for `--jit on` (docs/jit-plan.md).
 vp-jit = { path = "../vp-jit", features = ["hosted"] }

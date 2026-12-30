@@ -14,8 +14,16 @@ jobs:
   # Native code can only run on the processor it is for (docs/jit-plan.md). Its fuzz compares it with the
   # interpreter, and wants a release build.
   jit:
-    name: jit (aarch64)
-    runs-on: ubuntu-24.04-arm
+    name: jit (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+          - arch: x86-64
+            runner: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 
@@ -34,6 +42,12 @@ jobs:
         run: |
           cargo test -p vp-jit --features hosted
           cargo test --release -p m68k-vp --features jit
+
+      # Nothing depends on the numbers: a shared machine's are only roughly right.
+      - name: how fast it is here
+        run: |
+          grep -m1 'model name' /proc/cpuinfo || true
+          cargo run --release -p m68k-vp --features jit --example bench
 
       # m68k-rs records a boot of AROS, and native code has to do the same, access by access.
       - name: native code replays a boot

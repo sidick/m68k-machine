@@ -51,6 +51,25 @@ def m68k(folder, instructions, addresses):
     return text
 
 
+def native_x64(folder, sections):
+    """Lines for each section, of bytes."""
+    source, made = os.path.join(folder, "a.s"), os.path.join(folder, "a.o")
+    with open(source, "w") as f:
+        for n, section in enumerate(sections):
+            f.write(f"s{n}:\n" + "".join(f".byte 0x{b}\n" for b in section))
+        f.write(f"s{len(sections)}:\n")
+    run("clang", "--target=x86_64-linux-gnu", "-c", source, "-o", made)
+    dump = shutil.which("llvm-objdump") or "/opt/homebrew/opt/llvm/bin/llvm-objdump"
+    lines = run(dump, "-d", "-M", "intel", "--no-show-raw-insn", made).splitlines()
+    text, at = [[] for _ in sections], 0
+    for line in lines:
+        if m := re.match(r"[0-9a-f]+ <s(\d+)>:", line):
+            at = int(m[1])
+        elif m := re.match(r"\s*[0-9a-f]+:\s+(.*)", line):
+            text[at].append(re.sub(r"\s*<.*>$", "", m[1]))
+    return text
+
+
 def native(folder, words):
     if not words:
         return []
@@ -75,10 +94,18 @@ def main():
     lines = [l.split()[1:] for l in sys.stdin if l.startswith("NATIVE ")]
     sources = [l[2:] for l in lines if l[0] == "68k"]
     places = [int(l[1], 16) for l in lines if l[0] == "68k"]
-    words = [w for l in lines if l[0] in ("begin", "code", "end") for w in l[1:]]
+    sections = [l[1:] for l in lines if l[0] in ("begin", "code", "end")]
+    words = [w for l in sections for w in l]
+    x64 = bool(words) and len(words[0]) == 2
     with tempfile.TemporaryDirectory() as folder:
-        source, code = m68k(folder, sources, places), native(folder, words)
-    at = n = 0
+        source = m68k(folder, sources, places)
+        if x64:
+            code = native_x64(folder, sections)
+        else:
+            code, at = native(folder, words), 0
+            code = [code[(at := at + len(s)) - len(s) : at] for s in sections]
+    n = 0
+    code = iter(code)
     for kind, *rest in lines:
         if kind == "block":
             print(f"\n=== {' '.join(rest)}")
@@ -90,9 +117,8 @@ def main():
         else:
             if kind != "code":
                 print(f"({kind})")
-            for text in code[at : at + len(rest)]:
+            for text in next(code):
                 print(f"        {text.expandtabs(8)}")
-            at += len(rest)
 
 
 main()

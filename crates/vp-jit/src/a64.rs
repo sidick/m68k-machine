@@ -92,6 +92,10 @@ impl<'a> Asm<'a> {
     pub fn fits(&self) -> bool {
         !self.failed
     }
+    /// Whether the flags that an op has set may be gone. Here only what is meant to changes them.
+    pub fn lost(&self) -> bool {
+        false
+    }
     pub fn rewind(&mut self, to: usize) {
         self.n = to;
     }
@@ -198,6 +202,10 @@ impl<'a> Asm<'a> {
     }
     pub fn tst(&mut self, r: R) {
         self.rrr(Rrr::Ands, ZR, r, r);
+    }
+    /// All 64 bits.
+    pub fn tstx(&mut self, r: R) {
+        self.emit(X64 | Rrr::Ands as u32 | r << 16 | r << 5 | ZR);
     }
     pub fn lsl(&mut self, d: R, n: R, sh: u32) {
         self.emit(0x5300_0000 | ((32 - sh) % 32) << 16 | (31 - sh % 32) << 10 | n << 5 | d);
@@ -330,10 +338,11 @@ impl<'a> Asm<'a> {
         let d = self.distance(self.n, to, 19);
         self.emit(0x5400_0000 | d << 5 | cond);
     }
-    /// If zero, or if not.
-    pub fn cbz(&mut self, r: R, to: usize) {
+    /// If zero, or if not. Returns where the branch is, for `aim`.
+    pub fn cbz(&mut self, r: R, to: usize) -> usize {
         let d = self.distance(self.n, to, 19);
         self.emit(0x3400_0000 | d << 5 | r);
+        self.n - 1
     }
     pub fn cbnz(&mut self, r: R, to: usize) {
         let d = self.distance(self.n, to, 19);

@@ -14,7 +14,7 @@ use std::vec::Vec;
 use std::{format, vec};
 
 mod fp;
-#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod jit;
 use fp::FpRegs;
 

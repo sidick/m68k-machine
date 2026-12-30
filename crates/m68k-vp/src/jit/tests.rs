@@ -64,7 +64,7 @@ impl Bus<'_> {
 
 /// `f` gets a core that translates a block the first time it sees it, and memory with a STOP at [`END`].
 fn with_core(f: impl FnOnce(&mut VpCore, &mut Bus)) {
-    let (mut storage, mut code) = (Storage::new(), HostedCode::new(1 << 20).unwrap());
+    let (mut storage, mut code) = (Storage::new(), HostedCode::new(1 << 22).unwrap());
     let mut tables = Box::new_uninit();
     let mut buf = std::vec![0u8; 0x10000];
     let mut core = storage.core();
