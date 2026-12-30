@@ -196,7 +196,7 @@ A switch is slower here because the real library does it: about 4,900 PowerPC in
 | bzip2 1.0.0, the same text | 1.5 | 5.5 | |
 | `cjpeg`, 640x480, floating point | 0.5 | 2.0 | |
 
-`--jit` is m68k-rs' translator, and for 68k code only. Both of our cores have one now: `--jit`, on by default on aarch64, and `--ppc-jit on` for the PowerPC.
+`--jit` is m68k-rs' translator, and for 68k code only. Both of our cores have one now: `--jit`, on by default, and `--ppc-jit on` for the PowerPC.
 `jit-plan.md` has what that gains, step 6: bzip2 0.9.5d in 0.8 to 1.0 s, 1.0.0 in 0.46. The programs' files, pictures and counts of instructions are the interpreter's.
 
 They found no fault in the PowerPC, but one in `pktport`'s handler (`pktport-protocol.md`, "Handler faults").

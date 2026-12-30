@@ -296,7 +296,7 @@ fn the_words_for_the_jit() {
         ("on", Some(Jit::On)),
         ("Yes", Some(Jit::On)),
         ("off", Some(Jit::Off)),
-        ("auto", Some(Jit::Off)),
+        ("auto", Some(Jit::default())),
         ("Check", Some(Jit::Check)),
         ("fast", None),
     ] {

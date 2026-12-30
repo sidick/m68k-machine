@@ -20,7 +20,7 @@
 | 1 — Blind boot | **Done** |
 | 2 — Visible Workbench | **Done** |
 | 3 — The m68k stack under emulation | **Exit met 2026-09-15**, in the hosted runner |
-| (unplanned) Speed work, own CPU core | **Done:** `m68k-vp` is the default core everywhere since 2026-12-23 (`cpu-core-c2.md`). A JIT for it runs in the hosted runner on aarch64, by default, and on x86-64 with `--jit on` and on all boards with `jit = on`, in QEMU so far (`jit-plan.md`, steps 1 to 5); a PC of our own is next. The PowerPC has one too, hosted, with `--ppc-jit on` (step 6) |
+| (unplanned) Speed work, own CPU core | **Done:** `m68k-vp` is the default core everywhere since 2026-12-23 (`cpu-core-c2.md`). A JIT for it is the default in the hosted runner and on all boards since 2026-12-30 (`jit-plan.md`, steps 1 to 5), measured on x86-64 in a VM; a PC of our own is next. The PowerPC has one too, hosted, with `--ppc-jit on` (step 6) |
 | 4 — Real hardware via KVM + AROS gate | **Under way.** All that QEMU can show is built: real PCIe, interrupts, and 68k drivers for disks, USB, network, sound and PS/2. What needs physical machines (KVM on Linux, VFIO, the period-card rig, Rock 5B numbers) has not started |
 | 5 — Standalone machine | **Prepared, in QEMU:** one USB stick image for PCs with UEFI or only a BIOS and for ARM64 with UEFI (`usb-image.md`), which starts AROS, or AmigaOS with the user's files. It has not been on a real machine |
 | 6 — Comfort and depth | Some items done early (host-side filesystems, sound by a driver of AmigaPorts'), the rest untouched |

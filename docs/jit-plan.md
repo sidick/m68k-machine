@@ -1,6 +1,6 @@
 # A JIT for `m68k-vp` and `ppc-vp`: plan
 
-**Status:** accepted 2026-12-29 with the defaults of section 10. Steps 1 to 3 are built: the hosted runner on aarch64 runs native code by default at `max` speed (section 7; `--jit off` for none). Step 4, x86-64, is built and there on request (`--jit on`). Step 5, the boards, is built and there on request (`jit = on` in `M68K.CFG`), tried in QEMU only. Step 6, the PowerPC, is built for the hosted runner and there on request (`--ppc-jit on`). A throwaway emitter was run against the real interpreter to get the
+**Status:** accepted 2026-12-29 with the defaults of section 10. Steps 1 to 3 are built: the hosted runner runs native code by default at `max` speed (section 7; `--jit off` for none). So do x86-64 (step 4) and the boards (step 5; `jit = off` in `M68K.CFG` for none) since 2026-12-30, when the owner took the numbers from a VM on a real x86-64 processor for the second gate. No real PC has run it yet. Step 6, the PowerPC, is built for the hosted runner and there on request (`--ppc-jit on`). A throwaway emitter was run against the real interpreter to get the
 numbers in section 3; it is not in the repository.
 **Relates to:** `cpu-core-proposal.md` §4.5-§4.8 (the earlier sketch, checked in section 9), `cpu-core-c2.md`,
 `ppc-vp.md`, `direct-mapping.md`, ADR 0006.
@@ -271,8 +271,8 @@ Calls from native code to the host's go through a register, as the two may be mo
 - **RAM behind a raw pointer** (built, step 1). RAM was a `&mut [u8]` inside `MachineBus`, and native code writing the same bytes through a raw
   pointer would have been undefined behaviour however well it is ordered. `machine-core`'s `ram.rs` keeps the address, and makes a reference for as long as one
   access takes. It reads as a slice, so no device changed. `MachineBus::lend_page` lends 4 KB of RAM or ROM; the hosted runner lends its direct map's.
-- **The switch:** `--jit auto|on|off|check` in the hosted runner, `jit =` in `M68K.CFG`, the same words; on the boards `auto` is off and the default until a real PC has run it. `auto` is on where
-  the host has an emitter and memory to run code from, and is the default in the hosted runner since step 3. There it also needs the direct map, without which
+- **The switch:** `--jit auto|on|off|check` in the hosted runner, `jit =` in `M68K.CFG`, the same words. `auto` is the default, and on where
+  the host has an emitter and memory to run code from; not with the backup core. In the hosted runner it also needs the direct map, without which
   each access would be a call. The `jit:` line reports blocks translated, calls and revalidations.
 - **A hostile guest** chooses 68k code, so it chooses which templates run and with which constants. It cannot choose
   a host jump target: indirect jumps go through a table only the translator writes. It cannot reach outside the pages
@@ -304,8 +304,8 @@ whole core).
 | 1 | **Built 2026-12-29.** Seams, no native code: RAM behind a raw pointer, pages lent by the bus, and their host addresses in the TLB, which the interpreter uses | harmless, and a little faster | every test and lockstep as before; CoreMark in the guest not below 786 by more than 2% | less than the direct map |
 | 2 | `vp-jit` with aarch64; `exec` callable through a thunk, hot counts, validity bytes with the longer epoch; lowering of the 70 shapes; chaining, side exits, calls; hosted macOS; `--jit on` | opt-in | **the gate**: CoreMark in the guest at 2,400 or more, and bzip2 of 1.5 MB in 1.9 s or less (5.7 now; what m68k-rs' JIT needs); fuzz and lockstep clean with ten seeded bugs caught, among them a remapped code page and an RTE with an interrupt waiting; real-ROM tests pass with it on. Under twice: stop | `ppc-vp` steps 1 and 2 together |
 | 3 | **Built 2026-12-30.** Coverage by a histogram of Kickstart and Workbench; device sites as calls; replay (not `fixed`: section 5.5); tuning | `auto` becomes the hosted default on aarch64 | all three test layers; no side exit among the ten most frequent in a Workbench session | the MMU |
-| 4 | **Built 2026-12-30**, measured on a server so far and not on a PC of our own. x86-64: its assembler, register choice, flags; Linux hosted | opt-in on x86-64 | **second gate**, on a real PC: 2.5 times the interpreter there, or stop and keep ARM | step 2 or more |
-| 5 | **Built 2026-12-30**, in QEMU only so far. Boards: executable memory for UEFI, `board-pc`, `board-qemu-virt`; `jit = check`; smoke tests | `jit =` in `M68K.CFG` | Kickstart to Workbench on each under QEMU with it on, the same picture; one real PC | the UEFI board's interrupts |
+| 4 | **Built 2026-12-30**, measured on servers, one of them the owner's, and not on a PC of our own. x86-64: its assembler, register choice, flags; Linux hosted | opt-in on x86-64, `auto` since the gate | **second gate**, on a real PC: 2.5 times the interpreter there, or stop and keep ARM. **Met** by the VM's 10 times, as the owner decided 2026-12-30 | step 2 or more |
+| 5 | **Built 2026-12-30**, run in QEMU and in a VM on a real processor. Boards: executable memory for UEFI, `board-pc`, `board-qemu-virt`; `jit = check`; smoke tests | `jit =` in `M68K.CFG`, `auto` since the gate | Kickstart to Workbench on each under QEMU with it on, the same picture; one real PC | the UEFI board's interrupts |
 | 6 | **Built 2026-12-30.** PowerPC lowering on the same back end, hosted | opt-in | `tests/fuzz.rs` through both tiers; the WarpOS programs' files unchanged; bzip2 for the PowerPC measured | step 2 |
 | 7 | If wanted: the store filter, blocks that go on past a branch, flags dead across blocks, the host's MMU on boards | | each by its own measurement | |
 
@@ -372,8 +372,7 @@ A boot alone is no measure: most of it is waiting for timers.
 | the development Mac, aarch64: CoreMark | 865 | 9,705 | 11.2 times |
 | GitHub's aarch64 runner, Linux: CoreMark | 826 | 7,909 | 9.6 times |
 
-- **The gate asks for 2.5 times on a real PC.** This is a real processor, but a large and shared one, and flat memory has no devices. The LattePanda (question 5) decides, and `auto`
-  leaves the JIT off on x86-64 until it has. A program that is all 68k floating point is slower than with the interpreter, by 18 to 22% on x86-64 and 3 to 8% on aarch64: each such
+- **The gate asks for 2.5 times on a real PC.** This is a real processor, but a large and shared one, and flat memory has no devices. So this did not decide it; the VM below did. A program that is all 68k floating point is slower than with the interpreter, by 18 to 22% on x86-64 and 3 to 8% on aarch64: each such
   instruction is a call.
 - **The port** is an assembler (`vp-jit/src/x64.rs`) and `on_x64.rs`, which finds pages, does arithmetic with flags and goes from block to block. What an op means stayed in
   `lower.rs`, for both hosts. aarch64's code did not change: 10,274 blocks of a session, before and after, but for the numbers of blocks and ops.
@@ -395,7 +394,7 @@ A boot alone is no measure: most of it is waiting for timers.
 | `board-pc`, from UEFI | 205 | 1,931 (10) | |
 
 - **About 10 times the interpreter**, by the two runs that are long enough to be good, 5 seconds each. The others with native code last 4 to 600 ms and are rough. The gate of step 4 asks for 2.5 on a real PC. This is a real processor
-  without a real PC's firmware and cards, so whether it counts is the owner's to say.
+  without a real PC's firmware and cards. The owner took it for the gate (2026-12-30), and `auto` is on since.
 - **`check` found none of 11,900 blocks wrong** in 190,000 tries, and Workbench's picture is the same, every pixel, in all the ways to start.
 - With `check` CoreMark can come out low: its blocks are tried while it runs, and 10 iterations are some milliseconds.
 
@@ -416,7 +415,8 @@ A boot alone is no measure: most of it is waiting for timers.
   filled in place. In a release build the largest of the JIT's was 8 KB.
 - **Bugs planted:** NEG that does not negate and a wrong branch condition, each reported by `check` (NEG's on both architectures; the wrong branch still broke the boot, as `check` does not see all of
   what a block can do); calls by the host's convention and not System V's, a crash; no cache maintenance, a crash on a real ARM processor.
-- **Not done:** a real PC, which is the exit that is open. So `auto` stays off on the boards.
+- **Not done:** a real PC. `auto` is on without it since 2026-12-30. With no `jit` line in any of them, 16 runs of the scripts for QEMU's
+  PCs passed that day: disks on SATA, NVMe and USB, network, sound, PS/2, the clock, a CD, the image on a stick from UEFI and BIOS. So did the 83 real-ROM tests as an x86-64 program (Rosetta).
 
 **Step 6, measured** (2026-12-30, the development Mac). `ppc-vp.md` has how it works and the speed in flat memory: 4.8 to 8.4 times the interpreter. WarpOS programs in the hosted runner at
 `max`, in seconds by the host's clock, `--ppc-jit off` and `on` in turn, twice:
@@ -432,7 +432,7 @@ A boot alone is no measure: most of it is waiting for timers.
   instructions of the PowerPC's with it as without, 96% of them native. The pictures of PPCjpeg and AThrust are the same too.
 - **What is shared** with the 68k is `vp-jit`: both assemblers, which got floating point for this, and the memory for code. The lowering is of its own, as section 5.2 says. So are the tables of blocks and links, some 200 lines
   that are much like `m68k-vp`'s and could move to `vp-jit`.
-- **Not done:** boards, as the PowerPC does not run there; x86-64 by default or measured on a PC; an `auto`.
+- **Not done:** boards, as the PowerPC does not run there; measured on a PC; an `auto`: it is there on request on every host.
 
 How a lent page is taken back: each memory map has a number (`map_generation`) that no other has or had, on any machine. The core compares it whenever it comes
 back from the bus, and at the start of a run, and forgets its pages when it is another. Tests cover a map that changes between two
@@ -477,7 +477,7 @@ instructions, a second bus, and ROM; they fail without the comparison, and Miri 
 | 4 | Raw pointers to guest RAM in `machine-core` | yes, in one small module |
 | 5 | Which x86-64 PC measures step 4 | Linux hosted on whichever is at hand; the LattePanda (m3-7Y30) is the weakest and so the honest one |
 | 6 | x86-64 instructions beyond the baseline (`movbe`, BMI) | used when CPUID has them, never required |
-| 7 | `auto` as the default once gates pass | yes: hosted after step 3, boards after step 5 |
+| 7 | `auto` as the default once gates pass | yes: hosted on aarch64 after step 3, x86-64 and the boards after step 5 (done) |
 | 8 | The PowerPC after the 68k is on both hosts, hosted only | yes; it could also wait for step 4 of `powerpc-library-notes.md` |
 | 9 | An ARM board | waits; aarch64 UEFI under QEMU keeps the path alive |
 

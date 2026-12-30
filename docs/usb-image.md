@@ -86,8 +86,8 @@ it. `rotate = 90`, `180` or `270` turns the picture clockwise, for a panel that 
 
 ## Native code
 
-`jit = on` in `M68K.CFG` turns the Amiga's hot code into the computer's own (`docs/jit-plan.md`), on both boards. It is off without the line, as no real
-computer has run it. `jit = check` also tries each block out against the interpreter first, and leaves one that differs to the interpreter: for the first start on a new
+The Amiga's hot code is turned into the computer's own (`docs/jit-plan.md`), on both boards, by default since 2026-12-30. A real x86-64 processor has run it, in a VM, and no real PC yet: if
+something goes wrong, `jit = off` in `M68K.CFG` leaves all to the interpreter. `jit = check` also tries each block out against the interpreter first, and leaves one that differs to the interpreter: for the first start on a new
 computer. The serial log gets a line now and then, with `NONE WRONG` or with how many were and where the first is. If the computer does not let such code run, there is a line that
 says why, and the Amiga runs without. With the backup core (`m68k-rs`) there is none.
 
