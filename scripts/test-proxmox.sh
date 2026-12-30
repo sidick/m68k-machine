@@ -49,7 +49,7 @@ vm set "sata0=$DISKS:0,import-from=$UPLOAD:import/$NAME" boot=order=sata0 bios=$
 
 STARTED=yes
 vm start
-python3 tools/proxmox.py serial "$TIMEOUT" >"$TMP/serial.log" 2>&1 &
+python3 tools/proxmox.py serial $((TIMEOUT + 90)) >"$TMP/serial.log" 2>&1 &
 SERIAL=$!
 says() { grep -qa "$1" "$TMP/serial.log"; }
 END_AT=$((SECONDS + TIMEOUT))
@@ -89,6 +89,7 @@ done
 frames() { grep -ca "progress: frame" "$TMP/serial.log" || true; }
 before=$(frames)
 for _ in $(seq 10); do [ "$(frames)" -gt $((before + 1)) ] && break; sleep 1; done
+kill -0 "$SERIAL" 2>/dev/null || fail "the connection to the serial port ended"
 [ "$(frames)" -gt $((before + 1)) ] || fail "the board stopped after CPUBench"
 ! stopped || fail "the board stopped after CPUBench"
 score="$(tr -d '\r' <"$TMP/serial.log" | sed -n 's/.*CPUBENCH coremark //p' | tail -1)"

@@ -247,7 +247,7 @@ def vnc(server, port):
         client, _ = listener.accept()
         try:
             client.sendall(stream.receive())  # it may have come with the answer
-            while True:
+            while not stream.closed:
                 ready = select.select([client, stream.tls], [], [])[0]
                 if client in ready:
                     data = client.recv(65536)
@@ -276,6 +276,8 @@ def serial(server, seconds):
             if select.select([stream.tls], [], [], 1)[0]:
                 sys.stdout.buffer.write(stream.receive())
                 sys.stdout.buffer.flush()
+                if stream.closed:
+                    raise EOFError
     except EOFError:
         print("\n[the connection ended]", file=sys.stderr)
 
