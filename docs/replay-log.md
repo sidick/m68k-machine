@@ -60,6 +60,11 @@ instructions of a 500-frame Kickstart boot. The player lends its RAM and ROM a p
 pages back whenever that or its bus' memory map changes. Not covered: how native code goes on after a device, which the fuzz of
 `m68k-vp` covers with pages that are not lent.
 
+**A divergence that is none.** This runs the code that `max` runs, which does not work out flags that a later instruction of the block
+overwrites (`cpu-core-c2.md`). If an access error comes between the two, the SR in its frame has old flags, and the log's has not: then the RAM
+digest differs, or a register that a handler loads the SR into. No recording so far has such an access error. `--jit off` replays with every flag exact, and
+tells the two apart.
+
 ## The `Bus`-seam decision, and why it's the right one for this milestone
 
 `docs/cpu-core-trait.md`'s "How §5.3's replay log maps onto the trait"
