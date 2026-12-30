@@ -12,9 +12,9 @@ use core::mem::offset_of;
 
 use vp_jit::a64::{cond, Asm, Rr, Rrr, Width, R, SP, ZR};
 
-use super::{Block, Context, CpuState, Jump, Stubs, JUMP_BITS, LEFT, SIDE, SLOW};
+use super::{Block, Context, CpuState, Jump, Stubs, FIXED, JUMP_BITS};
 use crate::ir::*;
-use crate::mmu::{NativeEntry, NATIVE_BITS};
+use crate::mmu::{fixed_slot, NativeEntry, FIXED_PAGES, NATIVE_BITS};
 
 // D0-D7 and A0-A7 are w0-w15.
 const A7: R = 15;
@@ -73,9 +73,12 @@ struct Miss {
     retry: usize,
     addr: R,
     what: u32,
-    pc: u32,
-    /// Instructions of the block from this one on.
-    unrun: u32,
+    /// The instruction, for the interpreter, and how many of the block follow it.
+    op: u32,
+    after: u32,
+    /// Where they go on, and what they take the host's flags for.
+    resume: usize,
+    host: Option<Host>,
 }
 
 /// [`Miss::what`] for no access: the instruction is the interpreter's this time.
@@ -89,6 +92,8 @@ pub(super) struct Made {
     pub(super) end: usize,
     /// Of the source.
     pub(super) bytes: u32,
+    /// Instructions.
+    pub(super) count: u32,
     /// How many ops of the interpreter's there are now.
     pub(super) ops: usize,
     /// Three words that leave, and for where.
@@ -105,6 +110,7 @@ impl Default for Made {
             head: 0,
             end: 0,
             bytes: 0,
+            count: 0,
             ops: 0,
             exits: [None; 2],
             starts: [0; MAX_OPS + 1],
@@ -120,6 +126,8 @@ struct Lower<'a, 'w> {
     mapped: bool,
     page: u32,
     head: usize,
+    /// A register that has just been given an address, and that. [`Self::page_of`] takes it.
+    known: Option<(R, u32)>,
     /// What the host's flags have of the guest's.
     host: Option<Host>,
     misses: [Miss; MAX_MISSES],
@@ -220,24 +228,28 @@ pub(super) fn block(
         mapped,
         page: pc & !0xFFF,
         head: 0,
+        known: None,
         host: None,
         misses: [Miss {
             site: 0,
             retry: 0,
             addr: 0,
             what: 0,
-            pc: 0,
-            unrun: 0,
+            op: 0,
+            after: 0,
+            resume: 0,
+            host: None,
         }; MAX_MISSES],
         n: 0,
         pc,
         unrun: count,
         exits: [None; 2],
     };
+    // It does not fit in the budget.
+    l.a.addi(BUDGET, BUDGET, count);
     l.a.movi2(T1, pc);
     l.a.b(stubs.leave);
     l.head = l.a.at();
-    l.a.b_negative(BUDGET, l.head - 3);
     let valid = field(offset_of!(Context, valid)) + number as u32;
     if valid < 4096 {
         l.a.load(Width::B, T0, CONTEXT, valid);
@@ -246,7 +258,8 @@ pub(super) fn block(
         l.a.load(Width::B, T0, T0, valid & 4095);
     }
     l.a.cbz(T0, l.head - 3);
-    l.a.subi(BUDGET, BUDGET, count);
+    l.a.subsi(BUDGET, BUDGET, count);
+    l.a.b_cond(cond::MI, l.head - 4);
 
     let mut starts = [0; MAX_OPS + 1];
     let mut done_so_far = 0;
@@ -269,6 +282,17 @@ pub(super) fn block(
             room.copy_from_slice(these);
             l.call(n_ops as u32, these.len() as u32);
             n_ops += these.len();
+        } else if l.n > misses {
+            // The interpreter does it whenever an access is to no plain memory.
+            let Some(room) = ops.get_mut(n_ops) else {
+                return Made::default();
+            };
+            *room = *i;
+            let (resume, host, after) = (l.a.at(), l.host, l.unrun - 1);
+            for m in l.misses.iter_mut().take(l.n).skip(misses) {
+                (m.op, m.after, m.resume, m.host) = (n_ops as u32, after, resume, host);
+            }
+            n_ops += 1;
         }
         l.unrun -= 1;
     }
@@ -285,6 +309,7 @@ pub(super) fn block(
         head: l.head,
         end: l.a.at(),
         bytes: last.next_pc().wrapping_sub(pc),
+        count,
         ops: n_ops,
         exits: l.exits,
         starts,
@@ -298,7 +323,35 @@ impl Lower<'_, '_> {
     /// Find the page of the `last + 1` bytes at `addr`: T2 plus `addr` is the host's address of them. Loses T0 to T3.
     fn page_of(&mut self, addr: R, last: u32, write: bool) {
         let retry = self.a.at();
+        let known = self
+            .known
+            .take()
+            .filter(|&(r, at)| r == addr && (at & 0xFFF) + last <= 0xFFF);
         let a = &mut self.a;
+        if let Some((_, at)) = known {
+            let entry = (fixed_slot(at) * size_of::<NativeEntry>()) as u32;
+            let tag = if write {
+                offset_of!(NativeEntry, write)
+            } else {
+                offset_of!(NativeEntry, read)
+            };
+            a.load(Width::W, T2, TLB, entry + field(tag));
+            let page = at & !0xFFF;
+            if page != 0 {
+                a.movi(T3, page);
+            }
+            a.rrr(Rrr::Subs, ZR, T2, if page == 0 { ZR } else { T3 });
+            let site = a.at();
+            a.b_cond(cond::NE, site);
+            a.load(
+                Width::X,
+                T2,
+                TLB,
+                entry + field(offset_of!(NativeEntry, offset)),
+            );
+            return self.miss(site, retry, addr, last << 1 | write as u32 | FIXED);
+        }
+        const FIRST: u32 = (FIXED_PAGES * size_of::<NativeEntry>()) as u32;
         a.ubfx(T0, addr, 12, NATIVE_BITS);
         a.addx_lsl(T0, TLB, T0, size_of::<NativeEntry>().trailing_zeros());
         let tag = if write {
@@ -306,7 +359,7 @@ impl Lower<'_, '_> {
         } else {
             offset_of!(NativeEntry, read)
         };
-        a.load(Width::W, T2, T0, field(tag));
+        a.load(Width::W, T2, T0, FIRST + field(tag));
         let mut end = addr;
         if last != 0 {
             a.addi(T3, addr, last);
@@ -316,7 +369,12 @@ impl Lower<'_, '_> {
         a.rrr(Rrr::Subs, ZR, T2, T3);
         let site = a.at();
         a.b_cond(cond::NE, site);
-        a.load(Width::X, T2, T0, field(offset_of!(NativeEntry, offset)));
+        a.load(
+            Width::X,
+            T2,
+            T0,
+            FIRST + field(offset_of!(NativeEntry, offset)),
+        );
         self.miss(site, retry, addr, last << 1 | write as u32);
     }
 
@@ -328,8 +386,10 @@ impl Lower<'_, '_> {
                 retry,
                 addr,
                 what,
-                pc: self.pc,
-                unrun: self.unrun,
+                op: 0,
+                after: 0,
+                resume: 0,
+                host: None,
             };
         }
         self.n += 1;
@@ -342,11 +402,14 @@ impl Lower<'_, '_> {
         self.miss(site, site, ZR, LEAVE);
     }
 
-    /// What follows the block: for each access, how to find its page, or to leave.
+    /// What follows the block: for each access, how to find its page. If there is none to be had, as for a device's, the
+    /// interpreter does the instruction.
     fn cold(&mut self) {
         if self.n > MAX_MISSES {
             return self.a.fail();
         }
+        // The last such instruction, and where the call for it is.
+        let mut called = (u32::MAX, 0);
         for m in &self.misses[..self.n] {
             let a = &mut self.a;
             a.aim(m.site, a.at());
@@ -356,9 +419,27 @@ impl Lower<'_, '_> {
                 a.bl(self.stubs.miss);
                 a.cbnz(T0, m.retry);
             }
-            a.movi2(T1, m.pc);
-            a.movi(T0, m.unrun);
-            a.b(self.stubs.side);
+            if called.0 == m.op {
+                a.b(called.1);
+                continue;
+            }
+            called = (m.op, a.at());
+            a.movi(T1, m.op);
+            a.movi(T0, 1);
+            a.bl(self.stubs.call);
+            let over = a.at() + 3;
+            a.cbz(T0, over);
+            a.movi(T0, m.after);
+            a.b(self.stubs.done);
+            match m.host {
+                Some(Host::Sub) => {
+                    a.eor_bits(T0, FLAGS, 29, 1);
+                    a.write_flags(T0);
+                }
+                Some(_) => a.write_flags(FLAGS),
+                None => {}
+            }
+            a.b(m.resume);
         }
     }
 
@@ -412,6 +493,7 @@ impl Lower<'_, '_> {
     /// The register that has the address of a memory operand, which is `t` or a guest register, and what is still to
     /// be done to its base. Loses T0.
     fn ea(&mut self, ea: Ea, t: R) -> Lowered<(R, Step)> {
+        self.known = None;
         Ok(match ea {
             Ea::Ind(n) => (guest(n)?, Step::None),
             Ea::Post(n, step) => {
@@ -431,6 +513,7 @@ impl Lower<'_, '_> {
             }
             Ea::Abs(at) => {
                 self.a.movi(t, at);
+                self.known = Some((t, at));
                 (t, Step::None)
             }
             Ea::Idx {
@@ -676,6 +759,7 @@ impl Lower<'_, '_> {
     fn op(&mut self, i: &IrInstr) -> Lowered {
         // Most ops lose the host's flags, if only by looking for a page.
         let host = self.host.take();
+        self.known = None;
         match i.op {
             Op::Nop => self.host = host,
             Op::MovImm { dst, imm, fl } => {
@@ -995,6 +1079,7 @@ impl Lower<'_, '_> {
                     if skip != 0 {
                         self.a.addi(A, at, skip);
                         at = A;
+                        self.known = None;
                     }
                     self.read(V, at, size);
                     self.a.lsl(V, V, size.shift() + offset % 8);
@@ -1604,9 +1689,7 @@ pub(super) fn stubs(words: &mut [u32]) -> (Stubs, usize) {
     a.br(T0);
 
     s.leave = a.at();
-    a.movi(T0, LEFT);
-    let leave = a.at();
-    // T0: what to return, and T1: where the guest is.
+    // T1: where the guest is.
     a.load(Width::X, T2, CONTEXT, CPU);
     store_regs(&mut a, T2);
     store_flags(&mut a, T2);
@@ -1617,16 +1700,10 @@ pub(super) fn stubs(words: &mut [u32]) -> (Stubs, usize) {
         CONTEXT,
         field(offset_of!(Context, budget)),
     );
-    a.mov(0, T0);
     for (t, u) in SAVED.into_iter().rev() {
         a.pop_pairx(t, u);
     }
     a.ret();
-
-    s.side = a.at();
-    a.rrr(Rrr::Add, BUDGET, BUDGET, T0);
-    a.movi(T0, SIDE);
-    a.b(leave);
 
     s.done = a.at();
     a.rrr(Rrr::Add, BUDGET, BUDGET, T0);
@@ -1641,7 +1718,8 @@ pub(super) fn stubs(words: &mut [u32]) -> (Stubs, usize) {
     ] {
         let at = a.at();
         a.push_pairx(ZR, T3);
-        a.subi(BUDGET, BUDGET, SLOW);
+        a.load(Width::W, T2, CONTEXT, field(offset_of!(Context, slow)));
+        a.rrr(Rrr::Sub, BUDGET, BUDGET, T2);
         a.load(Width::X, T2, CONTEXT, CPU);
         store_regs(&mut a, T2);
         if flags {

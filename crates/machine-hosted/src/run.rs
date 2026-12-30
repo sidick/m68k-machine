@@ -1558,15 +1558,24 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             let mut cpu = <$core>::new();
             cpu.set_cpu_model(args.cpu);
             cpu.set_mmu(!args.no_mmu);
-            if args.jit == crate::cli::JitSwitch::On {
-                let started = if args.cpu_speed == CpuSpeed::Max {
-                    cpu.start_jit(args.show_native)
-                } else {
-                    Err("--jit on needs --cpu-speed max")
-                };
-                if let Err(reason) = started {
-                    return setup_error(console, reason.into());
+            let max = args.cpu_speed == CpuSpeed::Max;
+            match args.jit {
+                crate::cli::JitSwitch::On => {
+                    let started = if max || replay_active {
+                        cpu.start_jit(args.show_native)
+                    } else {
+                        Err("--jit on needs --cpu-speed max, or --replay")
+                    };
+                    if let Err(reason) = started {
+                        return setup_error(console, reason.into());
+                    }
                 }
+                // Without the direct map native code would have to ask for every access.
+                crate::cli::JitSwitch::Auto if max && bus.5.is_some() => {
+                    // Not worth a word where there is none: `report` has a line for it if there is.
+                    let _ = cpu.start_jit(args.show_native);
+                }
+                crate::cli::JitSwitch::Auto | crate::cli::JitSwitch::Off => {}
             }
             cpu.reset(&mut bus);
 
@@ -3062,9 +3071,29 @@ fn run_guest_replay<C: GuestCpu>(console: &mut Console, cpu: &mut C, bus: &mut B
         let mut hook_end = false;
         let mut hook_divergence = false;
 
+        // With a JIT, native code up to the next thing in the log, and one instruction by the interpreter whenever there is
+        // none, or something to do.
+        let mut most = FIXED_MODE_BATCH_CYCLES;
+        let player = bus.7.as_mut().expect("a player is attached");
+        let native = match player.quiet() {
+            Ok(quiet) => cpu.run_native_exactly(bus, quiet),
+            Err(_) => None, // found again, and reported, below
+        };
+        if let Some(r) = &native {
+            most = 1;
+            let player = bus.7.as_mut().expect("a player is attached");
+            player.skip(r.instructions);
+            total_instructions += u64::from(r.instructions);
+        }
+        let ended = native.filter(|r| r.exit != GuestExit::BudgetExhausted);
+
         let hook_instructions_before = total_instructions;
-        let result =
-            cpu.run_for_cycles_with_hook(bus, FIXED_MODE_BATCH_CYCLES, |cpu, bus, _cycles| {
+        let result = match ended {
+            Some(r) => crate::cpu::GuestBatchResult {
+                instructions: 0,
+                ..r
+            },
+            None => cpu.run_for_cycles_with_hook(bus, most, |cpu, bus, _cycles| {
                 let effects = {
                     let player = bus
                         .7
@@ -3109,7 +3138,8 @@ fn run_guest_replay<C: GuestCpu>(console: &mut Console, cpu: &mut C, bus: &mut B
                     return HookControl::Return;
                 }
                 HookControl::Continue
-            });
+            }),
+        };
 
         if total_instructions < hook_instructions_before + result.instructions as u64 {
             total_instructions = hook_instructions_before + result.instructions as u64;

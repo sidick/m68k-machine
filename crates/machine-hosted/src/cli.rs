@@ -129,11 +129,13 @@ pub struct Args {
     pub cpu_core: Option<CpuCoreKind>,
 
     /// Run hot code of the guest as native code (`docs/jit-plan.md`): only
-    /// for `--cpu-core vp` at `--cpu-speed max`, on an aarch64 host.
-    #[arg(long, default_value = "off")]
+    /// for `--cpu-core vp` at `--cpu-speed max` or with `--replay`, on an aarch64
+    /// host. `auto` does so at `max` wherever it can and `--direct-map` is on,
+    /// which it is by default in a release build; `on` refuses to run where it cannot.
+    #[arg(long, default_value = "auto")]
     pub jit: JitSwitch,
 
-    /// With `--jit on`, print what blocks become when they are translated: each 68k instruction as the core's
+    /// With a JIT (`--jit`), print what blocks become when they are translated: each 68k instruction as the core's
     /// intermediate code and as native code. `all`, or the hexadecimal address of one block.
     /// `tools/jit-listing.py` disassembles both.
     #[arg(long, value_name = "ADDRESS", value_parser = parse_shown)]
@@ -854,6 +856,7 @@ fn parse_shown(s: &str) -> Result<ShowNative, String> {
 /// `--jit`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JitSwitch {
+    Auto,
     On,
     Off,
 }

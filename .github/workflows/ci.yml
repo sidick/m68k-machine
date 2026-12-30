@@ -35,6 +35,10 @@ jobs:
           cargo test -p vp-jit --features hosted
           cargo test --release -p m68k-vp --features jit
 
+      # m68k-rs records a boot of AROS, and native code has to do the same, access by access.
+      - name: native code replays a boot
+        run: cargo test --release -p machine-hosted --test real_rom -- replays_an_m68k_rs_aros_boot
+
   # Hosted build/lint/test: machine-core's and machine-hosted's own
   # suites, plus clippy for the two bare-metal board crates (built with
   # their explicit --target, since they cannot be built for the host --

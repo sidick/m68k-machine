@@ -51,6 +51,15 @@ absent:
   RAM snapshots" bullet above, which this digest does not attempt to
   replace.
 
+## A replay by native code
+
+Since 2026-12-30 the player can run `m68k-vp`'s native code (`--replay LOG --jit on`, `jit-plan.md`). It looks at the next
+event in the log, and lets native code run up to the instruction before it, exactly; the interpreter does that one with the usual
+hook. So each access to a device is the interpreter's, with its ordinal checked, and all between them is native: 22.1 of the 23.9 million
+instructions of a 500-frame Kickstart boot. The player lends its RAM and ROM a page at a time, by the log's own table, and takes the
+pages back whenever that or its bus' memory map changes. Not covered: how native code goes on after a device, which the fuzz of
+`m68k-vp` covers with pages that are not lent.
+
 ## The `Bus`-seam decision, and why it's the right one for this milestone
 
 `docs/cpu-core-trait.md`'s "How §5.3's replay log maps onto the trait"

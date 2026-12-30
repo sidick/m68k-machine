@@ -30,6 +30,14 @@ impl HostPage {
             write: writable.then_some(memory),
         }
     }
+
+    /// The word at `at` in it, which is even.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    pub(crate) fn word(&self, at: usize) -> u16 {
+        assert!(at < PAGE_SIZE - 1);
+        // SAFETY: both bytes are the page's, which is there as `new`'s caller has said.
+        u16::from_be_bytes(unsafe { self.read.add(at).cast().read_unaligned() })
+    }
 }
 
 /// Guest address space as the core sees it. All values are big-endian at

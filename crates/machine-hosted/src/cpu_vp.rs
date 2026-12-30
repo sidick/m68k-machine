@@ -61,15 +61,22 @@ impl VpBus for Bus<'_> {
     fn reset_devices(&mut self) {
         self.reset(machine_core::MachineBus::reset_devices);
     }
-    /// Through the direct map, so not when that is off: something wants to see each access then.
+    /// Through the direct map, so not when that is off: something wants to see each access then. A replay has no such map, and
+    /// is only told of accesses to devices.
     fn lend_page(&mut self, addr: u32) -> Option<HostPage> {
-        let page = self.5.as_ref()?.lend_page(addr)?;
-        // SAFETY: the pages of the reservation are there until the map is dropped or its generation, which is
-        // never used again, changes. Only this thread writes to them, and not while the CPU runs.
+        let page = match &self.7 {
+            Some(player) => player.lend_page(&mut self.0, addr)?,
+            None => self.5.as_ref()?.lend_page(addr)?,
+        };
+        // SAFETY: the pages of the reservation, or the player's memory, are there until the map is dropped or its
+        // generation, which is never used again, changes. Only this thread writes to them, and not while the CPU runs.
         Some(unsafe { HostPage::new(page.memory, page.writable) })
     }
     #[inline(always)]
     fn map_generation(&self) -> u64 {
+        if let Some(player) = &self.7 {
+            return player.generation();
+        }
         self.5.as_ref().map_or(0, |map| map.generation())
     }
     #[inline]
@@ -269,6 +276,14 @@ impl GuestCpu for VpGuest {
         }
         self.core.jit = Some(jit);
         Ok(())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn run_native_exactly(&mut self, bus: &mut Bus, most: u32) -> Option<GuestBatchResult> {
+        self.core.jit.as_ref()?;
+        let r = self.core.run_native_exactly(bus, most);
+        self.retired += u64::from(r.instructions);
+        Some(self.batch_result(r, r.instructions, bus))
     }
 
     fn reset(&mut self, bus: &mut Bus) {

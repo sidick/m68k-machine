@@ -837,6 +837,8 @@ pub struct Player {
     reader: BufReader<File>,
     header: Header,
     table: Box<[PageType; PAGE_COUNT]>,
+    /// Of `table` and where the player's own bus has RAM: a new one whenever either changes.
+    generation: u64,
     ordinal: u64,
     peeked: Option<Event>,
     /// The first divergence encountered, if any -- sticky, never
@@ -891,6 +893,7 @@ impl Player {
             reader,
             header,
             table,
+            generation: machine_core::ram::new_generation(),
             ordinal: 0,
             peeked: None,
             divergence: None,
@@ -932,6 +935,42 @@ impl Player {
     #[inline]
     pub fn advance_ordinal(&mut self) {
         self.ordinal += 1;
+    }
+
+    /// How many instructions have nothing in the log to be done during or after them, so that they may run without a
+    /// call of [`Self::drain_side_effects`] for each. [`Self::skip`] says that they have.
+    pub fn quiet(&mut self) -> io::Result<u32> {
+        self.fill_peek()?;
+        let next = self.peeked.as_ref().map_or(0, Event::ordinal);
+        // An access of ordinal n is by the instruction after n; what is to be done at n comes right after instruction n.
+        Ok(next.saturating_sub(self.ordinal + 1).min(1 << 20) as u32)
+    }
+    pub fn skip(&mut self, instructions: u32) {
+        self.ordinal += u64::from(instructions);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    /// The player's own bus has put memory elsewhere.
+    pub fn moved(&mut self) {
+        self.generation = machine_core::ram::new_generation();
+    }
+
+    /// What `MachineBus::lend_page` is to a live machine: RAM, where the log's table has it.
+    pub fn lend_page(&self, bus: &mut MachineBus, addr: u32) -> Option<machine_core::ram::Page> {
+        let page = addr & !(machine_core::ram::PAGE_SIZE as u32 - 1);
+        match self.classify(page) {
+            PageType::Ram => {
+                let bytes = bus.ram_slice_mut(page, machine_core::ram::PAGE_SIZE as u32)?;
+                Some(machine_core::ram::Page {
+                    memory: std::ptr::NonNull::from(bytes).cast(),
+                    writable: true,
+                })
+            }
+            PageType::Rom => bus.lend_page(page).filter(|p| !p.writable),
+            PageType::Io | PageType::OpenBus => None,
+        }
     }
 
     fn fill_peek(&mut self) -> io::Result<()> {
@@ -984,6 +1023,7 @@ impl Player {
                 }
                 Event::ClassificationTransition { table, .. } => {
                     self.table = table.clone();
+                    self.generation = machine_core::ram::new_generation();
                     out.transitions_applied += 1;
                     self.transitions_applied += 1;
                     self.peeked = None;

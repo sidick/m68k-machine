@@ -74,7 +74,7 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
   (`docs/cpu-core-c2.md`). m68k-rs is the backup: `--cpu-core m68k-rs`, the
   boards' `m68k-rs` feature, and whatever needs cycle counts (`--cpu-speed cycle`). `src/fpu/soft/` is adapted from m68k-rs (MIT). `fuzz.rs` checks it against m68k-rs.
 - `crates/vp-jit` — `#![no_std]`: an assembler for aarch64 and memory to run code from, for the JIT (`docs/jit-plan.md`). What an IR op becomes
-  is in `m68k-vp`'s `src/jit/` (feature `jit`, aarch64 only so far). `machine-hosted --jit on` uses it; the default is off. `--show-native all` with
+  is in `m68k-vp`'s `src/jit/` (feature `jit`, aarch64 only so far). `machine-hosted` uses it by default at `max` on such a host (`--jit off`), and `--replay --jit on` checks a whole boot of it against a log. `--show-native all` with
   `tools/jit-listing.py` shows what it makes of the guest's code. Its fuzz against the interpreter: `cargo test --release -p m68k-vp --features jit`.
 - `crates/ppc-vp` — `#![no_std]`: a fast PowerPC (`Ppc` user mode, `System` with supervisor mode) made from volamos' `volamos-ppc`, which its fuzz compares it with
   (`docs/ppc-vp.md`), and `tools/ppc-system-qemu.py` its exceptions with QEMU's 750. `machine-hosted --ppc-rom` runs it beside the 68k for Emu68's `powerpc.library` (`machine-core`'s `ppc.rs`, `docs/powerpc-library-notes.md` section 5); the boards do not.

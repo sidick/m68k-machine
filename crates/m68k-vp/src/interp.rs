@@ -117,7 +117,7 @@ impl<'a> BlockCache<'a> {
     /// replay split them differently. (What is cached still does: a run that
     /// stops inside a block has the next one decode the rest of it again.)
     #[inline(always)]
-    fn ran(&mut self, n: u32) {
+    pub(crate) fn ran(&mut self, n: u32) {
         self.age = self.age.saturating_add(n);
         if self.age >= self.check_every && self.check_every != 0 {
             self.next_epoch();
@@ -437,7 +437,7 @@ impl<'a> VpCore<'a> {
             }
             #[cfg(all(feature = "jit", target_arch = "aarch64"))]
             if self.jit.is_some() && self.cache.keep && watch.is_empty() {
-                if let Some(run) = self.run_native(bus, budget - self.cost(n)) {
+                if let Some(run) = self.run_native(bus, budget - self.cost(n), false) {
                     n += run.instructions;
                     if let Some(exit) = run.exit {
                         return VpRunResult {
@@ -772,7 +772,7 @@ impl<'a> VpCore<'a> {
 
     /// Work due between blocks: a pending code flush, then interrupts.
     #[inline(always)]
-    fn boundary<B: VpBus>(&mut self, bus: &mut B) -> Option<VpExit> {
+    pub(crate) fn boundary<B: VpBus>(&mut self, bus: &mut B) -> Option<VpExit> {
         if self.cpu.halted {
             return Some(VpExit::Stopped);
         }

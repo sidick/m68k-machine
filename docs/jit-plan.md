@@ -1,6 +1,6 @@
 # A JIT for `m68k-vp` and `ppc-vp`: plan
 
-**Status:** accepted 2026-12-29 with the defaults of section 10. Steps 1 and 2 are built: `--jit on` runs native code in the hosted runner on aarch64 (section 7). It is off by default. A throwaway emitter was run against the real interpreter to get the
+**Status:** accepted 2026-12-29 with the defaults of section 10. Steps 1 to 3 are built: the hosted runner on aarch64 runs native code by default at `max` speed (section 7; `--jit off` for none). A throwaway emitter was run against the real interpreter to get the
 numbers in section 3; it is not in the repository.
 **Relates to:** `cpu-core-proposal.md` §4.5-§4.8 (the earlier sketch, checked in section 9), `cpu-core-c2.md`,
 `ppc-vp.md`, `direct-mapping.md`, ADR 0006.
@@ -134,9 +134,8 @@ check on reuse. **Not taken:** doubles for the 68k's FPU; translation without an
   flags later; liveness already leaves only 28.7% of ops with any flag to compute.
 - **Hot** is a count in the block's slot, default 16 runs, to be tuned. Nothing is translated while the guest's
   instruction cache is off, with trace bits set, or in `run_hooked`.
-- **The interpreter does the rest, at three distances.** A call from native code to `exec` for one op (registers
-  stored and loaded around it); a side exit at an instruction boundary, after which the interpreter finishes the
-  block; a block never translated.
+- **The interpreter does the rest, at two distances.** A call from native code to `exec` for one instruction (registers
+  stored and loaded around it); a block never translated. (Until step 3 there was a side exit between them.)
 - **Lowering is written once**, against a small macro assembler (add, subtract and logic with or without flags, loads
   and stores of big-endian data, branch on a condition, call, exit), which each host implements. The proposal's "one
   emitter per host" holds at that level, not at the level of IR ops.
@@ -168,11 +167,12 @@ real target and x86-64 is where the gain is in doubt.
   is nearly that already (`mmu.rs:44`, `:720`): it gains the host address, and a tag that never matches where there
   is none. With translation off the same table is filled with identity entries. So there is one path, and
   `68040.library` turning translation on changes nothing for the JIT.
-- **A miss leaves** by a side exit, and the interpreter does the instruction: the table search with its U and M bits,
-  a device, open bus, the access error. So native code never sees a device, never raises a bus error, and never needs
-  the pacing check (`board-cpu/src/lib.rs:38`). The write tag stays empty until M is set, as now. A site that keeps
-  leaving for a device is noted, and its block is translated again with a call there (Amiberry's idea).
-- **So that a side exit is exact, a template changes no guest register before its last access has hit**, or it
+- **A miss calls for help**: first for the page, with the table search and its U and M bits, and the access is tried again. If there is
+  none to be had (a device, open bus, an access error, an access over a page's end) the interpreter does that one instruction,
+  and native code goes on after it. So native code never sees a device, never raises a bus error, and never needs
+  the pacing check (`board-cpu/src/lib.rs:38`). The write tag stays empty until M is set, as now. (The plan was to leave the block there, and to
+  translate it again with a call once a site had left often. The call is behind every access instead, out of its way.)
+- **So that the interpreter can do an instruction over, a template changes no guest register before its last access has hit**, or it
   proves all its hits first (`MOVEM`), or it is a call to `exec`. `(An)+` is committed after the access.
 - **Big-endian** is a byte swap after a load and before a store (`rev`, `rev16`; `bswap`, or `movbe` where CPUID has
   it), left out when a value is only copied and its flags are dead.
@@ -216,16 +216,16 @@ real target and x86-64 is where the gain is in doubt.
   the interpreter, so the JIT reports interpreted instructions as several units each.
 - **Counts are exact.** A block's instructions are taken off at its head, and each exit knows how many of them did not
   run. With an exact budget, native blocks run while a whole block still fits and the interpreter steps the rest.
-- **`fixed`, record and replay stay on the interpreter.** With the exact budget, `fixed` could run native code a
-  raster line at a time and must then give the same picture: a test mode, in step 3. Replaying a log with the JIT
-  also needs the player to say when its next event is; it is told after every instruction today (`replay.rs:933`).
+- **`fixed` and record stay on the interpreter:** they move device time on after every single instruction, which leaves native code no room, and
+  a raster line at a time would be another machine. **Replay has a JIT**: the player says how many instructions have nothing in the log,
+  native code runs up to that number exactly, and the interpreter does the instruction with the event.
 - **An op that can change SR, CACR or the MMU goes back to the run loop**, and never on to the next native block: STOP, RTE,
   MOVE, ANDI, ORI and EORI to SR, MOVEC, CINV, CPUSH, PFLUSH, and any op whose call ended in an exception. An RTE that lowers the mask lets an interrupt in that
   is already waiting, and nothing else would say so. `boundary` (`interp.rs:718`) and the test for trace bits then run as they do now.
 
 ### 5.6 Exceptions and state inside a block
 
-- Every exception is raised by interpreter code: from a call to `exec`, or after a side exit. Native code raises none.
+- Every exception is raised by interpreter code: from a call to `exec`. Native code raises none.
 - At every instruction boundary the pinned registers are the guest's and the PC is a constant of the exit. Flags that
   liveness found dead are not computed, exactly the limit `cpu-core-c2.md` records for an access error's frame.
 - Trace bits send `run` to `run_hooked` (`interp.rs:368`); that stays. Privileged instructions end
@@ -272,8 +272,8 @@ Calls from native code to the host's go through a register, as the two may be mo
   pointer would have been undefined behaviour however well it is ordered. `machine-core`'s `ram.rs` keeps the address, and makes a reference for as long as one
   access takes. It reads as a slice, so no device changed. `MachineBus::lend_page` lends 4 KB of RAM or ROM; the hosted runner lends its direct map's.
 - **The switch:** `--jit auto|on|off` in the hosted runner, `jit =` in `M68K.CFG`, the same words. `auto` is on where
-  the host has an emitter and memory to run code from. Off by default until step 3's gates pass. The `cpu-core vp:`
-  line reports blocks translated, side exits and revalidations.
+  the host has an emitter and memory to run code from, and is the default in the hosted runner since step 3. There it also needs the direct map, without which
+  each access would be a call. The `jit:` line reports blocks translated, calls and revalidations.
 - **A hostile guest** chooses 68k code, so it chooses which templates run and with which constants. It cannot choose
   a host jump target: indirect jumps go through a table only the translator writes. It cannot reach outside the pages
   the bus lent: both ends of every access are compared. The code region is not in the guest's map. It can make the
@@ -287,8 +287,7 @@ Calls from native code to the host's go through a register, as the two may be mo
    each be caught, as for C2. m68k-rs stays the third party in the same test.
 2. **Block lockstep**: two machines' worth of state, one per tier, compared after every block. The prototype's
    verify mode; it is also how a failure is found.
-3. **Real-ROM tests**: all of them with `--jit on` in `max`; `fixed` with the JIT must give byte-identical
-   screenshots; then a JIT replay of an m68k-rs recording.
+3. **Real-ROM tests**: all of them with the JIT in `max`, and native replays of what m68k-rs recorded.
 4. **Boards**: `jit = check` runs both tiers over each block at translation on the target itself, where no other
    oracle exists; QEMU smoke with serial markers for each board and architecture; fuzz on an x86-64 Linux runner
    (and under Rosetta here, for correctness only).
@@ -303,7 +302,7 @@ whole core).
 |---|---|---|---|---|
 | 1 | **Built 2026-12-29.** Seams, no native code: RAM behind a raw pointer, pages lent by the bus, and their host addresses in the TLB, which the interpreter uses | harmless, and a little faster | every test and lockstep as before; CoreMark in the guest not below 786 by more than 2% | less than the direct map |
 | 2 | `vp-jit` with aarch64; `exec` callable through a thunk, hot counts, validity bytes with the longer epoch; lowering of the 70 shapes; chaining, side exits, calls; hosted macOS; `--jit on` | opt-in | **the gate**: CoreMark in the guest at 2,400 or more, and bzip2 of 1.5 MB in 1.9 s or less (5.7 now; what m68k-rs' JIT needs); fuzz and lockstep clean with ten seeded bugs caught, among them a remapped code page and an RTE with an interrupt waiting; real-ROM tests pass with it on. Under twice: stop | `ppc-vp` steps 1 and 2 together |
-| 3 | Coverage by a histogram of Kickstart and Workbench; device sites as calls; `fixed` with the JIT; replay; tuning | `auto` becomes the hosted default on aarch64 | all three test layers; no side exit among the ten most frequent in a Workbench session | the MMU |
+| 3 | **Built 2026-12-30.** Coverage by a histogram of Kickstart and Workbench; device sites as calls; replay (not `fixed`: section 5.5); tuning | `auto` becomes the hosted default on aarch64 | all three test layers; no side exit among the ten most frequent in a Workbench session | the MMU |
 | 4 | x86-64: its assembler, register choice, flags; Linux hosted | opt-in on x86-64 | **second gate**, on a real PC: 2.5 times the interpreter there, or stop and keep ARM | step 2 or more |
 | 5 | Boards: executable memory for UEFI, `board-pc`, `board-qemu-virt`; `jit = check`; smoke tests | `jit =` in `M68K.CFG` | Kickstart to Workbench on each under QEMU with it on, the same picture; one real PC | the UEFI board's interrupts |
 | 6 | PowerPC lowering on the same back end, hosted | opt-in | `tests/fuzz.rs` through both tiers; the WarpOS programs' files unchanged; bzip2 for the PowerPC measured | step 2 |
@@ -340,6 +339,27 @@ CAS, TAS, MOVES, memory-indirect addresses and everything privileged. A boot of 
 
 `--show-native ADDRESS` or `all` prints each block as it is translated, and `tools/jit-listing.py` makes a listing of that: 68k, intermediate and native code.
 Section 5.5's units are one number, `SLOW` (12): that many for an instruction by the interpreter, for a call from native code and for entering it, and one for a native instruction.
+
+**Step 3, measured** (2026-12-30, the same Mac, idle). A session of Workbench with work in it, 26 s: `List ALL` of the disk, `Sort`, `Search`, `Copy`,
+`MD5Sum`, two MultiViews, Clock, and text in a shell window. It takes 1.47 s of the CPU's time with the interpreter and 0.43 to 0.44 s with native code.
+A boot alone is no measure: most of it is waiting for timers.
+
+- **Every exit was for a device** (CIA timers and custom registers), but for one loop that looks through empty address space. Now there are none
+  (section 5.3). Of 150 million instructions the interpreter still does some 0.3 million for want of a template, 0.2%: ADDX.W, a double indirection, and what
+  saves and restores the FPU. There are 2 million accesses to devices, most of them loops that wait for a timer.
+- **Looking whether code has changed** was a third of what the guest's own code took. It reads the page itself now and not word by word through the bus, and a
+  block that has no native code is not decoded again at each epoch. That is a fifth of the time.
+- **Page 0 and the first page of fast RAM** had one place in the TLB: 1.2 million misses, as every program fetches ExecBase from address 4. Addresses that are
+  constants have 16 places of their own, found at translation. Mixing the upper bits into the place cured it as well, and made CPUBench's
+  `mem_copy` and bzip2 slower by a quarter and a tenth.
+- **The hot count** is flat from 2 to 32 runs (0.43 to 0.44 s), and 64 is slower. It stays at 16.
+- **`fixed` has no JIT** (section 5.5), so there are no screenshots to compare. Replays are the stronger test: m68k-rs records a boot, and native code has to
+  make the same accesses at the same instructions with the same registers at each checkpoint, and leave the same RAM.
+  Kickstart to Workbench, AROS and a warm reboot are clean.
+- **Nine more bugs planted**, in what is new: seven found, one more by a test written for it (a constant address whose page is mapped elsewhere). The last, a change of
+  the replay's memory map that the player does not pass on, changes nothing in these recordings.
+  A bit field that reaches into the page after its constant address was a real one, found by reading; the fuzz did not find it, and has a test beside it now.
+  The fuzz also refuses to lend pages at random now, so that every template goes through the way for devices.
 
 How a lent page is taken back: each memory map has a number (`map_generation`) that no other has or had, on any machine. The core compares it whenever it comes
 back from the bus, and at the start of a run, and forgets its pages when it is another. Tests cover a map that changes between two
@@ -392,6 +412,6 @@ instructions, a second bus, and ROM; they fail without the comparison, and Miri 
 ## 11. Not checked
 
 Speed on x86-64. Linux. Any board, any firmware. A signed macOS build. The prototype with translation on, with
-devices, or with changed code. An op histogram of Kickstart and Workbench (CoreMark's was used). Anything of a
+devices, or with changed code. Anything of a
 PowerPC JIT. Amiberry and Emu68 were read in the parts named, not whole (whether Amiberry's JIT runs with
 its MMU emulation was not looked up; Emu68 ignores PTEST and PFLUSH, `M68k_LINEF.c` in the fork); m68k-rs' trace JIT was skimmed.
