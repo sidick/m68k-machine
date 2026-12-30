@@ -143,17 +143,19 @@ END
 # It asks for a moment only, and whoever misses it starts again. UEFI may start the stick by itself then, and has to be stopped
 # before the Amiga writes to it. (SeaBIOS is busy with an empty disk and the network.)
 passed_by() { grep -qa 'BdsDxe: starting .*m68k-machine stick' "$TMP/serial.log"; }
-read -ra burst <<<"$(printf 'esc %.0s' $(seq 25))"
 choice='' PATIENCE=15
 [ "$FIRMWARE" = uefi ] || PATIENCE=30 # each look at its screen takes a new connection
 for try in 1 2 3; do
     [ "$try" = 1 ] || echo "(missed the boot menu, so once more)"
     restart
-    [ "$FIRMWARE" = bios ] || vm keys "${burst[@]}"
+    if [ "$FIRMWARE" = uefi ]; then
+        for _ in 1 2 3 4 5; do passed_by || vm keys esc esc esc esc esc; done
+    fi
     MENU_BY=$((SECONDS + PATIENCE))
     until choice="$(menu)" || [ $SECONDS -ge $MENU_BY ] || passed_by; do
         if [ "$FIRMWARE" = bios ]; then vm keys esc; else sleep 1; fi
     done
+    ! passed_by || choice='' # the menu was open, but no longer is
     [ -z "$choice" ] || break
 done
 [ -n "$choice" ] || fail "the boot menu does not open, or without the stick"
