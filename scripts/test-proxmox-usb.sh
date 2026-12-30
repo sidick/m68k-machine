@@ -72,6 +72,8 @@ BEFORE="$(vm config)"
 ! grep -q '^sata0 ' <<<"$BEFORE" || { vm set sata0=; BEFORE="$(without_sata0 <<<"$BEFORE")"; }
 vm set bios=$bios vga=qxl tablet=0 boot=order=usb0 usb0=spice,usb3=1 usb1=spice,usb3=1 usb2=spice,usb3=1
 vm start
+vm serial $((TIMEOUT + 180)) >"$TMP/serial.log" 2>&1 & # at once: what is said before that is lost
+SERIAL=$!
 mkfifo "$TMP/commands"
 python3 tools/proxmox_usb.py "stick=$STICK" ${devices[@]+"${devices[@]}"} <"$TMP/commands" >"$TMP/usb.log" 2>&1 &
 USB=$!
@@ -80,28 +82,34 @@ exec 3>"$TMP/commands"
 say() { (printf '%s\n' "$@" >&3) || fail "the devices are gone"; }
 for _ in $(seq 40); do [ "$(grep -c 'plugged in' "$TMP/usb.log")" = $((1 + ${#devices[@]})) ] && break; sleep 0.5; done
 kill -0 $USB 2>/dev/null || fail "the devices were not plugged in"
-open_screen() { # just before it is used: a password that waits too long is no longer taken
-    [ -z "$VNC" ] || { kill "$VNC" 2>/dev/null || true; wait "$VNC" 2>/dev/null || true; }
-    rm -f "$HOME/.cache/m68k-proxmox-vnc-$PORT"
-    python3 -u tools/proxmox.py vnc "$PORT" >"$TMP/vnc.log" 2>&1 &
-    VNC=$!
-}
 password() { # of the next connection
     local file="$HOME/.cache/m68k-proxmox-vnc-$PORT"
     for _ in $(seq 100); do [ ! -s "$file" ] || break; sleep 0.1; done
     cat "$file"
 }
 screen() { VNC_PASSWORD="$(password)" python3 tools/rfb_client.py "$@" --to "127.0.0.1:$PORT" >/dev/null; }
-vm serial $((TIMEOUT + 120)) >"$TMP/serial.log" 2>&1 &
-SERIAL=$!
+open_screen() { # just before it is used: a password that waits too long is no longer taken
+    [ -z "$VNC" ] || { kill "$VNC" 2>/dev/null || true; wait "$VNC" 2>/dev/null || true; }
+    rm -f "$HOME/.cache/m68k-proxmox-vnc-$PORT"
+    python3 -u tools/proxmox.py vnc "$PORT" >"$TMP/vnc.log" 2>&1 &
+    VNC=$!
+}
 # Firmware looks for disks when it starts, and has to find them, so it starts again. UEFI not before it is done with its settings:
 # they are on the EFI disk, and a reset while it writes there can leave a VM that never starts again.
-settled() { [ "$(grep -ac "BdsDxe: " "$TMP/serial.log")" -gt "$1" ]; }
-if [ "$FIRMWARE" = uefi ]; then
-    for _ in $(seq 40); do settled 0 && break; sleep 1; done
-    settled 0 || fail "UEFI says nothing. If it does so every time, the VM needs a new EFI disk (the line is in scripts/test-proxmox.sh)"
-fi
-vm reset
+said() { grep -ac "BdsDxe: " "$TMP/serial.log" || true; }
+SAID=0
+restart() {
+    if [ "$FIRMWARE" = uefi ]; then
+        for _ in $(seq 40); do [ "$(said)" -gt "$SAID" ] && break; sleep 1; done
+        [ "$(said)" -gt "$SAID" ] ||
+            fail "UEFI says nothing. If it does so every time, the VM needs a new EFI disk (the line is in scripts/test-proxmox.sh)"
+    else
+        open_screen # before the menu, which does not wait long
+        for _ in $(seq 20); do [ ! -s "$HOME/.cache/m68k-proxmox-vnc-$PORT" ] || break; sleep 0.5; done
+    fi
+    SAID="$(said)"
+    vm reset
+}
 
 # In time for the menu there is only the PC's keyboard: firmware looks for one on USB later.
 menu() { # the keys that choose the stick, once the menu is open
@@ -133,24 +141,20 @@ sys.exit(not (w == 720 and rows[:5] == [True, True, True, False, True] and sum(r
 END
     echo "$MENU"
 }
-# UEFI asks for a moment only, and whoever misses it starts again.
+# It asks for a moment only, and whoever misses it starts again.
 read -ra burst <<<"$(printf 'esc %.0s' $(seq 25))"
-[ "$FIRMWARE" = bios ] || vm keys "${burst[@]}"
-[ "$FIRMWARE" = uefi ] || open_screen
-RESET_AT=$((SECONDS + 12)) MENU_BY=$((SECONDS + 60))
-until choice="$(menu)"; do
-    [ $SECONDS -lt $MENU_BY ] || fail "the boot menu does not open, or without the stick"
-    if [ "$FIRMWARE" = bios ]; then
-        vm keys esc
-    elif [ $SECONDS -lt $RESET_AT ]; then
-        sleep 1
-    else
-        echo "(missed the boot menu, so once more)"
-        vm reset
-        vm keys "${burst[@]}"
-        RESET_AT=$((SECONDS + 12))
-    fi
+choice=''
+for try in 1 2 3; do
+    [ "$try" = 1 ] || echo "(missed the boot menu, so once more)"
+    restart
+    [ "$FIRMWARE" = bios ] || vm keys "${burst[@]}"
+    MENU_BY=$((SECONDS + 15))
+    until choice="$(menu)" || [ $SECONDS -ge $MENU_BY ]; do
+        if [ "$FIRMWARE" = bios ]; then vm keys esc; else sleep 1; fi
+    done
+    [ -z "$choice" ] || break
 done
+[ -n "$choice" ] || fail "the boot menu does not open, or without the stick"
 read -ra choice <<<"$choice"
 if [ -n "${KEEP:-}" ] && command -v sips >/dev/null; then # only to look at, and it can come as the display changes its mode
     [ "$FIRMWARE" = bios ] || open_screen
