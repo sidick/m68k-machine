@@ -123,6 +123,8 @@ mod tests {
             let words = memory.open();
             let mut a = Asm::new(words, 0);
             a.movi(0, n);
+            #[cfg(target_arch = "x86_64")]
+            a.fetch_into(0, crate::x64::RAX);
             a.ret();
             assert!(a.fits());
             let end = a.at();
