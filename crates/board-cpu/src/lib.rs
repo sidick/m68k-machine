@@ -77,7 +77,7 @@ impl<'a> Bus<'a> {
 /// What the hook of `Cpu::run` is told about the instruction just retired.
 #[derive(Clone, Copy, Debug)]
 pub struct Retired {
-    /// Where it was. With a JIT that is only certain if the call before ended at the same `pc`.
+    /// Where it was. After native code it is where the interpreter's last instruction was.
     pub ppc: u32,
     /// Where the next one is.
     pub pc: u32,
@@ -85,30 +85,6 @@ pub struct Retired {
     pub clocks: u32,
     /// How many it was: one, or with a JIT all since the last call.
     pub instructions: u32,
-}
-
-/// How long the guest has been at one instruction that goes to itself.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TightLoop {
-    ppc: Option<u32>,
-    instructions: u64,
-}
-
-impl TightLoop {
-    /// Instructions at that place up to now.
-    pub fn add(&mut self, retired: &Retired) -> u64 {
-        // Several at once were all there only if the last went to itself. A longer loop may end each piece at one place too.
-        let there = retired.instructions == 1 || retired.pc == retired.ppc;
-        if there && self.ppc == Some(retired.ppc) {
-            self.instructions += u64::from(retired.instructions);
-        } else {
-            *self = TightLoop {
-                ppc: Some(retired.ppc),
-                instructions: 1,
-            };
-        }
-        self.instructions
-    }
 }
 
 /// What the JIT has done since the start.

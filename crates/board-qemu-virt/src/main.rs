@@ -740,7 +740,8 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE], mapped: bool) {
     let mut total_instructions: u64 = 0;
     let mut last_progress_frame: u64 = 0;
     let mut overlay_was_cleared = false;
-    let mut tight_loop = board_cpu::TightLoop::default();
+    let mut last_pc: u32 = cpu.pc();
+    let mut same_pc_streak: u64 = 0;
     let mut last_exception: Option<(&'static str, u32)> = None;
     let mut exception_streak: u64 = 0;
 
@@ -756,7 +757,16 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE], mapped: bool) {
                 total_instructions += u64::from(retired.instructions);
                 let pc = retired.ppc;
 
-                let same_pc_streak = tight_loop.add(&retired);
+                // Not with native code, where a call stands for many instructions and does not say where they
+                // were. A guest that hangs there ends at the limit of instructions.
+                if retired.instructions != 1 {
+                    same_pc_streak = 0;
+                } else if pc == last_pc {
+                    same_pc_streak += 1;
+                } else {
+                    last_pc = pc;
+                    same_pc_streak = 1;
+                }
                 if same_pc_streak >= BOOT_TIGHT_LOOP_THRESHOLD {
                     uprintln!(
                         "wedge: tight loop at PC {pc:#010x} ({same_pc_streak} instructions with no progress)"

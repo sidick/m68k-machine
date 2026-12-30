@@ -393,10 +393,11 @@ A boot alone is no measure: most of it is waiting for timers.
 | UEFI board, aarch64 (`check` only) | 12,228 | 96.3% | the same |
 | `board-pc`, from a BIOS | 15,349 | 96.6% | the same |
 
-- **None of the blocks was wrong** in any of these, nor in AROS on all three boards. `board-qemu-virt` runs only AROS: 2,388 blocks, 68%.
+- **None of the blocks was wrong** in any of these, nor in AROS on all three boards. `board-qemu-virt` runs only AROS: 2,372 blocks, 68%.
 - **CoreMark in the guest** on the UEFI board, aarch64 on the Mac's own processor: 704 with the interpreter and 7,534 with native code, 10.7 times. One run each. On x86-64 QEMU emulates
   the processor here, so there is no speed to give.
-- **The instructions between two looks at the clock** are half a raster line's with native code: the board's hook runs once for that many and not after each.
+- **The instructions between two looks at the clock** are half a raster line's with native code: the board's hook runs once for that many and not after each. So a bounded boot does not name a guest that hangs at one instruction as a wedge
+  with native code: it ends at its limit of instructions, with the PC.
 - **Firmware's stack is 128 KB** on ARM, and a debug build of the JIT overflowed it: single functions took 20 to 66 KB. `m68k-vp` and `board-cpu` are optimised in debug builds now, and tables are
   filled in place. In a release build the largest of the JIT's was 8 KB.
 - **Bugs planted:** NEG that does not negate and a wrong branch condition, each reported by `check` (NEG's on both architectures; the wrong branch still broke the boot, as `check` does not see all of
