@@ -8,6 +8,7 @@
                                     a file into a storage, as `iso` or `import`; one of the same name is replaced
   proxmox.py vnc [PORT]             its screen on 127.0.0.1:PORT (default 5999) until interrupted, for
                                     tools/rfb_client.py --to 127.0.0.1:PORT; prints the password
+  proxmox.py keys KEY...            presses keys of its PS/2 keyboard one after the other, by QEMU's names: ret, shift-c
   proxmox.py serial [SECONDS]       what its first serial port says, for so long or until interrupted
 
 Which one, and the token to use, are in ~/.config/m68k-proxmox or the file that $M68K_PROXMOX names, which only its owner may
@@ -245,6 +246,7 @@ def vnc(server, port):
             f.write(proxy["password"])
         print(f"127.0.0.1:{port}, password {proxy['password']}, also in {path}", flush=True)
         client, _ = listener.accept()
+        os.unlink(path)  # used, and the next client has to wait for its own
         try:
             client.sendall(stream.receive())  # it may have come with the answer
             while not stream.closed:
@@ -305,6 +307,10 @@ def main(arguments):
         print(json.dumps(server.api("GET", rest[0].replace("~", server.vm)), indent=1))
     elif command == "upload" and len(rest) in (3, 4):
         server.upload(*rest[:3], rest[3] if rest[3:] else os.path.basename(rest[0]))
+    elif command == "keys" and rest:
+        for key in rest:
+            server.api("PUT", f"{server.vm}/sendkey", key=key)
+            time.sleep(0.1)
     elif command == "vnc":
         vnc(server, int(rest[0]) if rest else 5999)
     elif command == "serial":

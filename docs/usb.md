@@ -115,6 +115,17 @@ restarts and boots from the stick, and input arrives in a window before and afte
 
 No speeds were measured: the copy is over in about a second on x86, and faster on ARM.
 
+**On a real x86-64 processor** (2026-12-30): `scripts/test-proxmox-usb.sh` starts a VM on a Proxmox server from a stick, on `qemu-xhci`, from UEFI and
+from a BIOS. The Amiga boots from it, writes to it, and gets every key, button and movement as it was sent.
+
+**What the keyboard and mouse drivers for the ROM do not do** (`bootkeyboard.usbclass` and `bootmouse.usbclass` of Neptune 6.5, as released):
+
+- Letting go of Shift or Ctrl (the two that were tried) arrives with the code for pressing it (`0x60` and not `0xE0`). The qualifiers with the event are right, so typing is, but a program that
+  follows the raw codes, as some games do, sees the key held. The same with QEMU's own USB keyboard. Not reported to its author yet. `ps2.resource` has the right codes.
+- The mouse's wheel does nothing: the boot protocol of USB has none.
+
+Whether `hid.usbclass`, which `USBStart` puts in their place, does better was not looked at.
+
 ## 5. Not tried
 
 Real hardware; other USB classes than hub, HID and storage (sound, network, serial, printers); USB 2.0
