@@ -77,6 +77,14 @@ const NO_NATIVE: NativeEntry = NativeEntry {
 };
 #[cfg(all(feature = "jit", target_arch = "aarch64"))]
 pub(crate) const NATIVE_BITS: u32 = 10;
+/// Before those, places for the pages of addresses that are constants in the code, found when that is translated. Page 0 has the
+/// address of ExecBase, which every program reads, and would take turns with the first page of fast RAM.
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+pub(crate) const FIXED_PAGES: usize = 16;
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+pub(crate) fn fixed_slot(addr: u32) -> usize {
+    ((addr >> 12) ^ (addr >> 20)) as usize % FIXED_PAGES
+}
 
 const EMPTY: Entry = Entry {
     read: 0,
@@ -183,7 +191,7 @@ pub struct Mmu {
     pub(crate) generation: u64,
     /// By S. Emptied whenever `data` is, and otherwise independent of it.
     #[cfg(all(feature = "jit", target_arch = "aarch64"))]
-    pub(crate) native: [[NativeEntry; 1 << NATIVE_BITS]; 2],
+    pub(crate) native: [[NativeEntry; FIXED_PAGES + (1 << NATIVE_BITS)]; 2],
     /// Counts what empties `code`: whatever changes what an address means.
     #[cfg(all(feature = "jit", target_arch = "aarch64"))]
     pub(crate) syncs: u64,
@@ -237,7 +245,7 @@ impl Mmu {
             code: [EMPTY; CODE_ENTRIES],
             generation: 0,
             #[cfg(all(feature = "jit", target_arch = "aarch64"))]
-            native: [[NO_NATIVE; 1 << NATIVE_BITS]; 2],
+            native: [[NO_NATIVE; FIXED_PAGES + (1 << NATIVE_BITS)]; 2],
             #[cfg(all(feature = "jit", target_arch = "aarch64"))]
             syncs: 0,
             mode: NEVER,
@@ -639,7 +647,7 @@ impl<B: VpBus> MmuBus<'_, B> {
     /// Let native code use the page that `addr` is in. False if it may not, or it is not plain memory: then the
     /// interpreter makes the access, with all that belongs to it.
     #[cfg(all(feature = "jit", target_arch = "aarch64"))]
-    pub(crate) fn fill_native(&mut self, addr: u32, write: bool, sup: bool) -> bool {
+    pub(crate) fn fill_native(&mut self, addr: u32, write: bool, sup: bool, fixed: bool) -> bool {
         let page = addr & !PAGE;
         let generation = self.mmu.generation;
         let (host, writable) = if self.mmu.on {
@@ -656,8 +664,12 @@ impl<B: VpBus> MmuBus<'_, B> {
             return false;
         };
         let writable = writable && host.write.is_some();
-        let i = (addr >> 12) as usize % (1 << NATIVE_BITS);
-        self.mmu.native[sup as usize][i] = NativeEntry {
+        let slot = if fixed {
+            fixed_slot(addr)
+        } else {
+            FIXED_PAGES + (addr >> 12) as usize % (1 << NATIVE_BITS)
+        };
+        self.mmu.native[sup as usize][slot] = NativeEntry {
             read: page,
             write: if writable { page } else { 1 },
             offset: (host.read.as_ptr() as u64).wrapping_sub(u64::from(page)),

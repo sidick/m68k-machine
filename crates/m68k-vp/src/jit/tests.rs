@@ -15,6 +15,8 @@ const DEVICE: u32 = 0x9000;
 struct Bus<'a> {
     memory: VpMemory<'a>,
     asked: bool,
+    /// It asks for nothing.
+    quiet: bool,
 }
 
 impl VpBus for Bus<'_> {
@@ -49,7 +51,7 @@ impl VpBus for Bus<'_> {
         self.memory.map_generation()
     }
     fn take_boundary_request(&mut self) -> bool {
-        core::mem::take(&mut self.asked)
+        core::mem::take(&mut self.asked) && !self.quiet
     }
 }
 
@@ -77,6 +79,7 @@ fn with_core(f: impl FnOnce(&mut VpCore, &mut Bus)) {
     let mut bus = Bus {
         memory: VpMemory::new(&mut buf),
         asked: false,
+        quiet: false,
     };
     bus.put(END, &[0x4E72, 0x2700]);
     f(&mut core, &mut bus);
@@ -130,6 +133,53 @@ fn a_device_is_heard_when_its_instruction_ends_in_an_exception() {
     });
 }
 
+/// A constant address finds its page in a place of its own, but this is not the page of the byte that is read.
+#[test]
+fn a_bit_field_may_be_on_the_next_page() {
+    with_core(|core, bus| {
+        // BFEXTU $8FFF.L{8:8},D0; STOP
+        bus.put(
+            CODE,
+            &[0xE9F9, 0x0208, 0, DEVICE as u16 - 1, 0x4E72, 0x2700],
+        );
+        bus.write8(DEVICE, 0x5A);
+        let r = core.run(bus, 100_000, &[]);
+        assert_eq!(r.exit, VpExit::BoundaryRequested);
+        assert_eq!(core.cpu.r[0], 0x5A);
+        assert_eq!(core.jit.as_ref().unwrap().stats().calls, 1);
+    });
+}
+
+/// Native code goes on after a device has been asked, with the flags of what it said.
+#[test]
+fn native_code_goes_on_after_a_device() {
+    with_core(|core, bus| {
+        // MOVE.W (A0),D0; BNE.S on; MOVEQ #1,D1; on: CMP.W (A0),D3; BCS.S on; MOVEQ #2,D2; on: JMP (A1)
+        bus.put(
+            CODE,
+            &[0x3010, 0x6602, 0x7201, 0xB650, 0x6502, 0x7402, 0x4ED1],
+        );
+        core.cpu.r[8] = DEVICE;
+        core.cpu.r[9] = END;
+        core.cpu.r[3] = 5;
+        for (said, d1, d2) in [(0u16, 1, 2), (6, 0, 0), (5, 0, 2)] {
+            (core.cpu.r[1], core.cpu.r[2]) = (0, 0);
+            core.cpu.pc = CODE;
+            // Without what a stop would change: the device asks for none.
+            bus.memory.write16(DEVICE, said);
+            let entries = core.jit.as_ref().unwrap().stats().entries;
+            core.cpu.stopped = false;
+            bus.quiet = true;
+            assert_eq!(core.run(bus, 100_000, &[]).exit, VpExit::Stopped);
+            assert_eq!((core.cpu.r[1], core.cpu.r[2]), (d1, d2), "{said}");
+            if said == 5 {
+                // All of it by then, but for the STOP.
+                assert_eq!(core.jit.as_ref().unwrap().stats().entries, entries + 1);
+            }
+        }
+    });
+}
+
 /// RESET, which is never native; SUBQ.L #1,D2; BNE.S back; JMP (A0)
 const SLOW_LOOP: [u16; 4] = [0x4E70, 0x5382, 0x66FA, 0x4ED0];
 
@@ -162,6 +212,22 @@ fn interpreted_instructions_age_native_code() {
             });
         }
     }
+}
+
+/// Whoever asks for an exact number gets no more, although blocks have five instructions.
+#[test]
+fn a_run_may_have_to_stop_at_an_exact_instruction() {
+    with_core(|core, bus| {
+        // ADDQ.L #1,D1 four times; BRA.S back
+        bus.put(CODE, &[0x5281, 0x5281, 0x5281, 0x5281, 0x60F6]);
+        for (budget, native) in [(3, 0), (5, 5), (14, 10), (15, 15), (1_000_004, 1_000_000)] {
+            core.cpu.pc = CODE;
+            core.cpu.r[1] = 0;
+            let r = core.run_native_exactly(bus, budget);
+            assert_eq!((r.instructions, r.exit), (native, VpExit::BudgetExhausted));
+            assert_eq!((core.cpu.r[1], core.cpu.pc), (native / 5 * 4, CODE));
+        }
+    });
 }
 
 #[test]
@@ -228,6 +294,42 @@ fn a_page_of_code_may_be_mapped_elsewhere() {
         core.cpu.r[8] = ROUTINE;
         core.cpu.r[9] = CODE + 0x100;
         core.cpu.r[10] = PAGES + 4;
+        until_stop(core, bus, false);
+        assert_eq!(core.cpu.r[1], 10 + 20);
+        assert!(core.jit.as_ref().unwrap().stats().instructions > 100);
+    });
+}
+
+/// The same for data at an address that is a constant in the code.
+#[test]
+fn a_page_of_data_may_be_mapped_elsewhere() {
+    const ROOT: u32 = 0xA000;
+    const POINTERS: u32 = 0xA200;
+    const PAGES: u32 = 0xA400;
+    with_core(|core, bus| {
+        bus.write32(ROOT, POINTERS | 2);
+        bus.write32(POINTERS, PAGES | 2);
+        for page in 0..16 {
+            bus.write32(PAGES + 4 * page, page << 12 | 1);
+        }
+        core.cpu.set_mmu_present(true);
+        (core.cpu.srp, core.cpu.urp) = (ROOT, ROOT);
+        core.cpu.tc = 0x8000;
+        core.cpu.mmu_pending = true;
+        // ADD.L $2000.L,D1; MOVE.L D3,(A2); PFLUSHA; EXG D3,D4; SUBQ.L #1,D2; BNE.S back; JMP (A1)
+        bus.put(
+            CODE,
+            &[
+                0xD2B9, 0, 0x2000, 0x2483, 0xF518, 0xC744, 0x5382, 0x66F0, 0x4ED1,
+            ],
+        );
+        bus.write32(0x2000, 1);
+        bus.write32(0x3000, 2);
+        core.cpu.r[2] = 20;
+        core.cpu.r[3] = 0x3000 | 1;
+        core.cpu.r[4] = 0x2000 | 1;
+        core.cpu.r[9] = END;
+        core.cpu.r[10] = PAGES + 8;
         until_stop(core, bus, false);
         assert_eq!(core.cpu.r[1], 10 + 20);
         assert!(core.jit.as_ref().unwrap().stats().instructions > 100);

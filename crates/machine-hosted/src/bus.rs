@@ -194,6 +194,9 @@ impl<'a> Bus<'a> {
         if let Some(rec) = &mut self.6 {
             let _ = rec.transition_after_reset(&self.0);
         }
+        if let Some(player) = &mut self.7 {
+            player.moved();
+        }
     }
 
     #[inline]
@@ -381,11 +384,15 @@ fn replay_write(player: &mut Player, bus: &mut MachineBus, address: u32, width: 
                     .record_divergence(crate::replay::Divergence::LogIoError(io_err.to_string())),
             }
             if replay_write_must_apply(address) {
+                let before = bus.map_generation();
                 match width {
                     1 => bus.write_byte(address, value as u8),
                     2 => bus.write_word(address, value as u16),
                     4 => bus.write_long(address, value),
                     _ => unreachable!("width is always 1, 2 or 4"),
+                }
+                if bus.map_generation() != before {
+                    player.moved();
                 }
             }
         }

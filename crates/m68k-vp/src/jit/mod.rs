@@ -24,15 +24,15 @@ use core::ptr::addr_of_mut;
 use vp_jit::CodeMemory;
 
 use crate::bus::VpBus;
-use crate::cpu::CpuState;
-use crate::interp::{exec, settle_exit, Flow, Undo, VpCore, VpExit};
+use crate::cpu::{CpuState, SR_T0, SR_T1};
+use crate::interp::{exec, settle_exit, Flow, Undo, VpCore, VpExit, VpRunResult};
 use crate::ir::{IrInstr, Op, MAX_EXPANSION, MAX_OPS};
 use crate::mmu::{access_error, Mmu, MmuBus, NativeEntry};
 
 const MAX_BLOCKS: usize = 1 << 14;
 const MAX_LINKS: usize = 1 << 15;
 /// Instructions that native code has the interpreter do, in ops.
-const CALLED_OPS: usize = 1 << 15;
+const CALLED_OPS: usize = 1 << 16;
 const JUMP_BITS: u32 = 12;
 const HASH: usize = 1 << 12;
 const COUNTS: usize = 1 << 13;
@@ -68,7 +68,9 @@ struct Block {
     head: u32,
     /// The next with the same hash of its address, plus 1.
     next: u32,
-    bytes: u32,
+    bytes: u16,
+    /// Instructions of its native code.
+    count: u16,
 }
 
 /// Three words at `site` that leave for `pc`, to be a jump there as soon as it has code.
@@ -91,8 +93,10 @@ struct Context {
     jumps: *const Jump,
     miss: Helper,
     call: Helper,
-    /// Instructions that may still run, less 1. Each call of a helper is [`SLOW`] of them.
+    /// Instructions that may still run. A block that has more is not begun.
     budget: i32,
+    /// What each call of a helper takes of that.
+    slow: u32,
 
     // The rest but `valid` is the helpers'.
     supervisor: bool,
@@ -142,6 +146,7 @@ impl JitTables {
                 miss: none,
                 call: none,
                 budget: 0,
+                slow: 0,
                 supervisor: false,
                 uncounted: false,
                 exit: None,
@@ -167,17 +172,11 @@ struct Stubs {
     enter: usize,
     /// Leave for the address in T1.
     leave: usize,
-    /// The same, and T0 instructions of the block did not run: the one at that address is the interpreter's.
-    side: usize,
-    /// After a call: the state is already what it should be.
+    /// After a call: the state is already what it should be. T0 instructions of the block did not run.
     done: usize,
     miss: usize,
     call: usize,
 }
-
-// What `enter` returns.
-const LEFT: u32 = 0;
-const SIDE: u32 = 1;
 
 pub(crate) struct NativeRun {
     pub(crate) instructions: u32,
@@ -190,14 +189,13 @@ pub struct JitStats {
     pub rejected: u64,
     /// Times native code was entered.
     pub entries: u64,
-    /// Times it left before an instruction that it could not do.
-    pub side_exits: u64,
     /// Blocks compared with their source, and those that had changed.
     pub compared: u64,
     pub changed: u64,
     /// Times everything was thrown away for want of room.
     pub resets: u64,
-    /// Instructions in native blocks, and among them those that the interpreter was called for.
+    /// Instructions in native blocks, and among them those that the interpreter was called for: it has them all, or they
+    /// were for a device.
     pub instructions: u64,
     pub calls: u64,
     /// Pages looked up for native code.
@@ -247,8 +245,6 @@ pub struct Jit<'a> {
     /// Native instructions of the present run, and what its slow ways cost.
     native: u32,
     slow: u32,
-    /// The next block is the interpreter's, or it would be the same side exit again.
-    pass: bool,
     pub hot: u8,
     /// Gets every block that is translated.
     pub show: Option<fn(&Shown)>,
@@ -279,7 +275,6 @@ impl<'a> Jit<'a> {
             age: 0,
             native: 0,
             slow: 0,
-            pass: false,
             hot: HOT,
             show: None,
             stats: JitStats::default(),
@@ -366,7 +361,7 @@ impl<'a> Jit<'a> {
         None
     }
 
-    /// The block at `pc` with code that is good now, and where that starts.
+    /// The block at `pc` with code that is good now.
     #[cold]
     #[inline(never)]
     fn look_up<B: VpBus>(&mut self, t: &mut MmuBus<'_, B>, pc: u32, sup: bool) -> Option<usize> {
@@ -376,7 +371,7 @@ impl<'a> Jit<'a> {
             let b = self.t.blocks[i];
             if self.t.context.valid[i] == 0 {
                 self.stats.compared += 1;
-                if b.head == 0 || hash(t.bus, phys, b.bytes) != b.hash {
+                if hash(t.bus, phys, b.bytes.into()) != b.hash {
                     self.stats.changed += u64::from(b.head != 0);
                     self.t.blocks[i].pc |= 1;
                     old = Some(b.head as usize).filter(|&head| head != 0);
@@ -409,7 +404,7 @@ impl<'a> Jit<'a> {
             block: i as u32,
             code: self.address(head),
         };
-        Some(head)
+        Some(i)
     }
 
     /// Make code for the block at `pc`. If it had some at `old`, whatever jumps there comes to the new.
@@ -468,11 +463,17 @@ impl<'a> Jit<'a> {
             hash: 0,
             head: made.head as u32,
             next: self.t.heads[slot],
-            bytes: made.bytes,
+            bytes: made.bytes as u16,
+            count: made.count as u16,
         };
         self.t.heads[slot] = number as u32 + 1;
         self.t.context.valid[number] = 1;
         if made.head == 0 {
+            // Not looked at again until it changes, as far as that can be told from this page.
+            let end = ir.last().map_or(pc, IrInstr::next_pc);
+            let bytes = end.wrapping_sub(pc).clamp(2, 0x1000 - (pc & 0xFFF));
+            self.t.blocks[number].bytes = bytes as u16;
+            self.t.blocks[number].hash = hash(t.bus, phys, bytes);
             self.stats.rejected += 1;
             if usable {
                 self.memory.close();
@@ -586,23 +587,71 @@ impl<'a> Jit<'a> {
     }
 }
 
-/// Of `bytes` of code in one page at physical address `phys`.
+/// Of `bytes` of code at physical address `phys`.
 fn hash<B: VpBus>(bus: &mut B, phys: u32, bytes: u32) -> u32 {
-    let mut h = 0u32;
-    for at in (0..bytes).step_by(2) {
-        h = (h ^ u32::from(bus.fetch16(phys.wrapping_add(at)))).wrapping_mul(0x9E37_79B1);
-        h ^= h >> 15;
+    fn all(words: impl Iterator<Item = u16>) -> u32 {
+        words.fold(0, |h, word| {
+            let h = (h ^ u32::from(word)).wrapping_mul(0x9E37_79B1);
+            h ^ h >> 15
+        })
     }
-    h
+    let at = (phys & 0xFFF) as usize;
+    if at + bytes as usize <= 0x1000 {
+        if let Some(page) = bus.lend_page(phys & !0xFFF) {
+            return all((at..at + bytes as usize).step_by(2).map(|at| page.word(at)));
+        }
+    }
+    all((0..bytes)
+        .step_by(2)
+        .map(|at| bus.fetch16(phys.wrapping_add(at))))
 }
 
 impl VpCore<'_> {
+    /// Run up to `budget` instructions, and only native code: until there is none for what comes next, or it does not fit.
+    /// For whoever has to stop at an exact instruction. The rest is [`VpCore::run_hooked`]'s.
+    pub fn run_native_exactly<B: VpBus>(&mut self, bus: &mut B, budget: u32) -> VpRunResult {
+        let mut n = 0;
+        let mut exit = VpExit::BudgetExhausted;
+        if let Some(jit) = &mut self.jit {
+            jit.begin_run();
+        }
+        while n < budget
+            && self.boundary(bus).is_none()
+            && self.cache.keep
+            && self.cpu.sys & (SR_T1 | SR_T0) == 0
+            && self.cpu.pc & 1 == 0
+        {
+            let Some(run) = self.run_native(bus, budget - n, true) else {
+                break;
+            };
+            n += run.instructions;
+            if let Some(e) = run.exit {
+                exit = e;
+                break;
+            }
+            if run.instructions == 0 {
+                break;
+            }
+        }
+        self.cache.ran(n);
+        VpRunResult {
+            instructions: n,
+            exit,
+        }
+    }
+
     /// Run native code from the CPU's PC on, for up to `budget` instructions and what is left of the last one's block.
-    /// `None`: this block is the interpreter's.
+    /// `None`: this block is the interpreter's. Unless `exact`, the first block runs whole, as the interpreter's do, and what is slow counts
+    /// for more. If it is, that is up to `budget` instructions and no more, which can be none.
     #[inline(always)]
-    pub(crate) fn run_native<B: VpBus>(&mut self, bus: &mut B, budget: u32) -> Option<NativeRun> {
+    pub(crate) fn run_native<B: VpBus>(
+        &mut self,
+        bus: &mut B,
+        budget: u32,
+        exact: bool,
+    ) -> Option<NativeRun> {
         let jit = self.jit.as_mut()?;
-        if core::mem::take(&mut jit.pass) || self.cpu.mmu.armed() {
+        if self.cpu.mmu.armed() {
             return None;
         }
         let crate::cpu::VpCpu { state: cpu, mmu } = &mut *self.cpu;
@@ -614,15 +663,19 @@ impl VpCore<'_> {
         let known = jump.pc == pc
             && jump.code != jit.address(jit.stubs.leave)
             && jit.t.context.valid[jump.block as usize] != 0;
-        let code = if known {
-            jump.code
+        let (code, block) = if known {
+            (jump.code, jump.block as usize)
         } else {
-            let head = jit.look_up(&mut MmuBus { bus, mmu }, pc, sup)?;
+            let block = jit.look_up(&mut MmuBus { bus, mmu }, pc, sup)?;
             // Finding the code can write to the tables, and so change the memory map.
             jit.sync(mmu);
-            jit.address(head)
+            (jit.address(jit.t.blocks[block].head as usize), block)
         };
-        let budget = budget.min(i32::MAX as u32) as i32 - 1;
+        let mut budget = budget.min(i32::MAX as u32) as i32;
+        let cost = if exact { 0 } else { SLOW };
+        if !exact {
+            budget = budget.max(jit.t.blocks[block].count.into());
+        }
         let c = &mut jit.t.context;
         c.cpu = cpu;
         c.tlb = mmu.native[sup as usize].as_ptr();
@@ -630,6 +683,7 @@ impl VpCore<'_> {
         c.miss = miss::<B>;
         c.call = call::<B>;
         c.budget = budget;
+        c.slow = cost;
         c.supervisor = sup;
         c.uncounted = false;
         c.exit = None;
@@ -639,18 +693,16 @@ impl VpCore<'_> {
         let helped = c.calls + c.misses;
         // SAFETY: `stubs` made a function of this type there.
         let enter = unsafe {
-            core::mem::transmute::<*const u32, extern "C" fn(*mut Context, u64) -> u32>(
+            core::mem::transmute::<*const u32, extern "C" fn(*mut Context, u64)>(
                 jit.memory.base().add(jit.stubs.enter),
             )
         };
-        let why = enter(c, code);
+        enter(c, code);
         let left = c.budget + i32::from(c.uncounted);
         let exit = c.exit.take();
-        jit.pass = why == SIDE;
         jit.stats.entries += 1;
-        jit.stats.side_exits += u64::from(why == SIDE);
         // The helpers' part of the budget is not instructions.
-        let slow = (c.calls + c.misses - helped) as u32 * SLOW;
+        let slow = (c.calls + c.misses - helped) as u32 * cost;
         let instructions = (budget.wrapping_sub(left) as u32).wrapping_sub(slow);
         jit.native += instructions;
         jit.slow = jit.slow.saturating_add(slow + SLOW);
@@ -660,16 +712,22 @@ impl VpCore<'_> {
     }
 }
 
-/// Native code did not find the page of an access: `what` is the distance to its last byte, and bit 0 for a write.
+/// In what is asked of [`miss`]: the address is a constant.
+const FIXED: u32 = 1 << 16;
+
+/// Native code did not find the page of an access: `what` is the distance to its last byte, bit 0 for a write, and
+/// perhaps [`FIXED`].
 /// Returns whether it should look again.
 extern "C" fn miss<B: VpBus>(c: *mut Context, addr: u32, what: u32) -> u32 {
     // SAFETY: `run_native` has set the pointers, from references that it does not use until native code is back.
     let (mmu, bus, c) = unsafe { (&mut *(*c).mmu, &mut *(*c).bus.cast::<B>(), &mut *c) };
     c.misses += 1;
+    let fixed = what & FIXED != 0;
+    let what = what & !FIXED;
     if (addr & 0xFFF) + (what >> 1) > 0xFFF {
         return 0;
     }
-    MmuBus { bus, mmu }.fill_native(addr, what & 1 != 0, c.supervisor) as u32
+    MmuBus { bus, mmu }.fill_native(addr, what & 1 != 0, c.supervisor, fixed) as u32
 }
 
 /// One instruction by the interpreter: `len` ops from `at` on. Returns whether native code should leave; the state is then

@@ -184,6 +184,12 @@ pub trait GuestCpu: HookCpu {
         Err("--jit on needs --cpu-core vp")
     }
 
+    /// Up to `most` instructions of native code alone, which may be none, and never more. `None` without a JIT.
+    fn run_native_exactly(&mut self, bus: &mut Bus, most: u32) -> Option<GuestBatchResult> {
+        let _ = (bus, most);
+        None
+    }
+
     /// One end-of-run diagnostic line, for a core with something to say.
     fn report(&self) -> Option<String> {
         None

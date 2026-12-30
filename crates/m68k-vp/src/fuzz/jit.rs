@@ -25,6 +25,44 @@ fn fixed(case: &Case, before: &mut [u8]) -> Vec<(usize, u8)> {
     fixed
 }
 
+/// Memory with pages that are not lent, as if they were a device's: native code has the interpreter do each access there, and
+/// goes on after it.
+struct Partly<'a> {
+    memory: VpMemory<'a>,
+    /// By the low bits of a page's number.
+    refused: u32,
+}
+
+impl VpBus for Partly<'_> {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.memory.read8(addr)
+    }
+    fn read16(&mut self, addr: u32) -> u16 {
+        self.memory.read16(addr)
+    }
+    fn read32(&mut self, addr: u32) -> u32 {
+        self.memory.read32(addr)
+    }
+    fn write8(&mut self, addr: u32, value: u8) {
+        self.memory.write8(addr, value);
+    }
+    fn write16(&mut self, addr: u32, value: u16) {
+        self.memory.write16(addr, value);
+    }
+    fn write32(&mut self, addr: u32, value: u32) {
+        self.memory.write32(addr, value);
+    }
+    fn lend_page(&mut self, addr: u32) -> Option<crate::HostPage> {
+        if self.refused >> (addr >> 12 & 31) & 1 != 0 {
+            return None;
+        }
+        self.memory.lend_page(addr)
+    }
+    fn map_generation(&self) -> u64 {
+        self.memory.map_generation()
+    }
+}
+
 struct Pair<'a> {
     native: VpCore<'a>,
     plain: VpCore<'a>,
@@ -47,11 +85,22 @@ impl Pair<'_> {
         let fixed = fixed(case, &mut before.clone());
         let size = before.len();
 
-        let mut mem = VpMemory::new(ours);
+        // None, or half of them, or all.
+        let mut rng =
+            Rng(u64::from(case.pc) << 32 | u64::from(case.sr) << 16 | u64::from(case.code[0]));
+        let refused = match rng.next() % 4 {
+            0 | 1 => 0,
+            2 => rng.next(),
+            _ => u32::MAX,
+        };
+        let mut mem = Partly {
+            memory: VpMemory::new(ours),
+            refused,
+        };
         let mut n = 0;
         let mut exit = VpExit::BudgetExhausted;
         let end = case.pc.wrapping_add(2 * case.code.len() as u32);
-        // After a side exit the interpreter goes on, up to the block's end or an exception.
+        // What is not native is the interpreter's, up to the block's end or an exception.
         while n < count && exit == VpExit::BudgetExhausted {
             let r = native.run(&mut mem, 1, &[]);
             n += r.instructions;

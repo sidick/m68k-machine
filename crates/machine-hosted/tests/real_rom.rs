@@ -441,9 +441,14 @@ fn run_warm_reboot(name: &str, options: &[&str]) {
     // The recording, if one was made, is of a disk that had not rebooted yet.
     if let Some(at) = options.iter().position(|o| *o == "--record") {
         let log = Path::new(options[at + 1]);
-        for core in ["vp", "m68k-rs"] {
-            let (ok, stdout) = replay_gate::replay_with(&rom, &hd, log, &["--cpu-core", core]);
-            assert!(ok && stdout.contains("REPLAY CLEAN"), "{core}:\n{stdout}");
+        let native = WITH_AND_WITHOUT_JIT.iter().map(|jit| ("vp", *jit));
+        for (core, jit) in native.chain([("m68k-rs", "off")]) {
+            let options = ["--cpu-core", core, "--jit", jit];
+            let (ok, stdout) = replay_gate::replay_with(&rom, &hd, log, &options);
+            assert!(
+                ok && stdout.contains("REPLAY CLEAN"),
+                "{core}, --jit {jit}:\n{stdout}"
+            );
         }
         let _ = std::fs::remove_file(log);
     }
@@ -5656,18 +5661,44 @@ fn vp_core_replays_an_m68k_rs_boot() {
         Some(10_000),
         &["--cpu-core", "m68k-rs"],
     );
-    let (ok, out) = replay_gate::replay_with(&rom, &hd, &log_path, &["--cpu-core", "vp"]);
+    for jit in WITH_AND_WITHOUT_JIT {
+        let core = ["--cpu-core", "vp", "--jit", jit];
+        let (ok, out) = replay_gate::replay_with(&rom, &hd, &log_path, &core);
+        eprintln!("{out}");
+        assert!(ok, "vp diverged from m68k-rs, --jit {jit}:\n{out}");
+        assert!(
+            out.contains("REPLAY CLEAN") && out.contains("zero divergences"),
+            "expected the player's clean-replay success line:\n{out}"
+        );
+        // Proof that it was `vp` that ran.
+        assert!(out.contains("cpu-core vp:"), "{out}");
+        // Proof that the image's 68040.library had turned translation on.
+        assert!(out.contains("TC=0x8000"), "{out}");
+        assert_mostly_native(jit, &out);
+    }
     let _ = std::fs::remove_file(&log_path);
-    eprintln!("{out}");
-    assert!(ok, "vp diverged from m68k-rs:\n{out}");
-    assert!(
-        out.contains("REPLAY CLEAN") && out.contains("zero divergences"),
-        "expected the player's clean-replay success line:\n{out}"
-    );
-    // Proof that it was `vp` that ran.
-    assert!(out.contains("cpu-core vp:"), "{out}");
-    // Proof that the image's 68040.library had turned translation on.
-    assert!(out.contains("TC=0x8000"), "{out}");
+}
+
+/// What `--jit` can be on this host.
+const WITH_AND_WITHOUT_JIT: &[&str] = if cfg!(target_arch = "aarch64") {
+    &["off", "on"]
+} else {
+    &["off"]
+};
+
+/// With `--jit on`, that native code ran at least four of five instructions of a replay.
+fn assert_mostly_native(jit: &str, out: &str) {
+    let number = |after: &str| {
+        let rest = out.split_once(after).unwrap_or_else(|| panic!("{out}")).1;
+        let digits = rest.split(|c: char| !c.is_ascii_digit()).next();
+        digits.unwrap().parse::<u64>().unwrap()
+    };
+    if jit == "on" {
+        let (native, all) = (number(", instructions: "), number("zero divergences) -- "));
+        assert!(native > all / 5 * 4, "{native} of {all}:\n{out}");
+    } else {
+        assert!(!out.contains("jit:"), "{out}");
+    }
 }
 
 /// The default run (`--cpu-speed max`, `vp`) shows all that the guest
@@ -5713,14 +5744,17 @@ fn vp_core_replays_an_m68k_rs_aros_boot() {
         run(&args).unwrap().1
     };
     let recorded = run_with(&["--cpu-core", "m68k-rs", "--record", log_arg]);
-    let out = run_with(&["--cpu-core", "vp", "--replay", log_arg]);
-    let _ = std::fs::remove_file(&log);
     assert!(recorded.contains("DF0 failed to recalibrate"), "{recorded}");
-    assert!(
-        out.contains("REPLAY CLEAN") && out.contains("zero divergences"),
-        "vp diverged from m68k-rs:\n{out}"
-    );
-    assert!(out.contains("cpu-core vp:"), "{out}");
+    for jit in WITH_AND_WITHOUT_JIT {
+        let out = run_with(&["--cpu-core", "vp", "--replay", log_arg, "--jit", jit]);
+        assert!(
+            out.contains("REPLAY CLEAN") && out.contains("zero divergences"),
+            "vp diverged from m68k-rs, --jit {jit}:\n{out}"
+        );
+        assert!(out.contains("cpu-core vp:"), "{out}");
+        assert_mostly_native(jit, &out);
+    }
+    let _ = std::fs::remove_file(&log);
 }
 
 /// Seeded divergence (a): perturbing one logged `IoRead` value. Detection
@@ -6869,6 +6903,9 @@ fn kickstart_3_2_2_a1200_devicetree_resource_fails_closed_on_hostile_trees() {
 #[ignore = "requires a user-supplied Kickstart ROM and the plain Workbench HDF on disk; run with --ignored"]
 fn kickstart_3_2_2_a1200_takes_the_date_from_the_clock_board() {
     let rom = kickstart_a1200();
+    if !have_fixtures(&[&rom, &hd_image()]) {
+        return;
+    }
     let boot = |label: &str, clock: &[&str]| {
         let hd =
             std::env::temp_dir().join(format!("m68k-clock-{}-{label}.hdf", std::process::id()));
