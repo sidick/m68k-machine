@@ -149,13 +149,14 @@ for try in 1 2 3; do
     [ "$try" = 1 ] || echo "(missed the boot menu, so once more)"
     restart
     if [ "$FIRMWARE" = uefi ]; then
-        for _ in 1 2 3 4 5; do passed_by || vm keys esc esc esc esc esc; done
+        for _ in $(seq 9); do passed_by || menu >/dev/null || vm keys esc esc esc; done
     fi
     MENU_BY=$((SECONDS + PATIENCE))
     until choice="$(menu)" || [ $SECONDS -ge $MENU_BY ] || passed_by; do
         if [ "$FIRMWARE" = bios ]; then vm keys esc; else sleep 1; fi
     done
-    ! passed_by || choice='' # the menu was open, but no longer is
+    sleep 1 # for a last Esc, which closes the menu
+    ! passed_by || choice=''
     [ -z "$choice" ] || break
 done
 [ -n "$choice" ] || fail "the boot menu does not open, or without the stick"
