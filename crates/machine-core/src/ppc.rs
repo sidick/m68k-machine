@@ -41,6 +41,9 @@ pub struct PpcSide<'a> {
     to_ppc: bool,
     pub(crate) to_68k: bool,
     restart: bool,
+    /// The word that the PowerPC waits for, and whether the 68k has written there since.
+    watched: Option<u32>,
+    written: bool,
     log: &'a mut [u8],
     logged: usize,
     lost: bool,
@@ -60,6 +63,8 @@ impl<'a> PpcSide<'a> {
             to_ppc: false,
             to_68k: false,
             restart: true,
+            watched: None,
+            written: false,
             log,
             logged: 0,
             lost: false,
@@ -72,6 +77,7 @@ impl<'a> PpcSide<'a> {
         self.to_ppc = false;
         self.to_68k = false;
         self.restart = true;
+        self.watch(None);
     }
 
     pub(crate) fn read(&self, address: u32) -> Option<u8> {
@@ -82,11 +88,28 @@ impl<'a> PpcSide<'a> {
         }
     }
 
-    pub(crate) fn write(&mut self, address: u32, value: u8) {
+    /// Whether the PowerPC has waited for this.
+    pub(crate) fn write(&mut self, address: u32, value: u8) -> bool {
         let offset = address.wrapping_sub(SHARED_BASE) as usize;
-        if let Some(byte) = self.shared.get_mut(offset) {
-            *byte = value;
-        }
+        let Some(byte) = self.shared.get_mut(offset) else {
+            return false;
+        };
+        *byte = value;
+        let seen = self.watched == Some(address & !3);
+        self.written |= seen;
+        seen
+    }
+
+    /// The PowerPC waits for this word to change, or for none. Where both processors run together it sees that at once. So a
+    /// write there ends the 68k's run, if the word is in the RAM here.
+    pub fn watch(&mut self, word: Option<u32>) {
+        self.watched = word.map(|word| word & !3);
+        self.written = false;
+    }
+
+    /// Whether the 68k has written the word that is watched. Asking takes it.
+    pub fn take_written(&mut self) -> bool {
+        core::mem::take(&mut self.written)
     }
 
     /// A whole longword of the ROM or the RAM here, for the PowerPC, which has its stack and
@@ -221,6 +244,29 @@ mod tests {
             assert!(!side.write_long(SHARED_BASE - 4, 9));
             assert_eq!(bus.read_long(ROM_BASE - 4), 9);
             assert_eq!(bus.read_byte(SHARED_BASE - 1), OPEN_BUS_BYTE);
+        });
+    }
+
+    /// A 68k that went on would be far ahead of a PowerPC that had not begun.
+    #[test]
+    fn a_write_that_the_powerpc_waits_for_ends_the_68ks_run() {
+        with_bus(&[0], |bus| {
+            let word = SHARED_BASE + 0x80;
+            bus.write_long(word, 1);
+            assert!(!bus.take_boundary_request() && !bus.ppc().unwrap().take_written());
+
+            bus.ppc().unwrap().watch(Some(word));
+            bus.write_long(word + 4, 1);
+            bus.write_long(word - 4, 1);
+            assert!(!bus.take_boundary_request() && !bus.ppc().unwrap().take_written());
+            bus.write_word(word + 2, 2);
+            assert!(bus.take_boundary_request());
+            let side = bus.ppc().unwrap();
+            assert!(side.take_written() && !side.take_written());
+
+            side.watch(None);
+            bus.write_long(word, 3);
+            assert!(!bus.take_boundary_request() && !bus.ppc().unwrap().take_written());
         });
     }
 

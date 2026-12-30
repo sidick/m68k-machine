@@ -178,6 +178,12 @@ pub trait GuestCpu: HookCpu {
     /// `set_cpu_model` and before `reset`.
     fn set_mmu(&mut self, on: bool);
 
+    /// Run hot code as native code from here on. `show`: print each block that is translated, or the one at an address.
+    fn start_jit(&mut self, show: Option<crate::cli::ShowNative>) -> Result<(), &'static str> {
+        let _ = show;
+        Err("--jit on needs --cpu-core vp")
+    }
+
     /// One end-of-run diagnostic line, for a core with something to say.
     fn report(&self) -> Option<String> {
         None

@@ -1558,6 +1558,16 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             let mut cpu = <$core>::new();
             cpu.set_cpu_model(args.cpu);
             cpu.set_mmu(!args.no_mmu);
+            if args.jit == crate::cli::JitSwitch::On {
+                let started = if args.cpu_speed == CpuSpeed::Max {
+                    cpu.start_jit(args.show_native)
+                } else {
+                    Err("--jit on needs --cpu-speed max")
+                };
+                if let Err(reason) = started {
+                    return setup_error(console, reason.into());
+                }
+            }
             cpu.reset(&mut bus);
 
             console.diag(&format!(

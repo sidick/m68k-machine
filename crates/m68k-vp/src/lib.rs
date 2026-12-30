@@ -17,6 +17,8 @@ pub mod decoder;
 pub mod fpu;
 pub mod interp;
 pub mod ir;
+#[cfg(all(feature = "jit", target_arch = "aarch64"))]
+pub mod jit;
 pub mod mem;
 mod mmu;
 pub mod passes;

@@ -75,7 +75,7 @@ pub struct BlockCache<'a> {
     liveness: bool,
     /// The guest's instruction cache is on. While it is off nothing decoded
     /// is kept: code may change without a flush, and be run at once.
-    keep: bool,
+    pub(crate) keep: bool,
     /// Counts from 1, in the upper half: a slot's key less its PC.
     epoch: u64,
     /// Instructions run in this epoch.
@@ -326,6 +326,9 @@ pub struct VpCore<'a> {
     /// Borrowed, as some 15 KB is much for the stack that a PC's firmware gives.
     pub cpu: &'a mut VpCpu,
     pub cache: BlockCache<'a>,
+    /// Runs hot blocks as native code, if there is one.
+    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    pub jit: Option<crate::jit::Jit<'a>>,
 }
 
 pub(crate) enum Flow {
@@ -336,21 +339,49 @@ pub(crate) enum Flow {
 
 impl<'a> VpCore<'a> {
     pub fn new(cpu: &'a mut VpCpu, cache: BlockCache<'a>) -> Self {
-        VpCore { cpu, cache }
+        VpCore {
+            cpu,
+            cache,
+            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+            jit: None,
+        }
     }
 
     pub fn flush_cache(&mut self) {
         self.cache.flush();
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        if let Some(jit) = &mut self.jit {
+            jit.invalidate();
+        }
     }
 
-    /// Run whole blocks until at least `budget` instructions have retired.
+    /// Run whole blocks until at least `budget` instructions have retired, or as many as [`Self::cost`] makes of it.
     /// `watch` addresses are checked before the block starting there runs.
     pub fn run<B: VpBus>(&mut self, bus: &mut B, budget: u32, watch: &[u32]) -> VpRunResult {
         self.cpu.mmu.see_map(bus.map_generation());
         let mut counted = 0;
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        if let Some(jit) = &mut self.jit {
+            jit.begin_run();
+        }
         let r = self.run_blocks(bus, budget, watch, &mut counted);
         self.cache.ran(r.instructions - counted);
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        if let Some(jit) = &mut self.jit {
+            jit.end_run(r.instructions - counted);
+        }
         r
+    }
+
+    /// What a [`Self::run`] so far, or the last one, has taken of its budget: its `n` instructions, but with a JIT those of
+    /// the interpreter count for several.
+    #[inline(always)]
+    pub fn cost(&self, n: u32) -> u32 {
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        if let Some(jit) = &self.jit {
+            return jit.cost(n);
+        }
+        n
     }
 
     #[inline(always)]
@@ -365,13 +396,13 @@ impl<'a> VpCore<'a> {
         let mut n = 0u32;
         loop {
             // Tracing needs instruction boundaries.
-            if self.cpu.sys & (SR_T1 | SR_T0) != 0 && n < budget {
+            if self.cpu.sys & (SR_T1 | SR_T0) != 0 && self.cost(n) < budget {
                 let r = self.run_hooked(bus, 1, |_, _| true);
                 *counted += r.instructions;
                 self.cache.set_liveness(true);
                 n += r.instructions;
                 match r.exit {
-                    VpExit::BudgetExhausted if n < budget => continue,
+                    VpExit::BudgetExhausted if self.cost(n) < budget => continue,
                     exit => {
                         return VpRunResult {
                             instructions: n,
@@ -393,7 +424,7 @@ impl<'a> VpCore<'a> {
                     exit: VpExit::WatchedPc(pc),
                 };
             }
-            if n >= budget {
+            if self.cost(n) >= budget {
                 return VpRunResult {
                     instructions: n,
                     exit: VpExit::BudgetExhausted,
@@ -403,6 +434,26 @@ impl<'a> VpCore<'a> {
                 self.address_error(bus);
                 n += 1;
                 continue;
+            }
+            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+            if self.jit.is_some() && self.cache.keep && watch.is_empty() {
+                if let Some(run) = self.run_native(bus, budget - self.cost(n)) {
+                    n += run.instructions;
+                    if let Some(exit) = run.exit {
+                        return VpRunResult {
+                            instructions: n,
+                            exit,
+                        };
+                    }
+                    // From a called instruction that ended in an exception.
+                    if bus.take_boundary_request() {
+                        return VpRunResult {
+                            instructions: n,
+                            exit: VpExit::BoundaryRequested,
+                        };
+                    }
+                    continue;
+                }
             }
             if self.cpu.mmu.on {
                 let exit = self.run_mapped_block(bus, &mut n);
@@ -534,6 +585,10 @@ impl<'a> VpCore<'a> {
         let mut counted = 0;
         let r = self.run_instructions(bus, budget, hook, &mut counted);
         self.cache.ran(r.instructions - counted);
+        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        if let Some(jit) = &mut self.jit {
+            jit.end_hooked_run(r.instructions);
+        }
         r
     }
 
@@ -724,7 +779,7 @@ impl<'a> VpCore<'a> {
         self.cpu.sync_mmu();
         if self.cpu.flush_pending {
             self.cpu.flush_pending = false;
-            self.cache.flush();
+            self.flush_cache();
             self.cache.keep = self.cpu.cacr & CACR_IE != 0;
         }
         if self.cpu.irq_level != 0 && self.cpu.irq_serviceable() && !self.cpu.restarting() {
@@ -748,7 +803,7 @@ impl<'a> VpCore<'a> {
 
 /// What a refused access puts back: everything an instruction can change
 /// before its last memory access.
-struct Undo {
+pub(crate) struct Undo {
     r: [u32; 16],
     ccr: u8,
     sys: u16,
@@ -762,7 +817,7 @@ impl Undo {
     };
 
     #[inline(always)]
-    fn new(cpu: &CpuState) -> Self {
+    pub(crate) fn new(cpu: &CpuState) -> Self {
         let mut r = [0; 16];
         r.copy_from_slice(&cpu.r[..16]);
         Undo {
@@ -773,7 +828,7 @@ impl Undo {
     }
 
     #[cold]
-    fn restore(&self, cpu: &mut CpuState) {
+    pub(crate) fn restore(&self, cpu: &mut CpuState) {
         // The active stack pointer lives in `r`, so its bank needs nothing.
         cpu.r[..16].copy_from_slice(&self.r);
         cpu.ccr = self.ccr;
@@ -783,7 +838,7 @@ impl Undo {
 
 /// Put PC where each exit's contract says. Returns how many instructions
 /// the exit itself retired: STOP completes, surfaced traps do not.
-fn settle_exit(cpu: &mut CpuState, instr: &IrInstr, exit: VpExit) -> u32 {
+pub(crate) fn settle_exit(cpu: &mut CpuState, instr: &IrInstr, exit: VpExit) -> u32 {
     match exit {
         VpExit::Stopped => {
             cpu.pc = instr.next_pc();
@@ -1431,7 +1486,7 @@ macro_rules! privileged {
 }
 
 #[inline(always)]
-fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Flow {
+pub(crate) fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Flow {
     match i.op {
         Op::Nop => {}
         Op::EaMem {

@@ -128,6 +128,17 @@ pub struct Args {
     #[arg(long)]
     pub cpu_core: Option<CpuCoreKind>,
 
+    /// Run hot code of the guest as native code (`docs/jit-plan.md`): only
+    /// for `--cpu-core vp` at `--cpu-speed max`, on an aarch64 host.
+    #[arg(long, default_value = "off")]
+    pub jit: JitSwitch,
+
+    /// With `--jit on`, print what blocks become when they are translated: each 68k instruction as the core's
+    /// intermediate code and as native code. `all`, or the hexadecimal address of one block.
+    /// `tools/jit-listing.py` disassembles both.
+    #[arg(long, value_name = "ADDRESS", value_parser = parse_shown)]
+    pub show_native: Option<ShowNative>,
+
     /// Leave 68040 address translation out: TC and the root pointers still
     /// read back as written, but every address is physical and no
     /// descriptor's U or M bit is set. 68030-form MMU instructions, which
@@ -821,6 +832,30 @@ impl Args {
             },
         )
     }
+}
+
+/// `--show-native`: which blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShowNative {
+    All,
+    At(u32),
+}
+
+fn parse_shown(s: &str) -> Result<ShowNative, String> {
+    if s == "all" {
+        return Ok(ShowNative::All);
+    }
+    let digits = s.trim_start_matches("0x").trim_start_matches('$');
+    u32::from_str_radix(digits, 16)
+        .map(ShowNative::At)
+        .map_err(|e| format!("{s}: not `all` or a hexadecimal address: {e}"))
+}
+
+/// `--jit`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JitSwitch {
+    On,
+    Off,
 }
 
 /// `--cpu-core`'s choices.

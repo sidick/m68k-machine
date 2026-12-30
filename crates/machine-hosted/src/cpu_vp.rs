@@ -14,6 +14,9 @@ use crate::cpu::{GuestBatchResult, GuestCpu, GuestExit, HookControl, HookCpu};
 /// Translation storage: 8,192 lookup slots over 256 Ki ops.
 const SLOTS: usize = 8 * 1024;
 const OPS: usize = 256 * 1024;
+/// Native code: 16 MB.
+#[cfg(target_arch = "aarch64")]
+const CODE_WORDS: usize = 4 * 1024 * 1024;
 
 impl VpBus for Bus<'_> {
     #[inline]
@@ -122,10 +125,49 @@ pub struct VpGuest {
     pending_ipl: Option<(u64, u8)>,
 }
 
+/// The one block that `--show-native` is about, or all.
+#[cfg(target_arch = "aarch64")]
+static SHOWN: std::sync::OnceLock<crate::cli::ShowNative> = std::sync::OnceLock::new();
+
+/// Print a block for `tools/jit-listing.py`.
+#[cfg(target_arch = "aarch64")]
+fn show_native(block: &m68k_vp::jit::Shown) {
+    if let Some(crate::cli::ShowNative::At(pc)) = SHOWN.get() {
+        if *pc != block.pc {
+            return;
+        }
+    }
+    let words = |code: &[u32]| {
+        for word in code {
+            print!(" {word:08x}");
+        }
+        println!();
+    };
+    println!("NATIVE block {:08x}, physical {:08x}", block.pc, block.phys);
+    print!("NATIVE begin");
+    words(&block.native[..block.starts[0] as usize]);
+    for (ir, native) in block.instructions() {
+        print!("NATIVE 68k {:08x}", ir[0].pc);
+        let at = (ir[0].pc.wrapping_sub(block.pc) / 2) as usize;
+        for word in &block.source[at..][..usize::from(ir[0].len) / 2] {
+            print!(" {word:04x}");
+        }
+        println!();
+        for i in ir {
+            println!("NATIVE ir {:?}", i.op);
+        }
+        print!("NATIVE code");
+        words(native);
+    }
+    print!("NATIVE end");
+    words(&block.native[block.starts[block.starts.len() - 1] as usize..]);
+}
+
 impl VpGuest {
-    fn batch_result(&mut self, r: VpRunResult, bus: &mut Bus) -> GuestBatchResult {
+    /// `units` is what the run took of its budget.
+    fn batch_result(&mut self, r: VpRunResult, units: u32, bus: &mut Bus) -> GuestBatchResult {
         GuestBatchResult {
-            cycles: r.instructions as i32,
+            cycles: units.min(i32::MAX as u32) as i32,
             instructions: r.instructions,
             exit: self.map_exit(r.exit, bus),
         }
@@ -207,6 +249,28 @@ impl GuestCpu for VpGuest {
         self.core.cpu.set_mmu_present(on);
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
+    fn start_jit(&mut self, _: Option<crate::cli::ShowNative>) -> Result<(), &'static str> {
+        Err("--jit on needs an aarch64 host")
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn start_jit(&mut self, show: Option<crate::cli::ShowNative>) -> Result<(), &'static str> {
+        use m68k_vp::jit::{Jit, JitTables};
+        // Leaked like the rest of the core's storage.
+        let memory = vp_jit::hosted::HostedCode::new(CODE_WORDS)
+            .ok_or("--jit on: this system gives no memory to run code from")?;
+        let tables = JitTables::new(Box::leak(Box::new_uninit()));
+        let mut jit = Jit::new(Box::leak(Box::new(memory)), tables)
+            .ok_or("--jit on: too little memory to run code from")?;
+        if let Some(only) = show {
+            SHOWN.get_or_init(|| only);
+            jit.show = Some(show_native);
+        }
+        self.core.jit = Some(jit);
+        Ok(())
+    }
+
     fn reset(&mut self, bus: &mut Bus) {
         self.core.cpu.reset(bus);
         self.retired = 0;
@@ -245,23 +309,28 @@ impl GuestCpu for VpGuest {
             }
             hook(cpu, bus, 1) == HookControl::Continue
         });
-        self.batch_result(r, bus)
+        self.batch_result(r, r.instructions, bus)
     }
 
     fn run_for_cycles(&mut self, bus: &mut Bus, cycle_budget: i32) -> GuestBatchResult {
         let r = self.core.run(bus, cycle_budget.max(0) as u32, &[]);
         self.retired += u64::from(r.instructions);
-        self.batch_result(r, bus)
+        self.batch_result(r, self.core.cost(r.instructions), bus)
     }
 
     fn report(&self) -> Option<String> {
-        Some(format!(
+        let line = format!(
             "cpu-core vp: {} blocks decoded, {} cache flushes, {} changed without one, TC={:#06x}",
             self.core.cache.decodes,
             self.core.cache.flushes,
             self.core.cache.stale,
             self.core.cpu.tc,
-        ))
+        );
+        #[cfg(target_arch = "aarch64")]
+        if let Some(jit) = &self.core.jit {
+            return Some(format!("{line}\njit: {:?}", jit.stats()));
+        }
+        Some(line)
     }
 }
 

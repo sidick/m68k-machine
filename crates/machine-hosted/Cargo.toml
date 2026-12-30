@@ -34,7 +34,7 @@ machine-core = { path = "../machine-core" }
 m68k = { workspace = true }
 
 # The project's own core, selected with `--cpu-core vp` (docs/cpu-core-c2.md).
-m68k-vp = { path = "../m68k-vp" }
+m68k-vp = { path = "../m68k-vp", features = ["jit"] }
 
 # The PowerPC beside it (`--ppc-rom`, docs/ppc-vp.md).
 ppc-vp = { path = "../ppc-vp" }
@@ -105,3 +105,7 @@ serde_json = "1"
 
 [lints.clippy]
 all = "warn"
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+# Memory to run native code from, for `--jit on` (docs/jit-plan.md).
+vp-jit = { path = "../vp-jit", features = ["hosted"] }

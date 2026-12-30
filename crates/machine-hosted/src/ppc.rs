@@ -29,6 +29,10 @@ const TURN: Duration = Duration::from_micros(20);
 const LOG: usize = 4096;
 /// Instructions between two looks at the clock.
 const SLICE: u64 = 2048;
+/// The most instructions of a turn that begins with the 68k's write to the word that the PowerPC waits for. In
+/// `powerpc.library` that is the start of the PowerPC's kernel, which takes some 7,500 up to its first wait for an interrupt. The 68k
+/// rings some microseconds after that write, and a ring in the middle of the start gets the PowerPC out of it, for good.
+const START: u64 = 100_000;
 
 /// The RAM and the ROM, for as long as the machine is there.
 pub fn load(path: &std::path::Path) -> Result<PpcSide<'static>, String> {
@@ -137,13 +141,23 @@ impl PpcCpu {
         }
     }
 
-    /// A turn of at most [`TURN`].
+    /// A turn of at most [`TURN`], but see [`START`].
     pub fn turn(&mut self, bus: &mut Bus, console: &mut Console) -> Turn {
         let start = Instant::now();
+        let starting = bus.0.ppc().is_some_and(|side| side.take_written());
+        let end = self.instructions + if starting { START } else { 0 };
+        let mut rang = false;
         loop {
             let turn = self.run(bus, console, SLICE);
-            if turn != Turn::Busy || start.elapsed() >= TURN {
-                return turn;
+            rang |= turn == Turn::Rang;
+            let over = match turn {
+                Turn::Asleep(_) => true,
+                _ if self.instructions < end => false,
+                Turn::Rang => true,
+                Turn::Busy => start.elapsed() >= TURN,
+            };
+            if over {
+                return if rang { Turn::Rang } else { turn };
             }
         }
     }
@@ -163,6 +177,12 @@ impl PpcCpu {
         let (event, count) = self.system.run(&mut View(bus), instructions);
         self.instructions += count;
         self.log(bus, console);
+        if let Some(side) = bus.0.ppc() {
+            side.watch(match event {
+                Event::Wait { word, .. } => word,
+                _ => None,
+            });
+        }
         match event {
             Event::Limit | Event::Stub => Turn::Busy,
             Event::Wait { until, .. } => Turn::Asleep(until),

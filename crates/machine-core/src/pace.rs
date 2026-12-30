@@ -34,6 +34,9 @@ const LARGEST_BUDGET: u64 = 100_000;
 /// more than the host is late by.
 const LATE_EVENTS: u32 = 100;
 
+/// The most units of budget that one instruction is taken to cost.
+const LARGEST_PRICE: u32 = 64;
+
 /// How far device time may fall behind, in guest clocks: 100 ms. More than
 /// that is dropped, as a burst of old interrupts helps nobody.
 const LARGEST_BACKLOG: u64 = GUEST_HZ / 10;
@@ -73,6 +76,9 @@ pub struct Pace {
     rate: u64,
     /// Instructions the CPU still has to get before the next event.
     share: u32,
+    /// Units of budget that an instruction took in the last run. It is 1 for an interpreter that counts instructions,
+    /// but not for cycles, or with a JIT, where the interpreter's count for several.
+    price: u32,
     largest_budget: u64,
 }
 
@@ -98,6 +104,7 @@ impl Pace {
             // first chunk short.
             rate: (1_000_000 << 16) / hz,
             share: 0,
+            price: 1,
             largest_budget: LARGEST_BUDGET,
         }
     }
@@ -187,7 +194,7 @@ impl Pace {
         self.started = self.look();
         let until = (self.due(bus) - self.seen).min(self.hz * LONGEST_CHUNK_US / 1_000_000);
         self.budget = (until.saturating_mul(self.rate) >> 16)
-            .max(u64::from(self.share))
+            .max(u64::from(self.share) * u64::from(self.price))
             .clamp(SMALLEST_BUDGET, self.largest_budget);
         self.budget as u32
     }
@@ -201,6 +208,7 @@ impl Pace {
             self.rate = ((u64::from(units) << 16) / took).max(1);
         }
         self.share = self.share.saturating_sub(instructions.max(1));
+        self.price = units.div_ceil(instructions.max(1)).clamp(1, LARGEST_PRICE);
         // Never more than one event, so that the guest gets to see each.
         if self.share == 0 {
             self.event(bus);

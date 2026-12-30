@@ -1,6 +1,6 @@
 # A JIT for `m68k-vp` and `ppc-vp`: plan
 
-**Status:** accepted 2026-12-29 with the defaults of section 10. Step 1 is built (section 7); there is no native code yet. A throwaway emitter was run against the real interpreter to get the
+**Status:** accepted 2026-12-29 with the defaults of section 10. Steps 1 and 2 are built: `--jit on` runs native code in the hosted runner on aarch64 (section 7). It is off by default. A throwaway emitter was run against the real interpreter to get the
 numbers in section 3; it is not in the repository.
 **Relates to:** `cpu-core-proposal.md` §4.5-§4.8 (the earlier sketch, checked in section 9), `cpu-core-c2.md`,
 `ppc-vp.md`, `direct-mapping.md`, ADR 0006.
@@ -315,6 +315,32 @@ It was smaller than planned: the thunk, the hot counts and the validity bytes wo
 user yet, so they come with step 2, and exact budgets with step 3's `fixed`. One thing was not planned: the TLB's host addresses made the
 CPU's state 6 KB larger, and a debug build of the ARM UEFI board ran out of the firmware's 128 KB of stack. So `VpCore` borrows that
 state now, as it does the block cache, and it stays at one address, which native code wants anyway.
+**Step 2, measured** (2026-12-29 and 30, the same Mac, `max`, `--jit off` and `on` in turn, load average 5 to 8). Both of the gate's numbers are met, 2,400 and 1.9 s:
+
+| | Interpreter | Native | |
+|---|---|---|---|
+| CoreMark in the guest | 746 | 8,650 to 9,290, and 4,051 in the first run | 12 times (first run 5) |
+| bzip2 of 1.5 MB, by the host's clock | 5.7 s | 0.44 s | 13 times |
+
+The files that bzip2 wrote are the host's bzip2's, byte for byte, CoreMark's checksums are right, and the picture of a booted Workbench is the interpreter's.
+CoreMark is only 100 iterations here, 11 ms, which is short for a measurement; why its first run was slower is not known. CPUBench's other numbers mean nothing at this speed: it counts instructions in 32 bits, and they overflow.
+What was built differs from section 5 in this: a page that is not in the TLB is looked up by a call and the access tried again, and only what is no plain memory leaves
+native code; the TLB of native code is a table of its own, one for user and one for supervisor, of 1,024 pages each; the jump table is by S too;
+and the lowering is written against an aarch64 assembler, not yet against the common layer that section 5.1 wants, which is for step 4.
+**Checked.** Every opcode and random blocks through native code and the interpreter, with and without page tables; the 83 real-ROM tests with the JIT on wherever a test runs in
+`max`, as well as without. Of 14 bugs planted in the translator and around it, the tests found 13: a code page mapped elsewhere, an RTE with an interrupt waiting,
+a write to SR that goes on natively, changed source, a register changed before its access was certain, a write by the read tag, an access over a page's end,
+a MOVEM that proves too little, DBcc in 32 bits, CLR's N and Z, a shift's C and X, and MOVEA.W's sign. The other, a flush by the guest that left native code valid, has a test now.
+
+Two things were wrong between blocks where the fuzz does not look, and one in the hosted runner. An interpreted instruction has to cost more of a run's budget, or interrupts
+come late. And a 68k this fast was done with `powerpc.library`'s start-up before the PowerPC had a turn (`powerpc-library-notes.md` section 5).
+
+**Still the interpreter's:** the FPU, decimal arithmetic, ADDX and SUBX but for longwords in registers, 64-bit division, ROXL and ROXR, bit fields that are written or whose place is in a register,
+CAS, TAS, MOVES, memory-indirect addresses and everything privileged. A boot of Workbench gains little (0.30 s of the CPU, not 0.47), as it is mostly accesses to devices and code that runs once.
+
+`--show-native ADDRESS` or `all` prints each block as it is translated, and `tools/jit-listing.py` makes a listing of that: 68k, intermediate and native code.
+Section 5.5's units are one number, `SLOW` (12): that many for an instruction by the interpreter, for a call from native code and for entering it, and one for a native instruction.
+
 How a lent page is taken back: each memory map has a number (`map_generation`) that no other has or had, on any machine. The core compares it whenever it comes
 back from the bus, and at the start of a run, and forgets its pages when it is another. Tests cover a map that changes between two
 instructions, a second bus, and ROM; they fail without the comparison, and Miri finds nothing in them.
