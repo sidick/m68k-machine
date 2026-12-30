@@ -72,7 +72,7 @@ BEFORE="$(vm config)"
 ! grep -q '^sata0 ' <<<"$BEFORE" || { vm set sata0=; BEFORE="$(without_sata0 <<<"$BEFORE")"; }
 vm set bios=$bios vga=qxl tablet=0 boot=order=usb0 usb0=spice,usb3=1 usb1=spice,usb3=1 usb2=spice,usb3=1
 vm start
-vm serial $((TIMEOUT + 180)) >"$TMP/serial.log" 2>&1 & # at once: what is said before that is lost
+vm serial $((TIMEOUT + 180)) >>"$TMP/serial.log" 2>&1 & # at once: what is said before that is lost
 SERIAL=$!
 mkfifo "$TMP/commands"
 python3 tools/proxmox_usb.py "stick=$STICK" ${devices[@]+"${devices[@]}"} <"$TMP/commands" >"$TMP/usb.log" 2>&1 &
@@ -96,19 +96,18 @@ open_screen() { # just before it is used: a password that waits too long is no l
 }
 # Firmware looks for disks when it starts, and has to find them, so it starts again. UEFI not before it is done with its settings:
 # they are on the EFI disk, and a reset while it writes there can leave a VM that never starts again.
-said() { grep -ac "BdsDxe: " "$TMP/serial.log" || true; }
-SAID=0
+said() { grep -qa "BdsDxe: " "$TMP/serial.log"; }
 restart() {
     if [ "$FIRMWARE" = uefi ]; then
-        for _ in $(seq 40); do [ "$(said)" -gt "$SAID" ] && break; sleep 1; done
-        [ "$(said)" -gt "$SAID" ] ||
-            fail "UEFI says nothing. If it does so every time, the VM needs a new EFI disk (the line is in scripts/test-proxmox.sh)"
+        for _ in $(seq 40); do said && break; sleep 1; done
+        said || fail "UEFI says nothing. If it does so every time, the VM needs a new EFI disk (the line is in scripts/test-proxmox.sh)"
     else
         open_screen # before the menu, which does not wait long
         for _ in $(seq 20); do [ ! -s "$HOME/.cache/m68k-proxmox-vnc-$PORT" ] || break; sleep 0.5; done
     fi
-    SAID="$(said)"
     vm reset
+    cat "$TMP/serial.log" >>"$TMP/before.log"
+    : >"$TMP/serial.log" # what is asked of it from here on is about this start
 }
 
 # In time for the menu there is only the PC's keyboard: firmware looks for one on USB later.
@@ -141,15 +140,18 @@ sys.exit(not (w == 720 and rows[:5] == [True, True, True, False, True] and sum(r
 END
     echo "$MENU"
 }
-# It asks for a moment only, and whoever misses it starts again.
+# It asks for a moment only, and whoever misses it starts again. UEFI may start the stick by itself then, and has to be stopped
+# before the Amiga writes to it. (SeaBIOS is busy with an empty disk and the network.)
+passed_by() { grep -qa 'BdsDxe: starting .*m68k-machine stick' "$TMP/serial.log"; }
 read -ra burst <<<"$(printf 'esc %.0s' $(seq 25))"
-choice=''
+choice='' PATIENCE=15
+[ "$FIRMWARE" = uefi ] || PATIENCE=30 # each look at its screen takes a new connection
 for try in 1 2 3; do
     [ "$try" = 1 ] || echo "(missed the boot menu, so once more)"
     restart
     [ "$FIRMWARE" = bios ] || vm keys "${burst[@]}"
-    MENU_BY=$((SECONDS + 15))
-    until choice="$(menu)" || [ $SECONDS -ge $MENU_BY ]; do
+    MENU_BY=$((SECONDS + PATIENCE))
+    until choice="$(menu)" || [ $SECONDS -ge $MENU_BY ] || passed_by; do
         if [ "$FIRMWARE" = bios ]; then vm keys esc; else sleep 1; fi
     done
     [ -z "$choice" ] || break
