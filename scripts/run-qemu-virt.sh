@@ -36,7 +36,7 @@
 # serial and carries on (no display step, everything else unaffected) --
 # see `main.rs`'s `present_to_ramfb` doc comment.
 
-# JIT=on or JIT=check runs hot code of the guest as native code (docs/jit-plan.md).
+# JIT=off leaves the guest to the interpreter, JIT=check tries each block of native code out against it (docs/jit-plan.md).
 
 set -euo pipefail
 

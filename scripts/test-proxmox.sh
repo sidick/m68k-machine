@@ -5,7 +5,7 @@
 #   scripts/build-driver-rom.sh; scripts/patch-cpubench-hdf.sh; scripts/test-proxmox.sh
 #
 # FIRMWARE=uefi (board-qemu-q35), bios or limine (board-pc, from UEFI in the last). JIT=off, on or check, which must find
-#   nothing wrong. SETTINGS='...' more lines for M68K.CFG.
+#   nothing wrong; without it there is no such line in M68K.CFG, and native code has to run. SETTINGS='...' more lines for M68K.CFG.
 # KEEP=DIR for serial.log and screen.png: Workbench, the same picture every time. TIMEOUT= seconds.
 #
 # WHAT IT DOES TO THE VM: it is stopped, sata0 and every unused disk of it are DELETED, its firmware and boot order are changed, and it
@@ -15,7 +15,7 @@
 #   tools/proxmox.py set serial0=socket machine=q35 efidisk0=local-lvm:1,efitype=4m,pre-enrolled-keys=0
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-FIRMWARE="${FIRMWARE:-uefi}" JIT="${JIT:-on}" UPLOAD="${UPLOAD:-local}" DISKS="${DISKS:-local-lvm}" TIMEOUT="${TIMEOUT:-180}"
+FIRMWARE="${FIRMWARE:-uefi}" JIT="${JIT:-}" UPLOAD="${UPLOAD:-local}" DISKS="${DISKS:-local-lvm}" TIMEOUT="${TIMEOUT:-180}"
 NAME=m68k-machine-test.raw PORT="$(python3 -c 'import socket; s = socket.create_server(("127.0.0.1", 0)); print(s.getsockname()[1])')" LIMINE='' bios=ovmf
 case "$FIRMWARE" in
     uefi) ;;
@@ -34,9 +34,9 @@ finish() {
     rm -rf "$TMP" "$HOME/.cache/m68k-proxmox-vnc-$PORT"
 }
 trap finish EXIT
-fail() { echo "FAIL: $1 ($FIRMWARE, jit = $JIT)" >&2; tail -4 "$TMP/serial.log" 2>/dev/null | cut -c1-160 >&2 || true; exit 1; }
+fail() { echo "FAIL: $1 ($FIRMWARE, jit = ${JIT:-default})" >&2; tail -4 "$TMP/serial.log" 2>/dev/null | cut -c1-160 >&2 || true; exit 1; }
 
-{ grep -v '^#' vm/M68K-USB.CFG; printf 'jit = %s\n%b\n' "$JIT" "${SETTINGS:-}"; } >"$TMP/M68K.CFG"
+{ grep -v '^#' vm/M68K-USB.CFG; printf '%s\n%b\n' "${JIT:+jit = $JIT}" "${SETTINGS:-}"; } >"$TMP/M68K.CFG"
 OUT="$TMP/image.raw" CONFIG="$TMP/M68K.CFG" HDF="${HDF:-nondistribution/m68k-machine-cpubench.hdf}" \
     DRIVERS=nondistribution/DRIVERS.ROM KICKSTART="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}" \
     scripts/build-usb-image.sh >/dev/null
@@ -94,4 +94,4 @@ kill -0 "$SERIAL" 2>/dev/null || fail "the connection to the serial port ended"
 ! stopped || fail "the board stopped after CPUBench"
 score="$(tr -d '\r' <"$TMP/serial.log" | sed -n 's/.*CPUBENCH coremark //p' | tail -1)"
 [[ "$score" == *[1-9]* ]] || fail "no result from CoreMark"
-echo "ALL PASS: Proxmox, $FIRMWARE, jit = $JIT, CoreMark $score in $(tr -d '\r' <"$TMP/serial.log" | sed -n 's/.*| Iterations  *: //p' | tail -1) iterations"
+echo "ALL PASS: Proxmox, $FIRMWARE, jit = ${JIT:-default}, CoreMark $score in $(tr -d '\r' <"$TMP/serial.log" | sed -n 's/.*| Iterations  *: //p' | tail -1) iterations"

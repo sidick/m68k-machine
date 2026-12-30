@@ -246,14 +246,13 @@ struct Code(#[allow(dead_code)] [u8; 16 << 20]);
 #[link_section = ".noinit"]
 static mut CODE: MaybeUninit<Code> = MaybeUninit::uninit();
 
-/// Start the JIT if QEMU's command line says so: `-fw_cfg name=opt/org.m68k-machine/jit,string=on`, or the other words of
-/// `jit` in `M68K.CFG`, which this board has not.
+/// Start the JIT, unless QEMU's command line says otherwise: `-fw_cfg name=opt/org.m68k-machine/jit,string=off`, or the other
+/// words of `jit` in `M68K.CFG`, which this board has not.
 fn start_jit(cpu: &mut Cpu, mapped: bool) {
     let mut room = [0; 16];
-    let Some(word) = ramfb::setting("opt/org.m68k-machine/jit", &mut room) else {
-        return;
-    };
-    let started = match Jit::from_word(word) {
+    let word = ramfb::setting("opt/org.m68k-machine/jit", &mut room).unwrap_or("auto");
+    let asked = Jit::from_word(word);
+    let started = match asked {
         Some(Jit::Off) => return,
         None => Err("the word is not understood"),
         Some(_) if !mapped => Err("this is not EL1, so the MMU is off"),
@@ -269,7 +268,7 @@ fn start_jit(cpu: &mut Cpu, mapped: bool) {
         }
     };
     match started {
-        Ok(()) => uprintln!("jit: {word}"),
+        Ok(()) => uprintln!("jit: {:?}", asked.unwrap_or_default()),
         Err(why) => uprintln!("jit: {word}: NOT started, as {why}"),
     }
 }

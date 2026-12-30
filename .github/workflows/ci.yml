@@ -185,6 +185,7 @@ jobs:
           ./scripts/check-serial-markers.sh virt-serial.log \
             "PHASE0 BOARD-QEMU-VIRT: ALL CHECKS PASSED" \
             "booting AROS 68k on m68k-${{ matrix.core == 'vp' && 'vp' || 'rs' }}" \
+            "${{ matrix.core == 'vp' && 'jit: On' || 'on m68k-rs' }}" \
             "PHASE1 BOARD-QEMU-VIRT: overlay cleared" \
             "GUEST | ROMInfo: 1MiB ROM detected" \
             "GUEST | DF0 failed to recalibrate"
@@ -204,6 +205,19 @@ jobs:
           ./scripts/check-serial-markers.sh virt-jit-serial.log \
             "GUEST | DF0 failed to recalibrate"
 
+      # What a user is told to try if something goes wrong: the interpreter alone, which the board drives in another way.
+      - name: The same without native code
+        if: matrix.core == 'vp'
+        run: |
+          JIT=off ./scripts/run-qemu-virt.sh > virt-interpreter-serial.log 2>&1 &
+          qemu_pid=$!
+          ./scripts/ci-grep-serial.sh \
+            "GUEST | DF0 failed to recalibrate" \
+            virt-interpreter-serial.log \
+            180 \
+            "$qemu_pid"
+          if grep -a "^jit:" virt-interpreter-serial.log; then exit 1; fi
+
       - name: Upload serial log
         if: always()
         uses: actions/upload-artifact@v7
@@ -212,6 +226,7 @@ jobs:
           path: |
             virt-serial.log
             virt-jit-serial.log
+            virt-interpreter-serial.log
           if-no-files-found: ignore
 
   # x86-64 harness: build board-qemu-q35 (UEFI), boot it under QEMU's
@@ -264,6 +279,7 @@ jobs:
           ./scripts/check-serial-markers.sh q35-serial.log \
             "PHASE0 BOARD-QEMU-Q35: ALL CHECKS PASSED" \
             "booting AROS 68k on m68k-${{ matrix.core == 'vp' && 'vp' || 'rs' }}" \
+            "${{ matrix.core == 'vp' && 'jit: On' || 'on m68k-rs' }}" \
             "PHASE4 BOARD-QEMU-Q35: PCI CHECKS PASSED" \
             "function(s), 2 AHCI controller(s)" \
             "IDENTIFY data landed in guest RAM through the DMA table" \
@@ -347,6 +363,7 @@ jobs:
           ./scripts/check-serial-markers.sh uefi-aa64-serial.log \
             "PHASE0 BOARD-QEMU-Q35: ALL CHECKS PASSED" \
             "booting AROS 68k on m68k-${{ matrix.core == 'vp' && 'vp' || 'rs' }}" \
+            "${{ matrix.core == 'vp' && 'jit: On' || 'on m68k-rs' }}" \
             "PHASE4 BOARD-QEMU-Q35: PCI CHECKS PASSED" \
             "function(s), 1 AHCI controller(s)" \
             "IDENTIFY data landed in guest RAM through the DMA table" \

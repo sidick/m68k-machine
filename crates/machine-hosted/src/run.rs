@@ -1576,11 +1576,8 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
                         return setup_error(console, reason.into());
                     }
                 }
-                // Without the direct map native code would have to ask for every access. On x86-64 it has to be asked for
-                // until it has been measured on a PC (docs/jit-plan.md section 7).
-                crate::cli::JitSwitch::Auto
-                    if max && bus.5.is_some() && cfg!(target_arch = "aarch64") =>
-                {
+                // Without the direct map native code would have to ask for every access.
+                crate::cli::JitSwitch::Auto if max && bus.5.is_some() => {
                     // `report` has a line for it if this worked.
                     let _ = cpu.start_jit(args.show_native, false);
                 }

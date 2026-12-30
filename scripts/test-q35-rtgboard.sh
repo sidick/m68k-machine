@@ -7,7 +7,7 @@
 #
 # ARCH=aarch64 [ACCEL=hvf] for the ARM board (ROTATE=180 only, as its display is small). BOARD=pc for board-pc, started from BIOS off a stick, without the
 # pointer: that is the guest's own there. It needs scripts/build-driver-rom.sh too.
-# JIT=on or check: with native code (docs/jit-plan.md), which has to have run, and none of it wrong.
+# Native code (docs/jit-plan.md) has to have run, as it does by default. JIT=check: and none of it wrong. JIT=off or CPU_CORE=m68k-rs: without.
 # KEEP=DIR for the log and the pictures. TIMEOUT= seconds. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -50,7 +50,8 @@ echo 'Run >NIL: Execute S:probe' >>"$TMP/user"
 printf 'Wait 15\nC:ScreenProbe\n' >"$TMP/probe"
 "$XDFTOOL" "$HDF" delete S/User-Startup + write "$TMP/user" S/User-Startup + write "$TMP/probe" S/probe \
     + write "$TMP/ScreenProbe" C/ScreenProbe >/dev/null
-jit="jit = ${JIT:-off}"
+[ "${BOARD:-}" != pc ] || [ "${CPU_CORE:-vp}" = vp ] || { echo "error: board-pc is only built with vp here" >&2; exit 1; }
+jit="${JIT:+jit = $JIT}"
 printf 'interactive = yes\ndisk = writable\ndrivers = no\nrotate = %s\n%s\n' "$ROTATE" "$jit" >"$TMP/M68K.CFG"
 
 if [ "${BOARD:-}" = pc ]; then
@@ -143,7 +144,9 @@ await 1 "SCREENPROBE shown 4"
 shot 2-chipset red
 await 1 "SCREENPROBE done"
 shot 3-workbench-again workbench
-case "${JIT:-off}" in
+runs="${JIT:-on}"
+[ "${CPU_CORE:-vp}" = vp ] || runs=off # the backup core has none
+case "$runs" in
     on) await 1 "jit: [0-9]* blocks, [1-9][0-9.]*% of the instructions were native code" ;;
     check) await 1 "jit: [0-9]* blocks, [1-9].* checks and NONE WRONG" ;;
 esac

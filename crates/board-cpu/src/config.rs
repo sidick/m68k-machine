@@ -61,17 +61,27 @@ pub fn iso(value: &str) -> Option<&str> {
 }
 
 /// `jit`: whether the guest's hot code becomes native code.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Jit {
-    #[default]
     Off,
     On,
     /// The same, and each block is first tried out against the interpreter.
     Check,
 }
 
+/// On, with the CPU core that has it.
+impl Default for Jit {
+    fn default() -> Jit {
+        if cfg!(feature = "m68k-rs") {
+            Jit::Off
+        } else {
+            Jit::On
+        }
+    }
+}
+
 impl Jit {
-    /// `None` for a word that is none of its. `auto` is off for as long as no real computer has run it.
+    /// `None` for a word that is none of its. `auto` is as without the line.
     pub fn from_word(value: &str) -> Option<Jit> {
         match flag(value) {
             Some(true) => Some(Jit::On),
@@ -89,6 +99,12 @@ pub const ISO: &str = "AMIGA.ISO";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_code_is_the_default_of_the_core_that_has_it() {
+        let has_it = !cfg!(feature = "m68k-rs");
+        assert_eq!(Jit::default() == Jit::On, has_it);
+    }
 
     #[test]
     fn a_character_of_another_set_costs_no_other_line() {
