@@ -132,6 +132,7 @@ pub struct Args {
     /// for `--cpu-core vp` at `--cpu-speed max` or with `--replay`, on an aarch64
     /// or x86-64 host. `auto` does so at `max` on aarch64 if `--direct-map` is on,
     /// which it is by default in a release build; `on` refuses to run where it cannot.
+    /// `check` is `on`, and runs each block both ways on memory of its own before it is used.
     #[arg(long, default_value = "auto")]
     pub jit: JitSwitch,
 
@@ -859,6 +860,7 @@ pub enum JitSwitch {
     Auto,
     On,
     Off,
+    Check,
 }
 
 /// `--cpu-core`'s choices.

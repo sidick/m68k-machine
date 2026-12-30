@@ -4,7 +4,7 @@
 //! time it sees it here, and stops where the block does.
 
 use super::*;
-use crate::jit::{Jit, JitStats, JitTables};
+use crate::jit::{Checker, Jit, JitStats, JitTables};
 use std::boxed::Box;
 use vp_jit::hosted::HostedCode;
 
@@ -189,6 +189,9 @@ fn with_pair(mapped: bool, f: impl FnOnce(&mut Pair)) -> JitStats {
     let mut jit = Jit::new(&mut code, JitTables::new(&mut tables)).unwrap();
     jit.hot = 0;
     jit.show = Some(listed);
+    // What a board has instead of all this: it is not to cry wolf.
+    let mut checker = Box::new_uninit();
+    jit.checker = Some(Checker::new(&mut checker));
     native.jit = Some(jit);
     let size = if mapped { MAPPED_MEM } else { MEM };
     let mut pair = Pair {
@@ -199,6 +202,8 @@ fn with_pair(mapped: bool, f: impl FnOnce(&mut Pair)) -> JitStats {
     f(&mut pair);
     let stats = pair.native.jit.as_ref().unwrap().stats();
     std::println!("{stats:?}");
+    assert!(stats.checks > stats.blocks);
+    assert_eq!(stats.wrong, 0, "the first at {:#x}", stats.first_wrong);
     stats
 }
 

@@ -7,6 +7,7 @@
 #
 # ARCH=aarch64 [ACCEL=hvf] for the ARM board (ROTATE=180 only, as its display is small). BOARD=pc for board-pc, started from BIOS off a stick, without the
 # pointer: that is the guest's own there. It needs scripts/build-driver-rom.sh too.
+# JIT=on or check: with native code (docs/jit-plan.md), which has to have run, and none of it wrong.
 # KEEP=DIR for the log and the pictures. TIMEOUT= seconds. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -49,10 +50,11 @@ echo 'Run >NIL: Execute S:probe' >>"$TMP/user"
 printf 'Wait 15\nC:ScreenProbe\n' >"$TMP/probe"
 "$XDFTOOL" "$HDF" delete S/User-Startup + write "$TMP/user" S/User-Startup + write "$TMP/probe" S/probe \
     + write "$TMP/ScreenProbe" C/ScreenProbe >/dev/null
-printf 'interactive = yes\ndisk = writable\ndrivers = no\nrotate = %s\n' "$ROTATE" >"$TMP/M68K.CFG"
+jit="jit = ${JIT:-off}"
+printf 'interactive = yes\ndisk = writable\ndrivers = no\nrotate = %s\n%s\n' "$ROTATE" "$jit" >"$TMP/M68K.CFG"
 
 if [ "${BOARD:-}" = pc ]; then
-    printf 'rotate = %s\n' "$ROTATE" >"$TMP/M68K.CFG"
+    printf 'rotate = %s\n%s\n' "$ROTATE" "$jit" >"$TMP/M68K.CFG"
     OUT="$TMP/pc.img" HDF="$HDF" CONFIG="$TMP/M68K.CFG" LIMINE=yes DRIVERS=nondistribution/DRIVERS.ROM KICKSTART="$ROM" \
         scripts/build-usb-image.sh >/dev/null
     touch "$LOG"
@@ -141,6 +143,12 @@ await 1 "SCREENPROBE shown 4"
 shot 2-chipset red
 await 1 "SCREENPROBE done"
 shot 3-workbench-again workbench
+case "${JIT:-off}" in
+    on) await 1 "jit: [0-9]* blocks, [1-9][0-9.]*% of the instructions were native code" ;;
+    check) await 1 "jit: [0-9]* blocks, [1-9].* checks and NONE WRONG" ;;
+esac
+! grep -a "BLOCKS WRONG" "$LOG" || fail "native code that does not do what the interpreter does"
+grep -a "^jit: [0-9]" "$LOG" | tail -1 | tr -d '\r' || true
 [ "${BOARD:-}" != pc ] || { echo "ALL PASS: graphics board, board-pc, rotate = $ROTATE"; exit; }
 for place in "$((W / 2)) $((H / 2))" "$((W - 40)) $((H - 60))" "60 $((H - 90))"; do
     # shellcheck disable=SC2086

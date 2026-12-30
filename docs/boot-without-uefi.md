@@ -73,6 +73,7 @@ this board from a 64-bit UEFI too, for tests.
 | `internal_disks = no` | The Amiga does not see the controllers of the disks inside the PC (`docs/usb-image.md`) |
 | `rotate = 90`, `180`, `270` | The picture is turned clockwise (`docs/rtgboard-protocol.md` §6b) |
 | `rtgboard = no` | The Amiga does not get the graphics board, which it otherwise has at the display's size |
+| `jit = on`, `jit = check` | Hot code of the Amiga runs as native code (`docs/usb-image.md`, "Native code") |
 | `interrupts = lines` | Every card is taken for one older than PCI 2.3 |
 | `fast_ram = board` | A Zorro board. `xhci.device` and `nvme.device` do not work with that (`docs/pcie-library.md` §15), so not from the stick |
 

@@ -115,6 +115,10 @@ without reproducing it locally.
 boot runs before the payload starts at all. Both are generous against
 local runs of well under a minute, since a whole guest OS boot now sits
 inside that budget.
+
+With the default core each of the three board jobs then boots AROS a second time with `jit = check` (`JIT=check` for `qemu-virt`,
+which has no `M68K.CFG`) and waits for the line that says `checks and NONE WRONG` (`docs/jit-plan.md`). Its log is in the same artifact.
+
 `scripts/run-qemu-q35.sh` probes a short list of known OVMF code-pflash
 paths, including Ubuntu 24.04's `/usr/share/OVMF/OVMF_CODE_4M.fd` (the
 package renamed `OVMF_CODE.fd` there); override with the `OVMF_CODE` env

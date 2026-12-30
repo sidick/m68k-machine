@@ -26,6 +26,7 @@
 extern crate alloc;
 
 mod clock;
+mod code;
 mod fast_ram;
 mod interactive;
 mod irq;
@@ -41,6 +42,7 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::fmt::Write;
 
+use board_cpu::config::Jit;
 use board_cpu::paced::{self, Host};
 use board_cpu::picture::Turn;
 use board_cpu::{Bus, Cpu, Exit, Storage};
@@ -547,6 +549,7 @@ const BOOT_MAX_FRAMES: u64 = 200;
 const BOOT_MAX_INSTRUCTIONS: u64 = 50_000_000;
 const BOOT_RUN_BATCH_CLOCKS: u32 = 2_000_000;
 const BOOT_PROGRESS_EVERY_FRAMES: u64 = 10;
+const JIT_REPORT_EVERY_FRAMES: u64 = 250;
 /// See `board-qemu-virt`'s identical constant's doc comment.
 const BOOT_TIGHT_LOOP_THRESHOLD: u64 = 5_000_000;
 const BOOT_EXCEPTION_STORM_THRESHOLD: u64 = 1_000;
@@ -1149,6 +1152,16 @@ fn boot_guest(
 
     // SAFETY: single-threaded, and no other CPU is alive.
     let mut cpu = Cpu::new(unsafe { &mut *addr_of_mut!(CPU_STORAGE) });
+    if cfg.jit != Jit::Off {
+        let started = code::region().and_then(|(region, what)| {
+            cpu.start_jit(region, cfg.jit == Jit::Check)?;
+            Ok(what)
+        });
+        print_line(&match started {
+            Ok(what) => format!("jit: {:?}, {what}", cfg.jit),
+            Err(why) => format!("jit: NOT started, as {why}"),
+        });
+    }
     cpu.reset(&mut bus);
 
     print_line(&format!(
@@ -1211,6 +1224,10 @@ fn boot_guest(
         )),
     }
 
+    if let Some(report) = cpu.jit_report() {
+        print_line(&format!("{report}"));
+    }
+
     // After -- never before -- the marker line above: CI polls for and
     // then kills QEMU on an earlier line (`ci-grep-serial.sh`'s doc
     // comment / `.github/workflows/ci.yml`), so any new narration has to
@@ -1244,7 +1261,7 @@ fn run_bounded(
                 bus.0.tick(retired.clocks);
                 drain_serial(bus, guest_line);
 
-                *total_instructions += 1;
+                *total_instructions += u64::from(retired.instructions);
                 let pc = retired.ppc;
 
                 if pc == last_pc {
@@ -1384,6 +1401,7 @@ fn run_interactive(
     let mut shown_frame = bus.0.frames();
     let mut last_progress_frame: u64 = 0;
     let mut overlay_was_cleared = false;
+    let mut last_report: u64 = 0;
 
     loop {
         let start = interactive::Clock::now();
@@ -1433,6 +1451,12 @@ fn run_interactive(
                 bus.0.chipset.intena,
                 bus.0.chipset.intreq,
             ));
+        }
+        if frame >= last_report + JIT_REPORT_EVERY_FRAMES {
+            last_report = frame;
+            if let Some(report) = cpu.jit_report() {
+                print_line(&format!("{report}"));
+            }
         }
     }
 }

@@ -147,6 +147,7 @@ struct Simulated {
     early: u64,
     /// Largest chunk, if not 64.
     chunk: Option<u32>,
+    jit: bool,
 }
 
 impl Host for Simulated {
@@ -168,6 +169,7 @@ struct Outcome {
     d: [u32; 3],
     frames: u64,
     waited: u64,
+    jit: Option<crate::JitReport>,
 }
 
 /// Run `code` until the host's clock is at `ms`, or it ends in `STOP #$2700`,
@@ -185,6 +187,9 @@ fn paced(code: &[u16], mut host: Simulated, cost: u64, ms: u64, hiccup: u64) -> 
     let storage = Box::leak(Box::<Storage>::new_uninit());
     // SAFETY: `Storage` is made of `MaybeUninit`, or empty.
     let mut cpu = Cpu::new(unsafe { storage.assume_init_mut() });
+    if host.jit {
+        cpu.start_jit(code_memory(), true).unwrap();
+    }
     cpu.reset(&mut bus);
     paced::start(&mut bus, &host);
     bus.1
@@ -210,6 +215,90 @@ fn paced(code: &[u16], mut host: Simulated, cost: u64, ms: u64, hiccup: u64) -> 
         d: [cpu.d(0), cpu.d(1), cpu.d(2)],
         frames: bus.0.frames(),
         waited: host.waited,
+        jit: cpu.jit_report(),
+    }
+}
+
+fn code_memory() -> &'static mut vp_jit::hosted::HostedCode {
+    Box::leak(Box::new(vp_jit::hosted::HostedCode::new(1 << 20).unwrap()))
+}
+
+/// [`COUNTER`], with the instruction cache on: no code is kept without.
+#[rustfmt::skip]
+const CACHED_COUNTER: &[u16] = &[
+    0x203C, 0x0000, 0x8000,                 // MOVE.L #$8000,D0
+    0x4E7B, 0x0002,                         // MOVEC D0,CACR
+    0x33FC, 0xC020, 0x00DF, 0xF09A,         // MOVE.W #$C020,INTENA
+    0x46FC, 0x2000,                         // MOVE.W #$2000,SR
+    0x5280,                                 // ADDQ.L #1,D0
+    0x60FC,                                 // BRA.S *-2
+];
+
+/// Native code neither loses an interrupt nor time.
+#[test]
+fn native_code_keeps_time() {
+    let host = Simulated {
+        jit: true,
+        ..Simulated::default()
+    };
+    let ran = paced(CACHED_COUNTER, host, 2 * US, 500, 0);
+    assert_eq!((ran.frames, ran.d[1]), (25, 25));
+    let jit = ran.jit.unwrap();
+    assert!(jit.native > jit.instructions / 2, "{jit}");
+    assert!(jit.checks > 0 && jit.wrong == 0, "{jit}");
+}
+
+/// The boards' counted loop: device time is by instructions, whichever way they ran.
+#[test]
+fn a_counted_run_is_as_long_with_native_code() {
+    let rom = rom(CACHED_COUNTER);
+    let [plain, native] = [false, true].map(|jit| {
+        let mut chip: Box<[u8; CHIP_RAM_SIZE]> = vec![0u8; CHIP_RAM_SIZE]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+        let mut bus = Bus::new(MachineBus::new(&mut chip, &rom));
+        let storage = Box::leak(Box::<Storage>::new_uninit());
+        // SAFETY: `Storage` is made of `MaybeUninit`, or empty.
+        let mut cpu = Cpu::new(unsafe { storage.assume_init_mut() });
+        if jit {
+            cpu.start_jit(code_memory(), false).unwrap();
+        }
+        cpu.reset(&mut bus);
+        let (mut instructions, mut clocks) = (0, 0);
+        while bus.0.frames() < 25 {
+            let exit = cpu.run(&mut bus, 100_000, |bus, retired| {
+                bus.0.tick(retired.clocks);
+                instructions += u64::from(retired.instructions);
+                clocks += u64::from(retired.clocks);
+                bus.0.frames() < 25
+            });
+            assert_eq!(exit, Exit::Continue);
+        }
+        if let Some(report) = cpu.jit_report() {
+            assert_eq!(report.instructions, instructions);
+            assert!(report.native > instructions / 10 * 9, "{report}");
+        }
+        // The run ends as the last one asks to be let in.
+        assert_eq!(cpu.d(1), 24);
+        (instructions, clocks)
+    });
+    assert!(plain.0.abs_diff(native.0) < 500, "{plain:?} {native:?}");
+    assert!(plain.1.abs_diff(native.1) < 2000, "{plain:?} {native:?}");
+}
+
+#[test]
+fn the_words_for_the_jit() {
+    use crate::config::Jit;
+    for (word, jit) in [
+        ("on", Some(Jit::On)),
+        ("Yes", Some(Jit::On)),
+        ("off", Some(Jit::Off)),
+        ("auto", Some(Jit::Off)),
+        ("Check", Some(Jit::Check)),
+        ("fast", None),
+    ] {
+        assert_eq!(Jit::from_word(word), jit, "{word}");
     }
 }
 

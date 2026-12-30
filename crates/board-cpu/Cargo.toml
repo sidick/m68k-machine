@@ -14,7 +14,11 @@ m68k-rs = []
 [dependencies]
 machine-core = { path = "../machine-core" }
 m68k = { workspace = true }
-m68k-vp = { path = "../m68k-vp" }
+m68k-vp = { path = "../m68k-vp", features = ["jit"] }
+vp-jit = { path = "../vp-jit" }
+
+[dev-dependencies]
+vp-jit = { path = "../vp-jit", features = ["hosted"] }
 
 [lints.clippy]
 all = "warn"

@@ -32,14 +32,17 @@
 #![no_main]
 
 mod heap;
+mod mmu;
 mod present;
 mod ramfb;
 
 use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
-use core::ptr::addr_of_mut;
+use core::ptr::{addr_of_mut, NonNull};
 
+use board_cpu::code::Region;
+use board_cpu::config::Jit;
 use board_cpu::{Bus, Cpu, Exit, Storage};
 use machine_core::display::{Framebuffer, MAX_HEIGHT, MAX_WIDTH};
 use machine_core::render::Renderer;
@@ -236,6 +239,41 @@ static mut HOST_FRAMEBUFFER: MaybeUninit<[u32; (ramfb::HOST_WIDTH * ramfb::HOST_
 /// The CPU's own memory, such as `m68k-vp`'s translations.
 static mut CPU_STORAGE: Storage = Storage::new();
 
+/// Memory for the JIT's native code (docs/jit-plan.md).
+#[repr(align(4096))]
+struct Code(#[allow(dead_code)] [u8; 16 << 20]);
+
+#[link_section = ".noinit"]
+static mut CODE: MaybeUninit<Code> = MaybeUninit::uninit();
+
+/// Start the JIT if QEMU's command line says so: `-fw_cfg name=opt/org.m68k-machine/jit,string=on`, or the other words of
+/// `jit` in `M68K.CFG`, which this board has not.
+fn start_jit(cpu: &mut Cpu, mapped: bool) {
+    let mut room = [0; 16];
+    let Some(word) = ramfb::setting("opt/org.m68k-machine/jit", &mut room) else {
+        return;
+    };
+    let started = match Jit::from_word(word) {
+        Some(Jit::Off) => return,
+        None => Err("the word is not understood"),
+        Some(_) if !mapped => Err("this is not EL1, so the MMU is off"),
+        Some(jit) => {
+            // SAFETY: memory in the image that nothing else uses, on a page's boundary, and `mmu::on` has mapped
+            // it to be written and run. This is called once.
+            let region: &'static mut Region = unsafe {
+                static mut REGION: MaybeUninit<Region> = MaybeUninit::uninit();
+                let code = NonNull::new_unchecked(addr_of_mut!(CODE).cast::<u8>());
+                (*addr_of_mut!(REGION)).write(Region::new(code, size_of::<Code>()))
+            };
+            cpu.start_jit(region, jit == Jit::Check)
+        }
+    };
+    match started {
+        Ok(()) => uprintln!("jit: {word}"),
+        Err(why) => uprintln!("jit: {word}: NOT started, as {why}"),
+    }
+}
+
 /// Run one instruction; whether it completed without a trap.
 fn step(cpu: &mut Cpu, bus: &mut Bus) -> bool {
     let mut retired = 0;
@@ -272,6 +310,10 @@ pub extern "C" fn main() -> ! {
     uprintln!("m68k Machine -- board-qemu-virt Phase 0 smoke payload");
     uprintln!("aarch64 / QEMU virt, PL011 UART0 @ {UART0_BASE:#010x}");
     uprintln!();
+    let mapped = mmu::on();
+    if !mapped {
+        uprintln!("the MMU stays off, as this is not EL1");
+    }
 
     // SAFETY: single-threaded bare-metal payload, no interrupts enabled,
     // no other reference to CHIP_RAM exists anywhere else in the program.
@@ -398,7 +440,7 @@ pub extern "C" fn main() -> ! {
     // anywhere else in the program.
     let boot_chip_ram: &mut [u8; CHIP_RAM_SIZE] =
         unsafe { (*addr_of_mut!(BOOT_CHIP_RAM)).assume_init_mut() };
-    boot_aros(boot_chip_ram);
+    boot_aros(boot_chip_ram, mapped);
 
     park();
 }
@@ -646,7 +688,7 @@ fn present_to_ramfb(bus: &mut Bus, ramfb_status: &ramfb::RamfbStatus) {
 /// slices while the CPU is `Stopped` instead of freezing machine time
 /// along with the CPU. Getting the last part wrong reproduces the exact
 /// "looks halted, is actually idling" failure that section records.
-fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
+fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE], mapped: bool) {
     uprintln!();
     uprintln!("-- booting AROS 68k on {} --", Cpu::NAME);
     uprintln!();
@@ -684,6 +726,7 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
 
     // SAFETY: single-threaded, and no other CPU is alive.
     let mut cpu = Cpu::new(unsafe { &mut *addr_of_mut!(CPU_STORAGE) });
+    start_jit(&mut cpu, mapped);
     cpu.reset(&mut bus);
 
     uprintln!(
@@ -711,7 +754,7 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
                 bus.0.tick(retired.clocks);
                 drain_serial(bus, &mut guest_line);
 
-                total_instructions += 1;
+                total_instructions += u64::from(retired.instructions);
                 let pc = retired.ppc;
 
                 if pc == last_pc {
@@ -849,6 +892,10 @@ fn boot_aros(chip_ram: &mut [u8; CHIP_RAM_SIZE]) {
             "PHASE1 BOARD-QEMU-VIRT: WEDGED -- {total_instructions} instructions, {frames} frames, overlay {}, final PC {final_pc:#010x}",
             if overlay_cleared { "cleared" } else { "still mapped" }
         ),
+    }
+
+    if let Some(report) = cpu.jit_report() {
+        uprintln!("{report}");
     }
 
     // After -- never before -- the marker line above: CI polls for and

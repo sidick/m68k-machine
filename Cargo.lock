@@ -119,6 +119,7 @@ dependencies = [
  "m68k",
  "m68k-vp",
  "machine-core",
+ "vp-jit",
 ]
 
 [[package]]

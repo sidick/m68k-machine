@@ -159,7 +159,7 @@ fn tag(v: X80) -> u8 {
 }
 
 /// The programmer's model, and what an exception leaves behind.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Fpu {
     pub fp: [X80; 8],
     pub fpcr: u32,

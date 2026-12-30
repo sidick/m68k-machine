@@ -395,3 +395,46 @@ fn a_flush_by_the_guest_is_enough() {
         assert!(core.jit.as_ref().unwrap().stats().changed >= 19);
     });
 }
+
+/// Native code for one instruction, compared with the interpreter's for another.
+#[test]
+fn a_check_finds_a_block_that_is_wrong() {
+    // ADD.L D0,D1, and what differs from it by less and less; MOVE.L D1,(A0), and to another place.
+    for (made, other, same) in [
+        (0xD280, 0xD280, true),
+        (0xD280, 0x9280, false), // SUB
+        (0xD280, 0xD240, false), // the lower half
+        (0xD280, 0xD380, false), // ADDX: X and Z
+        (0x2081, 0x2081, true),
+        (0x2081, 0x2141, false),
+        (0x2081, 0x20C1, false),
+    ] {
+        with_core(|core, bus| {
+            bus.put(CODE, &[made, 0x4E71, 0x4ED1]);
+            core.cpu.r[8] = 0x3000;
+            core.cpu.r[9] = END;
+            until_stop(core, bus, false);
+            let jit = core.jit.as_mut().unwrap();
+            let block = jit.find(CODE, CODE).unwrap();
+            let head = jit.t.blocks[block].head as usize;
+            jit.checker = Some(Checker::new(Box::leak(Box::new_uninit())));
+            let mut bytes = [0; 4096];
+            let mut other_bus = VpMemory::new(&mut bytes);
+            for (at, word) in [other, 0x4E71, 0x4ED1].into_iter().enumerate() {
+                other_bus.write16(CODE + 2 * at as u32, word);
+            }
+            let mut ir = [IrInstr::EMPTY; MAX_OPS];
+            let len = crate::decoder::decode_block(&mut other_bus, CODE, &mut ir, true);
+            let state = core.cpu.state.clone();
+            // As it was before it could go on to another.
+            jit.t.context.valid[block] = 1;
+            let count = u32::from(jit.t.blocks[block].count);
+            assert_eq!(
+                jit.same(&state, &ir[..len], head, count),
+                same,
+                "{other:#x}"
+            );
+            assert_eq!(jit.stats().wrong, u64::from(!same));
+        });
+    }
+}

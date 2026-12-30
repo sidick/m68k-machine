@@ -27,7 +27,7 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::ptr::addr_of_mut;
 
-use board_cpu::config::ISO;
+use board_cpu::config::{Jit, ISO};
 use board_cpu::paced::{self, Host};
 use board_cpu::picture::Turn;
 use board_cpu::{Bus, Cpu, Exit, Storage};
@@ -44,6 +44,8 @@ static AROS_ROM: &[u8] = include_bytes!("../../../assets/aros/aros-amiga-m68k-ro
 static AROS_EXT_ROM: &[u8] = include_bytes!("../../../assets/aros/aros-amiga-m68k-ext.bin");
 
 const HEAP: u64 = 32 << 20;
+/// For native code.
+const CODE: usize = 16 << 20;
 const FAST_RAM_MB: [u64; 3] = [256, 128, 64];
 const PROGRESS_FRAMES: u64 = 50;
 
@@ -111,6 +113,7 @@ fn run() -> Result<(), &'static str> {
     let vram = (config.rtgboard && screen::size().is_some())
         .then(|| ram.anywhere(MAX_VRAM))
         .flatten();
+    let mut code = (config.jit != Jit::Off).then(|| ram.code(CODE)).flatten();
     let mut clock = pc::Clock::new().ok_or("the PC has no clock that runs")?;
     say!("processor clock: {} MHz", clock.hz() / 1_000_000);
 
@@ -181,6 +184,23 @@ fn run() -> Result<(), &'static str> {
     let mut bus = Bus::new(machine);
     // SAFETY: the only use, and no other processor runs.
     let mut cpu = Cpu::new(unsafe { &mut *addr_of_mut!(CPU_STORAGE) });
+    if config.jit != Jit::Off {
+        let started = match &mut code {
+            Some(code) => {
+                say!(
+                    "jit: {:?}, {} MB at {:#x}",
+                    config.jit,
+                    CODE >> 20,
+                    code.address()
+                );
+                cpu.start_jit(code, config.jit == Jit::Check)
+            }
+            None => Err("there is no memory that code may be run from"),
+        };
+        if let Err(why) = started {
+            warn!("jit: NOT started, as {why}");
+        }
+    }
     cpu.reset(&mut bus);
     say!("BOARD-PC: starting the guest on {}", Cpu::NAME);
     if console::warned() {
@@ -379,6 +399,9 @@ fn run_guest(cpu: &mut Cpu, bus: &mut Bus, mut clock: pc::Clock, rotate: Turn) {
                  message, {lines} by line",
                 cpu.pc()
             );
+            if let Some(report) = cpu.jit_report() {
+                let _ = writeln!(pc::Serial, "{report}");
+            }
         }
     }
 }

@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use board_cpu::config::{flag, internal_disks, is_text, iso, settings, ISO};
+use board_cpu::config::{flag, internal_disks, is_text, iso, settings, Jit, ISO};
 use board_cpu::picture::Turn;
 
 use crate::{limine, say, warn};
@@ -29,6 +29,8 @@ pub struct Config {
     pub rtgboard: bool,
     /// `rotate = 90`, `180` or `270`: the picture is turned clockwise.
     pub rotate: Turn,
+    /// `jit = on`, `off`, `auto` or `check`: native code for the guest's hot code.
+    pub jit: Jit,
 }
 
 impl Config {
@@ -43,6 +45,7 @@ impl Config {
             cd: ISO,
             rtgboard: true,
             rotate: Turn::None,
+            jit: Jit::default(),
         };
         let Some(file) = limine::file("M68K.CFG") else {
             say!("M68K.CFG: not there, so all is as it comes");
@@ -82,6 +85,9 @@ impl Config {
                 "rotate" if Turn::from_degrees(value).is_some() => {
                     c.rotate = Turn::from_degrees(value).unwrap_or_default();
                 }
+                "jit" if Jit::from_word(value).is_some() => {
+                    c.jit = Jit::from_word(value).unwrap_or_default();
+                }
                 // As it always is.
                 "interactive" if flag(value) == Some(true) => {}
                 "usb" | "ps2" if is("guest") => {}
@@ -100,7 +106,7 @@ impl Config {
                     warn!("    NOT done: the Amiga would have no driver for its disk");
                 }
                 "drivers" | "interrupts" | "fast_ram" | "interactive" | "pci" | "disk_from"
-                | "rtgboard" | "rotate" => {
+                | "rtgboard" | "rotate" | "jit" => {
                     warn!("    NOT understood, so left as it was");
                 }
                 _ => warn!("    NOT done: there is no such setting"),

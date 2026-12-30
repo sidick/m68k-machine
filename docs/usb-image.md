@@ -84,6 +84,13 @@ The Amiga has the graphics board `rtgboard` at the display's own size on all of 
 Its driver and icon are in the drawer `RTGBOARD`, for a Picasso96 that the user has: that cannot be on the image. AROS has no driver for
 it. `rotate = 90`, `180` or `270` turns the picture clockwise, for a panel that is mounted on its side.
 
+## Native code
+
+`jit = on` in `M68K.CFG` turns the Amiga's hot code into the computer's own (`docs/jit-plan.md`), on both boards. It is off without the line, as no real
+computer has run it. `jit = check` also tries each block out against the interpreter first, and leaves one that differs to the interpreter: for the first start on a new
+computer. The serial log gets a line now and then, with `NONE WRONG` or with how many were and where the first is. If the computer does not let such code run, there is a line that
+says why, and the Amiga runs without. With the backup core (`m68k-rs`) there is none.
+
 ## Installing AmigaOS from the CD
 
 Done once from end to end (2026-12-26): the public image, the AmigaOS 3.2 CD as `AMIGA.ISO`, a blank 4 GB NVMe

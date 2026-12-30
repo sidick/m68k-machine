@@ -60,6 +60,29 @@ pub fn iso(value: &str) -> Option<&str> {
     }
 }
 
+/// `jit`: whether the guest's hot code becomes native code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Jit {
+    #[default]
+    Off,
+    On,
+    /// The same, and each block is first tried out against the interpreter.
+    Check,
+}
+
+impl Jit {
+    /// `None` for a word that is none of its. `auto` is off for as long as no real computer has run it.
+    pub fn from_word(value: &str) -> Option<Jit> {
+        match flag(value) {
+            Some(true) => Some(Jit::On),
+            Some(false) => Some(Jit::Off),
+            None if value.eq_ignore_ascii_case("check") => Some(Jit::Check),
+            None if value.eq_ignore_ascii_case("auto") => Some(Jit::default()),
+            None => None,
+        }
+    }
+}
+
 /// The image of a CD that a board shows the guest, if it is beside `M68K.CFG`.
 pub const ISO: &str = "AMIGA.ISO";
 

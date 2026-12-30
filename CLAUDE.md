@@ -76,6 +76,8 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
 - `crates/vp-jit` — `#![no_std]`: an assembler for aarch64 and one for x86-64 that take the same orders, and memory to run code from, for the JIT (`docs/jit-plan.md`). What an IR op becomes
   is in `m68k-vp`'s `src/jit/` (feature `jit`): `lower.rs` for every host, and `on_a64.rs` and `on_x64.rs` for what each does its own way. `machine-hosted` uses it by default at `max` on aarch64 (`--jit off`), and with `--jit on` on x86-64, and `--replay --jit on` checks a whole boot of it against a log. `--show-native all` with
   `tools/jit-listing.py` shows what it makes of the guest's code. Its fuzz against the interpreter: `cargo test --release -p m68k-vp --features jit` (on an ARM Mac also `--target x86_64-apple-darwin`); its speed: `cargo run --release -p m68k-vp --features jit --example bench`.
+  The boards have it with `jit = on` in `M68K.CFG` (`JIT=on scripts/run-qemu-virt.sh`), off by default. `jit = check` tries each block against the interpreter on the target
+  itself: `JIT=check scripts/test-q35-rtgboard.sh` boots Workbench so (`ARCH=aarch64` or `BOARD=pc` too).
 - `crates/ppc-vp` — `#![no_std]`: a fast PowerPC (`Ppc` user mode, `System` with supervisor mode) made from volamos' `volamos-ppc`, which its fuzz compares it with
   (`docs/ppc-vp.md`), and `tools/ppc-system-qemu.py` its exceptions with QEMU's 750. `machine-hosted --ppc-rom` runs it beside the 68k for Emu68's `powerpc.library` (`machine-core`'s `ppc.rs`, `docs/powerpc-library-notes.md` section 5); the boards do not.
 - `crates/board-cpu` — `#![no_std]`: either CPU core behind one interface

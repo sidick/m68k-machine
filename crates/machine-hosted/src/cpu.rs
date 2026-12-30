@@ -179,8 +179,13 @@ pub trait GuestCpu: HookCpu {
     fn set_mmu(&mut self, on: bool);
 
     /// Run hot code as native code from here on. `show`: print each block that is translated, or the one at an address.
-    fn start_jit(&mut self, show: Option<crate::cli::ShowNative>) -> Result<(), &'static str> {
-        let _ = show;
+    /// `check`: try each out against the interpreter.
+    fn start_jit(
+        &mut self,
+        show: Option<crate::cli::ShowNative>,
+        check: bool,
+    ) -> Result<(), &'static str> {
+        let _ = (show, check);
         Err("--jit on needs --cpu-core vp")
     }
 

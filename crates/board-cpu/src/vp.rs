@@ -3,11 +3,13 @@
 use core::mem::MaybeUninit;
 
 use m68k_vp::cpu::{VEC_ALINE, VEC_FLINE, VEC_ILLEGAL, VEC_TRAP};
+use m68k_vp::jit::{Checker, Jit, JitTables};
 use m68k_vp::{BlockCache, BlockSlot, HostPage, IrInstr, VpBus, VpCore, VpCpu, VpExit};
 
 use machine_core::MachineBus;
+use vp_jit::CodeMemory;
 
-use crate::{Bus, Exit, Ran, Retired, Trap};
+use crate::{Bus, Exit, JitReport, Ran, Retired, Trap};
 
 impl VpBus for Bus<'_> {
     #[inline]
@@ -72,6 +74,13 @@ pub struct Storage {
     cpu: MaybeUninit<VpCpu>,
     slots: [MaybeUninit<BlockSlot>; SLOTS],
     ops: [MaybeUninit<IrInstr>; OPS],
+    jit: JitStorage,
+}
+
+/// Untouched without a JIT.
+struct JitStorage {
+    tables: MaybeUninit<JitTables>,
+    checker: MaybeUninit<Checker>,
 }
 
 impl Storage {
@@ -81,6 +90,10 @@ impl Storage {
             cpu: MaybeUninit::uninit(),
             slots: [const { MaybeUninit::uninit() }; SLOTS],
             ops: [const { MaybeUninit::uninit() }; OPS],
+            jit: JitStorage {
+                tables: MaybeUninit::uninit(),
+                checker: MaybeUninit::uninit(),
+            },
         }
     }
 }
@@ -108,7 +121,14 @@ pub struct Cpu<'a> {
     core: VpCore<'a>,
     /// Clocks owed to the machine, in units of 1/INSTRUCTIONS_PER_LINE.
     owed: u32,
+    /// Until there is a JIT.
+    room: Option<&'a mut JitStorage>,
+    /// Instructions run since there is one.
+    instructions: u64,
 }
+
+/// With a JIT, how much of its budget the CPU may use before the machine moves on: half a raster line's instructions.
+const NATIVE_CHUNK: u32 = INSTRUCTIONS_PER_LINE / 2;
 
 impl<'a> Cpu<'a> {
     pub const NAME: &'static str = "m68k-vp";
@@ -118,7 +138,42 @@ impl<'a> Cpu<'a> {
         let ops = fill(&mut storage.ops, IrInstr::EMPTY);
         let core = VpCore::new(start(&mut storage.cpu), BlockCache::new(slots, ops));
         core.cpu.set_mmu_present(true);
-        Cpu { core, owed: 0 }
+        Cpu {
+            core,
+            owed: 0,
+            room: Some(&mut storage.jit),
+            instructions: 0,
+        }
+    }
+
+    /// Run hot code as native code in `memory` from here on (docs/jit-plan.md). With `check` each block is first tried out against
+    /// the interpreter, on memory of its own.
+    pub fn start_jit(
+        &mut self,
+        memory: &'a mut dyn CodeMemory,
+        check: bool,
+    ) -> Result<(), &'static str> {
+        let room = self.room.take().ok_or("it runs already")?;
+        let mut jit = Jit::new(memory, JitTables::new(&mut room.tables))
+            .ok_or("there is too little memory, or the processor lacks an instruction (LAHF)")?;
+        if check {
+            jit.checker = Some(Checker::new(&mut room.checker));
+        }
+        self.core.jit = Some(jit);
+        Ok(())
+    }
+
+    /// `None` without a JIT.
+    pub fn jit_report(&self) -> Option<JitReport> {
+        let stats = self.core.jit.as_ref()?.stats();
+        Some(JitReport {
+            blocks: stats.blocks,
+            instructions: self.instructions,
+            native: stats.instructions,
+            checks: stats.checks,
+            wrong: stats.wrong,
+            first_wrong: stats.first_wrong,
+        })
     }
 
     pub fn reset(&mut self, bus: &mut Bus) {
@@ -154,6 +209,8 @@ impl<'a> Cpu<'a> {
     /// Run for about `clocks`, calling `hook` after each instruction, which
     /// advances the machine and returns whether to go on. The interrupt
     /// level is taken from the bus after it.
+    ///
+    /// With a JIT it is called after some hundred instructions at most, and once for all of them.
     pub fn run(
         &mut self,
         bus: &mut Bus,
@@ -162,17 +219,19 @@ impl<'a> Cpu<'a> {
     ) -> Exit {
         let budget = u64::from(clocks) * u64::from(INSTRUCTIONS_PER_LINE);
         let budget = budget.div_ceil(u64::from(CLOCKS_PER_LINE)) as u32;
+        if self.core.jit.is_some() {
+            return self.run_natively(bus, budget, hook);
+        }
         let owed = &mut self.owed;
         let r = self.core.run_hooked(bus, budget, |cpu, bus| {
-            *owed += CLOCKS_PER_LINE;
-            let clocks = *owed / INSTRUCTIONS_PER_LINE;
-            *owed %= INSTRUCTIONS_PER_LINE;
+            let clocks = clocks_of(1, owed);
             let go_on = hook(
                 bus,
                 Retired {
                     ppc: cpu.ppc,
                     pc: cpu.pc,
                     clocks,
+                    instructions: 1,
                 },
             );
             cpu.irq_level = bus.0.pending_irq_level() & 7;
@@ -181,14 +240,43 @@ impl<'a> Cpu<'a> {
         exit(r.exit)
     }
 
+    fn run_natively(
+        &mut self,
+        bus: &mut Bus,
+        budget: u32,
+        mut hook: impl FnMut(&mut Bus, Retired) -> bool,
+    ) -> Exit {
+        let mut left = budget;
+        while left != 0 {
+            let ran = self.run_free(bus, left.min(NATIVE_CHUNK));
+            left = left.saturating_sub(ran.instructions);
+            let mut go_on = true;
+            if ran.instructions != 0 {
+                let retired = Retired {
+                    ppc: self.ppc(),
+                    pc: self.pc(),
+                    clocks: clocks_of(ran.instructions, &mut self.owed),
+                    instructions: ran.instructions,
+                };
+                go_on = hook(bus, retired);
+            }
+            self.set_irq(bus.0.pending_irq_level());
+            if ran.exit != Exit::Continue || !go_on {
+                return ran.exit;
+            }
+        }
+        Exit::Continue
+    }
+
     /// Run without a hook until about `budget` instructions have retired, or a
     /// device access has changed the interrupt level. The caller sets that
     /// level and advances the machine.
     pub fn run_free(&mut self, bus: &mut Bus, budget: u32) -> Ran {
         let r = self.core.run(bus, budget, &[]);
+        self.instructions += u64::from(r.instructions);
         Ran {
             instructions: r.instructions,
-            units: r.instructions,
+            units: self.core.cost(r.instructions),
             exit: exit(r.exit),
         }
     }
@@ -204,6 +292,15 @@ impl<'a> Cpu<'a> {
         };
         cpu.exception(bus, vector, pc, None);
     }
+}
+
+/// The guest clocks that `instructions` take. What is left over is owed.
+#[inline(always)]
+fn clocks_of(instructions: u32, owed: &mut u32) -> u32 {
+    *owed += instructions * CLOCKS_PER_LINE;
+    let clocks = *owed / INSTRUCTIONS_PER_LINE;
+    *owed %= INSTRUCTIONS_PER_LINE;
+    clocks
 }
 
 fn exit(exit: VpExit) -> Exit {

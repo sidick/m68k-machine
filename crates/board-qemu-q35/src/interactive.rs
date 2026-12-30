@@ -89,6 +89,8 @@ pub struct Config {
     /// `rotate = 90`, `180` or `270`: the picture is turned clockwise, for a panel that is mounted
     /// on its side.
     pub rotate: Turn,
+    /// `jit = on`, `off`, `auto` or `check`: native code for the guest's hot code (docs/jit-plan.md).
+    pub jit: config::Jit,
     /// `module = \SATA.DEVICE`, once for each: 68k drivers on the ESP, name and contents,
     /// that the PCI bridge's ROM starts before DOS (docs/boot-modules.md). Those of the set
     /// `\DRIVERS.ROM` come first, if it is there; `drivers = no` leaves it alone.
@@ -189,6 +191,9 @@ impl Config {
                 ("rotate", degrees, _) if Turn::from_degrees(degrees).is_some() => {
                     cfg.rotate = Turn::from_degrees(degrees).unwrap_or_default();
                 }
+                ("jit", word, _) if config::Jit::from_word(word).is_some() => {
+                    cfg.jit = config::Jit::from_word(word).unwrap_or_default();
+                }
                 ("interrupts", "lines", _) => cfg.old_cards = true,
                 ("interrupts", "best", _) => cfg.old_cards = false,
                 ("pci", "prometheus", _) => cfg.prometheus = true,
@@ -197,7 +202,7 @@ impl Config {
                 ("fast_ram", "same" | "same-address", _) => cfg.ram_board = false,
                 (
                     "interactive" | "disk" | "disk_from" | "drivers" | "usb" | "ps2" | "display"
-                    | "rtgboard" | "rotate" | "interrupts" | "pci" | "fast_ram",
+                    | "rtgboard" | "rotate" | "jit" | "interrupts" | "pci" | "fast_ram",
                     _,
                     _,
                 ) => print_line(&alloc::format!(

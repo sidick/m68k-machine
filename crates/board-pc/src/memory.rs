@@ -7,8 +7,9 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::arch::asm;
 use core::cell::UnsafeCell;
-use core::ptr::null_mut;
+use core::ptr::{null_mut, NonNull};
 
+use board_cpu::code::{self, can_run};
 use machine_core::fastram::{fits_unboarded, UNBOARDED_RANGE};
 
 use crate::limine::{self, Region};
@@ -113,6 +114,18 @@ impl Ram {
         let base = self.take(size as u64, PAGE, 0..u64::MAX)?;
         // SAFETY: just taken, and all RAM is mapped there.
         Some(unsafe { core::slice::from_raw_parts_mut((base + self.direct) as *mut u8, size) })
+    }
+
+    /// Memory for native code (docs/jit-plan.md §5.8), from as high up as there is any. The boot loader maps all RAM to be written
+    /// and run, by its protocol; that is looked at, as a jump to where it did not would be the end.
+    pub fn code(&mut self, size: usize) -> Option<code::Region> {
+        let mem = self.anywhere(size)?;
+        // SAFETY: ring 0, and the loader has mapped all RAM at `direct`, its page tables too.
+        if !unsafe { can_run(mem.as_ptr(), size, self.direct) } {
+            return None;
+        }
+        // SAFETY: just taken, whole pages, and it may be run.
+        Some(unsafe { code::Region::new(NonNull::from(mem).cast(), size) })
     }
 
     /// Give the heap its memory, from anywhere.
