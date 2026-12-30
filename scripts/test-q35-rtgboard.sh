@@ -7,7 +7,7 @@
 #
 # ARCH=aarch64 [ACCEL=hvf] for the ARM board (ROTATE=180 only, as its display is small). BOARD=pc for board-pc, started from BIOS off a stick, without the
 # pointer: that is the guest's own there. It needs scripts/build-driver-rom.sh too.
-# Native code (docs/jit-plan.md) has to have run, as it does by default. JIT=check: and none of it wrong. JIT=off: without.
+# Native code (docs/jit-plan.md) has to have run, as it does by default. JIT=check: and none of it wrong. JIT=off or CPU_CORE=m68k-rs: without.
 # KEEP=DIR for the log and the pictures. TIMEOUT= seconds. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -143,7 +143,9 @@ await 1 "SCREENPROBE shown 4"
 shot 2-chipset red
 await 1 "SCREENPROBE done"
 shot 3-workbench-again workbench
-case "${JIT:-on}" in
+runs="${JIT:-on}"
+[ "${CPU_CORE:-vp}" = vp ] || runs=off # the backup core has none
+case "$runs" in
     on) await 1 "jit: [0-9]* blocks, [1-9][0-9.]*% of the instructions were native code" ;;
     check) await 1 "jit: [0-9]* blocks, [1-9].* checks and NONE WRONG" ;;
 esac
