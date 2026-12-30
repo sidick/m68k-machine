@@ -270,7 +270,7 @@ impl GuestCpu for VpGuest {
             .ok_or("--jit on: this system gives no memory to run code from")?;
         let tables = JitTables::new(Box::leak(Box::new_uninit()));
         let mut jit = Jit::new(Box::leak(Box::new(memory)), tables)
-            .ok_or("--jit on: too little memory to run code from")?;
+            .ok_or("--jit on: too little memory to run code from, or a processor without LAHF")?;
         if let Some(only) = show {
             SHOWN.get_or_init(|| only);
             jit.show = Some(show_native);

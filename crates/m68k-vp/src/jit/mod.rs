@@ -257,9 +257,9 @@ pub struct Jit<'a> {
 }
 
 impl<'a> Jit<'a> {
-    /// `None` if there is too little memory for code.
+    /// `None` if there is too little memory for code, or the processor lacks something.
     pub fn new(memory: &'a mut dyn CodeMemory, t: &'a mut JitTables) -> Option<Self> {
-        if memory.len() < 2 * BLOCK_UNITS {
+        if memory.len() < 2 * BLOCK_UNITS || !vp_jit::host::usable() {
             return None;
         }
         let (stubs, first) = lower::stubs(memory.open());

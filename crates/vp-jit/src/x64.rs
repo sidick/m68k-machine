@@ -4,11 +4,19 @@
 //! RAX and RCX are the assembler's own, and are lost everywhere. Results are computed there unless they can be where they
 //! belong, so a destination may be a source as well.
 //!
-//! Only what is in the baseline of x86-64, and LAHF, which the first few models lacked (`docs/jit-plan.md`).
+//! Only what is in the baseline of x86-64, and LAHF, which its first few models lacked: [`usable`].
 //!
 //! Many instructions change the flags here that do not on aarch64. The ones that do not are `movi`, `mov`, `addi`, `subi`,
 //! `add_scaled`, loads, stores, `cset`, `csel`, branches, and `bfi` of the low 8 or 16 bits; after all others
 //! [`Asm::lost`] is true.
+
+/// Whether this processor has all that is used here.
+#[cfg(target_arch = "x86_64")]
+pub fn usable() -> bool {
+    use core::arch::x86_64::__cpuid;
+    const MORE: u32 = 0x8000_0001;
+    __cpuid(0x8000_0000).eax >= MORE && __cpuid(MORE).ecx & 1 != 0
+}
 
 pub type R = u32;
 pub const ZR: R = 31;

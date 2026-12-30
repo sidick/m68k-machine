@@ -4,6 +4,11 @@
 //! It cannot fail in the middle: a word that does not fit, or a distance or number that an instruction has no room for, is
 //! noted, and [`Asm::fits`] says so at the end.
 
+/// Whether this processor has all that is used here.
+pub fn usable() -> bool {
+    true
+}
+
 pub type R = u32;
 pub const ZR: R = 31;
 pub const SP: R = 31;
