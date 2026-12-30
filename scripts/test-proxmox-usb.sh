@@ -72,7 +72,7 @@ BEFORE="$(vm config)"
 ! grep -q '^sata0 ' <<<"$BEFORE" || { vm set sata0=; BEFORE="$(without_sata0 <<<"$BEFORE")"; }
 vm set bios=$bios vga=qxl tablet=0 boot=order=usb0 usb0=spice,usb3=1 usb1=spice,usb3=1 usb2=spice,usb3=1
 vm start
-vm serial $((TIMEOUT + 180)) >>"$TMP/serial.log" 2>&1 & # at once: what is said before that is lost
+vm serial >>"$TMP/serial.log" 2>&1 & # at once: what is said before that is lost
 SERIAL=$!
 mkfifo "$TMP/commands"
 python3 tools/proxmox_usb.py "stick=$STICK" ${devices[@]+"${devices[@]}"} <"$TMP/commands" >"$TMP/usb.log" 2>&1 &
@@ -104,6 +104,7 @@ restart() {
         if said; then
             SILENT=0
         else # one in ten restarts of our VM ends so, at "Start boot option", and by now it writes nothing
+            kill -0 $SERIAL 2>/dev/null || fail "the serial connection ended"
             SILENT=$((SILENT + 1))
             [ $SILENT -lt 3 ] ||
                 fail "UEFI says nothing. If it does so every time, the VM needs a new EFI disk (the line is in scripts/test-proxmox.sh)"
