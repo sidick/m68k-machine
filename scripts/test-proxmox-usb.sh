@@ -142,7 +142,7 @@ END
 }
 # It asks for a moment only, and whoever misses it starts again. UEFI may start the stick by itself then, and has to be stopped
 # before the Amiga writes to it. (SeaBIOS is busy with an empty disk and the network.)
-passed_by() { grep -qa 'BdsDxe: starting .*m68k-machine stick' "$TMP/serial.log"; }
+passed_by() { grep -qa 'BdsDxe: loading .*m68k-machine stick' "$TMP/serial.log"; }
 choice='' PATIENCE=15
 [ "$FIRMWARE" = uefi ] || PATIENCE=30 # each look at its screen takes a new connection
 for try in 1 2 3; do
@@ -155,7 +155,7 @@ for try in 1 2 3; do
     until choice="$(menu)" || [ $SECONDS -ge $MENU_BY ] || passed_by; do
         if [ "$FIRMWARE" = bios ]; then vm keys esc; else sleep 1; fi
     done
-    sleep 1 # for a last Esc, which closes the menu
+    [ -z "$choice" ] || sleep 1 # for a last Esc, which closes the menu
     ! passed_by || choice=''
     [ -z "$choice" ] || break
 done
