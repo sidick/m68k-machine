@@ -95,6 +95,7 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
   scripts serves the display over VNC (password printed at start, for
   macOS Screen Sharing; `vm/vnc.sh`); `tools/rfb_client.py` drives it
   (screenshot/click/menu/type) while you watch in a viewer.
+  `scripts/test-proxmox.sh` boots the USB image, with either PC board, on a real x86-64 processor: a VM that `tools/proxmox.py` runs, by a token outside the repository.
 - `crates/board-pc` — trial: a PC started by the Limine boot loader from BIOS or UEFI, with no
   firmware service left running (`docs/boot-without-uefi.md`).
 - `m68k/` — the guest-side stack (MIT, own LICENSE): DiagArea boot ROMs

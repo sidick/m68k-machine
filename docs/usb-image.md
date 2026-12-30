@@ -1,7 +1,7 @@
 # The USB stick image
 
 **Status:** starts in QEMU as a USB stick, 2026-12-26, the same file on x86-64 from a BIOS and from UEFI, and on ARM64.
-Not on a real machine yet.
+On a real x86-64 processor in a VM as a SATA disk, 2026-12-30 (`scripts/test-proxmox.sh`). Not on a real machine yet.
 
 ```sh
 PARTS=target/nightly-parts scripts/build-usb-image.sh   # for everybody, after scripts/fetch-nightly-parts.sh

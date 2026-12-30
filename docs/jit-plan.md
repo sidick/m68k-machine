@@ -404,6 +404,19 @@ A boot alone is no measure: most of it is waiting for timers.
   what a block can do); calls by the host's convention and not System V's, a crash; no cache maintenance, a crash on a real ARM processor.
 - **Not done:** a real PC, which is the exit that is open. So `auto` stays off on the boards.
 
+**A real x86-64 processor, though in a VM** (2026-12-30): the USB image in a VM on the owner's Proxmox server (KVM, CPU type `host`; which processor it is was not looked up), as a SATA disk that the Amiga's own driver runs.
+`scripts/test-proxmox.sh` does it. CoreMark inside the guest, of 100 iterations, one line for each kind of start and one number for each run:
+
+| | `jit = off` | `on` | `check` |
+|---|---|---|---|
+| UEFI board | 186, 194 | 2,441, 2,082 | 725, 2,496 |
+| `board-pc`, from a BIOS | 155 | 1,738, 1,699 | 1,653 |
+| `board-pc`, from UEFI | | 1,931 | |
+
+- **Some 11 to 12 times the interpreter on either board.** The gate of step 4 asks for 2.5 on a real PC. This is a real processor without a real PC's firmware and cards, so whether it counts is the owner's to say.
+- **`check` found none of 11,900 blocks wrong** in 190,000 tries, and Workbench's picture is the same, every pixel, in all the ways to start.
+- With `check` CoreMark can come out low: its blocks are tried while it runs, and it runs for some tens of milliseconds.
+
 How a lent page is taken back: each memory map has a number (`map_generation`) that no other has or had, on any machine. The core compares it whenever it comes
 back from the bus, and at the start of a run, and forgets its pages when it is another. Tests cover a map that changes between two
 instructions, a second bus, and ROM; they fail without the comparison, and Miri finds nothing in them.
