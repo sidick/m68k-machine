@@ -72,7 +72,7 @@ BEFORE="$(vm config)"
 ! grep -q '^sata0 ' <<<"$BEFORE" || { vm set sata0=; BEFORE="$(without_sata0 <<<"$BEFORE")"; }
 vm set bios=$bios vga=qxl tablet=0 boot=order=usb0 usb0=spice,usb3=1 usb1=spice,usb3=1 usb2=spice,usb3=1
 vm start
-vm serial >>"$TMP/serial.log" 2>&1 & # at once: what is said before that is lost
+python3 tools/proxmox.py serial >>"$TMP/serial.log" 2>&1 & # at once: what is said before that is lost
 SERIAL=$!
 mkfifo "$TMP/commands"
 python3 tools/proxmox_usb.py "stick=$STICK" ${devices[@]+"${devices[@]}"} <"$TMP/commands" >"$TMP/usb.log" 2>&1 &
