@@ -97,10 +97,18 @@ open_screen() { # just before it is used: a password that waits too long is no l
 # Firmware looks for disks when it starts, and has to find them, so it starts again. UEFI not before it is done with its settings:
 # they are on the EFI disk, and a reset while it writes there can leave a VM that never starts again.
 said() { grep -qa "BdsDxe: " "$TMP/serial.log"; }
+SILENT=0 # how often in a row
 restart() {
     if [ "$FIRMWARE" = uefi ]; then
         for _ in $(seq 40); do said && break; sleep 1; done
-        said || fail "UEFI says nothing. If it does so every time, the VM needs a new EFI disk (the line is in scripts/test-proxmox.sh)"
+        if said; then
+            SILENT=0
+        else # one in ten restarts of our VM ends so, at "Start boot option", and by now it writes nothing
+            SILENT=$((SILENT + 1))
+            [ $SILENT -lt 3 ] ||
+                fail "UEFI says nothing. If it does so every time, the VM needs a new EFI disk (the line is in scripts/test-proxmox.sh)"
+            echo "(UEFI hangs, so once more)"
+        fi
     else
         open_screen # before the menu, which does not wait long
         for _ in $(seq 20); do [ ! -s "$HOME/.cache/m68k-proxmox-vnc-$PORT" ] || break; sleep 0.5; done
@@ -143,10 +151,10 @@ END
 # It asks for a moment only, and whoever misses it starts again. UEFI may start the stick by itself then, and has to be stopped
 # before the Amiga writes to it. (SeaBIOS is busy with an empty disk and the network.)
 passed_by() { grep -qa 'BdsDxe: loading .*m68k-machine stick' "$TMP/serial.log"; }
-choice='' PATIENCE=15
+choice='' PATIENCE=20
 [ "$FIRMWARE" = uefi ] || PATIENCE=30 # each look at its screen takes a new connection
-for try in 1 2 3; do
-    [ "$try" = 1 ] || echo "(missed the boot menu, so once more)"
+for try in 1 2 3 4 5; do
+    [ "$try" = 1 ] || echo "(no boot menu, so once more)"
     restart
     if [ "$FIRMWARE" = uefi ]; then
         for _ in $(seq 9); do passed_by || menu >/dev/null || vm keys esc esc esc; done
