@@ -60,20 +60,9 @@ fn above_4g(bytes: usize) -> Option<NonNull<u8>> {
 }
 
 /// By the page tables, which cannot be wrong about it.
-#[cfg(target_arch = "x86_64")]
 fn may_run(base: u64, bytes: usize) -> bool {
-    // SAFETY: a UEFI application is in ring 0, with all memory at its own address.
+    // SAFETY: a UEFI application is in ring 0, or at EL1 or EL2, with all memory at its own address.
     unsafe { board_cpu::code::can_run(base as *const u8, bytes, 0) }
-}
-
-/// By what firmware says. One without the protocol has no way to forbid it that a program could undo.
-#[cfg(target_arch = "aarch64")]
-fn may_run(base: u64, bytes: usize) -> bool {
-    let forbidden = MemoryAttribute::EXECUTE_PROTECT | MemoryAttribute::READ_ONLY;
-    protection().is_none_or(|p| {
-        p.get_memory_attributes(base..base + bytes as u64)
-            .is_ok_and(|a| !a.intersects(forbidden))
-    })
 }
 
 fn protection() -> Option<boot::ScopedProtocol<MemoryProtection>> {

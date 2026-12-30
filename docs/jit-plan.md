@@ -256,7 +256,7 @@ Calls from native code to the host's go through a register, as the two may be mo
 | macOS arm64 | `mmap` with `MAP_JIT`, `pthread_jit_write_protect_np` around writes, `sys_icache_invalidate` | measured: the prototype, in cargo's ad-hoc signed binary, no entitlement |
 | the same, hardened runtime | needs `com.apple.security.cs.allow-jit` | not checked; we do not ship one |
 | Linux | read, write and execute at once; two mappings of one memfd where a policy forbids that; on aarch64 the cache instructions, which EL0 may use | not checked |
-| UEFI, x86-64 and aarch64 | pages of type `LOADER_CODE`, above 4 GB where there are some; boot services are still running (the board never leaves them). Whether they may be written and run is read from the page tables on x86-64 and asked of the memory attribute protocol on aarch64. If not, the protocol is asked for it, and if that fails there is no JIT and a line that says so (`board-qemu-q35/src/code.rs`) | QEMU's firmware lets them run as they are, and has no such protocol. A page made no-execute by hand was refused. Asking the protocol has run nowhere |
+| UEFI, x86-64 and aarch64 | pages of type `LOADER_CODE`, above 4 GB where there are some; boot services are still running (the board never leaves them). Whether they may be written and run is read from the page tables. If not, the memory attribute protocol is asked for it, and if that fails there is no JIT and a line that says so (`board-qemu-q35/src/code.rs`) | QEMU's firmware lets them run as they are, and has no such protocol. A page made no-execute by hand was refused, on both processors. On ARM at EL1 and at EL2. Asking the protocol has run nowhere |
 | `board-pc` | Limine's direct map, read back from the page tables like the above | QEMU, BIOS and UEFI |
 | `board-qemu-virt` | without the MMU an aarch64 CPU treats data as device memory, where a misaligned load or store faults, and 68k longs are often misaligned. So the board turns it on (`mmu.rs`), at EL1 only; started at EL2 it has no JIT and says so | QEMU, emulated and on the Mac's own processor |
 | any ARM | after writing or patching: clean the data cache and invalidate the instruction cache over the range, then synchronize | the hosted call, and `vp_jit::bare` on the Mac's own processor under both ARM boards. Without it the board crashes there, and QEMU's emulated processor does not notice |
@@ -393,7 +393,7 @@ A boot alone is no measure: most of it is waiting for timers.
 | UEFI board, aarch64 (`check` only) | 12,228 | 96.3% | the same |
 | `board-pc`, from a BIOS | 15,349 | 96.6% | the same |
 
-- **None of the blocks was wrong** in any of these, nor in AROS on all three boards. `board-qemu-virt` runs only AROS: 2,372 blocks, 68%.
+- **None of the blocks was wrong** in any of these, nor in AROS on all three boards. `board-qemu-virt` runs only AROS: 2,388 blocks, 68%.
 - **CoreMark in the guest** on the UEFI board, aarch64 on the Mac's own processor: 704 with the interpreter and 7,534 with native code, 10.7 times. One run each. On x86-64 QEMU emulates
   the processor here, so there is no speed to give.
 - **The instructions between two looks at the clock** are half a raster line's with native code: the board's hook runs once for that many and not after each.

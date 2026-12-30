@@ -1,6 +1,6 @@
 //! Memory to run code from where there is no operating system: a piece of RAM that may be written and run at once.
 //!
-//! Whoever has the RAM sees to that. On x86-64 [`can_run`] tells whether the page tables really allow it, as firmware may not, and the
+//! Whoever has the RAM sees to that. [`can_run`] tells whether the page tables really allow it, as firmware may not, and the
 //! first jump there would be the end.
 
 use core::ptr::NonNull;
@@ -130,9 +130,174 @@ pub unsafe fn can_run(base: *const u8, bytes: usize, direct: u64) -> bool {
     })
 }
 
+/// What an ARM processor's translation of the lower addresses is, from its registers.
+#[cfg_attr(not(any(test, target_arch = "aarch64")), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct ArmTables {
+    ttbr: u64,
+    tcr: u64,
+    sctlr: u64,
+    /// EL1, or EL2 as a host's: with a level for users below it, and two bits against running.
+    users: bool,
+}
+
+/// As [`allowed`], for an ARM processor. False too for what is not understood here: other pages than of 4 KB, and no MMU at all, without
+/// which data that is not aligned is a fault. Of a table that forbids it for all below, `TCR` may say that it does not
+/// count. That is not looked at.
+#[cfg_attr(not(any(test, target_arch = "aarch64")), allow(dead_code))]
+fn allowed_arm(t: ArmTables, from: u64, to: u64, entry: impl Fn(u64) -> u64) -> bool {
+    const VALID: u64 = 1;
+    const TABLE: u64 = 1 << 1;
+    const FOR_USERS: u64 = 1 << 6;
+    const READ_ONLY: u64 = 1 << 7;
+    const WXN: u64 = 1 << 19;
+    // In an entry for memory, and in one for a table.
+    let (no_run, table_no_run) = if t.users {
+        (1u64 << 53, 1u64 << 59)
+    } else {
+        (1 << 54, 1 << 60)
+    };
+    const TABLE_READ_ONLY: u64 = 1 << 62;
+    const NEXT: u64 = 0x0000_FFFF_FFFF_F000;
+    let bits = 64 - (t.tcr & 63) as u32;
+    let pages_of_4k = t.tcr >> 14 & 3 == 0;
+    if t.sctlr & 1 == 0 || t.sctlr & WXN != 0 || !pages_of_4k || !(25..=48).contains(&bits) {
+        return false;
+    }
+    if to > 1 << bits {
+        return false;
+    }
+    let levels = (bits - 12).div_ceil(9);
+    let mut at = from;
+    while at < to {
+        let mut table = t.ttbr & NEXT;
+        let mut level = levels;
+        let size = loop {
+            level -= 1;
+            let shift = 12 + 9 * level;
+            let e = entry(table + (at >> shift & 511) * 8);
+            if e & VALID == 0 {
+                return false;
+            }
+            if level != 0 && e & TABLE != 0 {
+                if e & (table_no_run | TABLE_READ_ONLY) != 0 {
+                    return false;
+                }
+                table = e & NEXT;
+                continue;
+            }
+            // What users may write to is never run at EL1.
+            let users_write = t.users && e & FOR_USERS != 0;
+            if e & (no_run | READ_ONLY) != 0 || users_write || (level == 0 && e & TABLE == 0) {
+                return false;
+            }
+            break 1u64 << shift;
+        };
+        at = (at & !(size - 1)) + size;
+    }
+    true
+}
+
+/// As for x86-64.
+///
+/// # Safety
+///
+/// This is EL1 or EL2, and all page tables can be read there.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn can_run(base: *const u8, bytes: usize, direct: u64) -> bool {
+    use core::arch::asm;
+    let (el, ttbr, tcr, sctlr): (u64, u64, u64, u64);
+    asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack, preserves_flags));
+    let users = match el >> 2 & 3 {
+        1 => {
+            asm!("mrs {}, ttbr0_el1", "mrs {}, tcr_el1", "mrs {}, sctlr_el1",
+                out(reg) ttbr, out(reg) tcr, out(reg) sctlr, options(nomem, nostack, preserves_flags));
+            true
+        }
+        2 => {
+            let hcr: u64;
+            asm!("mrs {}, ttbr0_el2", "mrs {}, tcr_el2", "mrs {}, sctlr_el2", "mrs {}, hcr_el2",
+                out(reg) ttbr, out(reg) tcr, out(reg) sctlr, out(reg) hcr, options(nomem, nostack, preserves_flags));
+            const E2H: u64 = 1 << 34;
+            hcr & E2H != 0
+        }
+        _ => return false,
+    };
+    let tables = ArmTables {
+        ttbr,
+        tcr,
+        sctlr,
+        users,
+    };
+    let from = base as u64;
+    allowed_arm(tables, from, from + bytes as u64, |at| {
+        ((at + direct) as *const u64).read_volatile()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 39 bits: three levels. A block of 1 GiB at 0, and tables for the next two.
+    fn arm(at: u64) -> u64 {
+        const PAGE: u64 = 3;
+        match at {
+            0x1000 => 1,
+            0x1008 => 0x2000 | 3,
+            0x1010 => 0x2000 | 3 | 1 << 59,
+            0x2000 => 0x3000 | 3,
+            0x2008 => 1 | 1 << 53,
+            0x2010 => 1 | 1 << 54,
+            0x2018 => 1 | 1 << 7,
+            0x2020 => 1 | 1 << 6,
+            0x3000..0x3FF8 => PAGE,
+            0x3FF8 => 1,
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn every_page_has_to_allow_it_on_arm_too() {
+        const M: u64 = 1 << 20;
+        const G: u64 = 1 << 30;
+        let el1 = ArmTables {
+            ttbr: 0x1000,
+            tcr: 25,
+            sctlr: 1,
+            users: true,
+        };
+        let el2 = ArmTables {
+            users: false,
+            ..el1
+        };
+        let ok = |t, from, to| allowed_arm(t, from, to, arm);
+        assert!(ok(el1, 0, G), "a block of 1 GiB");
+        assert!(ok(el1, G - 4096, G + 4096), "over into pages");
+        assert!(!ok(el1, G, G + 2 * M), "the last page is not one");
+        assert!(!ok(el1, G + 2 * M, G + 4 * M), "not run at EL1");
+        assert!(ok(el2, G + 2 * M, G + 4 * M), "a bit that EL2 has not");
+        assert!(ok(el1, G + 4 * M, G + 6 * M), "only users do not run it");
+        assert!(!ok(el2, G + 4 * M, G + 6 * M), "not run at EL2");
+        assert!(!ok(el1, G + 6 * M, G + 8 * M), "read only");
+        assert!(!ok(el1, G + 8 * M, G + 10 * M), "users may write");
+        assert!(!ok(el1, G + 10 * M, G + 12 * M), "nothing there");
+        assert!(!ok(el1, 2 * G, 2 * G + 4096), "forbidden further up");
+        assert!(!ok(el1, 1 << 39, (1 << 39) + 4096), "past the end");
+        for bad in [
+            ArmTables { sctlr: 0, ..el1 },
+            ArmTables {
+                sctlr: 1 | 1 << 19,
+                ..el1
+            },
+            ArmTables {
+                tcr: 25 | 1 << 14,
+                ..el1
+            },
+        ] {
+            assert!(!ok(bad, 0, G));
+        }
+    }
 
     /// Four levels: a large page at 0, a table for the next 2 MiB, and nothing after that.
     fn tables(at: u64) -> u64 {

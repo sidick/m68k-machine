@@ -235,6 +235,7 @@ const CACHED_COUNTER: &[u16] = &[
 ];
 
 /// Native code neither loses an interrupt nor time.
+#[cfg(not(feature = "m68k-rs"))]
 #[test]
 fn native_code_keeps_time() {
     let host = Simulated {
@@ -249,6 +250,7 @@ fn native_code_keeps_time() {
 }
 
 /// The boards' counted loop: device time is by instructions, whichever way they ran.
+#[cfg(not(feature = "m68k-rs"))]
 #[test]
 fn a_counted_run_is_as_long_with_native_code() {
     let rom = rom(CACHED_COUNTER);
@@ -608,5 +610,50 @@ fn a_share_is_instructions_whatever_they_cost() {
                 );
             }
         });
+    }
+}
+
+/// How long the board would say that the guest was at one instruction.
+fn longest_at_one_place(loop_code: &[u16], jit: bool) -> u64 {
+    // The start of CACHED_COUNTER, without the interrupts.
+    let code = [&CACHED_COUNTER[..5], loop_code].concat();
+    let rom = rom(&code);
+    let mut chip: Box<[u8; CHIP_RAM_SIZE]> = vec![0u8; CHIP_RAM_SIZE]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    let mut bus = Bus::new(MachineBus::new(&mut chip, &rom));
+    let storage = Box::leak(Box::<Storage>::new_uninit());
+    // SAFETY: `Storage` is made of `MaybeUninit`, or empty.
+    let mut cpu = Cpu::new(unsafe { storage.assume_init_mut() });
+    if jit {
+        cpu.start_jit(code_memory(), false).unwrap();
+    }
+    cpu.reset(&mut bus);
+    let (mut at, mut longest) = (crate::TightLoop::default(), 0);
+    cpu.run(&mut bus, 200_000, |bus, retired| {
+        bus.0.tick(retired.clocks);
+        longest = longest.max(at.add(&retired));
+        true
+    });
+    assert!(!jit || cpu.jit_report().unwrap().native > 0);
+    longest
+}
+
+#[test]
+fn a_tight_loop_is_seen_with_and_without_native_code() {
+    for jit in [false, true] {
+        if jit && cfg!(feature = "m68k-rs") {
+            continue;
+        }
+        let itself = longest_at_one_place(&[0x60FE], jit); // BRA.S *
+        assert!(itself > 10_000, "jit {jit}: {itself}");
+        // Two, four and 53 instructions: all of them go into the length of a piece.
+        for n in [1, 3, 52] {
+            let mut code = vec![0x5280; n]; // ADDQ.L #1,D0
+            code.push(0x6000 | (0xFE - 2 * n as u16));
+            let longer = longest_at_one_place(&code, jit);
+            assert!(longer < 1000, "jit {jit}, {n}: {longer}");
+        }
     }
 }

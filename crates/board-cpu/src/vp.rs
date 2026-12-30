@@ -125,6 +125,8 @@ pub struct Cpu<'a> {
     room: Option<&'a mut JitStorage>,
     /// Instructions run since there is one.
     instructions: u64,
+    /// Where the last piece of `run_natively` ended.
+    piece_end: Option<u32>,
 }
 
 /// With a JIT, how much of its budget the CPU may use before the machine moves on: half a raster line's instructions.
@@ -143,6 +145,7 @@ impl<'a> Cpu<'a> {
             owed: 0,
             room: Some(&mut storage.jit),
             instructions: 0,
+            piece_end: None,
         }
     }
 
@@ -248,7 +251,16 @@ impl<'a> Cpu<'a> {
     ) -> Exit {
         let mut left = budget;
         while left != 0 {
-            let ran = self.run_free(bus, left.min(NATIVE_CHUNK));
+            let mut ran = self.run_free(bus, left.min(NATIVE_CHUNK));
+            // Native code does not say where its last instruction was. If two pieces end at one place, the interpreter
+            // does the next, and `Retired` says truly whether that goes to itself.
+            if ran.exit == Exit::Continue && self.piece_end == Some(self.pc()) {
+                let r = self.core.run_hooked(bus, 1, |_, _| false);
+                self.instructions += u64::from(r.instructions);
+                ran.instructions += r.instructions;
+                ran.exit = exit(r.exit);
+            }
+            self.piece_end = Some(self.pc());
             left = left.saturating_sub(ran.instructions);
             let mut go_on = true;
             if ran.instructions != 0 {

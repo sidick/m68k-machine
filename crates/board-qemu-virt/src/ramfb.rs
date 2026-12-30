@@ -73,8 +73,6 @@
 //! this driver's real acceptance test (see `docs/display-boards.md`,
 //! written for exactly this).
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 /// `fw_cfg`'s fixed MMIO base on QEMU's `virt` machine (confirmed by DTB
 /// dump above; also the well-known constant QEMU has used for this machine
 /// type since `fw_cfg` support was added to `virt`, long before this
@@ -338,12 +336,12 @@ pub fn init(fb_addr: u64) -> RamfbStatus {
         core::ptr::addr_of!(cfg.bytes) as u64
     });
 
-    // Ensure the config struct's own content writes (`RamfbCfg::new`,
-    // above) are visible before the DMA trigger below -- caches are off
-    // for this whole payload (no MMU, per `main.rs`'s `_start`), so this
-    // is a compiler-reordering fence, not a cache-coherence one, but
-    // cheap insurance either way.
-    compiler_fence(Ordering::SeqCst);
+    // Both structs are normal memory once `mmu::on` has run, and the
+    // trigger below is a device: the processor may do that store first
+    // unless a barrier is between them. QEMU reads through the caches, so
+    // nothing has to be cleaned.
+    // SAFETY: only a barrier, for the compiler as well, as it may be about memory.
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
 
     write_be64(FWCFG_DMA_ADDR, core::ptr::addr_of!(dma.bytes) as u64);
 
