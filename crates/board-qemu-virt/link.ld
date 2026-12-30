@@ -4,8 +4,8 @@
  * The image is linked at 0x4008_0000 (512 KB into RAM, well clear of any
  * firmware/DTB QEMU may also place low in RAM) and loaded there directly
  * by `-kernel <elf>` (QEMU's aarch64 ELF loader honours the ELF entry
- * point and section addresses; no relocation or MMU setup is needed since
- * this payload runs with the MMU off, as QEMU virt starts at EL1).
+ * point and section addresses; the payload maps memory at its own addresses,
+ * `mmu.rs`, so nothing is relocated).
  */
 
 ENTRY(_start)
@@ -28,9 +28,10 @@ MEMORY
    * that constant's doc comment for why that resolution). Total usage is
    * ~19-20M, and m68k-vp's translation storage (`board-cpu`) adds about
    * 10M; QEMU virt is configured with 512M (`-m 512M` in
-   * scripts/run-qemu-virt.sh), so 64M leaves generous headroom without
+   * scripts/run-qemu-virt.sh), and native code gets 16M (`.noinit`), so 96M
+   * leaves generous headroom without
    * reserving a meaningful fraction of real guest-visible RAM. */
-  RAM (rwx) : ORIGIN = 0x40080000, LENGTH = 64M
+  RAM (rwx) : ORIGIN = 0x40080000, LENGTH = 96M
 }
 
 SECTIONS
@@ -58,7 +59,12 @@ SECTIONS
     __bss_end = .;
   } > RAM
 
-  /* 1 MB stack, immediately after .bss; grows down from __stack_top.
+  /* Not zeroed at the start. */
+  .noinit (NOLOAD) : ALIGN(4096) {
+    *(.noinit .noinit.*)
+  } > RAM
+
+  /* 1 MB stack, immediately after that; grows down from __stack_top.
    * Was 64 KB in the Phase 0 bus-only payload; that overflowed silently
    * (no MMU guard page on this MMU-off payload, so overflow corrupts
    * whatever memory follows rather than faulting) once this crate started

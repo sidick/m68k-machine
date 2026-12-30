@@ -258,13 +258,21 @@ impl GuestCpu for VpGuest {
     }
 
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    fn start_jit(&mut self, _: Option<crate::cli::ShowNative>) -> Result<(), &'static str> {
+    fn start_jit(
+        &mut self,
+        _: Option<crate::cli::ShowNative>,
+        _: bool,
+    ) -> Result<(), &'static str> {
         Err("--jit on needs an aarch64 or x86-64 host")
     }
 
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-    fn start_jit(&mut self, show: Option<crate::cli::ShowNative>) -> Result<(), &'static str> {
-        use m68k_vp::jit::{Jit, JitTables};
+    fn start_jit(
+        &mut self,
+        show: Option<crate::cli::ShowNative>,
+        check: bool,
+    ) -> Result<(), &'static str> {
+        use m68k_vp::jit::{Checker, Jit, JitTables};
         // Leaked like the rest of the core's storage.
         let memory = vp_jit::hosted::HostedCode::new(CODE_BYTES)
             .ok_or("--jit on: this system gives no memory to run code from")?;
@@ -274,6 +282,9 @@ impl GuestCpu for VpGuest {
         if let Some(only) = show {
             SHOWN.get_or_init(|| only);
             jit.show = Some(show_native);
+        }
+        if check {
+            jit.checker = Some(Checker::new(Box::leak(Box::new_uninit())));
         }
         self.core.jit = Some(jit);
         Ok(())

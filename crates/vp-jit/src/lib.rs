@@ -6,6 +6,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod a64;
+pub mod bare;
 #[cfg(all(
     feature = "hosted",
     any(target_arch = "aarch64", target_arch = "x86_64"),

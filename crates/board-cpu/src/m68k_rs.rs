@@ -4,7 +4,7 @@ use m68k::{AddressBus, CpuCore, CpuType, CycleBatchControl, CycleBatchExit};
 
 use machine_core::MachineBus;
 
-use crate::{Bus, Exit, Ran, Retired, Trap};
+use crate::{Bus, Exit, JitReport, Ran, Retired, Trap};
 
 impl AddressBus for Bus<'_> {
     fn read_byte(&mut self, address: u32) -> u8 {
@@ -60,6 +60,19 @@ impl Cpu {
         Cpu(cpu)
     }
 
+    /// As the other core's, but there is none here.
+    pub fn start_jit(
+        &mut self,
+        _: &mut dyn vp_jit::CodeMemory,
+        _check: bool,
+    ) -> Result<(), &'static str> {
+        Err("this CPU core has no JIT")
+    }
+
+    pub fn jit_report(&self) -> Option<JitReport> {
+        None
+    }
+
     pub fn reset(&mut self, bus: &mut Bus) {
         self.0.reset(bus);
     }
@@ -107,6 +120,7 @@ impl Cpu {
                     ppc: cpu.ppc,
                     pc: cpu.pc,
                     clocks: c.max(0) as u32,
+                    instructions: 1,
                 },
             );
             cpu.set_irq(bus.0.pending_irq_level());

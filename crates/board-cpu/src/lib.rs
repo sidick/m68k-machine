@@ -6,7 +6,8 @@
 //! larger seam, chosen at run time: `docs/cpu-core-trait.md`.)
 //!
 //! What else the boards have in common is here too: the run loop's pace ([`paced`]), a PC's
-//! interrupt lines ([`pic`]), the picture on the display ([`picture`]), and how their settings are written ([`config`]).
+//! interrupt lines ([`pic`]), the picture on the display ([`picture`]), how their settings are written ([`config`]), and
+//! the memory that they give the JIT ([`code`]).
 #![no_std]
 
 use machine_core::pace::{tells_time, Pace};
@@ -18,6 +19,7 @@ pub mod paced;
 pub mod pic;
 pub mod picture;
 pub mod vp;
+pub use vp_jit::bare as code;
 
 #[cfg(feature = "m68k-rs")]
 pub use m68k_rs::{Cpu, Storage};
@@ -75,12 +77,51 @@ impl<'a> Bus<'a> {
 /// What the hook of `Cpu::run` is told about the instruction just retired.
 #[derive(Clone, Copy, Debug)]
 pub struct Retired {
-    /// Where it was.
+    /// Where it was. After native code it is where the interpreter's last instruction was.
     pub ppc: u32,
     /// Where the next one is.
     pub pc: u32,
     /// Guest clocks to advance the machine by.
     pub clocks: u32,
+    /// How many it was: one, or with a JIT all since the last call.
+    pub instructions: u32,
+}
+
+/// What the JIT has done since the start.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JitReport {
+    /// Translated, and thrown away since or not.
+    pub blocks: u64,
+    /// Instructions in all, and those among them that were native code.
+    pub instructions: u64,
+    pub native: u64,
+    /// With `jit = check`: how often a block was tried out, how many did not do what the interpreter does, and
+    /// where the first of those is.
+    pub checks: u64,
+    pub wrong: u64,
+    pub first_wrong: u32,
+}
+
+impl core::fmt::Display for JitReport {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let share = self.native * 1000 / self.instructions.max(1);
+        write!(
+            f,
+            "jit: {} blocks, {}.{}% of the instructions were native code",
+            self.blocks,
+            share / 10,
+            share % 10
+        )?;
+        match (self.checks, self.wrong) {
+            (0, _) => Ok(()),
+            (n, 0) => write!(f, ", {n} checks and NONE WRONG"),
+            (n, wrong) => write!(
+                f,
+                ", {n} checks and {wrong} BLOCKS WRONG, the first at {:#010x}: left to the interpreter",
+                self.first_wrong
+            ),
+        }
+    }
 }
 
 /// What `Cpu::run_free` did.

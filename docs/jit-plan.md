@@ -1,6 +1,6 @@
 # A JIT for `m68k-vp` and `ppc-vp`: plan
 
-**Status:** accepted 2026-12-29 with the defaults of section 10. Steps 1 to 3 are built: the hosted runner on aarch64 runs native code by default at `max` speed (section 7; `--jit off` for none). Step 4, x86-64, is built and there on request (`--jit on`). A throwaway emitter was run against the real interpreter to get the
+**Status:** accepted 2026-12-29 with the defaults of section 10. Steps 1 to 3 are built: the hosted runner on aarch64 runs native code by default at `max` speed (section 7; `--jit off` for none). Step 4, x86-64, is built and there on request (`--jit on`). Step 5, the boards, is built and there on request (`jit = on` in `M68K.CFG`), tried in QEMU only. A throwaway emitter was run against the real interpreter to get the
 numbers in section 3; it is not in the repository.
 **Relates to:** `cpu-core-proposal.md` §4.5-§4.8 (the earlier sketch, checked in section 9), `cpu-core-c2.md`,
 `ppc-vp.md`, `direct-mapping.md`, ADR 0006.
@@ -256,10 +256,10 @@ Calls from native code to the host's go through a register, as the two may be mo
 | macOS arm64 | `mmap` with `MAP_JIT`, `pthread_jit_write_protect_np` around writes, `sys_icache_invalidate` | measured: the prototype, in cargo's ad-hoc signed binary, no entitlement |
 | the same, hardened runtime | needs `com.apple.security.cs.allow-jit` | not checked; we do not ship one |
 | Linux | read, write and execute at once; two mappings of one memfd where a policy forbids that; on aarch64 the cache instructions, which EL0 may use | not checked |
-| UEFI, x86-64 and aarch64 | pages of type `LOADER_CODE`; boot services are still running (the board never leaves them). Firmware that enforces no-execute or W^X needs the memory attribute protocol | not checked on any firmware |
-| `board-pc` | it owns its page tables (`memory.rs:1`): map the region itself | not checked |
-| `board-qemu-virt` | never turns the MMU on (`ramfb.rs:289`), so no permissions. But without it an aarch64 CPU treats data as device memory, where a misaligned load or store faults, and 68k longs are often misaligned: the board has to turn the MMU on, with normal memory, before step 5 | not checked |
-| any ARM | after writing or patching: clean the data cache and invalidate the instruction cache over the range, then synchronize | the hosted call only |
+| UEFI, x86-64 and aarch64 | pages of type `LOADER_CODE`, above 4 GB where there are some; boot services are still running (the board never leaves them). Whether they may be written and run is read from the page tables. If not, the memory attribute protocol is asked for it, and if that fails there is no JIT and a line that says so (`board-qemu-q35/src/code.rs`) | QEMU's firmware lets them run as they are, and has no such protocol. A page made no-execute by hand was refused, on both processors. On ARM at EL1 and at EL2. Asking the protocol has run nowhere |
+| `board-pc` | Limine's direct map, read back from the page tables like the above | QEMU, BIOS and UEFI |
+| `board-qemu-virt` | without the MMU an aarch64 CPU treats data as device memory, where a misaligned load or store faults, and 68k longs are often misaligned. So the board turns it on (`mmu.rs`), at EL1 only; started at EL2 it has no JIT and says so | QEMU, emulated and on the Mac's own processor |
+| any ARM | after writing or patching: clean the data cache and invalidate the instruction cache over the range, then synchronize | the hosted call, and `vp_jit::bare` on the Mac's own processor under both ARM boards. Without it the board crashes there, and QEMU's emulated processor does not notice |
 
 ### 5.9 `unsafe`, crates, the switch, a hostile guest
 
@@ -271,7 +271,7 @@ Calls from native code to the host's go through a register, as the two may be mo
 - **RAM behind a raw pointer** (built, step 1). RAM was a `&mut [u8]` inside `MachineBus`, and native code writing the same bytes through a raw
   pointer would have been undefined behaviour however well it is ordered. `machine-core`'s `ram.rs` keeps the address, and makes a reference for as long as one
   access takes. It reads as a slice, so no device changed. `MachineBus::lend_page` lends 4 KB of RAM or ROM; the hosted runner lends its direct map's.
-- **The switch:** `--jit auto|on|off` in the hosted runner, `jit =` in `M68K.CFG`, the same words. `auto` is on where
+- **The switch:** `--jit auto|on|off|check` in the hosted runner, `jit =` in `M68K.CFG`, the same words; on the boards `auto` is off and the default until a real PC has run it. `auto` is on where
   the host has an emitter and memory to run code from, and is the default in the hosted runner since step 3. There it also needs the direct map, without which
   each access would be a call. The `jit:` line reports blocks translated, calls and revalidations.
 - **A hostile guest** chooses 68k code, so it chooses which templates run and with which constants. It cannot choose
@@ -289,7 +289,8 @@ Calls from native code to the host's go through a register, as the two may be mo
    verify mode; it is also how a failure is found.
 3. **Real-ROM tests**: all of them with the JIT in `max`, and native replays of what m68k-rs recorded.
 4. **Boards**: `jit = check` runs both tiers over each block at translation on the target itself, where no other
-   oracle exists; QEMU smoke with serial markers for each board and architecture; fuzz on an x86-64 Linux runner
+   oracle exists (`jit/check.rs`: 16 times, on a CPU and memory of its own, with the guest's registers and then with others; a block that differs stays
+   the interpreter's, and the `jit:` line counts it); QEMU smoke with serial markers for each board and architecture; fuzz on an x86-64 Linux runner
    (and under Rosetta here, for correctness only).
 5. A dump of 68k, IR and native code side by side for any block, from the first PR (proposal §6).
 
@@ -304,7 +305,7 @@ whole core).
 | 2 | `vp-jit` with aarch64; `exec` callable through a thunk, hot counts, validity bytes with the longer epoch; lowering of the 70 shapes; chaining, side exits, calls; hosted macOS; `--jit on` | opt-in | **the gate**: CoreMark in the guest at 2,400 or more, and bzip2 of 1.5 MB in 1.9 s or less (5.7 now; what m68k-rs' JIT needs); fuzz and lockstep clean with ten seeded bugs caught, among them a remapped code page and an RTE with an interrupt waiting; real-ROM tests pass with it on. Under twice: stop | `ppc-vp` steps 1 and 2 together |
 | 3 | **Built 2026-12-30.** Coverage by a histogram of Kickstart and Workbench; device sites as calls; replay (not `fixed`: section 5.5); tuning | `auto` becomes the hosted default on aarch64 | all three test layers; no side exit among the ten most frequent in a Workbench session | the MMU |
 | 4 | **Built 2026-12-30**, measured on a server so far and not on a PC of our own. x86-64: its assembler, register choice, flags; Linux hosted | opt-in on x86-64 | **second gate**, on a real PC: 2.5 times the interpreter there, or stop and keep ARM | step 2 or more |
-| 5 | Boards: executable memory for UEFI, `board-pc`, `board-qemu-virt`; `jit = check`; smoke tests | `jit =` in `M68K.CFG` | Kickstart to Workbench on each under QEMU with it on, the same picture; one real PC | the UEFI board's interrupts |
+| 5 | **Built 2026-12-30**, in QEMU only so far. Boards: executable memory for UEFI, `board-pc`, `board-qemu-virt`; `jit = check`; smoke tests | `jit =` in `M68K.CFG` | Kickstart to Workbench on each under QEMU with it on, the same picture; one real PC | the UEFI board's interrupts |
 | 6 | PowerPC lowering on the same back end, hosted | opt-in | `tests/fuzz.rs` through both tiers; the WarpOS programs' files unchanged; bzip2 for the PowerPC measured | step 2 |
 | 7 | If wanted: the store filter, blocks that go on past a branch, flags dead across blocks, the host's MMU on boards | | each by its own measurement | |
 
@@ -384,6 +385,25 @@ A boot alone is no measure: most of it is waiting for timers.
 - **Checked.** The assembler against LLVM's bytes (121 forms). Every opcode and random blocks against the interpreter, 890,000 cases, on x86-64 Linux and under Rosetta. Under
   Rosetta also Kickstart to Workbench, and the replays of Kickstart, AROS and a warm reboot that m68k-rs recorded. Eleven bugs planted in the new parts were all found, two of them by a crash and a hang.
 
+**Step 5, measured** (2026-12-30, QEMU). Kickstart 3.2 to Workbench, a native screen and back, with `jit = off`, `on` and `check`:
+
+| | blocks | native | pictures |
+|---|---|---|---|
+| UEFI board, x86-64 | 12,294 | 96.7% of the instructions | the same, every pixel |
+| UEFI board, aarch64 (`check` only) | 12,228 | 96.3% | the same |
+| `board-pc`, from a BIOS | 15,349 | 96.6% | the same |
+
+- **None of the blocks was wrong** in any of these, nor in AROS on all three boards. `board-qemu-virt` runs only AROS: 2,372 blocks, 68%.
+- **CoreMark in the guest** on the UEFI board, aarch64 on the Mac's own processor: 704 with the interpreter and 7,534 with native code, 10.7 times. One run each. On x86-64 QEMU emulates
+  the processor here, so there is no speed to give.
+- **The instructions between two looks at the clock** are half a raster line's with native code: the board's hook runs once for that many and not after each. So a bounded boot does not name a guest that hangs at one instruction as a wedge
+  with native code: it ends at its limit of instructions, with the PC.
+- **Firmware's stack is 128 KB** on ARM, and a debug build of the JIT overflowed it: single functions took 20 to 66 KB. `m68k-vp` and `board-cpu` are optimised in debug builds now, and tables are
+  filled in place. In a release build the largest of the JIT's was 8 KB.
+- **Bugs planted:** NEG that does not negate and a wrong branch condition, each reported by `check` (NEG's on both architectures; the wrong branch still broke the boot, as `check` does not see all of
+  what a block can do); calls by the host's convention and not System V's, a crash; no cache maintenance, a crash on a real ARM processor.
+- **Not done:** a real PC, which is the exit that is open. So `auto` stays off on the boards.
+
 How a lent page is taken back: each memory map has a number (`map_generation`) that no other has or had, on any machine. The core compares it whenever it comes
 back from the bus, and at the start of a run, and forgets its pages when it is another. Tests cover a map that changes between two
 instructions, a second bus, and ROM; they fail without the comparison, and Miri finds nothing in them.
@@ -399,7 +419,7 @@ instructions, a second bus, and ROM; they fail without the comparison, and Miri 
   filter exists. Counted in the report line from step 2.
 - **A bug that only the JIT has, in software nobody tried.** Both tiers come from one IR, so a decoder bug is
   invisible to the fuzz; m68k-rs stays in it for that.
-- **Firmware that will not run code from allocated memory.** Not checked anywhere. The interpreter remains.
+- **Firmware that will not run code from allocated memory.** Checked at the start (section 5.8); no such firmware was at hand. The interpreter remains.
 - **`Pace`'s rate** when speed varies tenfold between native and interpreted code: device time could run late within
   a chunk. Units per tier are the planned answer; not tried.
 - **Port cost.** Two ports of Emu68 rewrote the translator. Ours rewrote a macro assembler and one file of 400 lines (step 4).
@@ -433,7 +453,7 @@ instructions, a second bus, and ROM; they fail without the comparison, and Miri 
 
 ## 11. Not checked
 
-Speed on an x86-64 PC of our own. Any board, any firmware. A signed macOS build. The prototype with translation on, with
+Speed on an x86-64 PC of our own. The boards on a real computer, and any firmware but QEMU's. A signed macOS build. The prototype with translation on, with
 devices, or with changed code. Anything of a
 PowerPC JIT. Amiberry and Emu68 were read in the parts named, not whole (whether Amiberry's JIT runs with
 its MMU emulation was not looked up; Emu68 ignores PTEST and PFLUSH, `M68k_LINEF.c` in the fork); m68k-rs' trace JIT was skimmed.

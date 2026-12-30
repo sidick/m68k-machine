@@ -36,6 +36,8 @@
 # serial and carries on (no display step, everything else unaffected) --
 # see `main.rs`'s `present_to_ramfb` doc comment.
 
+# JIT=on or JIT=check runs hot code of the guest as native code (docs/jit-plan.md).
+
 set -euo pipefail
 
 elf="${1:-target/aarch64-unknown-none/debug/board-qemu-virt}"
@@ -45,7 +47,10 @@ if [ ! -f "$elf" ]; then
     exit 1
 fi
 
-exec qemu-system-aarch64 \
+jit=()
+[ -z "${JIT:-}" ] || jit=(-fw_cfg "name=opt/org.m68k-machine/jit,string=$JIT")
+
+exec qemu-system-aarch64 ${jit[@]+"${jit[@]}"} \
     -M virt \
     -cpu cortex-a76 \
     -m 512M \

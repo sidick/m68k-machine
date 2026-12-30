@@ -1560,9 +1560,9 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             cpu.set_mmu(!args.no_mmu);
             let max = args.cpu_speed == CpuSpeed::Max;
             match args.jit {
-                crate::cli::JitSwitch::On => {
+                crate::cli::JitSwitch::On | crate::cli::JitSwitch::Check => {
                     let started = if max || replay_active {
-                        cpu.start_jit(args.show_native)
+                        cpu.start_jit(args.show_native, args.jit == crate::cli::JitSwitch::Check)
                     } else {
                         Err("--jit on needs --cpu-speed max, or --replay")
                     };
@@ -1576,7 +1576,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
                     if max && bus.5.is_some() && cfg!(target_arch = "aarch64") =>
                 {
                     // `report` has a line for it if this worked.
-                    let _ = cpu.start_jit(args.show_native);
+                    let _ = cpu.start_jit(args.show_native, false);
                 }
                 crate::cli::JitSwitch::Auto | crate::cli::JitSwitch::Off => {}
             }

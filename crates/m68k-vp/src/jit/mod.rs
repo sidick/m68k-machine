@@ -14,6 +14,7 @@
 //!   it was. Whatever changes that empties the table (`Mmu::syncs`).
 //! - It uses the pages in `Mmu::native` and no other memory of the guest's.
 
+mod check;
 mod lower;
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,7 @@ mod tests;
 use core::mem::MaybeUninit;
 use core::ptr::addr_of_mut;
 
+pub use check::Checker;
 use vp_jit::{CodeMemory, Unit};
 
 use crate::bus::VpBus;
@@ -83,7 +85,18 @@ struct Link {
     next: u32,
 }
 
-type Helper = extern "C" fn(*mut Context, u32, u32) -> u32;
+/// Functions between native code and Rust are called as Unix calls C, which is what `stubs` does. For a program of
+/// UEFI's on x86-64 "C" is Microsoft's way.
+#[cfg(target_arch = "x86_64")]
+macro_rules! unix {
+    ($($function:tt)*) => { extern "sysv64" $($function)* };
+}
+#[cfg(target_arch = "aarch64")]
+macro_rules! unix {
+    ($($function:tt)*) => { extern "C" $($function)* };
+}
+
+type Helper = unix!(fn(*mut Context, u32, u32) -> u32);
 
 /// What native code has a pointer to.
 #[repr(C)]
@@ -134,34 +147,16 @@ pub struct JitTables {
 impl JitTables {
     /// In place, as they are too large to be moved about.
     pub fn new(place: &mut MaybeUninit<JitTables>) -> &mut JitTables {
-        extern "C" fn none(_: *mut Context, _: u32, _: u32) -> u32 {
-            0
-        }
+        unix! { fn none(_: *mut Context, _: u32, _: u32) -> u32 { 0 } }
         let p = place.as_mut_ptr();
-        // SAFETY: every field is written: `context` and `ops` as what they are, and the others are arrays of
-        // integers.
+        // SAFETY: every field is written: the ones that are not integers, arrays of them or raw pointers one by one, and never by way of the
+        // stack, where a PC's firmware leaves a debug build no room for so much.
         unsafe {
             p.write_bytes(0, 1);
-            addr_of_mut!((*p).context).write(Context {
-                #[cfg(target_arch = "x86_64")]
-                slots: [0; 32],
-                cpu: core::ptr::null_mut(),
-                tlb: core::ptr::null(),
-                jumps: core::ptr::null(),
-                miss: none,
-                call: none,
-                budget: 0,
-                slow: 0,
-                supervisor: false,
-                uncounted: false,
-                exit: None,
-                mmu: core::ptr::null_mut(),
-                bus: core::ptr::null_mut(),
-                ops: core::ptr::null(),
-                calls: 0,
-                misses: 0,
-                valid: [0; MAX_BLOCKS],
-            });
+            let c = addr_of_mut!((*p).context);
+            addr_of_mut!((*c).miss).write(none);
+            addr_of_mut!((*c).call).write(none);
+            addr_of_mut!((*c).exit).write(None);
             let ops = addr_of_mut!((*p).ops).cast::<IrInstr>();
             for i in 0..CALLED_OPS {
                 ops.add(i).write(IrInstr::EMPTY);
@@ -186,6 +181,8 @@ struct Stubs {
 pub(crate) struct NativeRun {
     pub(crate) instructions: u32,
     pub(crate) exit: Option<VpExit>,
+    /// What the helpers have taken of the budget.
+    slow: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -205,6 +202,11 @@ pub struct JitStats {
     pub calls: u64,
     /// Pages looked up for native code.
     pub misses: u64,
+    /// With a [`Checker`]: how often a block was run both ways, how many blocks did not do the same and were left to the
+    /// interpreter, and where the first of those is.
+    pub checks: u64,
+    pub wrong: u64,
+    pub first_wrong: u32,
 }
 
 /// A block that has just been translated, for whoever wants to look at it.
@@ -253,6 +255,8 @@ pub struct Jit<'a> {
     pub hot: u8,
     /// Gets every block that is translated.
     pub show: Option<fn(&Shown)>,
+    /// Has every block that is translated tried out before it is used.
+    pub checker: Option<&'a mut Checker>,
     stats: JitStats,
 }
 
@@ -282,6 +286,7 @@ impl<'a> Jit<'a> {
             slow: 0,
             hot: HOT,
             show: None,
+            checker: None,
             stats: JitStats::default(),
         };
         jit.empty();
@@ -369,7 +374,13 @@ impl<'a> Jit<'a> {
     /// The block at `pc` with code that is good now.
     #[cold]
     #[inline(never)]
-    fn look_up<B: VpBus>(&mut self, t: &mut MmuBus<'_, B>, pc: u32, sup: bool) -> Option<usize> {
+    fn look_up<B: VpBus>(
+        &mut self,
+        t: &mut MmuBus<'_, B>,
+        cpu: &CpuState,
+        pc: u32,
+        sup: bool,
+    ) -> Option<usize> {
         let phys = t.find_code(pc, sup)?;
         let mut old = None;
         if let Some(i) = self.find(pc, phys) {
@@ -395,7 +406,7 @@ impl<'a> Jit<'a> {
             return None;
         }
         *count = 0;
-        let i = self.translate(t, pc, phys, sup, old)?;
+        let i = self.translate(t, cpu, pc, phys, sup, old)?;
         self.enter_at(i, pc, sup)
     }
 
@@ -416,6 +427,7 @@ impl<'a> Jit<'a> {
     fn translate<B: VpBus>(
         &mut self,
         t: &mut MmuBus<'_, B>,
+        cpu: &CpuState,
         pc: u32,
         phys: u32,
         sup: bool,
@@ -473,6 +485,14 @@ impl<'a> Jit<'a> {
         };
         self.t.heads[slot] = number as u32 + 1;
         self.t.context.valid[number] = 1;
+        if made.head != 0 && self.checker.is_some() {
+            self.memory.written(self.used, made.end);
+            self.memory.close();
+            if !self.same(cpu, &ir[..made.lowered], made.head, made.count) {
+                self.t.blocks[number].head = 0;
+                made.head = 0;
+            }
+        }
         if made.head == 0 {
             // Not looked at again until it changes, as far as that can be told from this page.
             let end = ir.last().map_or(pc, IrInstr::next_pc);
@@ -671,16 +691,40 @@ impl VpCore<'_> {
         let (code, block) = if known {
             (jump.code, jump.block as usize)
         } else {
-            let block = jit.look_up(&mut MmuBus { bus, mmu }, pc, sup)?;
+            let block = jit.look_up(&mut MmuBus { bus, mmu }, cpu, pc, sup)?;
             // Finding the code can write to the tables, and so change the memory map.
             jit.sync(mmu);
             (jit.address(jit.t.blocks[block].head as usize), block)
         };
         let mut budget = budget.min(i32::MAX as u32) as i32;
-        let cost = if exact { 0 } else { SLOW };
+        let slow = if exact { 0 } else { SLOW };
         if !exact {
             budget = budget.max(jit.t.blocks[block].count.into());
         }
+        let run = jit.enter(bus, cpu, mmu, code, budget, slow);
+        jit.stats.entries += 1;
+        jit.native += run.instructions;
+        jit.slow = jit.slow.saturating_add(run.slow + SLOW);
+        jit.stats.instructions += u64::from(run.instructions);
+        jit.count(run.instructions);
+        Some(run)
+    }
+}
+
+impl Jit<'_> {
+    /// Run native code from `code` on, where the CPU's PC is, until it leaves. A call of a helper takes `slow` of the budget.
+    #[inline(always)]
+    fn enter<B: VpBus>(
+        &mut self,
+        bus: &mut B,
+        cpu: &mut CpuState,
+        mmu: &mut Mmu,
+        code: u64,
+        budget: i32,
+        slow: u32,
+    ) -> NativeRun {
+        let jit = self;
+        let sup = cpu.supervisor();
         let c = &mut jit.t.context;
         c.cpu = cpu;
         c.tlb = mmu.native[sup as usize].as_ptr();
@@ -688,7 +732,7 @@ impl VpCore<'_> {
         c.miss = miss::<B>;
         c.call = call::<B>;
         c.budget = budget;
-        c.slow = cost;
+        c.slow = slow;
         c.supervisor = sup;
         c.uncounted = false;
         c.exit = None;
@@ -698,22 +742,20 @@ impl VpCore<'_> {
         let helped = c.calls + c.misses;
         // SAFETY: `stubs` made a function of this type there.
         let enter = unsafe {
-            core::mem::transmute::<*const Unit, extern "C" fn(*mut Context, u64)>(
+            core::mem::transmute::<*const Unit, unix!(fn(*mut Context, u64))>(
                 jit.memory.base().add(jit.stubs.enter),
             )
         };
         enter(c, code);
         let left = c.budget + i32::from(c.uncounted);
         let exit = c.exit.take();
-        jit.stats.entries += 1;
         // The helpers' part of the budget is not instructions.
-        let slow = (c.calls + c.misses - helped) as u32 * cost;
-        let instructions = (budget.wrapping_sub(left) as u32).wrapping_sub(slow);
-        jit.native += instructions;
-        jit.slow = jit.slow.saturating_add(slow + SLOW);
-        jit.stats.instructions += u64::from(instructions);
-        jit.count(instructions);
-        Some(NativeRun { instructions, exit })
+        let slow = (c.calls + c.misses - helped) as u32 * slow;
+        NativeRun {
+            instructions: (budget.wrapping_sub(left) as u32).wrapping_sub(slow),
+            exit,
+            slow,
+        }
     }
 }
 
@@ -723,8 +765,9 @@ const FIXED: u32 = 1 << 16;
 /// Native code did not find the page of an access: `what` is the distance to its last byte, bit 0 for a write, and
 /// perhaps [`FIXED`].
 /// Returns whether it should look again.
-extern "C" fn miss<B: VpBus>(c: *mut Context, addr: u32, what: u32) -> u32 {
-    // SAFETY: `run_native` has set the pointers, from references that it does not use until native code is back.
+#[inline(always)]
+fn find_page<B: VpBus>(c: *mut Context, addr: u32, what: u32) -> u32 {
+    // SAFETY: `enter` has set the pointers, from references that it does not use until native code is back.
     let (mmu, bus, c) = unsafe { (&mut *(*c).mmu, &mut *(*c).bus.cast::<B>(), &mut *c) };
     c.misses += 1;
     let fixed = what & FIXED != 0;
@@ -737,8 +780,9 @@ extern "C" fn miss<B: VpBus>(c: *mut Context, addr: u32, what: u32) -> u32 {
 
 /// One instruction by the interpreter: `len` ops from `at` on. Returns whether native code should leave; the state is then
 /// what the run loop goes on from.
-extern "C" fn call<B: VpBus>(c: *mut Context, at: u32, len: u32) -> u32 {
-    // SAFETY: as in `miss`. The ops were put there with the code that asks for them.
+#[inline(always)]
+fn interpret<B: VpBus>(c: *mut Context, at: u32, len: u32) -> u32 {
+    // SAFETY: as in `find_page`. The ops were put there with the code that asks for them.
     let (cpu, mmu, bus, ops, c) = unsafe {
         let ops = core::slice::from_raw_parts((*c).ops.add(at as usize), len as usize);
         (
@@ -798,4 +842,15 @@ extern "C" fn call<B: VpBus>(c: *mut Context, at: u32, len: u32) -> u32 {
         return 1;
     }
     (mmu.generation != generation || cpu.flush_pending || cpu.mmu_pending) as u32
+}
+
+unix! {
+    fn miss<B: VpBus>(c: *mut Context, addr: u32, what: u32) -> u32 {
+        find_page::<B>(c, addr, what)
+    }
+}
+unix! {
+    fn call<B: VpBus>(c: *mut Context, at: u32, len: u32) -> u32 {
+        interpret::<B>(c, at, len)
+    }
 }

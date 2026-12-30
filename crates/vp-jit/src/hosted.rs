@@ -78,7 +78,7 @@ unsafe impl CodeMemory for HostedCode {
             #[cfg(target_os = "macos")]
             sys_icache_invalidate(start.cast(), to.saturating_sub(from) * 4);
             #[cfg(target_os = "linux")]
-            invalidate(start as usize, self.base.as_ptr().add(to) as usize);
+            crate::bare::invalidate(start as usize, self.base.as_ptr().add(to) as usize);
         }
     }
     fn close(&mut self) {
@@ -88,27 +88,6 @@ unsafe impl CodeMemory for HostedCode {
             pthread_jit_write_protect_np(1)
         };
     }
-}
-
-/// Arm ARM B2.4.4: clean to the point of unification, invalidate, and synchronize.
-///
-/// # Safety
-///
-/// `from..to` is mapped.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-unsafe fn invalidate(from: usize, to: usize) {
-    use core::arch::asm;
-    let ctr: usize;
-    asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack));
-    let (code, data) = (4usize << (ctr & 15), 4usize << (ctr >> 16 & 15));
-    for at in (from & !(data - 1)..to).step_by(data) {
-        asm!("dc cvau, {}", in(reg) at, options(nostack));
-    }
-    asm!("dsb ish", options(nostack));
-    for at in (from & !(code - 1)..to).step_by(code) {
-        asm!("ic ivau, {}", in(reg) at, options(nostack));
-    }
-    asm!("dsb ish", "isb", options(nostack));
 }
 
 #[cfg(test)]

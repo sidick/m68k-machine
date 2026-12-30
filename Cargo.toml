@@ -88,3 +88,9 @@ codegen-units = 1
 # assertions and overflow checks stay on.
 [profile.dev.package.board-qemu-q35]
 opt-level = 1
+# The CPU core as well, part of which is built with board-cpu, being generic over the bus. Without this single
+# functions of the JIT's take 20 to 66 KB there, and none over 8 KB in a release build.
+[profile.dev.package.board-cpu]
+opt-level = 1
+[profile.dev.package.m68k-vp]
+opt-level = 1

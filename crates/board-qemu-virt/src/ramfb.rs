@@ -73,8 +73,6 @@
 //! this driver's real acceptance test (see `docs/display-boards.md`,
 //! written for exactly this).
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 /// `fw_cfg`'s fixed MMIO base on QEMU's `virt` machine (confirmed by DTB
 /// dump above; also the well-known constant QEMU has used for this machine
 /// type since `fw_cfg` support was added to `virt`, long before this
@@ -160,13 +158,13 @@ fn read_directory_entry() -> (u32, u16, [u8; FW_CFG_MAX_FILE_PATH]) {
 }
 
 /// Walk the `fw_cfg` file directory looking for `target` (an exact,
-/// NUL-or-end-terminated match), returning its selector. `None` means this
+/// NUL-or-end-terminated match), returning its size and selector. `None` means this
 /// QEMU build's `fw_cfg` never advertised the file at all -- e.g. `ramfb`
 /// support compiled out, or the device not attached (`-device ramfb`
 /// missing from the command line) -- as opposed to a driver bug further
 /// down, which would instead show up as the file being found but the
 /// configured surface never appearing.
-fn find_file_selector(target: &str) -> Option<u16> {
+fn find_file(target: &str) -> Option<(u32, u16)> {
     select(FW_CFG_FILE_DIR);
     let mut count_bytes = [0u8; 4];
     for b in &mut count_bytes {
@@ -180,13 +178,23 @@ fn find_file_selector(target: &str) -> Option<u16> {
     // any real QEMU machine's file count.
     const MAX_FILES: u32 = 4096;
     for _ in 0..count.min(MAX_FILES) {
-        let (_size, sel, name) = read_directory_entry();
+        let (size, sel, name) = read_directory_entry();
         let name_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
         if &name[..name_len] == target.as_bytes() {
-            return Some(sel);
+            return Some((size, sel));
         }
     }
     None
+}
+
+/// A setting from QEMU's command line, `-fw_cfg name=NAME,string=...`, as far as it fits.
+pub fn setting<'a>(name: &str, room: &'a mut [u8]) -> Option<&'a str> {
+    let (size, selector) = find_file(name)?;
+    let size = (size as usize).min(room.len());
+    let room = &mut room[..size];
+    select(selector);
+    room.fill_with(read_data_byte);
+    core::str::from_utf8(room).ok()
 }
 
 /// `fw_cfg` DMA access block (`docs/specs/fw_cfg.txt`): `control` (4 bytes
@@ -286,8 +294,7 @@ pub enum RamfbStatus {
 
 /// Configure `ramfb` to scan out from the `HOST_WIDTH * HOST_HEIGHT` pixel
 /// buffer at `fb_addr` (a physical address -- identical to a virtual one
-/// here, since this payload never enables the MMU, per `main.rs`'s
-/// `_start`). Takes a bare address rather than a borrowed slice
+/// here, by `mmu.rs`). Takes a bare address rather than a borrowed slice
 /// deliberately: what `ramfb` actually needs is a value handed to QEMU
 /// once and then never touched again through this driver (QEMU reads that
 /// memory on its own schedule from then on, per this function's own doc
@@ -308,7 +315,7 @@ pub enum RamfbStatus {
 /// into the same buffer again (`main.rs`'s `present`), no re-configuration
 /// needed.
 pub fn init(fb_addr: u64) -> RamfbStatus {
-    let Some(selector) = find_file_selector("etc/ramfb") else {
+    let Some((_, selector)) = find_file("etc/ramfb") else {
         return RamfbStatus::DeviceNotPresent;
     };
 
@@ -329,12 +336,12 @@ pub fn init(fb_addr: u64) -> RamfbStatus {
         core::ptr::addr_of!(cfg.bytes) as u64
     });
 
-    // Ensure the config struct's own content writes (`RamfbCfg::new`,
-    // above) are visible before the DMA trigger below -- caches are off
-    // for this whole payload (no MMU, per `main.rs`'s `_start`), so this
-    // is a compiler-reordering fence, not a cache-coherence one, but
-    // cheap insurance either way.
-    compiler_fence(Ordering::SeqCst);
+    // Both structs are normal memory once `mmu::on` has run, and the
+    // trigger below is a device: the processor may do that store first
+    // unless a barrier is between them. QEMU reads through the caches, so
+    // nothing has to be cleaned.
+    // SAFETY: only a barrier, for the compiler as well, as it may be about memory.
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
 
     write_be64(FWCFG_DMA_ADDR, core::ptr::addr_of!(dma.bytes) as u64);
 

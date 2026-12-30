@@ -31,7 +31,7 @@ pub const SR_MASK: u16 = 0xF71F;
 /// so that the executor can hold this and an [`MmuBus`] at once.
 ///
 /// `repr(C)` for native code, which wants `r` first.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[repr(C)]
 pub struct CpuState {
     /// Register slots as `ir.rs` numbers them. A7 is the active stack
