@@ -492,6 +492,7 @@ impl<'a> Jit<'a> {
             for (i, word) in source.iter_mut().enumerate() {
                 *word = t.bus.fetch16(phys.wrapping_add(2 * i as u32));
             }
+            let ir = &ir[..made.lowered];
             let count = ir.iter().filter(|i| i.retire).count();
             made.starts
                 .iter_mut()

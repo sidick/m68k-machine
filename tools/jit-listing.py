@@ -17,6 +17,9 @@ import sys
 import tempfile
 
 M68K = "/opt/amiga/bin/m68k-amigaos-objdump"
+CONDITION = "hi|ls|cc|cs|ne|eq|vc|vs|pl|mi|ge|lt|gt|le"
+# Not BTST, BFEXTU and the like.
+BRANCH = rf"^((?:b(?:ra|sr|{CONDITION})(?:\.[bswl])? |db(?:t|f|ra|{CONDITION})(?:\.w)? d\d,))(?:0x)?([0-9a-f]+)\b.*"
 
 
 def run(*command):
@@ -41,7 +44,7 @@ def m68k(folder, instructions, addresses):
             n = int(m[1], 16) // room
             # A branch goes to a distance, which is from where the instruction really is.
             text[n] = re.sub(
-                r"^((?:b|db)\S+ (?:d\d,)?)(?:0x)?([0-9a-f]+)\b.*",
+                BRANCH,
                 lambda b: b[1] + f"{int(b[2], 16) - n * room + addresses[n] & 0xFFFFFFFF:08x}",
                 m[2],
             )

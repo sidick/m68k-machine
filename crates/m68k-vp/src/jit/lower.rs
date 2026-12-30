@@ -95,6 +95,8 @@ pub(super) struct Made {
     pub(super) exits: [Option<(usize, u32)>; 2],
     /// Where the code of each instruction starts, and where that of the last one ends.
     pub(super) starts: [u32; MAX_OPS + 1],
+    /// How many ops of the block it is the code of: not a last instruction that is the run loop's.
+    pub(super) lowered: usize,
 }
 
 impl Default for Made {
@@ -106,6 +108,7 @@ impl Default for Made {
             ops: 0,
             exits: [None; 2],
             starts: [0; MAX_OPS + 1],
+            lowered: 0,
         }
     }
 }
@@ -285,6 +288,7 @@ pub(super) fn block(
         ops: n_ops,
         exits: l.exits,
         starts,
+        lowered: ir.len(),
     }
 }
 

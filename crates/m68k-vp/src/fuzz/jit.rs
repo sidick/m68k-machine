@@ -119,6 +119,19 @@ impl Pair<'_> {
     }
 }
 
+/// What `--show-native` prints: each instruction once, and all of the block's code.
+fn listed(block: &crate::jit::Shown) {
+    let (mut pc, mut words) = (block.pc, block.starts[0] as usize);
+    for (ir, native) in block.instructions() {
+        assert_eq!(ir[0].pc, pc);
+        assert_eq!(ir.iter().filter(|i| i.retire).count(), 1);
+        pc = ir[ir.len() - 1].next_pc();
+        words += native.len();
+    }
+    assert_eq!(pc - block.pc, 2 * block.source.len() as u32);
+    assert!(words <= block.native.len() && words == block.starts[block.starts.len() - 1] as usize);
+}
+
 fn with_pair(mapped: bool, f: impl FnOnce(&mut Pair)) -> JitStats {
     let (mut a, mut b) = (Storage::new(), Storage::new());
     let mut code = HostedCode::new(1 << 20).expect("memory to run code from");
@@ -126,6 +139,7 @@ fn with_pair(mapped: bool, f: impl FnOnce(&mut Pair)) -> JitStats {
     let mut native = a.core();
     let mut jit = Jit::new(&mut code, JitTables::new(&mut tables)).unwrap();
     jit.hot = 0;
+    jit.show = Some(listed);
     native.jit = Some(jit);
     let size = if mapped { MAPPED_MEM } else { MEM };
     let mut pair = Pair {
