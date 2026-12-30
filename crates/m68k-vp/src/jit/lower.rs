@@ -78,9 +78,11 @@ struct Miss {
     unrun: u32,
 }
 
+/// [`Miss::what`] for no access: the instruction is the interpreter's this time.
+const LEAVE: u32 = u32::MAX;
+
 const MAX_MISSES: usize = 3 * MAX_OPS;
 
-#[derive(Default)]
 pub(super) struct Made {
     /// 0: none.
     pub(super) head: usize,
@@ -91,6 +93,21 @@ pub(super) struct Made {
     pub(super) ops: usize,
     /// Three words that leave, and for where.
     pub(super) exits: [Option<(usize, u32)>; 2],
+    /// Where the code of each instruction starts, and where that of the last one ends.
+    pub(super) starts: [u32; MAX_OPS + 1],
+}
+
+impl Default for Made {
+    fn default() -> Self {
+        Made {
+            head: 0,
+            end: 0,
+            bytes: 0,
+            ops: 0,
+            exits: [None; 2],
+            starts: [0; MAX_OPS + 1],
+        }
+    }
 }
 
 struct Lower<'a, 'w> {
@@ -228,6 +245,8 @@ pub(super) fn block(
     l.a.cbz(T0, l.head - 3);
     l.a.subi(BUDGET, BUDGET, count);
 
+    let mut starts = [0; MAX_OPS + 1];
+    let mut done_so_far = 0;
     let mut rest = ir;
     while let Some(n) = rest.iter().position(|i| i.retire) {
         let (these, after) = rest.split_at(n + 1);
@@ -235,6 +254,8 @@ pub(super) fn block(
         let i = &these[0];
         l.pc = i.pc;
         let (start, misses, host) = (l.a.at(), l.n, l.host);
+        starts[done_so_far] = start as u32;
+        done_so_far += 1;
         let done = if n == 0 { l.op(i) } else { Err(Call) };
         if done.is_err() {
             l.a.rewind(start);
@@ -248,6 +269,7 @@ pub(super) fn block(
         }
         l.unrun -= 1;
     }
+    starts[done_so_far] = l.a.at() as u32;
     let last = &ir[ir.len() - 1];
     if !last.op.ends_block() {
         l.go(last.next_pc());
@@ -262,6 +284,7 @@ pub(super) fn block(
         bytes: last.next_pc().wrapping_sub(pc),
         ops: n_ops,
         exits: l.exits,
+        starts,
     }
 }
 
@@ -290,17 +313,29 @@ impl Lower<'_, '_> {
         let site = a.at();
         a.b_cond(cond::NE, site);
         a.load(Width::X, T2, T0, field(offset_of!(NativeEntry, offset)));
+        self.miss(site, retry, addr, last << 1 | write as u32);
+    }
+
+    /// A branch at `site` that is taken when the page is not found.
+    fn miss(&mut self, site: usize, retry: usize, addr: R, what: u32) {
         if let Some(m) = self.misses.get_mut(self.n) {
             *m = Miss {
                 site,
                 retry,
                 addr,
-                what: last << 1 | write as u32,
+                what,
                 pc: self.pc,
                 unrun: self.unrun,
             };
         }
         self.n += 1;
+    }
+    /// The interpreter does this instruction after all if `r` is 0. Nothing may have changed yet.
+    fn leave_if_zero(&mut self, r: R) {
+        self.a.tst(r);
+        let site = self.a.at();
+        self.a.b_cond(cond::EQ, site);
+        self.miss(site, site, ZR, LEAVE);
     }
 
     /// What follows the block: for each access, how to find its page, or to leave.
@@ -311,10 +346,12 @@ impl Lower<'_, '_> {
         for m in &self.misses[..self.n] {
             let a = &mut self.a;
             a.aim(m.site, a.at());
-            a.mov(T1, m.addr);
-            a.movi(T0, m.what);
-            a.bl(self.stubs.miss);
-            a.cbnz(T0, m.retry);
+            if m.what != LEAVE {
+                a.mov(T1, m.addr);
+                a.movi(T0, m.what);
+                a.bl(self.stubs.miss);
+                a.cbnz(T0, m.retry);
+            }
             a.movi2(T1, m.pc);
             a.movi(T0, m.unrun);
             a.b(self.stubs.side);
@@ -893,11 +930,27 @@ impl Lower<'_, '_> {
             }
             Op::MulL { src, ext, fl } => self.mul_l(src, ext, fl)?,
             Op::DivW {
-                signed: false,
+                signed,
                 dst,
                 src,
                 fl,
-            } => self.divu_w(guest(dst)?, src, fl)?,
+            } => self.div_w(signed, guest(dst)?, src, fl)?,
+            Op::DivL { src, ext, fl } => self.div_l(src, ext, fl)?,
+            Op::X {
+                op: op @ (XOp::AddX | XOp::SubX),
+                src: Ea::Reg(s),
+                dst: Ea::Reg(d),
+                size: Size::L,
+                fl,
+            } => self.with_x(op == XOp::SubX, guest(d)?, guest(s)?, fl),
+            Op::ShiftR {
+                kind: ShKind::Rot,
+                left,
+                dst,
+                count,
+                size,
+                fl,
+            } => self.rotate(left, guest(dst)?, guest(count)?, size, fl),
             Op::ShiftI {
                 kind,
                 left,
@@ -917,14 +970,31 @@ impl Lower<'_, '_> {
             Op::Bit { op, dst, num, fl } => self.bit(op, dst, num, fl)?,
             Op::Bf {
                 op: op @ (BfOp::ExtU | BfOp::ExtS | BfOp::Tst),
-                ea: Ea::Reg(n),
+                ea,
                 ext,
                 fl,
             } if ext & 0x0820 == 0 => {
-                let (s, d) = (guest(n)?, R::from(ext >> 12 & 7));
+                let d = R::from(ext >> 12 & 7);
                 let offset = u32::from(ext >> 6 & 31);
                 let count = (u32::from(ext).wrapping_sub(1) & 31) + 1;
-                self.a.ror(V, s, 32 - offset);
+                if let Ea::Reg(n) = ea {
+                    self.a.ror(V, guest(n)?, 32 - offset);
+                } else {
+                    let (skip, used) = (offset / 8, offset % 8 + count);
+                    let size = match used {
+                        0..=8 => Size::B,
+                        9..=16 => Size::W,
+                        17..=32 => Size::L,
+                        _ => return Err(Call), // five bytes
+                    };
+                    let (mut at, _) = self.ea(ea, A)?;
+                    if skip != 0 {
+                        self.a.addi(A, at, skip);
+                        at = A;
+                    }
+                    self.read(V, at, size);
+                    self.a.lsl(V, V, size.shift() + offset % 8);
+                }
                 // The field is at the top now.
                 if op == BfOp::ExtU {
                     self.a.lsr(S, V, 32 - count);
@@ -1097,34 +1167,156 @@ impl Lower<'_, '_> {
         Ok(())
     }
 
-    fn divu_w(&mut self, d: R, src: Ea, fl: u8) -> Lowered {
-        // Any other could be zero, which is an exception.
-        let Ea::Imm(v) = src else {
-            return Err(Call);
-        };
-        if v & 0xFFFF == 0 {
-            return Err(Call);
+    /// Of 32 bits by 16. By zero is an exception, and the interpreter's.
+    fn div_w(&mut self, signed: bool, d: R, src: Ea, fl: u8) -> Lowered {
+        let by = self.divisor(src, Size::W)?;
+        if signed {
+            self.a.sbfx(T1, by, 0, 16);
+        } else {
+            self.a.ubfx(T1, by, 0, 16);
         }
-        self.a.movi(T1, v & 0xFFFF);
-        self.a.rr(Rr::Udiv, S, d, T1);
+        if !matches!(src, Ea::Imm(_)) {
+            self.leave_if_zero(T1);
+        }
+        self.a
+            .rr(if signed { Rr::Sdiv } else { Rr::Udiv }, S, d, T1);
         self.a.msub(V, S, T1, d);
-        self.a.bfi(S, V, 16, 16); // remainder and quotient
-        self.a.rr(Rr::Udiv, V, d, T1);
+        // Does it fit?
+        if signed {
+            self.a.sbfx(T0, S, 0, 16);
+        } else {
+            self.a.ubfx(T0, S, 0, 16);
+        }
+        self.a.rrr(Rrr::Subs, ZR, T0, S);
+        self.a.cset(A, cond::EQ);
         if fl & F_NZVC != 0 {
-            // What is left if it does not fit: V, and N and Z as they were.
-            self.a.lsr(T0, FLAGS, 30);
-            self.a.movi(B, 1 << 28);
-            self.a.bfi(B, T0, 30, 2);
-            self.a.rrr_lsl(Rrr::Adds, ZR, ZR, V, 16);
+            self.old_flags_and_v();
+            self.a.rrr_lsl(Rrr::Adds, ZR, ZR, S, 16);
             self.a.read_flags(FLAGS);
         }
-        self.a.lsr(T0, V, 16);
-        self.a.tst(T0);
-        self.a.csel(d, S, d, cond::EQ);
+        self.a.bfi(S, V, 16, 16); // remainder and quotient
+        self.a.tst(A);
+        self.a.csel(d, S, d, cond::NE);
         if fl & F_NZVC != 0 {
-            self.a.csel(FLAGS, FLAGS, B, cond::EQ);
+            self.a.csel(FLAGS, FLAGS, B, cond::NE);
         }
         Ok(())
+    }
+
+    /// Of 32 bits by 32.
+    fn div_l(&mut self, src: Ea, ext: u16, fl: u8) -> Lowered {
+        let (dq, dr) = (R::from(ext >> 12 & 7), R::from(ext & 7));
+        let (signed, wide) = (ext & 0x800 != 0, ext & 0x400 != 0);
+        if wide {
+            return Err(Call);
+        }
+        let by = self.divisor(src, Size::L)?;
+        self.a.mov(T1, by);
+        if !matches!(src, Ea::Imm(_)) {
+            self.leave_if_zero(T1);
+        }
+        self.a
+            .rr(if signed { Rr::Sdiv } else { Rr::Udiv }, S, dq, T1);
+        self.a.msub(V, S, T1, dq);
+        if fl & F_NZVC != 0 {
+            if signed {
+                self.old_flags_and_v();
+            }
+            self.a.tst(S);
+            self.a.read_flags(FLAGS);
+        }
+        if signed {
+            // Only -2^31 by -1 does not fit: all three are negative then, which is never right.
+            self.a.rrr(Rrr::And, A, S, dq);
+            self.a.rrr(Rrr::Ands, ZR, A, T1);
+            if dr != dq {
+                self.a.csel(dr, V, dr, cond::PL);
+            }
+            self.a.csel(dq, S, dq, cond::PL);
+            if fl & F_NZVC != 0 {
+                self.a.csel(FLAGS, FLAGS, B, cond::PL);
+            }
+        } else {
+            self.a.mov(dr, V);
+            self.a.mov(dq, S);
+        }
+        Ok(())
+    }
+
+    /// The register that has it. Its address must not have changed a register, as it may be zero.
+    fn divisor(&mut self, src: Ea, size: Size) -> Lowered<R> {
+        let zero = matches!(src, Ea::Imm(v) if v & (u32::MAX >> size.shift()) == 0);
+        if zero || changes(src).is_some() {
+            return Err(Call);
+        }
+        let v = self.value(src, size, V)?;
+        Ok(self.in_reg(v, V))
+    }
+
+    /// Into B: the flags of a quotient that does not fit, which are N and Z as they were, and V. Loses T0.
+    fn old_flags_and_v(&mut self) {
+        self.a.lsr(T0, FLAGS, 30);
+        self.a.movi(B, 1 << 28);
+        self.a.bfi(B, T0, 30, 2);
+    }
+
+    /// ADDX.L or SUBX.L of registers.
+    fn with_x(&mut self, sub: bool, d: R, s: R, fl: u8) {
+        self.a.ubfx(T1, FLAGS, 30, 1);
+        // The host's carry in, which is no borrow for a subtraction.
+        if sub {
+            self.a.rrr(Rrr::Subs, ZR, ZR, X);
+            self.a.rr(Rr::Sbcs, d, d, s);
+            self.keep_flags(Host::Sub, fl);
+        } else {
+            self.a.subsi(ZR, X, 1);
+            self.a.rr(Rr::Adcs, d, d, s);
+            self.keep_flags(Host::Add, fl);
+        }
+        if fl & F_NZVC != 0 {
+            // Z is only ever cleared.
+            self.a.ubfx(T0, FLAGS, 30, 1);
+            self.a.rrr(Rrr::And, T0, T0, T1);
+            self.a.bfi(FLAGS, T0, 30, 1);
+        }
+        self.host = None;
+    }
+
+    /// ROL and ROR by a register.
+    fn rotate(&mut self, left: bool, d: R, n: R, size: Size, fl: u8) {
+        let s = self.all_over(d, size);
+        let mut by = n;
+        if left {
+            self.a.rrr(Rrr::Sub, T0, ZR, n);
+            by = T0;
+        }
+        self.a.rr(Rr::Ror, V, s, by);
+        let flags = fl & F_NZVC != 0;
+        if flags {
+            let last = if left { 0 } else { size.bits() - 1 };
+            self.a.ubfx(T1, V, last, 1);
+            self.a.tst_bits(n, 0, 6);
+            self.a.csel(T1, T1, ZR, cond::NE);
+        }
+        self.set(d, V, size);
+        if flags {
+            self.flags_of(V, size, fl);
+            self.a.bfi(FLAGS, T1, 29, 1);
+            self.host = None;
+        }
+    }
+
+    /// The register that has the operand in `d` over and over, which is V or `d`.
+    fn all_over(&mut self, d: R, size: Size) -> R {
+        if size == Size::L {
+            return d;
+        }
+        self.a.ubfx(V, d, 0, size.bits());
+        if size == Size::B {
+            self.a.rrr_lsl(Rrr::Orr, V, V, V, 8);
+        }
+        self.a.rrr_lsl(Rrr::Orr, V, V, V, 16);
+        V
     }
 
     /// By a constant.
@@ -1136,16 +1328,7 @@ impl Lower<'_, '_> {
         let flags = fl & F_NZVC != 0;
         if kind == ShKind::Rot {
             let right = if left { bits - n } else { n };
-            let mut s = d;
-            if size != Size::L {
-                // The operand over and over.
-                self.a.ubfx(V, d, 0, bits);
-                if size == Size::B {
-                    self.a.rrr_lsl(Rrr::Orr, V, V, V, 8);
-                }
-                self.a.rrr_lsl(Rrr::Orr, V, V, V, 16);
-                s = V;
-            }
+            let s = self.all_over(d, size);
             self.a.ror(V, s, right);
             self.set(d, V, size);
             if flags {

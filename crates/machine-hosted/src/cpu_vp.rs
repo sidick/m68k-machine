@@ -125,6 +125,44 @@ pub struct VpGuest {
     pending_ipl: Option<(u64, u8)>,
 }
 
+/// The one block that `--show-native` is about, or all.
+#[cfg(target_arch = "aarch64")]
+static SHOWN: std::sync::OnceLock<crate::cli::ShowNative> = std::sync::OnceLock::new();
+
+/// Print a block for `tools/jit-listing.py`.
+#[cfg(target_arch = "aarch64")]
+fn show_native(block: &m68k_vp::jit::Shown) {
+    if let Some(crate::cli::ShowNative::At(pc)) = SHOWN.get() {
+        if *pc != block.pc {
+            return;
+        }
+    }
+    let words = |code: &[u32]| {
+        for word in code {
+            print!(" {word:08x}");
+        }
+        println!();
+    };
+    println!("NATIVE block {:08x}, physical {:08x}", block.pc, block.phys);
+    print!("NATIVE begin");
+    words(&block.native[..block.starts[0] as usize]);
+    for (ir, native) in block.instructions() {
+        print!("NATIVE 68k {:08x}", ir[0].pc);
+        let at = (ir[0].pc.wrapping_sub(block.pc) / 2) as usize;
+        for word in &block.source[at..][..usize::from(ir[0].len) / 2] {
+            print!(" {word:04x}");
+        }
+        println!();
+        for i in ir {
+            println!("NATIVE ir {:?}", i.op);
+        }
+        print!("NATIVE code");
+        words(native);
+    }
+    print!("NATIVE end");
+    words(&block.native[block.starts[block.starts.len() - 1] as usize..]);
+}
+
 impl VpGuest {
     /// `units` is what the run took of its budget.
     fn batch_result(&mut self, r: VpRunResult, units: u32, bus: &mut Bus) -> GuestBatchResult {
@@ -212,18 +250,24 @@ impl GuestCpu for VpGuest {
     }
 
     #[cfg(not(target_arch = "aarch64"))]
-    fn start_jit(&mut self) -> Result<(), &'static str> {
+    fn start_jit(&mut self, _: Option<crate::cli::ShowNative>) -> Result<(), &'static str> {
         Err("--jit on needs an aarch64 host")
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn start_jit(&mut self) -> Result<(), &'static str> {
+    fn start_jit(&mut self, show: Option<crate::cli::ShowNative>) -> Result<(), &'static str> {
         use m68k_vp::jit::{Jit, JitTables};
         // Leaked like the rest of the core's storage.
         let memory = vp_jit::hosted::HostedCode::new(CODE_WORDS)
             .ok_or("--jit on: this system gives no memory to run code from")?;
         let tables = JitTables::new(Box::leak(Box::new_uninit()));
-        self.core.jit = Jit::new(Box::leak(Box::new(memory)), tables);
+        let mut jit = Jit::new(Box::leak(Box::new(memory)), tables)
+            .ok_or("--jit on: too little memory to run code from")?;
+        if let Some(only) = show {
+            SHOWN.get_or_init(|| only);
+            jit.show = Some(show_native);
+        }
+        self.core.jit = Some(jit);
         Ok(())
     }
 

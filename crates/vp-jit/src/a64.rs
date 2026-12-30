@@ -52,6 +52,10 @@ pub enum Rr {
     Ror = 0x1AC0_2C00,
     Udiv = 0x1AC0_0800,
     Sdiv = 0x1AC0_0C00,
+    /// `n + m + C`, and the flags.
+    Adcs = 0x3A00_0000,
+    /// `n - m - 1 + C`, and the flags.
+    Sbcs = 0x7A00_0000,
 }
 
 /// Loads and stores of a size, zero-extended.

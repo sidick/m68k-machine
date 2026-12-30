@@ -204,6 +204,32 @@ pub struct JitStats {
     pub misses: u64,
 }
 
+/// A block that has just been translated, for whoever wants to look at it.
+pub struct Shown<'a> {
+    pub pc: u32,
+    pub phys: u32,
+    /// The 68k's code.
+    pub source: &'a [u16],
+    pub ir: &'a [IrInstr],
+    /// All of its native code, which starts with the way out for when its budget is used up.
+    pub native: &'a [u32],
+    /// Where in that the code of each instruction starts, and where that of the last one ends.
+    pub starts: &'a [u32],
+}
+
+impl Shown<'_> {
+    /// What each instruction became.
+    pub fn instructions(&self) -> impl Iterator<Item = (&[IrInstr], &[u32])> {
+        let mut rest = self.ir;
+        self.starts.windows(2).map(move |at| {
+            let n = rest.iter().position(|i| i.retire).unwrap_or(0) + 1;
+            let (these, after) = rest.split_at(n);
+            rest = after;
+            (these, &self.native[at[0] as usize..at[1] as usize])
+        })
+    }
+}
+
 pub struct Jit<'a> {
     memory: &'a mut dyn CodeMemory,
     t: &'a mut JitTables,
@@ -224,6 +250,8 @@ pub struct Jit<'a> {
     /// The next block is the interpreter's, or it would be the same side exit again.
     pass: bool,
     pub hot: u8,
+    /// Gets every block that is translated.
+    pub show: Option<fn(&Shown)>,
     stats: JitStats,
 }
 
@@ -253,6 +281,7 @@ impl<'a> Jit<'a> {
             slow: 0,
             pass: false,
             hot: HOT,
+            show: None,
             stats: JitStats::default(),
         };
         jit.empty();
@@ -453,6 +482,29 @@ impl<'a> Jit<'a> {
         self.t.blocks[number].hash = hash(t.bus, phys, made.bytes);
         self.stats.blocks += 1;
         self.memory.written(self.used, made.end);
+        if let Some(show) = self.show {
+            // SAFETY: that much has just been written there, and nothing writes to it before this is over.
+            let native = unsafe {
+                core::slice::from_raw_parts(self.memory.base().add(self.used), made.end - self.used)
+            };
+            let mut source = [0; MAX_OPS * 11]; // the longest instruction has 11 words
+            let source = &mut source[..made.bytes as usize / 2];
+            for (i, word) in source.iter_mut().enumerate() {
+                *word = t.bus.fetch16(phys.wrapping_add(2 * i as u32));
+            }
+            let count = ir.iter().filter(|i| i.retire).count();
+            made.starts
+                .iter_mut()
+                .for_each(|at| *at = at.saturating_sub(self.used as u32));
+            show(&Shown {
+                pc,
+                phys,
+                source,
+                ir,
+                native,
+                starts: &made.starts[..=count],
+            });
+        }
         self.used = made.end;
         self.ops = made.ops;
         if let Some(old) = old {

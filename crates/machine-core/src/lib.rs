@@ -2654,7 +2654,7 @@ impl<'a> MachineBus<'a> {
                 }
             }
         } else if let Some(ppc) = (self.ppc.as_mut()).filter(|_| address >= ppc::SHARED_BASE) {
-            ppc.write(address, value);
+            self.boundary_request |= ppc.write(address, value);
         } else if let Some(dev) = self.pcibridge.as_mut().filter(|d| d.is_direct(address)) {
             // Nobody asks for an interrupt here, nor in the wider writes: that can mean to read the
             // config space of every function, for each pixel. `tick_exact` asks on every line.

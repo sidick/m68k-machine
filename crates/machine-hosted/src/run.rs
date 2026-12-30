@@ -1560,7 +1560,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             cpu.set_mmu(!args.no_mmu);
             if args.jit == crate::cli::JitSwitch::On {
                 let started = if args.cpu_speed == CpuSpeed::Max {
-                    cpu.start_jit()
+                    cpu.start_jit(args.show_native)
                 } else {
                     Err("--jit on needs --cpu-speed max")
                 };
@@ -2245,10 +2245,7 @@ fn run_guest_max<C: GuestCpu>(
         // last chunk and whatever the host has fed the devices since.
         cpu.set_irq(bus.0.pending_irq_level());
         let (machine, pace) = max_mode_parts(bus);
-        let mut budget = pace.budget(machine);
-        if let Some(most) = second.as_deref().and_then(PpcCpu::patience) {
-            budget = budget.min(most);
-        }
+        let budget = pace.budget(machine);
         // The budget is in whatever the back end counts, and `Pace` learns its
         // speed in the same unit. `run_batch_instructions` reports no cycles.
         // It is also the one `GuestCpu` method that is not required of a

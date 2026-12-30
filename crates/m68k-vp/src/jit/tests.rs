@@ -118,9 +118,10 @@ fn the_guest_may_run_code_at_address_0() {
 #[test]
 fn a_device_is_heard_when_its_instruction_ends_in_an_exception() {
     with_core(|core, bus| {
-        // DIVU.W $9000.L,D0, which reads a zero, and a handler that does nothing for ever.
-        bus.put(CODE, &[0x80F9, 0x0000, DEVICE as u16]);
-        bus.put(5 * 4, &[0, ROUTINE as u16]);
+        // CHK.W $9000.L,D0, with 1 in D0 and a limit of 0, and a handler that does nothing for ever.
+        core.cpu.r[0] = 1;
+        bus.put(CODE, &[0x41B9, 0x0000, DEVICE as u16]);
+        bus.put(6 * 4, &[0, ROUTINE as u16]);
         bus.put(ROUTINE, &[0x60FE]);
         let r = core.run(bus, 100_000, &[]);
         assert_eq!(r.exit, VpExit::BoundaryRequested);
@@ -185,11 +186,110 @@ fn a_budget_is_time_and_not_instructions() {
     // SUBQ.L #1,D2; BNE.S back
     let native = run(&[0x5382, 0x66FC]);
     assert!((BUDGET - 100..BUDGET + 100).contains(&native), "{native}");
-    // ADDX.L D3,D4 as well, which native code calls the interpreter for.
-    let helped = run(&[0xD983, 0x5382, 0x66FA]);
+    // ADDX.B D3,D4 as well, which native code calls the interpreter for.
+    let helped = run(&[0xD903, 0x5382, 0x66FA]);
     let expected = BUDGET * 3 / (3 + SLOW);
     assert!(helped.abs_diff(expected) < 100, "{helped}");
     // One in three is the interpreter's here, and so is every entry.
     let mixed = run(&SLOW_LOOP[..3]);
     assert!((BUDGET / SLOW / 2..BUDGET / 4).contains(&mixed), "{mixed}");
+}
+
+/// The guest puts another page of memory where code is, again and again, and flushes nothing but the MMU's tables.
+#[test]
+fn a_page_of_code_may_be_mapped_elsewhere() {
+    const ROOT: u32 = 0xA000;
+    const POINTERS: u32 = 0xA200;
+    const PAGES: u32 = 0xA400;
+    const OTHER: u32 = 0x2000;
+    with_core(|core, bus| {
+        bus.write32(ROOT, POINTERS | 2);
+        bus.write32(POINTERS, PAGES | 2);
+        for page in 0..16 {
+            bus.write32(PAGES + 4 * page, page << 12 | 1);
+        }
+        core.cpu.set_mmu_present(true);
+        (core.cpu.srp, core.cpu.urp) = (ROOT, ROOT);
+        core.cpu.tc = 0x8000;
+        core.cpu.mmu_pending = true;
+        // JSR (A0); MOVE.L D3,(A2); PFLUSHA; EXG D3,D4; SUBQ.L #1,D2; BNE.S back; JMP (A1)
+        bus.put(
+            CODE,
+            &[0x4E90, 0x2483, 0xF518, 0xC744, 0x5382, 0x66F4, 0x4ED1],
+        );
+        // ADDQ.L #1,D1, or #2; RTS
+        bus.put(ROUTINE, &[0x5281, 0x4E75]);
+        bus.put(OTHER, &[0x5481, 0x4E75]);
+        // Not in a page that moves.
+        bus.put(CODE + 0x100, &[0x4E72, 0x2700]);
+        core.cpu.r[2] = 20;
+        core.cpu.r[3] = OTHER | 1;
+        core.cpu.r[4] = ROUTINE | 1;
+        core.cpu.r[8] = ROUTINE;
+        core.cpu.r[9] = CODE + 0x100;
+        core.cpu.r[10] = PAGES + 4;
+        until_stop(core, bus, false);
+        assert_eq!(core.cpu.r[1], 10 + 20);
+        assert!(core.jit.as_ref().unwrap().stats().instructions > 100);
+    });
+}
+
+/// An interrupt that waits is taken before the next instruction, whichever way the guest allows it, and
+/// although there is native code to go on with.
+#[test]
+fn an_interrupt_waits_no_longer_than_it_has_to() {
+    // RTE; or ANDI #$F8FF,SR; or MOVE D5,SR, and then JMP (A0)
+    for allow in [
+        &[0x4E73u16][..],
+        &[0x027C, 0xF8FF, 0x4ED0],
+        &[0x46C5, 0x4ED0],
+    ] {
+        with_core(|core, bus| {
+            bus.put(CODE, allow);
+            // ADDQ.L #1,D1; JMP (A1)
+            bus.put(ROUTINE, &[0x5281, 0x4ED1]);
+            bus.put(27 * 4, &[0, END as u16]);
+            core.cpu.r[5] = 0x2000;
+            core.cpu.r[8] = ROUTINE;
+            core.cpu.r[9] = END;
+            for (level, ran) in [(0, 1), (0, 2), (3, 2)] {
+                bus.put(0x7000, &[0x2000, 0, ROUTINE as u16, 0]);
+                core.cpu.sys = 0x2700;
+                core.cpu.r[15] = 0x7000;
+                core.cpu.pc = CODE;
+                core.cpu.irq_level = level;
+                until_stop(core, bus, false);
+                assert_eq!(core.cpu.r[1], ran, "{allow:x?}, level {level}");
+            }
+            let sp = core.cpu.r[15];
+            let back = if allow.len() == 1 {
+                ROUTINE
+            } else {
+                CODE + 2 * allow.len() as u32 - 2
+            };
+            assert_eq!(bus.read32(sp + 2), back, "{allow:x?}");
+        });
+    }
+}
+
+/// The guest changes its code and says so. It is not to wait for the end of an epoch.
+#[test]
+fn a_flush_by_the_guest_is_enough() {
+    with_core(|core, bus| {
+        // JSR (A0); MOVE.W D3,(A0); CPUSHA BC; EXG D3,D4; SUBQ.L #1,D2; BNE.S back; JMP (A1)
+        bus.put(
+            CODE,
+            &[0x4E90, 0x3083, 0xF4F8, 0xC744, 0x5382, 0x66F4, 0x4ED1],
+        );
+        // ADDQ.L #1,D1, or #2; RTS
+        bus.put(ROUTINE, &[0x5281, 0x4E75]);
+        core.cpu.r[2] = 20;
+        core.cpu.r[3] = 0x5481;
+        core.cpu.r[4] = 0x5281;
+        core.cpu.r[8] = ROUTINE;
+        core.cpu.r[9] = END;
+        until_stop(core, bus, false);
+        assert_eq!(core.cpu.r[1], 10 + 20);
+        assert!(core.jit.as_ref().unwrap().stats().changed >= 19);
+    });
 }

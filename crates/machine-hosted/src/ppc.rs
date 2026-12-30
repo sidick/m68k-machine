@@ -29,12 +29,10 @@ const TURN: Duration = Duration::from_micros(20);
 const LOG: usize = 4096;
 /// Instructions between two looks at the clock.
 const SLICE: u64 = 2048;
-/// How long a turn may be that begins with the change of a word that the PowerPC has waited for. Only the kernel's start
-/// does that. It takes some 7,500 instructions up to the first wait for an interrupt, and is to be over before the
-/// 68k goes on.
-const START: Duration = Duration::from_millis(2);
-/// See [`PpcCpu::patience`]: a microsecond or two.
-const WATCHED: u32 = 500;
+/// The most instructions of a turn that begins with the 68k's write to the word that the PowerPC waits for. In
+/// `powerpc.library` that is the start of the PowerPC's kernel, which takes some 7,500 up to its first wait for an interrupt. The 68k
+/// rings some microseconds after that write, and a ring in the middle of the start gets the PowerPC out of it, for good.
+const START: u64 = 100_000;
 
 /// The RAM and the ROM, for as long as the machine is there.
 pub fn load(path: &std::path::Path) -> Result<PpcSide<'static>, String> {
@@ -62,8 +60,6 @@ pub struct PpcCpu {
     instructions: u64,
     /// Interrupts from the 68k, and to it.
     in_and_out: [u64; 2],
-    /// It waits for a word of memory to change.
-    watches: bool,
     line: Vec<u8>,
 }
 
@@ -141,34 +137,26 @@ impl PpcCpu {
             system,
             instructions: 0,
             in_and_out: [0; 2],
-            watches: false,
             line: Vec::new(),
         }
     }
 
-    /// The most of its budget that the 68k should use before the next turn, if that matters. A PowerPC that waits for a
-    /// word of memory to change sees it at once where both run together, and what the 68k does next may count on that:
-    /// `powerpc.library` rings some microseconds after it has told the PowerPC to start, and a ring
-    /// that comes before the PowerPC has started gets it out of that, for good. See [`START`] too.
-    pub fn patience(&self) -> Option<u32> {
-        self.watches.then_some(WATCHED)
-    }
-
-    /// A turn of at most [`TURN`].
+    /// A turn of at most [`TURN`], but see [`START`].
     pub fn turn(&mut self, bus: &mut Bus, console: &mut Console) -> Turn {
         let start = Instant::now();
-        let watched = self.watches;
+        let starting = bus.0.ppc().is_some_and(|side| side.take_written());
+        let end = self.instructions + if starting { START } else { 0 };
         let mut rang = false;
         loop {
             let turn = self.run(bus, console, SLICE);
             rang |= turn == Turn::Rang;
-            let starting = watched && !self.watches && start.elapsed() < START;
             let over = match turn {
-                Turn::Busy => start.elapsed() >= TURN,
+                Turn::Asleep(_) => true,
+                _ if self.instructions < end => false,
                 Turn::Rang => true,
-                Turn::Asleep(_) => return if rang { Turn::Rang } else { turn },
+                Turn::Busy => start.elapsed() >= TURN,
             };
-            if over && !starting {
+            if over {
                 return if rang { Turn::Rang } else { turn };
             }
         }
@@ -189,7 +177,12 @@ impl PpcCpu {
         let (event, count) = self.system.run(&mut View(bus), instructions);
         self.instructions += count;
         self.log(bus, console);
-        self.watches = matches!(event, Event::Wait { word: Some(_), .. });
+        if let Some(side) = bus.0.ppc() {
+            side.watch(match event {
+                Event::Wait { word, .. } => word,
+                _ => None,
+            });
+        }
         match event {
             Event::Limit | Event::Stub => Turn::Busy,
             Event::Wait { until, .. } => Turn::Asleep(until),

@@ -11,6 +11,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Native code can only run on the processor it is for (docs/jit-plan.md). Its fuzz compares it with the
+  # interpreter, and wants a release build.
+  jit:
+    name: jit (aarch64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Sync toolchain from rust-toolchain.toml
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: clippy
+        run: |
+          cargo clippy -p vp-jit --features hosted --all-targets -- -D warnings
+          cargo clippy -p m68k-vp --features jit --all-targets -- -D warnings
+          cargo clippy -p machine-hosted --all-targets -- -D warnings
+
+      - name: test vp-jit and m68k-vp's native code
+        run: |
+          cargo test -p vp-jit --features hosted
+          cargo test --release -p m68k-vp --features jit
+
   # Hosted build/lint/test: machine-core's and machine-hosted's own
   # suites, plus clippy for the two bare-metal board crates (built with
   # their explicit --target, since they cannot be built for the host --

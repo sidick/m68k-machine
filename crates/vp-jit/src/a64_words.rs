@@ -24,6 +24,8 @@
     assert_eq!(one(|a| a.rr(Rr::Ror, 1, 2, 3)), 0x1AC3_2C41, "ror w1, w2, w3");
     assert_eq!(one(|a| a.rr(Rr::Udiv, 1, 2, 3)), 0x1AC3_0841, "udiv w1, w2, w3");
     assert_eq!(one(|a| a.rr(Rr::Sdiv, 1, 2, 3)), 0x1AC3_0C41, "sdiv w1, w2, w3");
+    assert_eq!(one(|a| a.rr(Rr::Adcs, 1, 2, 3)), 0x3A03_0041, "adcs w1, w2, w3");
+    assert_eq!(one(|a| a.rr(Rr::Sbcs, 1, 2, 3)), 0x7A03_0041, "sbcs w1, w2, w3");
     assert_eq!(one(|a| a.rrx(Rr::Lsl, 1, 2, 3)), 0x9AC3_2041, "lsl x1, x2, x3");
     assert_eq!(one(|a| a.rrx(Rr::Asr, 1, 2, 3)), 0x9AC3_2841, "asr x1, x2, x3");
     assert_eq!(one(|a| a.addi(1, 2, 4095)), 0x113F_FC41, "add w1, w2, #4095");

@@ -16,11 +16,13 @@ std = []
 # Native code for hot blocks (docs/jit-plan.md). Does something on aarch64 only so far.
 jit = ["dep:vp-jit"]
 
-[dependencies]
+[target.'cfg(target_arch = "aarch64")'.dependencies]
 vp-jit = { path = "../vp-jit", optional = true }
 
-[dev-dependencies]
+[target.'cfg(target_arch = "aarch64")'.dev-dependencies]
 vp-jit = { path = "../vp-jit", features = ["hosted"] }
+
+[dev-dependencies]
 # The reference oracle for this crate's mandatory differential
 # correctness gate (src/tests.rs) -- never a runtime dependency of the
 # library itself (the lib target stays genuinely no_std; only tests need
