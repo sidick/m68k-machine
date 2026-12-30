@@ -367,11 +367,12 @@ A boot alone is no measure: most of it is waiting for timers.
 |---|---|---|---|
 | AMD EPYC 9V74 (GitHub's runner, Linux): CoreMark | 638 | 5,575 | 8.7 times |
 | the same: sort, millions of instructions a second | 198 | 1,680 | 8.5 times |
+| AMD EPYC 7763, the same runner another time: CoreMark | 493 | 3,883 | 7.9 times |
 | the development Mac, aarch64: CoreMark | 865 | 9,705 | 11.2 times |
 | GitHub's aarch64 runner, Linux: CoreMark | 826 | 7,909 | 9.6 times |
 
 - **The gate asks for 2.5 times on a real PC.** This is a real processor, but a large and shared one, and flat memory has no devices. The LattePanda (question 5) decides, and `auto`
-  leaves the JIT off on x86-64 until it has. A program that is all 68k floating point is slower than with the interpreter, by 18% here and 3 to 8% on aarch64: each such
+  leaves the JIT off on x86-64 until it has. A program that is all 68k floating point is slower than with the interpreter, by 18 to 22% on x86-64 and 3 to 8% on aarch64: each such
   instruction is a call.
 - **The port** is an assembler (`vp-jit/src/x64.rs`) and `on_x64.rs`, which finds pages, does arithmetic with flags and goes from block to block. What an op means stayed in
   `lower.rs`, for both hosts. aarch64's code did not change: 10,274 blocks of a session, before and after, but for the numbers of blocks and ops.
