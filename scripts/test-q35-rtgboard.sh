@@ -50,7 +50,7 @@ echo 'Run >NIL: Execute S:probe' >>"$TMP/user"
 printf 'Wait 15\nC:ScreenProbe\n' >"$TMP/probe"
 "$XDFTOOL" "$HDF" delete S/User-Startup + write "$TMP/user" S/User-Startup + write "$TMP/probe" S/probe \
     + write "$TMP/ScreenProbe" C/ScreenProbe >/dev/null
-[ "${BOARD:-}/${CPU_CORE:-vp}" != pc/m68k-rs ] || { echo "error: board-pc is not built with m68k-rs here" >&2; exit 1; }
+[ "${BOARD:-}" != pc ] || [ "${CPU_CORE:-vp}" = vp ] || { echo "error: board-pc is only built with vp here" >&2; exit 1; }
 jit="${JIT:+jit = $JIT}"
 printf 'interactive = yes\ndisk = writable\ndrivers = no\nrotate = %s\n%s\n' "$ROTATE" "$jit" >"$TMP/M68K.CFG"
 
