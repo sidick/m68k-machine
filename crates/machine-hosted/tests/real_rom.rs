@@ -6104,7 +6104,7 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
     assert_eq!(boot("fixed", "off", "off"), boot("fixed", "off", "off"));
 }
 
-/// Of a run with `--ppc-jit on`: most of what the PowerPC did was native code.
+/// Of a run with native code for the PowerPC: most of what the PowerPC did was native code.
 fn ran_native(stdout: &str) {
     let line = |what| stdout.lines().find(|l| l.contains(what)).expect(what);
     let number = |line: &str, after| -> u64 {
@@ -6336,6 +6336,33 @@ fn a_powerpc_is_refused_where_it_cannot_be() {
         args.extend(extra);
         let (status, stdout) = run(&args).unwrap();
         assert!(!status.success() && stdout.contains(reason), "{stdout}");
+    }
+    std::fs::remove_file(file).unwrap();
+}
+
+/// With no `--ppc-jit`, the PowerPC has native code where the direct map is, at any speed, and not where it would be slower.
+#[test]
+fn the_powerpc_has_native_code_by_default() {
+    let file = std::env::temp_dir().join(format!("machine-hosted-ppcjit-{}", std::process::id()));
+    std::fs::write(&file, vec![0u8; 512 * 1024]).unwrap();
+    let file = file.to_str().unwrap();
+    for (extra, native) in [
+        (&["--direct-map", "on"][..], HAS_JIT),
+        (&["--direct-map", "on", "--cpu-speed", "fixed"], HAS_JIT),
+        (&["--direct-map", "on", "--ppc-jit", "off"], false),
+        (&["--direct-map", "off"], false),
+        (&["--direct-map", "off", "--ppc-jit", "on"], HAS_JIT),
+    ] {
+        let mut args = vec!["--rom", file, "--dtboard", "--ppc-rom", file];
+        args.extend(["--max-instructions", "0", "--max-frames", "5"]);
+        args.extend(extra);
+        let (_, stdout) = run(&args).unwrap();
+        assert!(stdout.contains("ppc: beside the 68k"), "{stdout}");
+        assert!(
+            stdout.contains(" interrupts from the 68k"),
+            "no report: {stdout}"
+        );
+        assert_eq!(stdout.contains("ppc jit: "), native, "{extra:?}: {stdout}");
     }
     std::fs::remove_file(file).unwrap();
 }

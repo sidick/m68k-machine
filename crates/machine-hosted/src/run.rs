@@ -1262,13 +1262,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         Some(path) => match crate::ppc::load(path) {
             Ok(side) => {
                 console.diag(&format!("ppc: beside the 68k, ROM {}", path.display()));
-                let mut ppc = PpcCpu::new();
-                if args.ppc_jit == crate::cli::OnOff::On {
-                    if let Err(reason) = ppc.start_jit() {
-                        return setup_error(console, reason.into());
-                    }
-                }
-                second = Some(ppc);
+                second = Some(PpcCpu::new());
                 machine_bus.with_ppc(side)
             }
             Err(e) => return setup_error(console, e),
@@ -1556,6 +1550,20 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         },
         None => None,
     };
+
+    if let Some(ppc) = &mut second {
+        use crate::cli::PpcJitSwitch;
+        // Without the direct map native code would have to ask for every access, as for the 68k below.
+        let wanted = args.ppc_jit == PpcJitSwitch::On
+            || args.ppc_jit == PpcJitSwitch::Auto && bus.5.is_some();
+        let started = if wanted { ppc.start_jit() } else { Ok(()) };
+        if let Err(reason) = started {
+            if args.ppc_jit == PpcJitSwitch::On {
+                return setup_error(console, format!("--ppc-jit on: {reason}"));
+            }
+            console.diag(&format!("ppc: no native code: {reason}"));
+        }
+    }
 
     // Monomorphized per core, like the run loops themselves: the choice is
     // made once here, not per instruction.

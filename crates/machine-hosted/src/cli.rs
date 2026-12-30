@@ -586,8 +586,10 @@ pub struct Args {
     pub ppc_rom: Option<PathBuf>,
 
     /// Run the PowerPC's hot code as native code (`docs/jit-plan.md` section 7, step 6), on an aarch64 or x86-64 host.
-    #[arg(long, default_value = "off", requires = "ppc_rom")]
-    pub ppc_jit: OnOff,
+    /// `auto` does so at any `--cpu-speed` if `--direct-map` is on, which it is by default in a release build;
+    /// `on` refuses to run where it cannot.
+    #[arg(long, default_value = "auto", requires = "ppc_rom")]
+    pub ppc_jit: PpcJitSwitch,
 
     /// Record a `docs/cpu-core-proposal.md` §5.3 replay log of this run to
     /// `PATH` (`docs/replay-log.md`). Requires `--cpu-speed fixed` (the
@@ -869,7 +871,8 @@ pub enum JitSwitch {
 
 /// `--ppc-jit`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OnOff {
+pub enum PpcJitSwitch {
+    Auto,
     On,
     Off,
 }

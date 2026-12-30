@@ -159,7 +159,7 @@ impl PpcCpu {
 
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub fn start_jit(&mut self) -> Result<(), &'static str> {
-        Err("--ppc-jit on needs an aarch64 or x86-64 host")
+        Err("it needs an aarch64 or x86-64 host")
     }
 
     /// Native code from here on.
@@ -168,10 +168,10 @@ impl PpcCpu {
         use ppc_vp::jit::{Jit, JitTables};
         // Leaked like the rest of its storage.
         let memory = vp_jit::hosted::HostedCode::new(CODE_BYTES)
-            .ok_or("--ppc-jit on: this system gives no memory to run code from")?;
+            .ok_or("this system gives no memory to run code from")?;
         let tables = JitTables::new(Box::leak(Box::new_uninit()));
         let jit = Jit::new(Box::leak(Box::new(memory)), tables)
-            .ok_or("--ppc-jit on: too little memory to run code from")?;
+            .ok_or("too little memory to run code from")?;
         self.system.ppc.jit = Some(jit);
         Ok(())
     }

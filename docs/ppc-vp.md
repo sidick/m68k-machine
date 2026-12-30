@@ -1,6 +1,6 @@
 # `ppc-vp`: a fast PowerPC
 
-**Status:** user mode and supervisor mode, 2026-12-29. The hosted runner uses it for Emu68's `powerpc.library` (`--ppc-rom`); the boards do not. Since 2026-12-30 it can run hot code as native code (feature `jit`, `--ppc-jit on`), off by default. `powerpc-library-notes.md` has what it is for, and
+**Status:** user mode and supervisor mode, 2026-12-29. The hosted runner uses it for Emu68's `powerpc.library` (`--ppc-rom`); the boards do not. Since 2026-12-30 it runs hot code as native code (feature `jit`), by default where the direct map is (`--ppc-jit off` for none). `powerpc-library-notes.md` has what it is for, and
 what came of it.
 
 `crates/ppc-vp` is a 32-bit PowerPC, `no_std` and without an allocator. It is `volamos-ppc` from
