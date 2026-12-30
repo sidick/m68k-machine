@@ -5,6 +5,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::ptr::NonNull;
 
 use board_cpu::code::Region;
@@ -17,26 +18,44 @@ const SIZES: [usize; 2] = [16 << 20, 4 << 20];
 /// Memory that may be written and run, and where it is. Above 4 GiB if the computer has any there: the Amiga does not
 /// miss that, and a card that is given a wrong address of 32 bits cannot reach it.
 pub fn region() -> Result<(&'static mut Region, String), &'static str> {
-    let mut why = "firmware has no memory for native code";
+    // Kept while others are tried, or the next request could get the same again.
+    let mut refused = Vec::new();
+    let found = search(&mut refused);
+    // Without the protocol their rights are as firmware gave them. With it they may not be, and firmware does not get them back.
+    if protection().is_none() {
+        for &(base, bytes) in &refused {
+            // SAFETY: `search` allocated it, and nobody uses it.
+            let _ = unsafe { boot::free_pages(base, bytes / boot::PAGE_SIZE) };
+        }
+    }
+    let Some((base, bytes, how)) = found else {
+        return Err(if refused.is_empty() {
+            "firmware has no memory for native code"
+        } else {
+            "firmware does not let code run from memory that can be written"
+        });
+    };
+    let what = alloc::format!("{} MB at {base:p}, which may be run {how}", bytes >> 20);
+    // SAFETY: just allocated, on a page's boundary, never freed, and looked at.
+    let region = unsafe { Region::new(base, bytes) };
+    Ok((Box::leak(Box::new(region)), what))
+}
+
+/// Firmware need not treat all memory alike, so more than one piece is tried.
+fn search(refused: &mut Vec<(NonNull<u8>, usize)>) -> Option<(NonNull<u8>, usize, &'static str)> {
+    let anywhere = |bytes| allocate(AllocateType::AnyPages, bytes);
     for bytes in SIZES {
-        let anywhere = |bytes| allocate(AllocateType::AnyPages, bytes);
         for find in [above_4g as fn(usize) -> _, anywhere] {
             let Some(base) = find(bytes) else {
                 continue;
             };
-            let Some(how) = made_to_run(base.as_ptr() as u64, bytes) else {
-                why = "firmware does not let code run from memory that can be written";
-                // Other memory may do: firmware need not treat all alike. This piece is kept, or the next request could get
-                // it again, and firmware would get it back with other rights than it gave.
-                continue;
-            };
-            let what = alloc::format!("{} MB at {base:p}, which may be run {how}", bytes >> 20);
-            // SAFETY: just allocated, on a page's boundary, never freed, and looked at.
-            let region = unsafe { Region::new(base, bytes) };
-            return Ok((Box::leak(Box::new(region)), what));
+            if let Some(how) = made_to_run(base.as_ptr() as u64, bytes) {
+                return Some((base, bytes, how));
+            }
+            refused.push((base, bytes));
         }
     }
-    Err(why)
+    None
 }
 
 /// `None` if code may not run there, whatever firmware is told.
