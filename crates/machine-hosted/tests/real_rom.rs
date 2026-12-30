@@ -5679,12 +5679,9 @@ fn vp_core_replays_an_m68k_rs_boot() {
     let _ = std::fs::remove_file(&log_path);
 }
 
+const HAS_JIT: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
 /// What `--jit` can be on this host.
-const WITH_AND_WITHOUT_JIT: &[&str] = if cfg!(target_arch = "aarch64") {
-    &["off", "on"]
-} else {
-    &["off"]
-};
+const WITH_AND_WITHOUT_JIT: &[&str] = if HAS_JIT { &["off", "on"] } else { &["off"] };
 
 /// With `--jit on`, that native code ran at least four of five instructions of a replay.
 fn assert_mostly_native(jit: &str, out: &str) {
@@ -6097,7 +6094,7 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
     };
     boot("max", "off");
     // A 68k this fast is done with the PowerPC's start before the PowerPC would have had a turn.
-    if cfg!(target_arch = "aarch64") {
+    if HAS_JIT {
         boot("max", "on");
     }
     // And the same each time, when the host's clock has no say.

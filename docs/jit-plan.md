@@ -1,6 +1,6 @@
 # A JIT for `m68k-vp` and `ppc-vp`: plan
 
-**Status:** accepted 2026-12-29 with the defaults of section 10. Steps 1 to 3 are built: the hosted runner on aarch64 runs native code by default at `max` speed (section 7; `--jit off` for none). A throwaway emitter was run against the real interpreter to get the
+**Status:** accepted 2026-12-29 with the defaults of section 10. Steps 1 to 3 are built: the hosted runner on aarch64 runs native code by default at `max` speed (section 7; `--jit off` for none). Step 4, x86-64, is built and there on request (`--jit on`). A throwaway emitter was run against the real interpreter to get the
 numbers in section 3; it is not in the repository.
 **Relates to:** `cpu-core-proposal.md` §4.5-§4.8 (the earlier sketch, checked in section 9), `cpu-core-c2.md`,
 `ppc-vp.md`, `direct-mapping.md`, ADR 0006.
@@ -303,7 +303,7 @@ whole core).
 | 1 | **Built 2026-12-29.** Seams, no native code: RAM behind a raw pointer, pages lent by the bus, and their host addresses in the TLB, which the interpreter uses | harmless, and a little faster | every test and lockstep as before; CoreMark in the guest not below 786 by more than 2% | less than the direct map |
 | 2 | `vp-jit` with aarch64; `exec` callable through a thunk, hot counts, validity bytes with the longer epoch; lowering of the 70 shapes; chaining, side exits, calls; hosted macOS; `--jit on` | opt-in | **the gate**: CoreMark in the guest at 2,400 or more, and bzip2 of 1.5 MB in 1.9 s or less (5.7 now; what m68k-rs' JIT needs); fuzz and lockstep clean with ten seeded bugs caught, among them a remapped code page and an RTE with an interrupt waiting; real-ROM tests pass with it on. Under twice: stop | `ppc-vp` steps 1 and 2 together |
 | 3 | **Built 2026-12-30.** Coverage by a histogram of Kickstart and Workbench; device sites as calls; replay (not `fixed`: section 5.5); tuning | `auto` becomes the hosted default on aarch64 | all three test layers; no side exit among the ten most frequent in a Workbench session | the MMU |
-| 4 | x86-64: its assembler, register choice, flags; Linux hosted | opt-in on x86-64 | **second gate**, on a real PC: 2.5 times the interpreter there, or stop and keep ARM | step 2 or more |
+| 4 | **Built 2026-12-30**, measured on a server so far and not on a PC of our own. x86-64: its assembler, register choice, flags; Linux hosted | opt-in on x86-64 | **second gate**, on a real PC: 2.5 times the interpreter there, or stop and keep ARM | step 2 or more |
 | 5 | Boards: executable memory for UEFI, `board-pc`, `board-qemu-virt`; `jit = check`; smoke tests | `jit =` in `M68K.CFG` | Kickstart to Workbench on each under QEMU with it on, the same picture; one real PC | the UEFI board's interrupts |
 | 6 | PowerPC lowering on the same back end, hosted | opt-in | `tests/fuzz.rs` through both tiers; the WarpOS programs' files unchanged; bzip2 for the PowerPC measured | step 2 |
 | 7 | If wanted: the store filter, blocks that go on past a branch, flags dead across blocks, the host's MMU on boards | | each by its own measurement | |
@@ -361,6 +361,29 @@ A boot alone is no measure: most of it is waiting for timers.
   A bit field that reaches into the page after its constant address was a real one, found by reading; the fuzz did not find it, and has a test beside it now.
   The fuzz also refuses to lend pages at random now, so that every template goes through the way for devices.
 
+**Step 4, measured** (2026-12-30). `cargo run --release -p m68k-vp --features jit --example bench` runs CoreMark and a sort, compiled by gcc for the 68040, in flat memory:
+
+| | interpreter | native code | |
+|---|---|---|---|
+| AMD EPYC 9V74 (GitHub's runner, Linux): CoreMark | 638 | 5,575 | 8.7 times |
+| the same: sort, millions of instructions a second | 198 | 1,680 | 8.5 times |
+| AMD EPYC 7763, the same runner another time: CoreMark | 493 | 3,883 | 7.9 times |
+| the development Mac, aarch64: CoreMark | 865 | 9,705 | 11.2 times |
+| GitHub's aarch64 runner, Linux: CoreMark | 826 | 7,909 | 9.6 times |
+
+- **The gate asks for 2.5 times on a real PC.** This is a real processor, but a large and shared one, and flat memory has no devices. The LattePanda (question 5) decides, and `auto`
+  leaves the JIT off on x86-64 until it has. A program that is all 68k floating point is slower than with the interpreter, by 18 to 22% on x86-64 and 3 to 8% on aarch64: each such
+  instruction is a call.
+- **The port** is an assembler (`vp-jit/src/x64.rs`) and `on_x64.rs`, which finds pages, does arithmetic with flags and goes from block to block. What an op means stayed in
+  `lower.rs`, for both hosts. aarch64's code did not change: 10,274 blocks of a session, before and after, but for the numbers of blocks and ops.
+- **Registers:** nine are the guest's, D0, D1, A0 to A3 and A5 to A7, by a count over the blocks of a Workbench session, where they are 82% of the uses. The rest, the flags, X,
+  the budget and half of the temporaries are in memory, at one register's short distances.
+- **Flags:** LAHF and SETO after an op, ADD and SAHF to put them back. x86's carry after a subtraction is the 68k's, so nothing is turned over. More of its instructions change
+  flags than aarch64's do, so the assembler notes when one has, and a branch then takes the flags from memory. A processor without LAHF, as the first few with 64 bits were, gets no JIT.
+- **Not done:** `movbe` and BMI (question 6), which nothing here needs yet.
+- **Checked.** The assembler against LLVM's bytes (121 forms). Every opcode and random blocks against the interpreter, 890,000 cases, on x86-64 Linux and under Rosetta. Under
+  Rosetta also Kickstart to Workbench, and the replays of Kickstart, AROS and a warm reboot that m68k-rs recorded. Eleven bugs planted in the new parts were all found, two of them by a crash and a hang.
+
 How a lent page is taken back: each memory map has a number (`map_generation`) that no other has or had, on any machine. The core compares it whenever it comes
 back from the bus, and at the start of a run, and forgets its pages when it is another. Tests cover a map that changes between two
 instructions, a second bus, and ROM; they fail without the comparison, and Miri finds nothing in them.
@@ -379,8 +402,7 @@ instructions, a second bus, and ROM; they fail without the comparison, and Miri 
 - **Firmware that will not run code from allocated memory.** Not checked anywhere. The interpreter remains.
 - **`Pace`'s rate** when speed varies tenfold between native and interpreted code: device time could run late within
   a chunk. Units per tier are the planned answer; not tried.
-- **Port cost.** Two ports of Emu68 rewrote the translator. Ours rewrites a macro assembler; that is a claim until
-  step 4.
+- **Port cost.** Two ports of Emu68 rewrote the translator. Ours rewrote a macro assembler and one file of 400 lines (step 4).
 
 ## 9. The earlier sketch, checked
 
@@ -411,7 +433,7 @@ instructions, a second bus, and ROM; they fail without the comparison, and Miri 
 
 ## 11. Not checked
 
-Speed on x86-64. Linux. Any board, any firmware. A signed macOS build. The prototype with translation on, with
+Speed on an x86-64 PC of our own. Any board, any firmware. A signed macOS build. The prototype with translation on, with
 devices, or with changed code. Anything of a
 PowerPC JIT. Amiberry and Emu68 were read in the parts named, not whole (whether Amiberry's JIT runs with
 its MMU emulation was not looked up; Emu68 ignores PTEST and PFLUSH, `M68k_LINEF.c` in the fork); m68k-rs' trace JIT was skimmed.

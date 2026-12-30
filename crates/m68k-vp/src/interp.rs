@@ -327,7 +327,7 @@ pub struct VpCore<'a> {
     pub cpu: &'a mut VpCpu,
     pub cache: BlockCache<'a>,
     /// Runs hot blocks as native code, if there is one.
-    #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub jit: Option<crate::jit::Jit<'a>>,
 }
 
@@ -342,14 +342,14 @@ impl<'a> VpCore<'a> {
         VpCore {
             cpu,
             cache,
-            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
             jit: None,
         }
     }
 
     pub fn flush_cache(&mut self) {
         self.cache.flush();
-        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         if let Some(jit) = &mut self.jit {
             jit.invalidate();
         }
@@ -360,13 +360,13 @@ impl<'a> VpCore<'a> {
     pub fn run<B: VpBus>(&mut self, bus: &mut B, budget: u32, watch: &[u32]) -> VpRunResult {
         self.cpu.mmu.see_map(bus.map_generation());
         let mut counted = 0;
-        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         if let Some(jit) = &mut self.jit {
             jit.begin_run();
         }
         let r = self.run_blocks(bus, budget, watch, &mut counted);
         self.cache.ran(r.instructions - counted);
-        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         if let Some(jit) = &mut self.jit {
             jit.end_run(r.instructions - counted);
         }
@@ -377,7 +377,7 @@ impl<'a> VpCore<'a> {
     /// the interpreter count for several.
     #[inline(always)]
     pub fn cost(&self, n: u32) -> u32 {
-        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         if let Some(jit) = &self.jit {
             return jit.cost(n);
         }
@@ -435,7 +435,7 @@ impl<'a> VpCore<'a> {
                 n += 1;
                 continue;
             }
-            #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+            #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
             if self.jit.is_some() && self.cache.keep && watch.is_empty() {
                 if let Some(run) = self.run_native(bus, budget - self.cost(n), false) {
                     n += run.instructions;
@@ -585,7 +585,7 @@ impl<'a> VpCore<'a> {
         let mut counted = 0;
         let r = self.run_instructions(bus, budget, hook, &mut counted);
         self.cache.ran(r.instructions - counted);
-        #[cfg(all(feature = "jit", target_arch = "aarch64"))]
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         if let Some(jit) = &mut self.jit {
             jit.end_hooked_run(r.instructions);
         }

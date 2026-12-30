@@ -2,22 +2,22 @@
 
 use core::ptr::{null_mut, NonNull};
 
-use crate::CodeMemory;
+use crate::{CodeMemory, Unit};
 
 pub struct HostedCode {
-    base: NonNull<u32>,
-    words: usize,
+    base: NonNull<Unit>,
+    units: usize,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 extern "C" {
     fn pthread_jit_write_protect_np(run: libc::c_int);
     fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
 }
 
 impl HostedCode {
-    /// `None` if the system does not allow it.
-    pub fn new(words: usize) -> Option<Self> {
+    /// So many bytes. `None` if the system does not allow it.
+    pub fn new(bytes: usize) -> Option<Self> {
         #[cfg(target_os = "macos")]
         let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT;
         #[cfg(target_os = "linux")]
@@ -26,7 +26,7 @@ impl HostedCode {
         let p = unsafe {
             libc::mmap(
                 null_mut(),
-                words.checked_mul(4)?,
+                bytes,
                 libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
                 flags,
                 -1,
@@ -38,7 +38,7 @@ impl HostedCode {
         }
         Some(HostedCode {
             base: NonNull::new(p.cast())?,
-            words,
+            units: bytes / size_of::<Unit>(),
         })
     }
 }
@@ -46,28 +46,32 @@ impl HostedCode {
 impl Drop for HostedCode {
     fn drop(&mut self) {
         // SAFETY: what `new` mapped.
-        unsafe { libc::munmap(self.base.as_ptr().cast(), self.words * 4) };
+        unsafe { libc::munmap(self.base.as_ptr().cast(), self.units * size_of::<Unit>()) };
     }
 }
 
 // SAFETY: the mapping stays until the object is dropped, and `written` makes the instruction cache see what was written.
 unsafe impl CodeMemory for HostedCode {
-    fn base(&self) -> *const u32 {
+    fn base(&self) -> *const Unit {
         self.base.as_ptr()
     }
     fn len(&self) -> usize {
-        self.words
+        self.units
     }
-    fn open(&mut self) -> &mut [u32] {
-        // SAFETY: this thread may write to the mapping from here on, and zeros or code, every word has a value.
+    fn open(&mut self) -> &mut [Unit] {
+        // SAFETY: this thread may write to the mapping from here on, and zeros or code, every unit has a value.
         unsafe {
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             pthread_jit_write_protect_np(0);
-            core::slice::from_raw_parts_mut(self.base.as_ptr(), self.words)
+            core::slice::from_raw_parts_mut(self.base.as_ptr(), self.units)
         }
     }
+    /// x86 sees for itself what was written.
+    #[cfg(target_arch = "x86_64")]
+    fn written(&mut self, _: usize, _: usize) {}
+    #[cfg(target_arch = "aarch64")]
     fn written(&mut self, from: usize, to: usize) {
-        let (from, to) = (from.min(self.words), to.min(self.words));
+        let (from, to) = (from.min(self.units), to.min(self.units));
         // SAFETY: within the mapping.
         unsafe {
             let start = self.base.as_ptr().add(from);
@@ -78,7 +82,7 @@ unsafe impl CodeMemory for HostedCode {
         }
     }
     fn close(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         // SAFETY: only says which of the two this thread may do.
         unsafe {
             pthread_jit_write_protect_np(1)
@@ -91,7 +95,7 @@ unsafe impl CodeMemory for HostedCode {
 /// # Safety
 ///
 /// `from..to` is mapped.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 unsafe fn invalidate(from: usize, to: usize) {
     use core::arch::asm;
     let ctr: usize;
@@ -110,15 +114,17 @@ unsafe fn invalidate(from: usize, to: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::a64::*;
+    use crate::host::*;
 
     #[test]
     fn code_runs_and_runs_again_when_changed() {
-        let mut memory = HostedCode::new(1 << 12).expect("memory to run code from");
+        let mut memory = HostedCode::new(1 << 14).expect("memory to run code from");
         for n in [0x12u32, 0x1234_5678, 0xFFFF_0000] {
             let words = memory.open();
             let mut a = Asm::new(words, 0);
             a.movi(0, n);
+            #[cfg(target_arch = "x86_64")]
+            a.fetch_into(0, crate::x64::RAX);
             a.ret();
             assert!(a.fits());
             let end = a.at();

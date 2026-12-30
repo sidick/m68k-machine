@@ -183,7 +183,7 @@ fn listed(block: &crate::jit::Shown) {
 
 fn with_pair(mapped: bool, f: impl FnOnce(&mut Pair)) -> JitStats {
     let (mut a, mut b) = (Storage::new(), Storage::new());
-    let mut code = HostedCode::new(1 << 20).expect("memory to run code from");
+    let mut code = HostedCode::new(1 << 22).expect("memory to run code from");
     let mut tables = Box::new_uninit();
     let mut native = a.core();
     let mut jit = Jit::new(&mut code, JitTables::new(&mut tables)).unwrap();

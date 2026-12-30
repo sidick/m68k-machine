@@ -21,7 +21,7 @@ mod tests;
 use core::mem::MaybeUninit;
 use core::ptr::addr_of_mut;
 
-use vp_jit::CodeMemory;
+use vp_jit::{CodeMemory, Unit};
 
 use crate::bus::VpBus;
 use crate::cpu::{CpuState, SR_T0, SR_T1};
@@ -36,8 +36,8 @@ const CALLED_OPS: usize = 1 << 16;
 const JUMP_BITS: u32 = 12;
 const HASH: usize = 1 << 12;
 const COUNTS: usize = 1 << 13;
-/// Free words of code memory for a block to be begun: more than any needs.
-const BLOCK_WORDS: usize = 1 << 14;
+/// Free code memory for a block to be begun, in the host's units: more than any needs.
+const BLOCK_UNITS: usize = (1 << 16) / size_of::<Unit>();
 
 /// Instructions between two looks at whether code has changed without a flush. Old native code can run on for as long.
 pub const EPOCH: u32 = 1 << 18;
@@ -73,7 +73,7 @@ struct Block {
     count: u16,
 }
 
-/// Three words at `site` that leave for `pc`, to be a jump there as soon as it has code.
+/// Code at `site` that leaves for `pc`, to be a jump there as soon as it has code.
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Link {
@@ -88,6 +88,9 @@ type Helper = extern "C" fn(*mut Context, u32, u32) -> u32;
 /// What native code has a pointer to.
 #[repr(C)]
 struct Context {
+    /// Native code's own: registers that the host has no room for. The first field.
+    #[cfg(target_arch = "x86_64")]
+    slots: [u64; 32],
     cpu: *mut CpuState,
     tlb: *const NativeEntry,
     jumps: *const Jump,
@@ -140,6 +143,8 @@ impl JitTables {
         unsafe {
             p.write_bytes(0, 1);
             addr_of_mut!((*p).context).write(Context {
+                #[cfg(target_arch = "x86_64")]
+                slots: [0; 32],
                 cpu: core::ptr::null_mut(),
                 tlb: core::ptr::null(),
                 jumps: core::ptr::null(),
@@ -166,7 +171,7 @@ impl JitTables {
     }
 }
 
-/// Word offsets of the code that all blocks share.
+/// Where the code is that all blocks share.
 #[derive(Clone, Copy, Default)]
 struct Stubs {
     enter: usize,
@@ -210,14 +215,14 @@ pub struct Shown<'a> {
     pub source: &'a [u16],
     pub ir: &'a [IrInstr],
     /// All of its native code, which starts with the way out for when its budget is used up.
-    pub native: &'a [u32],
+    pub native: &'a [Unit],
     /// Where in that the code of each instruction starts, and where that of the last one ends.
     pub starts: &'a [u32],
 }
 
 impl Shown<'_> {
     /// What each instruction became.
-    pub fn instructions(&self) -> impl Iterator<Item = (&[IrInstr], &[u32])> {
+    pub fn instructions(&self) -> impl Iterator<Item = (&[IrInstr], &[Unit])> {
         let mut rest = self.ir;
         self.starts.windows(2).map(move |at| {
             let n = rest.iter().position(|i| i.retire).unwrap_or(0) + 1;
@@ -252,9 +257,9 @@ pub struct Jit<'a> {
 }
 
 impl<'a> Jit<'a> {
-    /// `None` if there is too little memory for code.
+    /// `None` if there is too little memory for code, or the processor lacks something.
     pub fn new(memory: &'a mut dyn CodeMemory, t: &'a mut JitTables) -> Option<Self> {
-        if memory.len() < 2 * BLOCK_WORDS {
+        if memory.len() < 2 * BLOCK_UNITS || !vp_jit::host::usable() {
             return None;
         }
         let (stubs, first) = lower::stubs(memory.open());
@@ -291,8 +296,8 @@ impl<'a> Jit<'a> {
         }
     }
 
-    fn address(&self, word: usize) -> u64 {
-        self.memory.base() as u64 + 4 * word as u64
+    fn address(&self, unit: usize) -> u64 {
+        self.memory.base() as u64 + (size_of::<Unit>() * unit) as u64
     }
 
     /// Forget every block.
@@ -416,7 +421,7 @@ impl<'a> Jit<'a> {
         sup: bool,
         mut old: Option<usize>,
     ) -> Option<usize> {
-        if self.used + BLOCK_WORDS > self.memory.len()
+        if self.used + BLOCK_UNITS > self.memory.len()
             || self.blocks == MAX_BLOCKS
             || self.links + 2 > MAX_LINKS
             || self.ops + MAX_OPS > CALLED_OPS
@@ -551,7 +556,7 @@ impl<'a> Jit<'a> {
     }
 
     fn divert(&mut self, site: usize, to: usize) {
-        vp_jit::a64::Asm::new(self.memory.open(), 0).divert(site, to);
+        vp_jit::host::Asm::new(self.memory.open(), 0).divert(site, to);
         self.memory.written(site, site + 1);
     }
 
@@ -693,7 +698,7 @@ impl VpCore<'_> {
         let helped = c.calls + c.misses;
         // SAFETY: `stubs` made a function of this type there.
         let enter = unsafe {
-            core::mem::transmute::<*const u32, extern "C" fn(*mut Context, u64)>(
+            core::mem::transmute::<*const Unit, extern "C" fn(*mut Context, u64)>(
                 jit.memory.base().add(jit.stubs.enter),
             )
         };

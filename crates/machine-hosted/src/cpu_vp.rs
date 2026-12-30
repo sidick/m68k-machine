@@ -15,8 +15,8 @@ use crate::cpu::{GuestBatchResult, GuestCpu, GuestExit, HookControl, HookCpu};
 const SLOTS: usize = 8 * 1024;
 const OPS: usize = 256 * 1024;
 /// Native code: 16 MB.
-#[cfg(target_arch = "aarch64")]
-const CODE_WORDS: usize = 4 * 1024 * 1024;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const CODE_BYTES: usize = 16 * 1024 * 1024;
 
 impl VpBus for Bus<'_> {
     #[inline]
@@ -133,20 +133,21 @@ pub struct VpGuest {
 }
 
 /// The one block that `--show-native` is about, or all.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 static SHOWN: std::sync::OnceLock<crate::cli::ShowNative> = std::sync::OnceLock::new();
 
 /// Print a block for `tools/jit-listing.py`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn show_native(block: &m68k_vp::jit::Shown) {
     if let Some(crate::cli::ShowNative::At(pc)) = SHOWN.get() {
         if *pc != block.pc {
             return;
         }
     }
-    let words = |code: &[u32]| {
-        for word in code {
-            print!(" {word:08x}");
+    let words = |code: &[vp_jit::Unit]| {
+        for unit in code {
+            // 8 digits for an instruction of aarch64, and 2 for a byte.
+            print!(" {unit:0n$x}", n = 2 * size_of_val(unit));
         }
         println!();
     };
@@ -256,20 +257,20 @@ impl GuestCpu for VpGuest {
         self.core.cpu.set_mmu_present(on);
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     fn start_jit(&mut self, _: Option<crate::cli::ShowNative>) -> Result<(), &'static str> {
-        Err("--jit on needs an aarch64 host")
+        Err("--jit on needs an aarch64 or x86-64 host")
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn start_jit(&mut self, show: Option<crate::cli::ShowNative>) -> Result<(), &'static str> {
         use m68k_vp::jit::{Jit, JitTables};
         // Leaked like the rest of the core's storage.
-        let memory = vp_jit::hosted::HostedCode::new(CODE_WORDS)
+        let memory = vp_jit::hosted::HostedCode::new(CODE_BYTES)
             .ok_or("--jit on: this system gives no memory to run code from")?;
         let tables = JitTables::new(Box::leak(Box::new_uninit()));
         let mut jit = Jit::new(Box::leak(Box::new(memory)), tables)
-            .ok_or("--jit on: too little memory to run code from")?;
+            .ok_or("--jit on: too little memory to run code from, or a processor without LAHF")?;
         if let Some(only) = show {
             SHOWN.get_or_init(|| only);
             jit.show = Some(show_native);
@@ -278,7 +279,7 @@ impl GuestCpu for VpGuest {
         Ok(())
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn run_native_exactly(&mut self, bus: &mut Bus, most: u32) -> Option<GuestBatchResult> {
         self.core.jit.as_ref()?;
         let r = self.core.run_native_exactly(bus, most);
@@ -341,7 +342,7 @@ impl GuestCpu for VpGuest {
             self.core.cache.stale,
             self.core.cpu.tc,
         );
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         if let Some(jit) = &self.core.jit {
             return Some(format!("{line}\njit: {:?}", jit.stats()));
         }
