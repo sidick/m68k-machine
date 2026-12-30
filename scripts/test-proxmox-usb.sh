@@ -13,6 +13,7 @@
 #
 # WHAT IT DOES TO THE VM: it is stopped, and sata0 is taken from it, which leaves an unused disk. Firmware, display, tablet and usb0 to usb2 are
 # changed, and put back at the end. It needs a serial port and an EFI disk, as scripts/test-proxmox.sh says. Nothing is uploaded.
+# Never run two tests on the VM at a time: that left it with firmware settings that UEFI no longer started with.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # shellcheck source=lib/xdf.sh
@@ -42,6 +43,8 @@ finish() {
     rm -rf "$TMP" "$HOME/.cache/m68k-proxmox-vnc-$PORT"
 }
 trap finish EXIT
+# A boot order with a disk that is gone would be refused, and every other setting with it.
+without_sata0() { sed -E -e '/^boot = order=/s/([=;])sata0(;|$)/\1/' -e '/^boot = /s/;$//' -e '/^boot = order=$/d'; }
 put_back() {
     local key line settings=()
     for key in bios vga tablet boot usb0 usb1 usb2; do
@@ -66,29 +69,39 @@ OUT="$STICK" CONFIG="$TMP/M68K.CFG" HDF="$HDF" DRIVERS=nondistribution/DRIVERS.R
 
 [ "$(vm status)" = stopped ] || vm stop
 BEFORE="$(vm config)"
-! grep -q '^sata0 ' <<<"$BEFORE" || { vm set sata0=; BEFORE="${BEFORE/order=sata0/order=scsi0}"; }
+! grep -q '^sata0 ' <<<"$BEFORE" || { vm set sata0=; BEFORE="$(without_sata0 <<<"$BEFORE")"; }
 vm set bios=$bios vga=qxl tablet=0 boot=order=usb0 usb0=spice,usb3=1 usb1=spice,usb3=1 usb2=spice,usb3=1
 vm start
 mkfifo "$TMP/commands"
 python3 tools/proxmox_usb.py "stick=$STICK" ${devices[@]+"${devices[@]}"} <"$TMP/commands" >"$TMP/usb.log" 2>&1 &
 USB=$!
 exec 3>"$TMP/commands"
-say() { printf '%s\n' "$@" >&3; }
+# In a shell of its own: with nobody at the other end it is killed, and this one still has to clean up.
+say() { (printf '%s\n' "$@" >&3) || fail "the devices are gone"; }
 for _ in $(seq 40); do [ "$(grep -c 'plugged in' "$TMP/usb.log")" = $((1 + ${#devices[@]})) ] && break; sleep 0.5; done
 kill -0 $USB 2>/dev/null || fail "the devices were not plugged in"
-python3 -u tools/proxmox.py vnc "$PORT" >"$TMP/vnc.log" 2>&1 &
-VNC=$!
-for _ in $(seq 20); do grep -q ", password " "$TMP/vnc.log" && break; sleep 1; done
+open_screen() { # just before it is used: a password that waits too long is no longer taken
+    [ -z "$VNC" ] || { kill "$VNC" 2>/dev/null || true; wait "$VNC" 2>/dev/null || true; }
+    rm -f "$HOME/.cache/m68k-proxmox-vnc-$PORT"
+    python3 -u tools/proxmox.py vnc "$PORT" >"$TMP/vnc.log" 2>&1 &
+    VNC=$!
+}
 password() { # of the next connection
     local file="$HOME/.cache/m68k-proxmox-vnc-$PORT"
-    for _ in $(seq 50); do [ ! -s "$file" ] || break; sleep 0.1; done
+    for _ in $(seq 100); do [ ! -s "$file" ] || break; sleep 0.1; done
     cat "$file"
 }
 screen() { VNC_PASSWORD="$(password)" python3 tools/rfb_client.py "$@" --to "127.0.0.1:$PORT" >/dev/null; }
-# Firmware looks for disks when it starts, and has to find them.
-vm reset
-vm serial $((TIMEOUT + 90)) >"$TMP/serial.log" 2>&1 &
+vm serial $((TIMEOUT + 120)) >"$TMP/serial.log" 2>&1 &
 SERIAL=$!
+# Firmware looks for disks when it starts, and has to find them, so it starts again. UEFI not before it is done with its settings:
+# they are on the EFI disk, and a reset while it writes there can leave a VM that never starts again.
+settled() { [ "$(grep -ac "BdsDxe: " "$TMP/serial.log")" -gt "$1" ]; }
+if [ "$FIRMWARE" = uefi ]; then
+    for _ in $(seq 40); do settled 0 && break; sleep 1; done
+    settled 0 || fail "UEFI says nothing. If it does so every time, the VM needs a new EFI disk (the line is in scripts/test-proxmox.sh)"
+fi
+vm reset
 
 # In time for the menu there is only the PC's keyboard: firmware looks for one on USB later.
 menu() { # the keys that choose the stick, once the menu is open
@@ -102,10 +115,10 @@ for row, column, what in re.findall(r"\x1b\[(\d+);(\d+)H([^\x1b]+)", text):
     rows.setdefault(int(row), {})[int(column)] = what
 lines = {row: "".join(parts[c] for c in sorted(parts)) for row, parts in rows.items()}
 find = lambda name: next((row for row, line in lines.items() if name in line), None)
-first, stick, end = find("EFI Firmware Setup"), find("m68k-machine stick"), find("ESC to exit")
-if not (first and stick and end):
+title, stick, end = find("Please select boot device"), find("m68k-machine stick"), find("ESC to exit")
+if not (title and stick and end):
     sys.exit(1)
-print("down " * (stick - first) + "ret")
+print("down " * (stick - title - 2) + "ret")  # a line is between them
 END
         return
     fi
@@ -123,6 +136,7 @@ END
 # UEFI asks for a moment only, and whoever misses it starts again.
 read -ra burst <<<"$(printf 'esc %.0s' $(seq 25))"
 [ "$FIRMWARE" = bios ] || vm keys "${burst[@]}"
+[ "$FIRMWARE" = uefi ] || open_screen
 RESET_AT=$((SECONDS + 12)) MENU_BY=$((SECONDS + 60))
 until choice="$(menu)"; do
     [ $SECONDS -lt $MENU_BY ] || fail "the boot menu does not open, or without the stick"
@@ -139,6 +153,7 @@ until choice="$(menu)"; do
 done
 read -ra choice <<<"$choice"
 if [ -n "${KEEP:-}" ] && command -v sips >/dev/null; then # only to look at, and it can come as the display changes its mode
+    [ "$FIRMWARE" = bios ] || open_screen
     [ "$FIRMWARE" = bios ] || screen screenshot "$TMP/menu.ppm" 2>/dev/null || echo "(no picture of the menu)"
     [ ! -s "$TMP/menu.ppm" ] || sips -s format png "$TMP/menu.ppm" --out "$TMP/menu.png" >/dev/null
 fi
@@ -162,6 +177,7 @@ if [ "$INPUT" = usb ]; then
         "press middle" "release middle" "key f10"
 else
     vm keys b up shift-c
+    open_screen
     VNC_PASSWORD="$(password)" PYTHONPATH=tools python3 - "$PORT" <<'END'
 import sys, time
 import rfb_client
@@ -199,6 +215,7 @@ python3 -I - "$TMP/events.log" "$INPUT" <<'END' || { cat "$TMP/events.log" >&2; 
 import sys
 lines = [line.split() for line in open(sys.argv[1], encoding="latin-1")]
 assert lines.pop() == ["end"], "it ends too early"
+usb = sys.argv[2] == "usb"
 seen = [(int(c, 16), int(k, 16), int(q, 16), int(x), int(y)) for c, k, q, x, y in lines]
 keys = [(k, q & 7) for c, k, q, _, _ in seen if c == 1 and k & 0x7F not in (0x7A, 0x7B)]
 moves = [(x, y) for c, k, _, x, y in seen if c == 2 and k == 0xFF]
@@ -206,17 +223,17 @@ buttons = [k for c, k, _, _, _ in seen if c == 2 and k != 0xFF]
 wheel = [k for c, k, _, _, _ in seen if c == 1 and k in (0x7A, 0x7B)]
 bad = 0
 for what, got, want in (
-    ("keys", [(0xE0, 0) if key == (0x60, 0) else key for key in keys], [(0x35, 0), (0xB5, 0), (0x4C, 0), (0xCC, 0), (0x60, 1), (0x33, 1), (0xB3, 1), (0xE0, 0), (0x59, 0), (0xD9, 0)]),
+    ("keys", [(0xE0, 0) if key == (0x60, 0) and usb else key for key in keys], [(0x35, 0), (0xB5, 0), (0x4C, 0), (0xCC, 0), (0x60, 1), (0x33, 1), (0xB3, 1), (0xE0, 0), (0x59, 0), (0xD9, 0)]),
     ("movement", (sum(x for x, _ in moves), sum(y for _, y in moves)), (30, 15)),
     ("buttons", buttons, [0x68, 0xE8, 0x69, 0xE9, 0x6A, 0xEA]),
-    ("wheel", wheel, [0x7A, 0x7B, 0x7B] if sys.argv[2] == "ps2" else []),  # USB: the ROM's driver knows no wheel
+    ("wheel", wheel, [0x7A, 0x7B, 0x7B] if not usb else []),  # USB: the ROM's driver knows no wheel
 ):
     if got == want:
         print(f"{what}: right")
     else:
         bad += 1
         print(f"{what}: WRONG: {got}, not {want}")
-if (0x60, 0) in keys:
+if (0x60, 0) in keys and usb:
     print("(Shift is let go with the code for pressing it: a fault of Neptune's bootkeyboard.usbclass, docs/usb.md)")
 sys.exit(bad != 0)
 END

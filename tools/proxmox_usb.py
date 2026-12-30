@@ -179,7 +179,7 @@ class Spice:
             self.data += part
 
 
-OK, INVALID, STALL = 0, 2, 4
+OK, CANCELLED, INVALID, STALL = 0, 1, 2, 4
 
 
 class Device:
@@ -229,6 +229,7 @@ class Device:
     def unplug(self):
         with self.lock:
             self.there = False
+            self.receiving.clear()
             self.packet(2, 0, b"")
         say(f"usb: {self.name} unplugged")
 
@@ -238,7 +239,7 @@ class Device:
             # The version, sizes of packets, numbers of 64 bits, lengths of 32: QEMU wants the last three on xHCI.
             caps = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6)
             if self.peer & caps != caps:
-                sys.exit("usb: the other side is too old")
+                raise ConnectionError("the other side is too old")
             self.packet(0, 0, b"m68k-machine".ljust(64, b"\0") + struct.pack("<I", caps))
             self.header = struct.Struct("<IIQ")
             self.plug_in()
@@ -262,6 +263,8 @@ class Device:
         elif kind == 16:
             self.receiving.discard(body[0])
             self.packet(17, number, bytes([OK, body[0]]))
+        elif kind == 21:
+            self.cancel(number)
         elif kind == 100:
             self.control(number, body)
         elif kind == 101:
@@ -325,6 +328,9 @@ class Device:
     def cleared(self, end):
         pass
 
+    def cancel(self, number):
+        pass
+
     def bulk(self, number, end, size, data):
         self.bulk_done(number, end, STALL, 0)
 
@@ -347,6 +353,12 @@ class Stick(Device):
     def reset(self):
         self.command = None  # the data still to come from the computer, and what is then done with it
         self.answer, self.status, self.halted, self.waiting = None, None, False, []
+
+    def cancel(self, number):
+        """The computer no longer waits for this one, so the next answer is not for it."""
+        if number in [n for n, _ in self.waiting]:
+            self.waiting = [(n, size) for n, size in self.waiting if n != number]
+            self.bulk_done(number, self.IN, CANCELLED, 0)
 
     def cleared(self, end):
         if end == self.IN:
@@ -480,6 +492,7 @@ class Hid(Device):
 
     def reset(self):
         self.boot = False
+        self.reports.clear()  # what nobody asked for is not for the next driver
 
     def asked(self, kind, request, value, index, data):
         if (kind, request, value) == (0x81, 6, 0x2200):
@@ -598,16 +611,15 @@ def main():
     if kind != 103:
         sys.exit(f"SPICE: message {kind} at the start")
     session = struct.unpack_from("<I", body)[0]
-    ended = threading.Event()
+    ended = queue.Queue()  # why, or None if it was asked to
 
     def run(work, name):
         def whole():
             try:
                 work()
-            except (EOFError, OSError) as why:
-                say(f"usb: {name}: {why or 'the end'}")
-            finally:
-                ended.set()
+                ended.put(f"{name}: the connection ended")
+            except Exception as why:
+                ended.put(f"{name}: {why!r}")
 
         threading.Thread(target=whole, daemon=True).start()
 
@@ -627,12 +639,15 @@ def main():
                     obey(devices, line)
                 except (KeyError, ValueError, IndexError) as why:
                     say(f"usb: not understood: {line.strip()} ({why!r})")
-        ended.set()
+        ended.put(None)
+        threading.Event().wait()
 
-    threading.Thread(target=commands, daemon=True).start()
-    ended.wait()
+    run(commands, "commands")
+    why = ended.get()
     if "stick" in devices:
         say(f"usb: stick: {devices['stick'].read} bytes read, {devices['stick'].written} written")
+    if why:
+        sys.exit(f"usb: {why}")
 
 
 if __name__ == "__main__":

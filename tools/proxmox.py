@@ -7,7 +7,8 @@
   proxmox.py upload FILE STORAGE CONTENT [NAME]
                                     a file into a storage, as `iso` or `import`; one of the same name is replaced
   proxmox.py vnc [PORT]             its screen on 127.0.0.1:PORT (default 5999) until interrupted, for
-                                    tools/rfb_client.py --to 127.0.0.1:PORT; prints the password
+                                    tools/rfb_client.py --to 127.0.0.1:PORT; prints the password,
+                                    which is to be used soon: the server gives it a short life
   proxmox.py keys KEY...            presses keys of its PS/2 keyboard one after the other, by QEMU's names: ret, shift-c
   proxmox.py serial [SECONDS]       what its first serial port says, for so long or until interrupted
 
