@@ -385,6 +385,20 @@ A boot alone is no measure: most of it is waiting for timers.
 - **Checked.** The assembler against LLVM's bytes (121 forms). Every opcode and random blocks against the interpreter, 890,000 cases, on x86-64 Linux and under Rosetta. Under
   Rosetta also Kickstart to Workbench, and the replays of Kickstart, AROS and a warm reboot that m68k-rs recorded. Eleven bugs planted in the new parts were all found, two of them by a crash and a hang.
 
+**A real x86-64 processor, though in a VM** (2026-12-30): the USB image in a VM on the owner's Proxmox server (KVM, CPU type `host`; which processor it is was not looked up), as a SATA disk that the Amiga's own driver runs.
+`scripts/test-proxmox.sh` does it. CoreMark inside the guest, which chooses its number of iterations itself, from 10 to 10,000:
+
+| | `jit = off` | `on` | `check` |
+|---|---|---|---|
+| UEFI board | 186, 194 (100 each) | **2,082 (10,000)**, 2,441 (10), 2,464 | 2,496 (100), 725 (10), 1,435 (10) |
+| `board-pc`, from a BIOS | 155 (100) | 1,738 (100), 1,699, 1,762 | 1,653 (1,000), 1,914 (10) |
+| `board-pc`, from UEFI | 205 | 1,931 (10) | |
+
+- **11 times the interpreter**, by the one run that is long enough to be good, 5 seconds. The others with native code last 4 to 600 ms and are rough. The gate of step 4 asks for 2.5 on a real PC. This is a real processor
+  without a real PC's firmware and cards, so whether it counts is the owner's to say.
+- **`check` found none of 11,900 blocks wrong** in 190,000 tries, and Workbench's picture is the same, every pixel, in all the ways to start.
+- With `check` CoreMark can come out low: its blocks are tried while it runs, and 10 iterations are some milliseconds.
+
 **Step 5, measured** (2026-12-30, QEMU). Kickstart 3.2 to Workbench, a native screen and back, with `jit = off`, `on` and `check`:
 
 | | blocks | native | pictures |
@@ -403,19 +417,6 @@ A boot alone is no measure: most of it is waiting for timers.
 - **Bugs planted:** NEG that does not negate and a wrong branch condition, each reported by `check` (NEG's on both architectures; the wrong branch still broke the boot, as `check` does not see all of
   what a block can do); calls by the host's convention and not System V's, a crash; no cache maintenance, a crash on a real ARM processor.
 - **Not done:** a real PC, which is the exit that is open. So `auto` stays off on the boards.
-
-**A real x86-64 processor, though in a VM** (2026-12-30): the USB image in a VM on the owner's Proxmox server (KVM, CPU type `host`; which processor it is was not looked up), as a SATA disk that the Amiga's own driver runs.
-`scripts/test-proxmox.sh` does it. CoreMark inside the guest, of 100 iterations, one line for each kind of start and one number for each run:
-
-| | `jit = off` | `on` | `check` |
-|---|---|---|---|
-| UEFI board | 186, 194 | 2,441, 2,082, 2,464 | 725, 2,496 |
-| `board-pc`, from a BIOS | 155 | 1,738, 1,699 | 1,653, 1,914 |
-| `board-pc`, from UEFI | 205 | 1,931 | |
-
-- **Some 9 to 12 times the interpreter.** The gate of step 4 asks for 2.5 on a real PC. This is a real processor without a real PC's firmware and cards, so whether it counts is the owner's to say.
-- **`check` found none of 11,900 blocks wrong** in 190,000 tries, and Workbench's picture is the same, every pixel, in all the ways to start.
-- With `check` CoreMark can come out low: its blocks are tried while it runs, and it runs for some tens of milliseconds.
 
 How a lent page is taken back: each memory map has a number (`map_generation`) that no other has or had, on any machine. The core compares it whenever it comes
 back from the bus, and at the start of a run, and forgets its pages when it is another. Tests cover a map that changes between two

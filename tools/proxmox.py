@@ -174,7 +174,7 @@ class Stream:
     """Bytes over a websocket. One thread does it all, as a TLS connection cannot be read and written at once."""
 
     def __init__(self, tls, rest):
-        self.tls, self.data = tls, rest
+        self.tls, self.data, self.closed = tls, rest, False
 
     def send(self, data, opcode=2):
         size = len(data)
@@ -206,11 +206,12 @@ class Stream:
 
     def receive(self):
         """What has come so far, without waiting for more. EOFError at the end."""
+        if self.closed:
+            raise EOFError
         self.tls.settimeout(0.05)
         try:
             part = self.tls.recv(65536)
-            if not part:
-                raise EOFError
+            self.closed = not part
             self.data += part
             while self.tls.pending():
                 self.data += self.tls.recv(65536)
@@ -220,11 +221,15 @@ class Stream:
         while found := self.frame():
             kind, body = found
             if kind == 8:
-                raise EOFError
+                self.closed = True
+                break
             if kind == 9:
                 self.send(body, 10)
             elif kind < 3:
                 out += body
+        # What came before the end goes first, and the end is told the next time.
+        if self.closed and not out:
+            raise EOFError
         return out
 
 

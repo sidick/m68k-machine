@@ -15,7 +15,7 @@
 #   tools/proxmox.py set serial0=socket machine=q35 efidisk0=local-lvm:1,efitype=4m,pre-enrolled-keys=0
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-FIRMWARE="${FIRMWARE:-uefi}" JIT="${JIT:-on}" UPLOAD="${UPLOAD:-local}" DISKS="${DISKS:-local-lvm}" TIMEOUT="${TIMEOUT:-150}"
+FIRMWARE="${FIRMWARE:-uefi}" JIT="${JIT:-on}" UPLOAD="${UPLOAD:-local}" DISKS="${DISKS:-local-lvm}" TIMEOUT="${TIMEOUT:-180}"
 NAME=m68k-machine-test.raw PORT="$(python3 -c 'import socket; s = socket.create_server(("127.0.0.1", 0)); print(s.getsockname()[1])')" LIMINE='' bios=ovmf
 case "$FIRMWARE" in
     uefi) ;;
@@ -53,7 +53,7 @@ python3 tools/proxmox.py serial "$TIMEOUT" >"$TMP/serial.log" 2>&1 &
 SERIAL=$!
 says() { grep -qa "$1" "$TMP/serial.log"; }
 END_AT=$((SECONDS + TIMEOUT))
-stopped() { says "BOARD-PC: \(PANIC\|STOPPED\)\|\[PANIC\]"; }
+stopped() { says "BOARD-PC: \(PANIC\|STOPPED\)\|\[PANIC\]\|CPU HALTED CLEANLY\|X64 Exception Type"; }
 until says "CPUBENCH DONE"; do
     { kill -0 "$SERIAL" 2>/dev/null && [ $SECONDS -lt $END_AT ]; } || fail "not in time: CPUBench's end"
     ! stopped || fail "the board stopped"
@@ -81,9 +81,16 @@ sys.exit(not (colours.count(b"\xaa\xaa\xaa") > w * h // 4 and blue > 2000))
 END
 [ "$JIT" != check ] || { says "NONE WRONG" && ! grep -a "checks and" "$TMP/serial.log" | grep -qv "NONE WRONG"; } || fail "a block that is wrong"
 [ "$JIT" = off ] || says "jit: [0-9]* blocks, [1-9][0-9.]*% of the instructions were native code" || fail "no native code"
+# The sums that CoreMark has with these parameters, however many iterations it chose (crcfinal depends on that). It says "validated" in some cases where it is not.
+for sum in "seedcrc *: 0xe9f5" "crclist *: 0xe714" "crcmatrix *: 0x1fd7" "crcstate *: 0x8e3a"; do
+    says "$sum" || fail "CoreMark has a wrong result: not $sum"
+done
+# A picture stays where it is when the machine behind it is dead.
+frames() { grep -ca "progress: frame" "$TMP/serial.log" || true; }
+before=$(frames)
+for _ in $(seq 10); do [ "$(frames)" -gt $((before + 1)) ] && break; sleep 1; done
+[ "$(frames)" -gt $((before + 1)) ] || fail "the board stopped after CPUBench"
 ! stopped || fail "the board stopped after CPUBench"
-# "Errors detected" is only that it ran for less than 10 seconds.
-! says "ERROR! [a-z]* crc" || fail "CoreMark has a wrong result"
 score="$(tr -d '\r' <"$TMP/serial.log" | sed -n 's/.*CPUBENCH coremark //p' | tail -1)"
 [[ "$score" == *[1-9]* ]] || fail "no result from CoreMark"
-echo "ALL PASS: Proxmox, $FIRMWARE, jit = $JIT, CoreMark $score"
+echo "ALL PASS: Proxmox, $FIRMWARE, jit = $JIT, CoreMark $score in $(tr -d '\r' <"$TMP/serial.log" | sed -n 's/.*| Iterations  *: //p' | tail -1) iterations"
