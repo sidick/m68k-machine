@@ -17,30 +17,37 @@ const SIZES: [usize; 2] = [16 << 20, 4 << 20];
 /// Memory that may be written and run, and where it is. Above 4 GiB if the computer has any there: the Amiga does not
 /// miss that, and a card that is given a wrong address of 32 bits cannot reach it.
 pub fn region() -> Result<(&'static mut Region, String), &'static str> {
-    let (base, bytes) = SIZES
-        .into_iter()
-        .find_map(|bytes| {
-            Some((
-                above_4g(bytes).or_else(|| allocate(AllocateType::AnyPages, bytes))?,
-                bytes,
-            ))
-        })
-        .ok_or("firmware has no memory for native code")?;
-    let addr = base.as_ptr() as u64;
-    let how = if may_run(addr, bytes) {
-        "as firmware gives it"
-    } else {
-        // SAFETY: nobody else's pages, and nothing relies on what they may not do.
-        unsafe { allow(addr, bytes) };
-        if !may_run(addr, bytes) {
-            return Err("firmware does not let code run from memory that can be written");
+    let mut why = "firmware has no memory for native code";
+    for bytes in SIZES {
+        let anywhere = |bytes| allocate(AllocateType::AnyPages, bytes);
+        for find in [above_4g as fn(usize) -> _, anywhere] {
+            let Some(base) = find(bytes) else {
+                continue;
+            };
+            let Some(how) = made_to_run(base.as_ptr() as u64, bytes) else {
+                why = "firmware does not let code run from memory that can be written";
+                // Other memory may do: firmware need not treat all alike.
+                // SAFETY: allocated above, and not used.
+                let _ = unsafe { boot::free_pages(base, bytes / boot::PAGE_SIZE) };
+                continue;
+            };
+            let what = alloc::format!("{} MB at {base:p}, which may be run {how}", bytes >> 20);
+            // SAFETY: just allocated, on a page's boundary, never freed, and looked at.
+            let region = unsafe { Region::new(base, bytes) };
+            return Ok((Box::leak(Box::new(region)), what));
         }
-        "once firmware was told so"
-    };
-    let what = alloc::format!("{} MB at {addr:#x}, which may be run {how}", bytes >> 20);
-    // SAFETY: just allocated, on a page's boundary, never freed, and looked at.
-    let region = unsafe { Region::new(base, bytes) };
-    Ok((Box::leak(Box::new(region)), what))
+    }
+    Err(why)
+}
+
+/// `None` if code may not run there, whatever firmware is told.
+fn made_to_run(base: u64, bytes: usize) -> Option<&'static str> {
+    if may_run(base, bytes) {
+        return Some("as firmware gives it");
+    }
+    // SAFETY: nobody else's pages, and nothing relies on what they may not do.
+    unsafe { allow(base, bytes) };
+    may_run(base, bytes).then_some("once firmware was told so")
 }
 
 fn allocate(kind: AllocateType, bytes: usize) -> Option<NonNull<u8>> {
