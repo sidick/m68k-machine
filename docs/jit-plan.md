@@ -1,6 +1,6 @@
 # A JIT for `m68k-vp` and `ppc-vp`: plan
 
-**Status:** accepted 2026-12-29 with the defaults of section 10. Steps 1 to 3 are built: the hosted runner on aarch64 runs native code by default at `max` speed (section 7; `--jit off` for none). Step 4, x86-64, is built and there on request (`--jit on`). Step 5, the boards, is built and there on request (`jit = on` in `M68K.CFG`), tried in QEMU only. A throwaway emitter was run against the real interpreter to get the
+**Status:** accepted 2026-12-29 with the defaults of section 10. Steps 1 to 3 are built: the hosted runner on aarch64 runs native code by default at `max` speed (section 7; `--jit off` for none). Step 4, x86-64, is built and there on request (`--jit on`). Step 5, the boards, is built and there on request (`jit = on` in `M68K.CFG`), tried in QEMU only. Step 6, the PowerPC, is built for the hosted runner and there on request (`--ppc-jit on`). A throwaway emitter was run against the real interpreter to get the
 numbers in section 3; it is not in the repository.
 **Relates to:** `cpu-core-proposal.md` §4.5-§4.8 (the earlier sketch, checked in section 9), `cpu-core-c2.md`,
 `ppc-vp.md`, `direct-mapping.md`, ADR 0006.
@@ -306,7 +306,7 @@ whole core).
 | 3 | **Built 2026-12-30.** Coverage by a histogram of Kickstart and Workbench; device sites as calls; replay (not `fixed`: section 5.5); tuning | `auto` becomes the hosted default on aarch64 | all three test layers; no side exit among the ten most frequent in a Workbench session | the MMU |
 | 4 | **Built 2026-12-30**, measured on a server so far and not on a PC of our own. x86-64: its assembler, register choice, flags; Linux hosted | opt-in on x86-64 | **second gate**, on a real PC: 2.5 times the interpreter there, or stop and keep ARM | step 2 or more |
 | 5 | **Built 2026-12-30**, in QEMU only so far. Boards: executable memory for UEFI, `board-pc`, `board-qemu-virt`; `jit = check`; smoke tests | `jit =` in `M68K.CFG` | Kickstart to Workbench on each under QEMU with it on, the same picture; one real PC | the UEFI board's interrupts |
-| 6 | PowerPC lowering on the same back end, hosted | opt-in | `tests/fuzz.rs` through both tiers; the WarpOS programs' files unchanged; bzip2 for the PowerPC measured | step 2 |
+| 6 | **Built 2026-12-30.** PowerPC lowering on the same back end, hosted | opt-in | `tests/fuzz.rs` through both tiers; the WarpOS programs' files unchanged; bzip2 for the PowerPC measured | step 2 |
 | 7 | If wanted: the store filter, blocks that go on past a branch, flags dead across blocks, the host's MMU on boards | | each by its own measurement | |
 
 **Step 1, measured** (development Mac, `max`, runs of the old and the new taken in turn): bzip2 of 1.5 MB is 3 to 5% faster (5.74 s and 5.53 with the Mac
@@ -403,6 +403,22 @@ A boot alone is no measure: most of it is waiting for timers.
 - **Bugs planted:** NEG that does not negate and a wrong branch condition, each reported by `check` (NEG's on both architectures; the wrong branch still broke the boot, as `check` does not see all of
   what a block can do); calls by the host's convention and not System V's, a crash; no cache maintenance, a crash on a real ARM processor.
 - **Not done:** a real PC, which is the exit that is open. So `auto` stays off on the boards.
+
+**Step 6, measured** (2026-12-30, the development Mac). `ppc-vp.md` has how it works and the speed in flat memory: 4.8 to 8.4 times the interpreter. WarpOS programs in the hosted runner at
+`max`, in seconds by the host's clock, `--ppc-jit off` and `on` in turn, twice:
+
+| | interpreter | native code |
+|---|---|---|
+| bzip2 0.9.5d (vbcc), 1.5 MB of text | 2.84, 2.92 | 0.77, 0.97 |
+| bzip2 1.0.0 (gcc), the same text | 1.56, 1.60 | 0.46, 0.46 |
+| `cjpeg`, 320x240, floating point | 0.11, 0.11 | 0.03, 0.03 |
+| vbcc compiles a small program | 0.15, 0.15 | 0.05, 0.05 |
+
+- **The volume that the programs write to is the same**, byte for byte, in all four runs. In `fixed` the 16 WarpOS programs of `real_rom.rs` write the same files, and the two processors run the same 599,100,571
+  instructions of the PowerPC's with it as without, 96% of them native. The pictures of PPCjpeg and AThrust are the same too.
+- **What is shared** with the 68k is `vp-jit`: both assemblers, which got floating point for this, and the memory for code. The lowering is of its own, as section 5.2 says. So are the tables of blocks and links, some 200 lines
+  that are much like `m68k-vp`'s and could move to `vp-jit`.
+- **Not done:** boards, as the PowerPC does not run there; x86-64 by default or measured on a PC; an `auto`.
 
 How a lent page is taken back: each memory map has a number (`map_generation`) that no other has or had, on any machine. The core compares it whenever it comes
 back from the bus, and at the start of a run, and forgets its pages when it is another. Tests cover a map that changes between two

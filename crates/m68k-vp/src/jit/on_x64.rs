@@ -131,7 +131,7 @@ impl Lower<'_, '_> {
     pub(super) fn read_found(&mut self, d: R, addr: R, size: Size) {
         let a = &mut self.a;
         let m = found(a, addr);
-        let h = Asm::home(d).unwrap_or(RAX);
+        let h = a.home(d).unwrap_or(RAX);
         a.load_m(width(size), h, m);
         swap(a, h, size);
         a.settle(d, h);
@@ -147,7 +147,7 @@ impl Lower<'_, '_> {
     /// Guest register `d` from T2 plus `at`, sign-extended.
     pub(super) fn load_big(&mut self, d: R, at: u32, size: Size) {
         let a = &mut self.a;
-        let h = Asm::home(d).unwrap_or(RAX);
+        let h = a.home(d).unwrap_or(RAX);
         a.load_m(width(size), h, M::At(RDX, at as i32));
         swap(a, h, size);
         if size == Size::W {
@@ -258,7 +258,7 @@ impl Lower<'_, '_> {
             return self.keep_flags(host, fl);
         }
         // In place, or in RCX, which no instruction here needs for anything else.
-        let to = match Asm::home(d) {
+        let to = match x.home(d) {
             Some(h) if d == a => h,
             _ => {
                 x.fetch_into(a, RCX);
@@ -325,7 +325,7 @@ pub(crate) fn stubs(bytes: &mut [Unit]) -> (Stubs, usize) {
         for r in 0..16 {
             let m = M::At(RDX, (offset_of!(CpuState, r) + 4 * r as usize) as i32);
             if load {
-                let h = Asm::home(r).unwrap_or(RAX);
+                let h = a.home(r).unwrap_or(RAX);
                 a.load_m(Width::W, h, m);
                 a.settle(r, h);
             } else {

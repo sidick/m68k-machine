@@ -6048,7 +6048,7 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
     if !have_fixtures(&[&rom, &hd, &library, &ppc_rom]) {
         return;
     }
-    let boot = |speed: &str, jit: &str| {
+    let boot = |speed: &str, jit: &str, ppc_jit: &str| {
         let args = [
             "--rom",
             &rom,
@@ -6066,6 +6066,8 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
             speed,
             "--jit",
             jit,
+            "--ppc-jit",
+            ppc_jit,
             "--max-instructions",
             "0",
             "--max-frames",
@@ -6092,13 +6094,29 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
         );
         stdout
     };
-    boot("max", "off");
+    boot("max", "off", "off");
     // A 68k this fast is done with the PowerPC's start before the PowerPC would have had a turn.
     if HAS_JIT {
-        boot("max", "on");
+        boot("max", "on", "off");
+        ran_native(&boot("max", "on", "on"));
     }
     // And the same each time, when the host's clock has no say.
-    assert_eq!(boot("fixed", "off"), boot("fixed", "off"));
+    assert_eq!(boot("fixed", "off", "off"), boot("fixed", "off", "off"));
+}
+
+/// Of a run with `--ppc-jit on`: most of what the PowerPC did was native code.
+fn ran_native(stdout: &str) {
+    let line = |what| stdout.lines().find(|l| l.contains(what)).expect(what);
+    let number = |line: &str, after| -> u64 {
+        let rest = line.split_once(after).expect(after).1;
+        let digits = rest.split(|c: char| !c.is_ascii_digit()).next();
+        digits.unwrap().parse().expect(after)
+    };
+    let native = line("ppc jit: ");
+    assert_eq!(number(native, " rejected: "), 0);
+    let all = number(line(" interrupts from the 68k"), "ppc: ");
+    let native = number(native, " instructions: ");
+    assert!(native > all / 2, "{native} of {all}");
 }
 
 /// WarpOS programs that others built, with vbcc, gcc and StormC (`scripts/warpos-programs.sh`), and
@@ -6137,51 +6155,62 @@ fn kickstart_3_2_2_a1200_runs_warpos_programs() {
     if !have_fixtures(&[&rom, &hd, &programs, &library, &ppc_rom]) {
         return;
     }
-    let work =
-        std::env::temp_dir().join(format!("machine-hosted-warpos-{}.hdf", std::process::id()));
-    std::fs::copy(&programs, &work).expect("copy the programs' volume");
-    let work = work.to_str().unwrap();
-    // `fixed`, so that a slow host does not run out of frames.
-    let args = [
-        "--rom",
-        &rom,
-        "--hostblk",
-        &hd,
-        "--pktvol",
-        work,
-        "--pktvol-writable",
-        "--fast-ram-mb",
-        "128",
-        "--dtboard",
-        "--pcibridge=pcie",
-        "--boot-module",
-        &library,
-        "--ppc-rom",
-        &ppc_rom,
-        "--cpu-speed",
-        "fixed",
-        "--max-instructions",
-        "0",
-        "--max-frames",
-        "8000",
-    ];
-    let (status, stdout) = run(&args).unwrap();
-    eprintln!("exit: {status:?}\n{stdout}");
-    assert!(stdout.contains("WARPOS done"), "not all programs ended");
-    assert!(!stdout.contains("ppc: Exception"), "a crash");
-    let codes = (stdout.lines()).filter(|l| l.contains("WARPOS ") && l.contains("return code"));
-    let (own, others): (Vec<_>, Vec<_>) = codes.partition(|l| l.contains("out/compiled"));
-    assert!(own.len() == 1 && own[0].ends_with("return code 7"));
-    assert_eq!(others.len(), 15);
-    assert!(others.iter().all(|l| l.ends_with("return code 0")));
-    for (name, bytes, sum) in OUTPUTS {
-        let data = xdftool_read_bytes(work, &format!("out/{name}"));
-        let fnv = data.iter().fold(0xcbf2_9ce4_8422_2325_u64, |sum, &byte| {
-            (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
-        });
-        assert_eq!((data.len(), fnv), (bytes, sum), "{name}");
+    for ppc_jit in if HAS_JIT {
+        &["off", "on"][..]
+    } else {
+        &["off"]
+    } {
+        let work =
+            std::env::temp_dir().join(format!("machine-hosted-warpos-{}.hdf", std::process::id()));
+        std::fs::copy(&programs, &work).expect("copy the programs' volume");
+        let work = work.to_str().unwrap();
+        // `fixed`, so that a slow host does not run out of frames.
+        let args = [
+            "--rom",
+            &rom,
+            "--hostblk",
+            &hd,
+            "--pktvol",
+            work,
+            "--pktvol-writable",
+            "--fast-ram-mb",
+            "128",
+            "--dtboard",
+            "--pcibridge=pcie",
+            "--boot-module",
+            &library,
+            "--ppc-rom",
+            &ppc_rom,
+            "--cpu-speed",
+            "fixed",
+            "--max-instructions",
+            "0",
+            "--max-frames",
+            "8000",
+            "--ppc-jit",
+            ppc_jit,
+        ];
+        let (status, stdout) = run(&args).unwrap();
+        eprintln!("exit: {status:?}\n{stdout}");
+        if *ppc_jit == "on" {
+            ran_native(&stdout);
+        }
+        assert!(stdout.contains("WARPOS done"), "not all programs ended");
+        assert!(!stdout.contains("ppc: Exception"), "a crash");
+        let codes = (stdout.lines()).filter(|l| l.contains("WARPOS ") && l.contains("return code"));
+        let (own, others): (Vec<_>, Vec<_>) = codes.partition(|l| l.contains("out/compiled"));
+        assert!(own.len() == 1 && own[0].ends_with("return code 7"));
+        assert_eq!(others.len(), 15);
+        assert!(others.iter().all(|l| l.ends_with("return code 0")));
+        for (name, bytes, sum) in OUTPUTS {
+            let data = xdftool_read_bytes(work, &format!("out/{name}"));
+            let fnv = data.iter().fold(0xcbf2_9ce4_8422_2325_u64, |sum, &byte| {
+                (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+            });
+            assert_eq!((data.len(), fnv), (bytes, sum), "{name}");
+        }
+        std::fs::remove_file(work).unwrap();
     }
-    std::fs::remove_file(work).unwrap();
 }
 
 /// WarpOS programs that draw (`scripts/warpos-graphics.sh`): PPCjpeg in a window on Workbench, through
@@ -6218,9 +6247,11 @@ fn kickstart_3_2_2_a1200_runs_warpos_programs_that_draw() {
     )
     .unwrap();
     // Each run is the same up to its frame.
-    let shot = |name: &str, frame: u32| {
+    let shot = |name: &str, frame: u32, ppc_jit: &str| {
         let path = screenshot_path(name);
         let args = [
+            "--ppc-jit",
+            ppc_jit,
             "--rom",
             &rom,
             "--hostblk",
@@ -6260,7 +6291,7 @@ fn kickstart_3_2_2_a1200_runs_warpos_programs_that_draw() {
         (picture, stdout)
     };
 
-    let ((w, h, window), _) = shot("warpos-window", 790);
+    let ((w, h, window), _) = shot("warpos-window", 790, "off");
     assert_eq!((w, h), (640, 480));
     // The script's picture, from the left and top edges of the window's inside.
     for (x, y) in [(5, 5), (250, 5), (128, 96), (5, 185), (250, 185)] {
@@ -6271,15 +6302,23 @@ fn kickstart_3_2_2_a1200_runs_warpos_programs_that_draw() {
         }
     }
 
-    let ((w, h, ppc), _) = shot("warpos-game", 1700);
+    let ((w, h, ppc), _) = shot("warpos-game", 1700, "off");
     assert_eq!((w, h), (320, 256));
     let (bright, _) = ppc.as_chunks::<4>();
     let bright = bright.iter().filter(|p| p[0] > 200).count();
     assert!(bright > 5000, "{bright} bright pixels in the title");
-    let ((w, h, m68k), stdout) = shot("warpos-game-68k", 3200);
+    let ((w, h, m68k), stdout) = shot("warpos-game-68k", 3200, "off");
     assert!(stdout.contains("AThrust, PowerPC: return code 0"));
     assert_eq!((w, h), (320, 256));
     assert!(ppc.iter().zip(&m68k).all(|(a, b)| a.abs_diff(*b) <= 1));
+    if HAS_JIT {
+        // The turns of the two processors are of as many instructions either way.
+        for (name, frame, picture) in [("warpos-window", 790, window), ("warpos-game", 1700, ppc)] {
+            let ((_, _, native), stdout) = shot(name, frame, "on");
+            assert!(stdout.contains("ppc jit: "));
+            assert!(native == picture, "{name} is not the same with native code");
+        }
+    }
     std::fs::remove_file(script).unwrap();
 }
 

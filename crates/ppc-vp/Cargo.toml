@@ -6,6 +6,16 @@ license.workspace = true
 description = "A fast 32-bit user-mode PowerPC, from volamos-ppc: decoded blocks and the host's floating point. no_std, no allocator (docs/ppc-vp.md)."
 publish = false
 
+[features]
+# Native code for hot blocks (docs/jit-plan.md). For aarch64 and x86-64.
+jit = ["dep:vp-jit"]
+
+[target.'cfg(any(target_arch = "aarch64", target_arch = "x86_64"))'.dependencies]
+vp-jit = { path = "../vp-jit", optional = true }
+
+[target.'cfg(any(target_arch = "aarch64", target_arch = "x86_64"))'.dev-dependencies]
+vp-jit = { path = "../vp-jit", features = ["hosted"] }
+
 [dev-dependencies]
 # What this crate started from and is compared with (tests/fuzz.rs); never a
 # dependency of the library. The owner's own, and not published.

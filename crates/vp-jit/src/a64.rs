@@ -73,6 +73,16 @@ pub enum Width {
     X = 3,
 }
 
+/// In 64 bits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Float {
+    Add = 0x1E60_2800,
+    Sub = 0x1E60_3800,
+    Mul = 0x1E60_0800,
+    Div = 0x1E60_1800,
+}
+
 pub struct Asm<'a> {
     words: &'a mut [u32],
     n: usize,
@@ -160,6 +170,10 @@ impl<'a> Asm<'a> {
     pub fn addx_uxtw(&mut self, d: R, n: R, m: R) {
         self.emit(0x8B20_4000 | m << 16 | n << 5 | d);
     }
+    /// Compare all 64 bits.
+    pub fn cmpx(&mut self, n: R, m: R) {
+        self.emit(X64 | Rrr::Subs as u32 | m << 16 | n << 5 | ZR);
+    }
     /// Compare `n` with the low half of `m`, sign-extended.
     pub fn cmpx_sxtw(&mut self, n: R, m: R) {
         self.emit(0xEB20_C000 | m << 16 | n << 5 | ZR);
@@ -204,6 +218,9 @@ impl<'a> Asm<'a> {
     }
     pub fn eor_bits(&mut self, d: R, n: R, lsb: u32, count: u32) {
         self.emit(0x5200_0000 | bits(lsb, count) | n << 5 | d);
+    }
+    pub fn orr_bits(&mut self, d: R, n: R, lsb: u32, count: u32) {
+        self.emit(0x3200_0000 | bits(lsb, count) | n << 5 | d);
     }
     pub fn tst(&mut self, r: R) {
         self.rrr(Rrr::Ands, ZR, r, r);
@@ -329,6 +346,92 @@ impl<'a> Asm<'a> {
         self.emit(0xA8C1_0000 | u << 10 | SP << 5 | t);
     }
 
+    // Floating point. Registers are of 64 bits, or of 32 where `single` or a name with an `s` says so.
+
+    pub fn load_f(&mut self, t: R, base: R, at: u32) {
+        self.check(at.is_multiple_of(8) && at < 1 << 15);
+        self.emit(0xFD40_0000 | ((at / 8) & 4095) << 10 | base << 5 | t);
+    }
+    pub fn store_f(&mut self, t: R, base: R, at: u32) {
+        self.check(at.is_multiple_of(8) && at < 1 << 15);
+        self.emit(0xFD00_0000 | ((at / 8) & 4095) << 10 | base << 5 | t);
+    }
+    pub fn load_pair_f(&mut self, t: R, u: R, base: R, at: u32) {
+        self.check(at.is_multiple_of(8) && at < 512);
+        self.emit(0x6D40_0000 | ((at / 8) & 63) << 15 | u << 10 | base << 5 | t);
+    }
+    pub fn store_pair_f(&mut self, t: R, u: R, base: R, at: u32) {
+        self.check(at.is_multiple_of(8) && at < 512);
+        self.emit(0x6D00_0000 | ((at / 8) & 63) << 15 | u << 10 | base << 5 | t);
+    }
+    pub fn push_pair_f(&mut self, t: R, u: R) {
+        self.emit(0x6DBF_0000 | u << 10 | SP << 5 | t);
+    }
+    pub fn pop_pair_f(&mut self, t: R, u: R) {
+        self.emit(0x6CC1_0000 | u << 10 | SP << 5 | t);
+    }
+    /// At `base` and a 32-bit `index`.
+    pub fn load_f_at(&mut self, single: bool, t: R, base: R, index: R) {
+        self.emit(double(single, 0xBC60_4800, 1 << 30) | index << 16 | base << 5 | t);
+    }
+    pub fn store_f_at(&mut self, single: bool, t: R, base: R, index: R) {
+        self.emit(double(single, 0xBC20_4800, 1 << 30) | index << 16 | base << 5 | t);
+    }
+    /// The bytes the other way round.
+    pub fn rev_f(&mut self, single: bool, d: R, n: R) {
+        self.emit(if single { 0x2E20_0800 } else { 0x0E20_0800 } | n << 5 | d);
+    }
+    pub fn mov_f(&mut self, d: R, n: R) {
+        if d != n {
+            self.emit(0x1E60_4000 | n << 5 | d);
+        }
+    }
+    /// The bits of `n` into a general register.
+    pub fn bits_of_f(&mut self, single: bool, d: R, n: R) {
+        self.emit(if single { 0x1E26_0000 } else { 0x9E66_0000 } | n << 5 | d);
+    }
+    pub fn f_of_bits(&mut self, d: R, n: R) {
+        self.emit(0x9E67_0000 | n << 5 | d);
+    }
+    pub fn to_double(&mut self, d: R, n: R) {
+        self.emit(0x1E22_C000 | n << 5 | d);
+    }
+    pub fn to_single(&mut self, d: R, n: R) {
+        self.emit(0x1E62_4000 | n << 5 | d);
+    }
+    pub fn arithmetic(&mut self, op: Float, d: R, n: R, m: R) {
+        self.emit(op as u32 | m << 16 | n << 5 | d);
+    }
+    pub fn neg_f(&mut self, d: R, n: R) {
+        self.emit(0x1E61_4000 | n << 5 | d);
+    }
+    pub fn abs_f(&mut self, d: R, n: R) {
+        self.emit(0x1E60_C000 | n << 5 | d);
+    }
+    /// `d = n * m + a`, or `- a`, rounded once, and the result negated or not.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused(&mut self, single: bool, sub: bool, neg: bool, d: R, n: R, m: R, a: R) {
+        // The host's names are for the sign of the product and that of the sum.
+        let op = match (sub, neg) {
+            (false, false) => 0x1F00_0000,
+            (true, false) => 0x1F20_8000,
+            (false, true) => 0x1F20_0000,
+            (true, true) => 0x1F00_8000,
+        };
+        self.emit(double(single, op, 1 << 22) | m << 16 | a << 10 | n << 5 | d);
+    }
+    /// Less is MI then, greater GT, and VS is for a NaN.
+    pub fn cmp_f(&mut self, n: R, m: R) {
+        self.emit(0x1E60_2000 | m << 16 | n << 5);
+    }
+    pub fn cmp_f_zero(&mut self, single: bool, n: R) {
+        self.emit(double(single, 0x1E20_2008, 1 << 22) | n << 5);
+    }
+    /// The integer of 64 bits that `n` is without its fraction, or the nearest there is.
+    pub fn truncate(&mut self, d: R, n: R) {
+        self.emit(0x9E78_0000 | n << 5 | d);
+    }
+
     // Branches, to a word of the slice.
 
     pub fn b(&mut self, to: usize) {
@@ -386,6 +489,15 @@ impl<'a> Asm<'a> {
         let half = 1i64 << (width - 1);
         self.check((-half..half).contains(&d));
         d as u32 & ((1 << width) - 1)
+    }
+}
+
+/// `op`, with `bit` in it for 64 bits.
+fn double(single: bool, op: u32, bit: u32) -> u32 {
+    if single {
+        op
+    } else {
+        op | bit
     }
 }
 

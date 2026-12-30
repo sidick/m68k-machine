@@ -36,18 +36,22 @@ jobs:
         run: |
           cargo clippy -p vp-jit --features hosted --all-targets -- -D warnings
           cargo clippy -p m68k-vp --features jit --all-targets -- -D warnings
+          cargo clippy -p ppc-vp --features jit --all-targets -- -D warnings
           cargo clippy -p machine-hosted --all-targets -- -D warnings
 
-      - name: test vp-jit and m68k-vp's native code
+      # --nocapture: ppc-vp's log says whether this machine has a fused multiply-add.
+      - name: test vp-jit, and the native code of m68k-vp and ppc-vp
         run: |
           cargo test -p vp-jit --features hosted
           cargo test --release -p m68k-vp --features jit
+          PPC_FUZZ=20 cargo test --release -p ppc-vp --features jit -- --nocapture
 
       # Nothing depends on the numbers: a shared machine's are only roughly right.
       - name: how fast it is here
         run: |
           grep -m1 'model name' /proc/cpuinfo || true
           cargo run --release -p m68k-vp --features jit --example bench
+          cargo run --release -p ppc-vp --features jit --example bench
 
       # m68k-rs records a boot of AROS, and native code has to do the same, access by access.
       - name: native code replays a boot

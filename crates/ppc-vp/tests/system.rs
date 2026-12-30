@@ -5,6 +5,9 @@ use ppc_vp::cache::MAX_OPS;
 use ppc_vp::system::msr::{BE, DR, EE, FE0, FP, IP, IR, ME, PR, RI, SE};
 use ppc_vp::{BlockCache, BlockSlot, Bus, Event, IrInstr, System};
 
+mod native;
+use native::Native;
+
 /// Memory from 0, and the same one again at the exception vectors of a reset.
 struct Memory {
     bytes: Vec<u8>,
@@ -68,22 +71,33 @@ impl Bus for Memory {
     fn write32(&mut self, addr: u32, value: u32) -> Option<()> {
         self.write(addr, value.to_be_bytes())
     }
+    /// All that is whole, at both of its addresses.
+    fn lend_page(&mut self, addr: u32) -> Option<ppc_vp::HostPage> {
+        let at = Self::at(addr).filter(|at| at + ppc_vp::PAGE_SIZE < SIZE)?;
+        let page = std::ptr::NonNull::from(&mut self.bytes[at..]).cast();
+        // SAFETY: it is there as long as the memory, and only the processor uses it while that runs.
+        Some(unsafe { ppc_vp::HostPage::new(page, true) })
+    }
     fn time_base(&mut self) -> u64 {
         self.time += self.step;
         self.time
     }
 }
 
-fn with_system(test: impl FnOnce(&mut System, &mut Memory)) {
-    let (mut slots, mut ops) = (
-        vec![BlockSlot::EMPTY; 256],
-        vec![IrInstr::EMPTY; 32 * MAX_OPS],
-    );
-    let mut memory = Memory::new();
-    test(
-        &mut System::new(BlockCache::new(&mut slots, &mut ops), 0),
-        &mut memory,
-    );
+/// The test, without native code and with it for all blocks.
+fn with_system(test: impl Fn(&mut System, &mut Memory)) {
+    let mut native = Native::new();
+    for with_native in [false, true] {
+        let (mut slots, mut ops) = (
+            vec![BlockSlot::EMPTY; 256],
+            vec![IrInstr::EMPTY; 32 * MAX_OPS],
+        );
+        let mut system = System::new(BlockCache::new(&mut slots, &mut ops), 0);
+        if with_native {
+            native.give(&mut system.ppc, 0);
+        }
+        test(&mut system, &mut Memory::new());
+    }
 }
 
 const LOG: u32 = 0x1_0000;
@@ -92,7 +106,7 @@ const DONE: u32 = 0xFFFC;
 /// Runs `exceptions.bin`, at most `at_once` instructions at a time, and returns
 /// its log as `exceptions.log` has it.
 fn exceptions(at_once: u64) -> Vec<[u32; 8]> {
-    let mut log = Vec::new();
+    let log = std::cell::OnceCell::new();
     with_system(|system, memory| {
         let image = include_bytes!("system/exceptions.bin");
         memory.bytes[..image.len()].copy_from_slice(image);
@@ -109,12 +123,13 @@ fn exceptions(at_once: u64) -> Vec<[u32; 8]> {
         }
         assert_ne!(memory.read32(DONE), Some(0), "at {:x}", system.ppc.state.pc);
         let end = system.ppc.state.gpr[29];
-        log = (LOG..end)
+        let this = (LOG..end)
             .step_by(32)
             .map(|at| core::array::from_fn(|i| memory.read32(at + 4 * i as u32).unwrap()))
-            .collect();
+            .collect::<Vec<_>>();
+        assert_eq!(&this, log.get_or_init(|| this.clone()));
     });
-    log
+    log.into_inner().unwrap()
 }
 
 #[test]

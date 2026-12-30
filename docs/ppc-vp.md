@@ -1,6 +1,6 @@
 # `ppc-vp`: a fast PowerPC
 
-**Status:** user mode and supervisor mode, 2026-12-29. The hosted runner uses it for Emu68's `powerpc.library` (`--ppc-rom`); the boards do not. `powerpc-library-notes.md` has what it is for, and
+**Status:** user mode and supervisor mode, 2026-12-29. The hosted runner uses it for Emu68's `powerpc.library` (`--ppc-rom`); the boards do not. Since 2026-12-30 it can run hot code as native code (feature `jit`, `--ppc-jit on`), off by default. `powerpc-library-notes.md` has what it is for, and
 what came of it.
 
 `crates/ppc-vp` is a 32-bit PowerPC, `no_std` and without an allocator. It is `volamos-ppc` from
@@ -16,7 +16,8 @@ over is volamos' count of a G3's cycles.
 | `cache.rs`, `ir.rs` | Code is decoded once, in blocks of up to 32 instructions, into a form with all fields taken apart |
 | `run.rs` | Runs that form. About 110 kinds of step; the rest go to `exec.rs` |
 | `system.rs` | Supervisor mode, on top of all that: `System` |
-| `host.rs` | The host's fused multiply-add, which `core` does not have. The only `unsafe` |
+| `host.rs` | The host's fused multiply-add, which `core` does not have. The only `unsafe` but for `jit/` |
+| `jit/` | Native code for aarch64 and x86-64, from the same decoded form: see below |
 
 - **Whatever does not go smoothly is done again by `exec.rs`:** no memory at an address, a result with an exception. The fast way has changed
   no register by then. So there is one place that knows what a stop looks like.
@@ -32,6 +33,21 @@ something looks, and always before `run` returns.
 
 A host without fused multiply-add (checked when it starts, on x86-64) uses `fpu.rs` for those instructions. One without floating point uses it for
 all: that is `x86_64-unknown-none`, which `board-pc` is built for.
+
+## Native code
+
+With the feature `jit`, and a `Jit` in `Ppc::jit`, a block that has been interpreted 16 times becomes native code. `jit-plan.md` has the frame, which is
+`m68k-vp`'s: blocks go to each other directly, memory is found through a table of pages that the bus lends (`Bus::lend_page`), and an instruction that does not go smoothly is given to
+`exec.rs`, with nothing changed yet. What is the PowerPC's own:
+
+- **Registers.** On aarch64 all GPRs that programs use much have a register for good (r0, r1, r3 to r14, r27 to r31), and so do CR, CTR and all FPRs but f14 to f17. On x86-64 that is nine GPRs and CR.
+  The choice is by counts over the programs of the benchmark and WarpOS'.
+- **CR** is always complete, but for a field that the same block writes again before anything can look. A comparison and its branch use the host's flags, and what goes into CR is
+  written after the branch, on either side.
+- **Floating point** is the interpreter's rule: the host's result if it is a normal number, or a zero that has to be one. A block with arithmetic looks at FPSCR once, at its start: rounding to nearest,
+  no exception enabled, and "inexact" already there. **Until a program has had its first inexact result, its blocks with arithmetic are interpreted.** FR and FI are worked out when something looks, as in `run.rs`.
+- **The limit** of `run` is kept to the instruction: a block is only begun if all of it fits, and the interpreter does what is left.
+- **Changed code** without `icbi` is looked for every 2^18 instructions.
 
 ## Supervisor mode
 
@@ -89,6 +105,18 @@ memory and not the machine's bus:
 CoreMark is about 1,970 iterations a second, and 740 on volamos-ppc. It is not to be compared with the 68k's 829 (`cpu-core-c2.md`), which
 was measured inside the guest. With `FLOAT` off in `host.rs` the last three are no faster than on volamos-ppc.
 
+With native code (`--features jit`), 2026-12-30, the same Mac but slower that day, as the interpreter's numbers show:
+
+| Program | interpreted | native | |
+|---|---|---|---|
+| CoreMark | 499 | 4,210 | 8.4x |
+| Heap sort | 420 | 3,319 | 7.9x |
+| Matrix, double | 412 | 2,573 | 6.2x |
+| Mandelbrot, double | 367 | 2,326 | 6.3x |
+| 3D vertices, single | 419 | 2,034 | 4.8x |
+
+CoreMark is about 15,000 iterations a second then.
+
 A system call and back, with a handler of five instructions, takes 72 ns.
 
 Keeping decoded instructions gains nothing if they are then run by volamos-ppc's `execute`; taking their fields apart is what does it. Not measured: an x86-64 host.
@@ -98,6 +126,9 @@ Keeping decoded instructions gains nothing if they are then run by volamos-ppc's
 - `tests/fuzz.rs`: random programs of all instructions on this and on volamos-ppc, a dev-dependency. Registers, memory, stop and count have to be the
   same after each run. More than a billion instructions on ARM and 90 million on x86-64 (under Rosetta, which has no fused
   multiply-add). `PPC_FUZZ` and `PPC_SEED` run more. Also with `FLOAT` off, and without the fused multiply-add.
+- Native code: `cargo test --release -p ppc-vp --features jit` runs the fuzz above and the tests of supervisor mode and changed code with it, all blocks being translated at their first to third run, and with pages
+  that the bus does not lend or lends only for reading. 480 million instructions on ARM, two fifths of them native, and 100 million under Rosetta. Of 20 bugs planted there, 18 were found. One, `lmw` over its own base register, gives the same result.
+  The last needs a fused multiply-add on x86-64, which Rosetta does not have: only CI's machines run that code, if they have it (the log says).
 - Bugs put in on purpose: 31 in user mode, of which the tests found 30 (the other one only made it check code more often), and 31 for supervisor
   mode, all found, eight of them only after tests were added for them.
 - `tests/system.rs`, supervisor mode: a program of 70 cases provokes the exceptions and logs what its handlers find (`SRR0`, `SRR1`, `MSR`, `DAR`, `DSISR`, FPSCR). The log

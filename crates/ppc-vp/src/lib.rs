@@ -16,7 +16,7 @@
 //!
 //! Code that was changed runs as it was until the program says so with
 //! `icbi`, as on a real processor, or until its next check: a block's source is
-//! compared the first time it runs in each epoch ([`cache::EPOCH`]). A caller that
+//! compared the first time it runs in each epoch ([`cache::EPOCH`], or the longer one of native code, feature `jit`). A caller that
 //! changes code calls [`Ppc::flush_cache`].
 //!
 //! # Alignment
@@ -32,8 +32,12 @@ mod exec;
 mod fpu;
 mod host;
 mod ir;
+#[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub mod jit;
 mod run;
 pub mod system;
+
+use core::ptr::NonNull;
 
 pub use cache::{BlockCache, BlockSlot};
 pub use decode::{decode, Insn, Op};
@@ -82,6 +86,18 @@ pub trait Bus {
     /// the system's affair (PEM 2.2).
     fn time_base(&mut self) -> u64;
 
+    /// The page with `addr` in it, if it is plain memory: nothing but memory sees what is read or written there. Only native code
+    /// asks (`jit`), and then uses it without this bus.
+    fn lend_page(&mut self, addr: u32) -> Option<HostPage> {
+        let _ = addr;
+        None
+    }
+
+    /// Which memory map this is. A change takes back every page lent.
+    fn map_generation(&self) -> u64 {
+        0
+    }
+
     /// Reads a doubleword. May read a part of it and then find that there is no
     /// memory for the rest.
     #[inline]
@@ -97,8 +113,33 @@ pub trait Bus {
     }
 }
 
+/// What [`Bus::lend_page`] lends at a time.
+pub const PAGE_SIZE: usize = 4096;
+
+/// A page of guest memory that native code may use without asking the bus.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub struct HostPage {
+    pub(crate) memory: NonNull<u8>,
+    pub(crate) writable: bool,
+}
+
+impl HostPage {
+    /// # Safety
+    ///
+    /// `memory` has [`PAGE_SIZE`] bytes that may be read, and written if `writable`. That holds, and what is there
+    /// is what the bus would find at the page's address, until [`Bus::map_generation`] gives another
+    /// number. No bus that a [`Ppc`] is ever run with may give the same number for another map. While it
+    /// runs no reference to the memory is live, and nothing else in the program writes to it.
+    #[allow(unsafe_code)]
+    pub unsafe fn new(memory: NonNull<u8>, writable: bool) -> Self {
+        HostPage { memory, writable }
+    }
+}
+
 /// The registers a user-mode program has.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[repr(C)]
 pub struct PpcState {
     /// r0-r31.
     pub gpr: [u32; 32],
