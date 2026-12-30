@@ -409,11 +409,11 @@ A boot alone is no measure: most of it is waiting for timers.
 
 | | `jit = off` | `on` | `check` |
 |---|---|---|---|
-| UEFI board | 186, 194 | 2,441, 2,082 | 725, 2,496 |
-| `board-pc`, from a BIOS | 155 | 1,738, 1,699 | 1,653 |
-| `board-pc`, from UEFI | | 1,931 | |
+| UEFI board | 186, 194 | 2,441, 2,082, 2,464 | 725, 2,496 |
+| `board-pc`, from a BIOS | 155 | 1,738, 1,699 | 1,653, 1,914 |
+| `board-pc`, from UEFI | 205 | 1,931 | |
 
-- **Some 11 to 12 times the interpreter on either board.** The gate of step 4 asks for 2.5 on a real PC. This is a real processor without a real PC's firmware and cards, so whether it counts is the owner's to say.
+- **Some 9 to 12 times the interpreter.** The gate of step 4 asks for 2.5 on a real PC. This is a real processor without a real PC's firmware and cards, so whether it counts is the owner's to say.
 - **`check` found none of 11,900 blocks wrong** in 190,000 tries, and Workbench's picture is the same, every pixel, in all the ways to start.
 - With `check` CoreMark can come out low: its blocks are tried while it runs, and it runs for some tens of milliseconds.
 

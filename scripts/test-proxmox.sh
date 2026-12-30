@@ -16,7 +16,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 FIRMWARE="${FIRMWARE:-uefi}" JIT="${JIT:-on}" UPLOAD="${UPLOAD:-local}" DISKS="${DISKS:-local-lvm}" TIMEOUT="${TIMEOUT:-150}"
-NAME=m68k-machine-test.raw PORT=5999 LIMINE='' bios=ovmf
+NAME=m68k-machine-test.raw PORT="$(python3 -c 'import socket; s = socket.create_server(("127.0.0.1", 0)); print(s.getsockname()[1])')" LIMINE='' bios=ovmf
 case "$FIRMWARE" in
     uefi) ;;
     bios) bios=seabios ;;
@@ -52,17 +52,19 @@ vm start
 python3 tools/proxmox.py serial "$TIMEOUT" >"$TMP/serial.log" 2>&1 &
 SERIAL=$!
 says() { grep -qa "$1" "$TMP/serial.log"; }
+END_AT=$((SECONDS + TIMEOUT))
+stopped() { says "BOARD-PC: \(PANIC\|STOPPED\)\|\[PANIC\]"; }
 until says "CPUBENCH DONE"; do
-    kill -0 "$SERIAL" 2>/dev/null || fail "not in time: CPUBench's end"
-    ! says "BOARD-PC: \(PANIC\|STOPPED\)\|PANIC:" || fail "the board stopped"
+    { kill -0 "$SERIAL" 2>/dev/null && [ $SECONDS -lt $END_AT ]; } || fail "not in time: CPUBench's end"
+    ! stopped || fail "the board stopped"
     sleep 1
 done
 sleep 6 # to Workbench
-python3 -u tools/proxmox.py vnc $PORT >"$TMP/vnc.log" 2>&1 &
+python3 -u tools/proxmox.py vnc "$PORT" >"$TMP/vnc.log" 2>&1 &
 VNC=$!
-for _ in $(seq 20); do [ -s "$TMP/vnc.log" ] && break; sleep 1; done
+for _ in $(seq 20); do grep -q ", password " "$TMP/vnc.log" && break; sleep 1; done
 VNC_PASSWORD="$(cat "$HOME/.cache/m68k-proxmox-vnc-$PORT")" \
-    python3 tools/rfb_client.py screenshot "$TMP/screen.ppm" --to 127.0.0.1:$PORT >/dev/null 2>&1 || fail "no picture"
+    python3 tools/rfb_client.py screenshot "$TMP/screen.ppm" --to "127.0.0.1:$PORT" >/dev/null 2>&1 || fail "no picture"
 python3 -I - "$TMP/screen.ppm" "$TMP/screen.png" <<'END' || fail "not Workbench on the screen"
 import struct, sys, zlib
 data = open(sys.argv[1], "rb").read()
@@ -78,5 +80,10 @@ blue = colours.count(b"\x66\x88\xbb")
 sys.exit(not (colours.count(b"\xaa\xaa\xaa") > w * h // 4 and blue > 2000))
 END
 [ "$JIT" != check ] || { says "NONE WRONG" && ! grep -a "checks and" "$TMP/serial.log" | grep -qv "NONE WRONG"; } || fail "a block that is wrong"
-[ "$JIT" = off ] || says "of the instructions were native code" || fail "no native code"
-echo "ALL PASS: Proxmox, $FIRMWARE, jit = $JIT, CoreMark $(tr -d '\r' <"$TMP/serial.log" | sed -n 's/.*CPUBENCH coremark //p' | tail -1)"
+[ "$JIT" = off ] || says "jit: [0-9]* blocks, [1-9][0-9.]*% of the instructions were native code" || fail "no native code"
+! stopped || fail "the board stopped after CPUBench"
+# "Errors detected" is only that it ran for less than 10 seconds.
+! says "ERROR! [a-z]* crc" || fail "CoreMark has a wrong result"
+score="$(tr -d '\r' <"$TMP/serial.log" | sed -n 's/.*CPUBENCH coremark //p' | tail -1)"
+[[ "$score" == *[1-9]* ]] || fail "no result from CoreMark"
+echo "ALL PASS: Proxmox, $FIRMWARE, jit = $JIT, CoreMark $score"

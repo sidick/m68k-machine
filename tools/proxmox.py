@@ -30,7 +30,6 @@ import socket
 import ssl
 import stat
 import sys
-import threading
 import time
 import urllib.parse
 
@@ -115,8 +114,11 @@ class Server:
         while True:
             state = self.api("GET", f"/nodes/{node}/tasks/{urllib.parse.quote(upid, safe='')}/status")
             if state["status"] == "stopped":
-                if state["exitstatus"] != "OK":
-                    sys.exit(f"{upid.split(':')[5]}: {state['exitstatus']}")
+                how = f"{upid.split(':')[5]}: {state['exitstatus']}"
+                if state["exitstatus"].startswith("WARNINGS"):
+                    print(how, file=sys.stderr)
+                elif state["exitstatus"] != "OK":
+                    sys.exit(how)
                 return
             time.sleep(0.5)
 
@@ -169,12 +171,10 @@ class Server:
 
 
 class Stream:
-    """Bytes over a websocket."""
+    """Bytes over a websocket. One thread does it all, as a TLS connection cannot be read and written at once."""
 
     def __init__(self, tls, rest):
         self.tls, self.data = tls, rest
-        self.lock = threading.Lock()
-        tls.settimeout(None)
 
     def send(self, data, opcode=2):
         size = len(data)
@@ -186,34 +186,46 @@ class Stream:
         else:
             head += bytes([0x80 | 127]) + size.to_bytes(8, "big")
         mask = os.urandom(4)
-        with self.lock:
-            self.tls.sendall(head + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(data)))
+        self.tls.settimeout(30)
+        self.tls.sendall(head + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(data)))
 
-    def exactly(self, n):
-        while len(self.data) < n:
+    def frame(self):
+        """The first whole frame there is, as its kind and bytes, or None. The start of one stays for the next time."""
+        if len(self.data) < 2:
+            return None
+        kind, size, at = self.data[0] & 15, self.data[1] & 0x7F, 2
+        if size > 125:
+            at = 4 if size == 126 else 10
+            if len(self.data) < at:
+                return None
+            size = int.from_bytes(self.data[2:at], "big")
+        if len(self.data) < at + size:
+            return None
+        body, self.data = self.data[at : at + size], self.data[at + size :]
+        return kind, body
+
+    def receive(self):
+        """What has come so far, without waiting for more. EOFError at the end."""
+        self.tls.settimeout(0.05)
+        try:
             part = self.tls.recv(65536)
             if not part:
                 raise EOFError
             self.data += part
-        out, self.data = self.data[:n], self.data[n:]
+            while self.tls.pending():
+                self.data += self.tls.recv(65536)
+        except TimeoutError:
+            pass  # a part of a TLS record, or one that is not for us
+        out = b""
+        while found := self.frame():
+            kind, body = found
+            if kind == 8:
+                raise EOFError
+            if kind == 9:
+                self.send(body, 10)
+            elif kind < 3:
+                out += body
         return out
-
-    def waits(self, seconds):
-        """Whether something comes within that time."""
-        return bool(self.data or self.tls.pending() or select.select([self.tls], [], [], seconds)[0])
-
-    def receive(self):
-        """The next piece, or b"" for one that is none of the caller's. EOFError at the end."""
-        first, size = self.exactly(2)
-        size &= 0x7F
-        if size > 125:
-            size = int.from_bytes(self.exactly(2 if size == 126 else 8), "big")
-        data = self.exactly(size)
-        if first & 15 == 8:
-            raise EOFError
-        if first & 15 == 9:
-            self.send(data, 10)
-        return data if first & 15 < 3 else b""
 
 
 def vnc(server, port):
@@ -228,24 +240,18 @@ def vnc(server, port):
             f.write(proxy["password"])
         print(f"127.0.0.1:{port}, password {proxy['password']}, also in {path}", flush=True)
         client, _ = listener.accept()
-
-        def to_client():
-            try:
-                while True:
-                    client.sendall(stream.receive())
-            except (EOFError, OSError):
-                pass
-            try:
-                client.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-
-        thread = threading.Thread(target=to_client, daemon=True)
-        thread.start()
         try:
-            while data := client.recv(65536):
-                stream.send(data)
-        except OSError:
+            client.sendall(stream.receive())  # it may have come with the answer
+            while True:
+                ready = select.select([client, stream.tls], [], [])[0]
+                if client in ready:
+                    data = client.recv(65536)
+                    if not data:
+                        break
+                    stream.send(data)
+                if stream.tls in ready:
+                    client.sendall(stream.receive())
+        except (EOFError, OSError):
             pass
         client.close()
         stream.tls.close()
@@ -262,7 +268,7 @@ def serial(server, seconds):
             if time.monotonic() > beat:
                 stream.send(b"2")  # it hangs up on who says nothing
                 beat = time.monotonic() + 20
-            if stream.waits(1):
+            if select.select([stream.tls], [], [], 1)[0]:
                 sys.stdout.buffer.write(stream.receive())
                 sys.stdout.buffer.flush()
     except EOFError:
