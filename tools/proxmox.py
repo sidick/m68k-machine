@@ -4,6 +4,8 @@
   proxmox.py status | config | start | stop | reset
   proxmox.py set KEY=VALUE...       a setting of the VM, as `qm set` has it; KEY= removes it
   proxmox.py get PATH               any other GET, below /api2/json; ~ is this VM
+  proxmox.py upload FILE STORAGE CONTENT [NAME]
+                                    a file into a storage, as `iso` or `import`; one of the same name is replaced
   proxmox.py vnc [PORT]             its screen on 127.0.0.1:PORT (default 5999) until interrupted, for
                                     tools/rfb_client.py --to 127.0.0.1:PORT; prints the password
   proxmox.py serial [SECONDS]       what its first serial port says, for so long or until interrupted
@@ -106,15 +108,50 @@ class Server:
 
     def task(self, path, **values):
         """A POST that starts a task, and its end."""
-        upid = self.api("POST", path, **values)
-        node = self.vm.split("/")[2]
+        self.wait(self.api("POST", path, **values))
+
+    def wait(self, upid):
+        node = upid.split(":")[1]  # the node asked passes some on to another
         while True:
             state = self.api("GET", f"/nodes/{node}/tasks/{urllib.parse.quote(upid, safe='')}/status")
             if state["status"] == "stopped":
                 if state["exitstatus"] != "OK":
-                    sys.exit(f"{path}: {state['exitstatus']}")
+                    sys.exit(f"{upid.split(':')[5]}: {state['exitstatus']}")
                 return
             time.sleep(0.5)
+
+    def upload(self, path, storage, content, name):
+        """Its end closes the connection, as curl's would with `Connection: close`."""
+        edge = base64.b16encode(os.urandom(16)).decode()
+        head = (
+            f'--{edge}\r\nContent-Disposition: form-data; name="content"\r\n\r\n{content}\r\n--{edge}\r\n'
+            f'Content-Disposition: form-data; name="filename"; filename="{name}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode()
+        tail = f"\r\n--{edge}--\r\n".encode()
+        node = self.vm.split("/")[2]
+        size = len(head) + os.path.getsize(path) + len(tail)
+        tls = self.connect()
+        tls.settimeout(300)
+        tls.sendall(
+            (
+                f"POST /api2/json/nodes/{node}/storage/{storage}/upload HTTP/1.1\r\nHost: {self.address[0]}\r\n"
+                f"Authorization: PVEAPIToken={self.token}\r\nConnection: close\r\n"
+                f"Content-Type: multipart/form-data; boundary={edge}\r\nContent-Length: {size}\r\n\r\n"
+            ).encode()
+            + head
+        )
+        with open(path, "rb") as f:
+            while part := f.read(1 << 20):
+                tls.sendall(part)
+        tls.sendall(tail)
+        answer = b""
+        while part := tls.recv(65536):
+            answer += part
+        head, body = answer.split(b"\r\n\r\n", 1)
+        if b" 200 " not in head.split(b"\r\n")[0]:
+            sys.exit(f"upload: {head.splitlines()[0].decode()} {body.decode(errors='replace')[:300]}")
+        self.wait(json.loads(body[body.index(b"{") : body.rindex(b"}") + 1])["data"])
 
     def websocket(self, proxy):
         """The stream that `vncproxy` or `termproxy` has announced."""
@@ -253,6 +290,8 @@ def main(arguments):
         server.task(f"{server.vm}/config", **values)
     elif command == "get" and len(rest) == 1:
         print(json.dumps(server.api("GET", rest[0].replace("~", server.vm)), indent=1))
+    elif command == "upload" and len(rest) in (3, 4):
+        server.upload(*rest[:3], rest[3] if rest[3:] else os.path.basename(rest[0]))
     elif command == "vnc":
         vnc(server, int(rest[0]) if rest else 5999)
     elif command == "serial":
