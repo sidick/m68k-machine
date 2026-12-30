@@ -26,9 +26,8 @@ pub fn region() -> Result<(&'static mut Region, String), &'static str> {
             };
             let Some(how) = made_to_run(base.as_ptr() as u64, bytes) else {
                 why = "firmware does not let code run from memory that can be written";
-                // Other memory may do: firmware need not treat all alike.
-                // SAFETY: allocated above, and not used.
-                let _ = unsafe { boot::free_pages(base, bytes / boot::PAGE_SIZE) };
+                // Other memory may do: firmware need not treat all alike. This piece is kept, or the next request could get
+                // it again, and firmware would get it back with other rights than it gave.
                 continue;
             };
             let what = alloc::format!("{} MB at {base:p}, which may be run {how}", bytes >> 20);
