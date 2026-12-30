@@ -18,6 +18,8 @@ use crate::console::Console;
 /// As large as the 68k's (`cpu_vp.rs`).
 const SLOTS: usize = 8 * 1024;
 const OPS: usize = 256 * 1024;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const CODE_BYTES: usize = 16 * 1024 * 1024;
 
 /// What `mfpvr` reads: Emu68's own, no real chip's.
 const VERSION: u32 = 0xEE68_0000;
@@ -117,6 +119,20 @@ impl ppc_vp::Bus for View<'_, '_> {
         }
         Some(())
     }
+    /// The 68k's direct map, if it has one, but not what is only here: see [`View::own`].
+    fn lend_page(&mut self, addr: u32) -> Option<ppc_vp::HostPage> {
+        if self.own(addr).is_some() {
+            return None;
+        }
+        let page = self.0 .5.as_ref()?.lend_page(addr)?;
+        // SAFETY: as in `cpu_vp.rs`: the page is there until the map is dropped or its generation, which is never used again,
+        // changes. The two processors take turns on this thread, and nothing else writes there while this one runs.
+        Some(unsafe { ppc_vp::HostPage::new(page.memory, page.writable) })
+    }
+    #[inline]
+    fn map_generation(&self) -> u64 {
+        self.0 .5.as_ref().map_or(0, |map| map.generation())
+    }
     fn time_base(&mut self) -> u64 {
         self.0 .0.time()
     }
@@ -139,6 +155,25 @@ impl PpcCpu {
             in_and_out: [0; 2],
             line: Vec::new(),
         }
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    pub fn start_jit(&mut self) -> Result<(), &'static str> {
+        Err("--ppc-jit on needs an aarch64 or x86-64 host")
+    }
+
+    /// Native code from here on.
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    pub fn start_jit(&mut self) -> Result<(), &'static str> {
+        use ppc_vp::jit::{Jit, JitTables};
+        // Leaked like the rest of its storage.
+        let memory = vp_jit::hosted::HostedCode::new(CODE_BYTES)
+            .ok_or("--ppc-jit on: this system gives no memory to run code from")?;
+        let tables = JitTables::new(Box::leak(Box::new_uninit()));
+        let jit = Jit::new(Box::leak(Box::new(memory)), tables)
+            .ok_or("--ppc-jit on: too little memory to run code from")?;
+        self.system.ppc.jit = Some(jit);
+        Ok(())
     }
 
     /// A turn of at most [`TURN`], but see [`START`].
@@ -212,7 +247,7 @@ impl PpcCpu {
 
     pub fn report(&self) -> String {
         let cache = &self.system.ppc.cache;
-        format!(
+        let line = format!(
             "ppc: {} instructions, {} blocks decoded, {} cache flushes, {} changed without one, \
              {} interrupts from the 68k and {} to it, PC={:#010x}",
             self.instructions,
@@ -222,6 +257,11 @@ impl PpcCpu {
             self.in_and_out[0],
             self.in_and_out[1],
             self.system.ppc.state.pc,
-        )
+        );
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        if let Some(jit) = &self.system.ppc.jit {
+            return format!("{line}\nppc jit: {:?}", jit.stats());
+        }
+        line
     }
 }

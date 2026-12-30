@@ -189,14 +189,15 @@ A switch is slower here because the real library does it: about 4,900 PowerPC in
 
 `scripts/warpos-programs.sh` fetches them and makes the images, and `real_rom.rs` runs them in `fixed`. Seconds in `max`, one run each:
 
-| | here | volamos | volamos `--jit` |
+| | here, both interpreted | volamos | volamos `--jit` |
 |---|---|---|---|
 | bzip2 0.9.5d, 1.5 MB of text | 2.7 | 9.9 | 10.1 |
 | the same program for the 68k | 6.0 | 31.8 | 2.7 |
 | bzip2 1.0.0, the same text | 1.5 | 5.5 | |
 | `cjpeg`, 640x480, floating point | 0.5 | 2.0 | |
 
-`--jit` is m68k-rs' translator, and for 68k code only. `m68k-vp` and `ppc-vp` both interpret.
+`--jit` is m68k-rs' translator, and for 68k code only. Both of our cores have one now: `--jit`, on by default on aarch64, and `--ppc-jit on` for the PowerPC.
+`jit-plan.md` has what that gains, step 6: bzip2 0.9.5d in 0.8 to 1.0 s, 1.0.0 in 0.46. The programs' files, pictures and counts of instructions are the interpreter's.
 
 They found no fault in the PowerPC, but one in `pktport`'s handler (`pktport-protocol.md`, "Handler faults").
 
@@ -223,7 +224,7 @@ AThrust asks for 320 by 200 to 256 and no more, which our board did not offer. I
 4. Show with a small stress test that the design for shared RAM holds, on x86 and ARM. Then give the PowerPC its
    own thread.
 5. Start the second processor on the boards.
-6. ~~Speed: decoded blocks~~: done with step 2. Then perhaps a JIT.
+6. ~~Speed: decoded blocks~~: done with step 2. A JIT: done, hosted and on request (`jit-plan.md` step 6).
 
 Step 4 has the most risk: its bugs would be rare and depend on timing.
 

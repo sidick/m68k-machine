@@ -585,6 +585,10 @@ pub struct Args {
     #[arg(long, value_name = "FILE", requires = "dtboard", conflicts_with_all = ["record", "replay", "dtboard_blob"])]
     pub ppc_rom: Option<PathBuf>,
 
+    /// Run the PowerPC's hot code as native code (`docs/jit-plan.md` section 7, step 6), on an aarch64 or x86-64 host.
+    #[arg(long, default_value = "off", requires = "ppc_rom")]
+    pub ppc_jit: OnOff,
+
     /// Record a `docs/cpu-core-proposal.md` §5.3 replay log of this run to
     /// `PATH` (`docs/replay-log.md`). Requires `--cpu-speed fixed` (the
     /// only mode fixed enough to apply a logged IPL/classification event
@@ -861,6 +865,13 @@ pub enum JitSwitch {
     On,
     Off,
     Check,
+}
+
+/// `--ppc-jit`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnOff {
+    On,
+    Off,
 }
 
 /// `--cpu-core`'s choices.

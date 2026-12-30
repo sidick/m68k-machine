@@ -2,6 +2,7 @@
 //!
 //! ```sh
 //! cargo run --release -p ppc-vp --example bench
+//! cargo run --release -p ppc-vp --example bench --features jit   # and with native code
 //! ```
 //!
 //! The programs are `bench/bench.bin`, from `scripts/build-ppc-bench.sh`. Both
@@ -96,6 +97,14 @@ bus!(
     #[inline(always)]
     fn write64(&mut self, addr: u32, value: u64) -> Option<()> {
         self.write(addr, value.to_be_bytes())
+    },
+    fn lend_page(&mut self, addr: u32) -> Option<ppc_vp::HostPage> {
+        let page = self
+            .0
+            .get_mut(addr as usize..)?
+            .get_mut(..ppc_vp::PAGE_SIZE)?;
+        // SAFETY: it stays there, and only the processor uses it while that runs.
+        Some(unsafe { ppc_vp::HostPage::new(std::ptr::NonNull::from(page).cast(), true) })
     }
 );
 bus!(reference::Bus);
@@ -117,18 +126,38 @@ macro_rules! start {
     };
 }
 
-fn ours(number: usize, rounds: u32) -> Outcome {
+/// With native code if `jit`, which has to be built in.
+fn ours(number: usize, rounds: u32, jit: bool) -> Outcome {
     let mut memory = Memory::new();
     let (mut slots, mut ops) = (
         vec![BlockSlot::EMPTY; 4096],
         vec![IrInstr::EMPTY; 256 * MAX_OPS],
     );
     let mut ppc = Ppc::new(BlockCache::new(&mut slots, &mut ops));
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let (mut code, mut tables) = (
+        vp_jit::hosted::HostedCode::new(1 << 22).expect("code memory"),
+        Box::new_uninit(),
+    );
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    if jit {
+        let tables = ppc_vp::jit::JitTables::new(&mut tables);
+        ppc.jit = ppc_vp::jit::Jit::new(&mut code, tables);
+    }
     ppc.set_stubs(BACK..BACK + 4);
     start!(ppc.state, number, rounds);
     let start = Instant::now();
     let (stop, instructions) = ppc.run(&mut memory, u64::MAX);
     let seconds = start.elapsed().as_secs_f64();
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    if let Some(jit) = ppc
+        .jit
+        .as_ref()
+        .filter(|_| std::env::var_os("STATS").is_some())
+    {
+        println!("{:?}", jit.stats());
+    }
+    let _ = jit;
     assert_eq!(stop, ppc_vp::Stop::Stub, "at {:x}", ppc.state.pc);
     Outcome {
         result: ppc.state.gpr[3],
@@ -162,9 +191,20 @@ fn median(mut run: impl FnMut() -> Outcome) -> Outcome {
 
 fn main() {
     println!("M instructions/s, median of three runs\n");
-    println!("{:<20} {:>11} {:>8}", "", "volamos-ppc", "ppc-vp");
+    const JIT: bool = cfg!(all(
+        feature = "jit",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ));
+    println!(
+        "{:<20} {:>11} {:>8} {:>7} {}",
+        "",
+        "volamos-ppc",
+        "ppc-vp",
+        "",
+        if JIT { "  native" } else { "" }
+    );
     for (number, (name, rounds)) in PROGRAMS.into_iter().enumerate() {
-        let new = median(|| ours(number, rounds));
+        let new = median(|| ours(number, rounds, false));
         let old = median(|| theirs(number, rounds));
         assert_eq!(
             (new.result, new.instructions),
@@ -178,6 +218,25 @@ fn main() {
             speed(&new),
             old.seconds / new.seconds
         );
+        if JIT {
+            // As it takes that much less time.
+            let rounds = 4 * rounds;
+            let native = median(|| ours(number, rounds, true));
+            let check = ours(number, rounds, false);
+            assert_eq!(
+                (native.result, native.instructions),
+                (check.result, check.instructions),
+                "{name}"
+            );
+            print!(
+                " {:>8.0} {:>5.1}x",
+                speed(&native),
+                speed(&native) / speed(&new)
+            );
+            if number == 0 {
+                print!("   {:.0} iterations/s,", f64::from(rounds) / native.seconds);
+            }
+        }
         if number == 0 {
             assert_eq!(new.result, 1, "CoreMark's own check failed");
             print!(

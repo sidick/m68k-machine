@@ -620,6 +620,7 @@ name = "ppc-vp"
 version = "0.1.0"
 dependencies = [
  "volamos-ppc",
+ "vp-jit",
 ]
 
 [[package]]

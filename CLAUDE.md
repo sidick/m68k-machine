@@ -79,7 +79,8 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
   The boards have it with `jit = on` in `M68K.CFG` (`JIT=on scripts/run-qemu-virt.sh`), off by default. `jit = check` tries each block against the interpreter on the target
   itself: `JIT=check scripts/test-q35-rtgboard.sh` boots Workbench so (`ARCH=aarch64` or `BOARD=pc` too).
 - `crates/ppc-vp` — `#![no_std]`: a fast PowerPC (`Ppc` user mode, `System` with supervisor mode) made from volamos' `volamos-ppc`, which its fuzz compares it with
-  (`docs/ppc-vp.md`), and `tools/ppc-system-qemu.py` its exceptions with QEMU's 750. `machine-hosted --ppc-rom` runs it beside the 68k for Emu68's `powerpc.library` (`machine-core`'s `ppc.rs`, `docs/powerpc-library-notes.md` section 5); the boards do not.
+  (`docs/ppc-vp.md`), and `tools/ppc-system-qemu.py` its exceptions with QEMU's 750. `machine-hosted --ppc-rom` runs it beside the 68k for Emu68's `powerpc.library` (`machine-core`'s `ppc.rs`, `docs/powerpc-library-notes.md` section 5); the boards do not. Feature `jit` (`src/jit/`, `--ppc-jit on`, off by default): native code, as for the 68k; its fuzz is
+  `cargo test --release -p ppc-vp --features jit`, its speed `--example bench` with the same feature.
 - `crates/board-cpu` — `#![no_std]`: either CPU core behind one interface
   for the board crates, chosen at build time.
 - `crates/machine-hosted` — std runner: boots real ROMs, hosts the

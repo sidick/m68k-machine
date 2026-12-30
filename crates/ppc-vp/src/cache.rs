@@ -9,7 +9,7 @@ use crate::ir::{ends_block, fuse, lower, IrInstr};
 use crate::{Bus, Stop};
 
 /// The most instructions a block has. One can take two places in the arena.
-const MAX_INSNS: u32 = 32;
+pub(crate) const MAX_INSNS: u32 = 32;
 /// The most places a block takes in the arena.
 pub const MAX_OPS: usize = 2 * MAX_INSNS as usize;
 
@@ -29,7 +29,7 @@ pub struct BlockSlot {
     key: u64,
     start: u32,
     /// Of what it was decoded from.
-    hash: u32,
+    pub(crate) hash: u32,
     /// Places in the arena, and instructions.
     len: u16,
     pub(crate) insns: u16,
@@ -49,7 +49,7 @@ impl BlockSlot {
 /// Hash of `insns` instructions at `pc`, or `None` if they are not all there.
 /// Each step is a bijection of the hash so far, so a change to a single word
 /// always shows.
-fn source_hash<B: Bus>(bus: &mut B, pc: u32, insns: u16) -> Option<u32> {
+pub(crate) fn source_hash<B: Bus>(bus: &mut B, pc: u32, insns: u16) -> Option<u32> {
     let mut hash = 0u32;
     for n in 0..u32::from(insns) {
         hash = (hash ^ bus.fetch(pc.wrapping_add(4 * n))?).wrapping_mul(0x9E37_79B1);
@@ -116,6 +116,15 @@ impl<'a> BlockCache<'a> {
             self.slots.fill(BlockSlot::EMPTY);
             self.used = 0;
             self.flushes += 1;
+        }
+    }
+
+    /// Drops the block at `pc`, if it is here.
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    pub(crate) fn forget(&mut self, pc: u32) {
+        let slot = &mut self.slots[(pc >> 2) as usize & (self.slots.len() - 1)];
+        if slot.key as u32 & !3 == pc {
+            *slot = BlockSlot::EMPTY;
         }
     }
 

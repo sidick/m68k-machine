@@ -137,27 +137,74 @@ pub enum M {
     Sc(H, u8, i32),
 }
 
+/// An XMM register.
+pub type X = u8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Float {
+    Add = 0x0F58,
+    Mul = 0x0F59,
+    Sub = 0x0F5C,
+    Div = 0x0F5E,
+}
+
+/// The condition after [`Asm::cmp_f`] with a NaN.
+pub const PARITY: u32 = 10;
+
+fn scalar(single: bool) -> u8 {
+    if single {
+        0xF3
+    } else {
+        0xF2
+    }
+}
+
 const SHL: u8 = 4;
 const SHR: u8 = 5;
 const SAR: u8 = 7;
 const ROL: u8 = 0;
 const ROR: u8 = 1;
 
+/// Where each register is, [`ZR`] being nowhere.
+pub type Places = [M; 72];
+
+/// [`HOME`], and the others at RBP.
+const PLACES: Places = {
+    let mut places = [M::At(RBP, 0); 72];
+    let mut r = 0;
+    while r < 72 {
+        places[r] = if r < 32 && HOME[r] != NONE {
+            M::R(HOME[r])
+        } else {
+            M::At(RBP, 8 * r as i32 - BIAS)
+        };
+        r += 1;
+    }
+    places
+};
+
 pub struct Asm<'a> {
     bytes: &'a mut [u8],
     n: usize,
     failed: bool,
     lost: bool,
+    places: &'static Places,
 }
 
 impl<'a> Asm<'a> {
     /// Write into `bytes` from `n` on.
     pub fn new(bytes: &'a mut [u8], n: usize) -> Self {
+        Self::with(bytes, n, &PLACES)
+    }
+    /// With registers elsewhere than [`HOME`] has them. One that is in 4 bytes of memory is not to be the result of an order for 64 bits.
+    pub fn with(bytes: &'a mut [u8], n: usize, places: &'static Places) -> Self {
         Asm {
             bytes,
             n,
             failed: false,
             lost: true,
+            places,
         }
     }
     pub fn at(&self) -> usize {
@@ -379,6 +426,12 @@ impl<'a> Asm<'a> {
         self.byte(0x0F);
         self.byte(0xC8 | d & 7);
     }
+    /// All 64 bits.
+    pub fn bswapx(&mut self, d: H) {
+        self.byte(if d > 7 { 0x49 } else { 0x48 });
+        self.byte(0x0F);
+        self.byte(0xC8 | d & 7);
+    }
     /// The two low bytes change places.
     pub fn swap16(&mut self, d: H) {
         self.shift_i(Width::H, ROL, d, 8);
@@ -427,23 +480,87 @@ impl<'a> Asm<'a> {
         self.ins(Width::W, 0xFF, 4, false, m);
     }
 
+    // Floating point, in the XMM registers.
+
+    fn sse(&mut self, prefix: u8, wide: bool, op: u16, x: X, m: M) {
+        self.byte(prefix);
+        self.coded(wide, false, op, x, false, m);
+    }
+    /// `x` from memory or another. The rest of the register is 0 or, from another, stays.
+    pub fn load_f(&mut self, single: bool, x: X, m: M) {
+        self.sse(scalar(single), false, 0x0F10, x, m);
+    }
+    pub fn store_f(&mut self, single: bool, x: X, m: M) {
+        self.sse(scalar(single), false, 0x0F11, x, m);
+    }
+    /// All of the register.
+    pub fn mov_f(&mut self, d: X, s: X) {
+        self.coded(false, false, 0x0F28, d, false, M::R(s));
+    }
+    /// `d = d op s`.
+    pub fn arithmetic(&mut self, single: bool, op: Float, d: X, s: M) {
+        self.sse(scalar(single), false, op as u16, d, s);
+    }
+    /// The bits of `x` into a general register, zero-extended.
+    pub fn bits_of_f(&mut self, single: bool, d: H, x: X) {
+        self.sse(0x66, !single, 0x0F7E, x, M::R(d));
+    }
+    pub fn f_of_bits(&mut self, single: bool, x: X, s: H) {
+        self.sse(0x66, !single, 0x0F6E, x, M::R(s));
+    }
+    pub fn to_double(&mut self, d: X, s: M) {
+        self.sse(0xF3, false, 0x0F5A, d, s);
+    }
+    pub fn to_single(&mut self, d: X, s: M) {
+        self.sse(0xF2, false, 0x0F5A, d, s);
+    }
+    /// Less is CS then, greater HI. For a NaN [`PARITY`] holds, and all but HI.
+    pub fn cmp_f(&mut self, single: bool, x: X, m: M) {
+        self.lost = true;
+        if !single {
+            self.byte(0x66);
+        }
+        self.coded(false, false, 0x0F2E, x, false, m);
+    }
+    /// The integer of 64 bits that `m` is without its fraction, or the lowest there is.
+    pub fn truncate(&mut self, d: H, m: M) {
+        self.sse(0xF2, true, 0x0F2C, d, m);
+    }
+    /// `d = d * m + a`, or `- a`, rounded once, and the result negated or not. Needs FMA3.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused(&mut self, single: bool, sub: bool, neg: bool, d: X, m: X, a: X) {
+        // The host's names are for the sign of the product and that of the sum.
+        let op = match (sub, neg) {
+            (false, false) => 0xA9,
+            (true, false) => 0xAB,
+            (false, true) => 0xAF,
+            (true, true) => 0xAD,
+        };
+        self.failed |= d > 7 || m > 15 || a > 7;
+        self.byte(0xC4);
+        self.byte(0xE2);
+        self.byte(u8::from(!single) << 7 | (!m & 15) << 3 | 1);
+        self.byte(op);
+        self.byte(0xC0 | (d & 7) << 3 | a & 7);
+    }
+
     // Registers and their places.
 
     /// Where `r` is, which is not [`ZR`].
     pub fn place(&mut self, r: R) -> M {
-        self.failed |= r >= ZR;
-        match HOME.get(r as usize) {
-            Some(&h) if h != NONE => M::R(h),
-            _ => M::At(RBP, 8 * r as i32 - BIAS),
-        }
+        self.failed |= r == ZR || r as usize >= self.places.len();
+        self.places[r as usize % self.places.len()]
     }
     /// The host's register that `r` is in.
-    pub fn home(r: R) -> Option<H> {
-        HOME.get(r as usize).copied().filter(|&h| h != NONE)
+    pub fn home(&self, r: R) -> Option<H> {
+        match self.places.get(r as usize) {
+            Some(&M::R(h)) if r != ZR => Some(h),
+            _ => None,
+        }
     }
     /// `r` in a register: its own, or `spare`.
     pub fn fetch(&mut self, r: R, spare: H) -> H {
-        if let Some(h) = Self::home(r) {
+        if let Some(h) = self.home(r) {
             return h;
         }
         self.fetch_into(r, spare);
@@ -472,15 +589,15 @@ impl<'a> Asm<'a> {
         }
     }
     /// Where to compute `d`: its register, if that is not one of `sources`, or RAX.
-    fn target(d: R, sources: &[R]) -> H {
-        match Self::home(d) {
+    fn target(&self, d: R, sources: &[R]) -> H {
+        match self.home(d) {
             Some(h) if !sources.contains(&d) => h,
             _ => RAX,
         }
     }
     /// `d = f(n)`, in place if it can be.
     fn change(&mut self, w: Width, d: R, n: R, f: impl FnOnce(&mut Self, H)) {
-        let t = Self::home(d).unwrap_or(RAX);
+        let t = self.home(d).unwrap_or(RAX);
         self.fetch_wide(w, n, t);
         f(self, t);
         self.settle_wide(w, d, t);
@@ -500,7 +617,7 @@ impl<'a> Asm<'a> {
     }
     pub fn mov(&mut self, d: R, s: R) {
         if d != s {
-            let h = self.fetch(s, Self::home(d).unwrap_or(RAX));
+            let h = self.fetch(s, self.home(d).unwrap_or(RAX));
             self.settle(d, h);
         }
     }
@@ -547,7 +664,7 @@ impl<'a> Asm<'a> {
             };
             return self.alu_mr(Width::W, alu, to, with);
         }
-        let t = Self::target(d, &[m]);
+        let t = self.target(d, &[m]);
         self.fetch_into(n, t);
         self.alu_rm(Width::W, alu, t, second);
         self.settle(d, t);
@@ -561,7 +678,7 @@ impl<'a> Asm<'a> {
             return self.mov(d, n);
         }
         let n = self.fetch(n, RAX);
-        let t = Self::home(d).unwrap_or(RAX);
+        let t = self.home(d).unwrap_or(RAX);
         self.lea(false, t, M::At(n, v as i32));
         self.settle(d, t);
     }
@@ -571,13 +688,13 @@ impl<'a> Asm<'a> {
     /// `d = n + m` in 64 bits, `m` being 32 wide. `n` is in one of the host's registers.
     pub fn addx_uxtw(&mut self, d: R, n: R, m: R) {
         let (n, m) = (self.fetch(n, RAX), self.fetch(m, RCX));
-        let t = Self::home(d).unwrap_or(RAX);
+        let t = self.home(d).unwrap_or(RAX);
         self.lea(true, t, M::Ix(n, m, 0, 0));
         self.settle_wide(Width::X, d, t);
     }
     /// `d = n + (m << sh) + v`, `n` being perhaps [`ZR`].
     pub fn add_scaled(&mut self, d: R, n: R, m: H, sh: u8, v: u32) {
-        let t = Self::home(d).unwrap_or(RAX);
+        let t = self.home(d).unwrap_or(RAX);
         if n == ZR {
             self.lea(false, t, M::Sc(m, sh, v as i32));
         } else {
@@ -592,11 +709,26 @@ impl<'a> Asm<'a> {
             a.alu_mi(Width::W, Alu::And, M::R(t), ones(count) << lsb)
         });
     }
+    pub fn eor_bits(&mut self, d: R, n: R, lsb: u32, count: u32) {
+        self.change(Width::W, d, n, |a, t| {
+            a.alu_mi(Width::W, Alu::Xor, M::R(t), ones(count) << lsb)
+        });
+    }
     pub fn tst_bits(&mut self, n: R, lsb: u32, count: u32) {
         self.lost = true;
         let m = self.place(n);
         self.ins(Width::W, 0xF7, 0, false, m);
         self.four(ones(count) << lsb);
+    }
+    /// The number of zeros above the highest one.
+    pub fn clz(&mut self, d: R, n: R) {
+        let n = self.place(n);
+        self.lost = true;
+        self.ins(Width::W, 0x0FBD, RAX, false, n); // bsr
+        self.mov_i(RCX, 63);
+        self.cmov(cond::EQ, RAX, M::R(RCX));
+        self.alu_mi(Width::W, Alu::Xor, M::R(RAX), 31);
+        self.settle(d, RAX);
     }
     pub fn tst(&mut self, r: R) {
         match self.place(r) {
@@ -617,6 +749,9 @@ impl<'a> Asm<'a> {
     }
     pub fn lsr(&mut self, d: R, n: R, sh: u32) {
         self.shifted(Width::W, SHR, d, n, sh % 32);
+    }
+    pub fn asrx(&mut self, d: R, n: R, sh: u32) {
+        self.shifted(Width::X, SAR, d, n, sh % 64);
     }
     pub fn asr(&mut self, d: R, n: R, sh: u32) {
         self.shifted(Width::W, SAR, d, n, sh % 32);
@@ -646,7 +781,7 @@ impl<'a> Asm<'a> {
                 })
             }
         };
-        let t = Self::home(d).unwrap_or(RAX);
+        let t = self.home(d).unwrap_or(RAX);
         let m = self.place(n);
         self.load_m(w, t, m);
         self.settle(d, t);
@@ -663,7 +798,7 @@ impl<'a> Asm<'a> {
                 })
             }
         };
-        let t = Self::home(d).unwrap_or(RAX);
+        let t = self.home(d).unwrap_or(RAX);
         let m = self.place(n);
         self.load_signed(false, w, t, m);
         self.settle(d, t);
@@ -687,7 +822,7 @@ impl<'a> Asm<'a> {
             _ => Width::W,
         };
         self.failed |= from != 8 && from != 16 && from != 32;
-        let t = Self::home(d).unwrap_or(RAX);
+        let t = self.home(d).unwrap_or(RAX);
         let m = self.place(n);
         self.load_signed(true, w, t, m);
         self.settle_wide(Width::X, d, t);
@@ -720,7 +855,7 @@ impl<'a> Asm<'a> {
         }
     }
     pub fn mul(&mut self, d: R, n: R, m: R) {
-        let t = Self::target(d, &[m]);
+        let t = self.target(d, &[m]);
         self.fetch_into(n, t);
         let m = self.place(m);
         self.imul(Width::W, t, m);
@@ -747,6 +882,12 @@ impl<'a> Asm<'a> {
         }
         self.imul(Width::X, RAX, M::R(RCX));
         self.settle_wide(Width::X, d, RAX);
+    }
+    /// Compare all 64 bits.
+    pub fn cmpx(&mut self, n: R, m: R) {
+        self.fetch_wide(Width::X, n, RCX);
+        let m = self.place(m);
+        self.alu_rm(Width::X, Alu::Cmp, RCX, m);
     }
     /// Compare `n` with the low half of `m`, sign-extended.
     pub fn cmpx_sxtw(&mut self, n: R, m: R) {
@@ -832,7 +973,7 @@ impl<'a> Asm<'a> {
 
     pub fn load(&mut self, w: Width, t: R, base: R, at: u32) {
         let base = self.fetch(base, RCX);
-        let h = Self::home(t).unwrap_or(RAX);
+        let h = self.home(t).unwrap_or(RAX);
         self.load_m(w, h, M::At(base, at as i32));
         self.settle_wide(Width::X, t, h);
     }

@@ -1,6 +1,6 @@
 //! Code that changes, and where code is decoded to.
 
-use ppc_vp::cache::{EPOCH, MAX_OPS};
+use ppc_vp::cache::MAX_OPS;
 use ppc_vp::{BlockCache, BlockSlot, Bus, IrInstr, Ppc, Stop};
 
 /// Its address is 0. There is no other memory.
@@ -34,6 +34,9 @@ impl Bus for Memory {
     }
 }
 
+mod native;
+use native::Native;
+
 const NOP: u32 = 0x6000_0000;
 const BLR: u32 = 0x4E80_0020;
 const ICBI_0_R4: u32 = 0x7C00_27AC;
@@ -51,11 +54,19 @@ fn b(from: u32, to: u32) -> u32 {
 /// `BACK` is a function of the caller's, where the code returns to.
 const BACK: u32 = 0x1000;
 
-fn with_ppc(slots: usize, ops: usize, test: impl FnOnce(&mut Ppc)) {
-    let (mut slots, mut ops) = (vec![BlockSlot::EMPTY; slots], vec![IrInstr::EMPTY; ops]);
-    let mut ppc = Ppc::new(BlockCache::new(&mut slots, &mut ops));
-    ppc.set_stubs(BACK..BACK + 4);
-    test(&mut ppc);
+/// The test, without native code and with it for all blocks.
+fn with_ppc(slots: usize, ops: usize, test: impl Fn(&mut Ppc)) {
+    let mut native = Native::new();
+    for with_native in [false, true] {
+        let (mut slots, mut ops) = (vec![BlockSlot::EMPTY; slots], vec![IrInstr::EMPTY; ops]);
+        let mut ppc = Ppc::new(BlockCache::new(&mut slots, &mut ops));
+        if with_native {
+            native.give(&mut ppc, 0);
+        }
+        ppc.set_stubs(BACK..BACK + 4);
+        test(&mut ppc);
+        assert!(!with_native || Native::ran(&ppc) > 0);
+    }
 }
 
 /// Calls the function at 0. Returns its result.
@@ -92,11 +103,11 @@ fn a_change_without_a_word_is_found_in_the_next_epoch() {
         memory.0[0] = li_r3(2);
         // As on a processor whose cache still has it.
         assert_eq!(call(ppc, &mut memory), 1);
-        for _ in 0..EPOCH / 2 {
+        for _ in 0..Native::epoch(ppc) / 2 {
             call(ppc, &mut memory);
         }
         assert_eq!(call(ppc, &mut memory), 2);
-        assert_eq!(ppc.cache.stale, 1);
+        assert_eq!(Native::stale(ppc), 1);
         assert_eq!(ppc.cache.decodes, 2);
 
         memory.0[0] = li_r3(3);
@@ -133,5 +144,18 @@ fn a_limit_is_kept_to_the_instruction() {
         }
         assert_eq!(ppc.run(&mut memory, 1), (Stop::NoMemory, 0));
         assert_eq!(ppc.state.pc, 400);
+    });
+}
+
+#[test]
+fn without_a_limit_a_change_is_found_too() {
+    with_ppc(64, 4 * MAX_OPS, |ppc| {
+        // Stores the `blr` over the branch back, and goes on without a word for as long as the old one is there.
+        let mut memory = Memory(vec![NOP, STW_R5_0_R4, b(8, 0)]);
+        (ppc.state.pc, ppc.state.lr) = (0, BACK);
+        (ppc.state.gpr[4], ppc.state.gpr[5]) = (8, BLR);
+        let (stop, count) = ppc.run(&mut memory, u64::MAX);
+        assert_eq!(stop, Stop::Stub);
+        assert!(count <= 2 * u64::from(Native::epoch(ppc)));
     });
 }

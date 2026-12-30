@@ -17,7 +17,7 @@ use crate::{Bus, PpcState, Stop, XER_CA};
 /// How the last result was rounded, FPSCR's FR and FI, takes longer to find
 /// out than the result, and hardly any program asks. So the question is kept.
 #[derive(Clone, Copy)]
-enum Owed {
+pub(crate) enum Owed {
     Nothing,
     Arithmetic {
         operation: Arithmetic,
@@ -34,12 +34,15 @@ pub struct Ppc<'a> {
     pub state: PpcState,
     /// The decoded code.
     pub cache: BlockCache<'a>,
-    stubs: Range<u32>,
+    pub(crate) stubs: Range<u32>,
     /// Whether the host has a fused multiply-add.
-    fused: bool,
+    pub(crate) fused: bool,
     /// Whether an enabled floating-point exception stops the program, with
     /// [`Stop::FloatException`]: a processor's `MSR[FE0]` and `MSR[FE1]`.
     pub float_traps: bool,
+    /// Native code, if there is to be any.
+    #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+    pub jit: Option<crate::jit::Jit<'a>>,
 }
 
 fn not_nan(bits: u64) -> bool {
@@ -145,7 +148,7 @@ impl PpcState {
         true
     }
 
-    fn settle(&mut self, owed: &mut Owed) {
+    pub(crate) fn settle(&mut self, owed: &mut Owed) {
         let flags = match core::mem::replace(owed, Owed::Nothing) {
             Owed::Nothing => return,
             Owed::Arithmetic {
@@ -188,6 +191,8 @@ impl<'a> Ppc<'a> {
             stubs: 0..0,
             fused: host::FLOAT && host::available(),
             float_traps: false,
+            #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+            jit: None,
         }
     }
 
@@ -195,7 +200,12 @@ impl<'a> Ppc<'a> {
     /// place of any range given before.
     pub fn set_stubs(&mut self, stubs: Range<u32>) {
         self.stubs = stubs;
-        self.cache.flush(); // no block goes on into them
+        // No block goes on into them.
+        self.cache.flush();
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        if let Some(jit) = &mut self.jit {
+            jit.empty();
+        }
     }
 
     /// Whether the program may use the FPRs, a processor's `MSR[FP]`. It may to
@@ -207,6 +217,10 @@ impl<'a> Ppc<'a> {
     /// To be called when code was changed by anyone but the program.
     pub fn flush_cache(&mut self) {
         self.cache.flush();
+        #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        if let Some(jit) = &mut self.jit {
+            jit.invalidate();
+        }
     }
 
     /// Runs up to `limit` instructions from [`PpcState::pc`]. Returns why it
@@ -224,6 +238,16 @@ impl<'a> Ppc<'a> {
                 } else {
                     Stop::Limit
                 };
+            }
+            #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
+            if let Some((count, stop)) = self.run_native(bus, limit - done, &mut owed) {
+                done += u64::from(count);
+                match stop {
+                    Some(stop) => break stop,
+                    None if count != 0 => continue,
+                    // It is the interpreter's turn, if only for this block.
+                    None => {}
+                }
             }
             let slot = match self.cache.get(bus, pc, &self.stubs) {
                 Ok(slot) => slot,
@@ -251,7 +275,7 @@ impl<'a> Ppc<'a> {
             self.cache.ran(count);
             match end {
                 End::Next => {}
-                End::Flush => self.cache.flush(),
+                End::Flush => self.flush_cache(),
                 End::Stop(stop) => break stop,
             }
         };
@@ -278,7 +302,7 @@ impl<'a> Ppc<'a> {
             self.state.execute(bus, op, insn)?;
         }
         if op == Op::Icbi {
-            self.cache.flush();
+            self.flush_cache();
         }
         self.cache.ran(1);
         Ok(())
@@ -311,7 +335,7 @@ fn enabled(fpscr: u32) -> u32 {
 /// executed without those first.
 #[cold]
 #[inline(never)]
-fn slow_trapping<B: Bus>(
+pub(crate) fn slow_trapping<B: Bus>(
     state: &mut PpcState,
     bus: &mut B,
     op: Op,

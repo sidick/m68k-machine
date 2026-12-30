@@ -37,7 +37,7 @@ m68k = { workspace = true }
 m68k-vp = { path = "../m68k-vp", features = ["jit"] }
 
 # The PowerPC beside it (`--ppc-rom`, docs/ppc-vp.md).
-ppc-vp = { path = "../ppc-vp" }
+ppc-vp = { path = "../ppc-vp", features = ["jit"] }
 
 # clap over hand-rolling: this binary has seven flags including a couple
 # of optional paths and numeric limits with defaults, which is exactly the

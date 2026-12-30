@@ -13,7 +13,7 @@ pub(crate) const BO_NO_CTR: usize = 0b00100;
 pub(crate) const BO_CTR_ZERO: usize = 0b00010;
 
 /// Special-purpose register numbers a user-mode program has here.
-const SPR_XER: u32 = 1;
+pub(crate) const SPR_XER: u32 = 1;
 pub(crate) const SPR_LR: u32 = 8;
 pub(crate) const SPR_CTR: u32 = 9;
 /// The time base's halves, by `mftb`'s numbers. `mfspr` has them too: the

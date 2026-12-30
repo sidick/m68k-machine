@@ -10,6 +10,9 @@ use ppc_vp::cache::MAX_OPS;
 use ppc_vp::{decode, BlockCache, BlockSlot, Insn, IrInstr, Op, Ppc, PpcState, Stop};
 use volamos_ppc as reference;
 
+mod native;
+use native::Native;
+
 const CODE: u32 = 0x1_0000;
 const CODE_WORDS: usize = 96;
 const DATA_SIZE: usize = 0x1000;
@@ -55,7 +58,7 @@ impl Memory {
 }
 
 macro_rules! bus {
-    ($of:path) => {
+    ($of:path $(, $more:item)*) => {
         impl $of for Memory {
             fn fetch(&mut self, addr: u32) -> Option<u32> {
                 self.fetch(addr)
@@ -81,10 +84,20 @@ macro_rules! bus {
             fn time_base(&mut self) -> u64 {
                 self.time_base()
             }
+            $($more)*
         }
     };
 }
-bus!(ppc_vp::Bus);
+bus!(
+    ppc_vp::Bus,
+    /// Not all of the pages, and some only to read, so that native code has to ask here too.
+    fn lend_page(&mut self, addr: u32) -> Option<ppc_vp::HostPage> {
+        let there = addr >> 16 != NOWHERE && addr >> 12 & 7 != 3;
+        let data = std::ptr::NonNull::new(self.data.as_mut_ptr())?;
+        // SAFETY: a page of data, which stays where it is for as long as the memory does.
+        there.then(|| unsafe { ppc_vp::HostPage::new(data, addr >> 12 & 7 != 5) })
+    }
+);
 bus!(reference::Bus);
 
 struct Random(u64);
@@ -339,6 +352,7 @@ fn random_programs_run_as_on_volamos_ppc() {
         vec![IrInstr::EMPTY; 8 * MAX_OPS],
     );
     let mut executed = 0;
+    let (mut native, mut natively) = (Native::new(), 0);
     let mut stops = BTreeMap::new();
     for number in 0..3000 * setting("PPC_FUZZ", 1) {
         let code = programs.code(&mut random);
@@ -349,6 +363,7 @@ fn random_programs_run_as_on_volamos_ppc() {
         };
         let mut memory_there = memory.clone();
         let mut ours = Ppc::new(BlockCache::new(&mut slots, &mut ops));
+        native.give(&mut ours, random.below(3) as u8);
         let mut theirs = reference::Ppc::default();
         // Functions of the caller's, somewhere among the code.
         if random.one_in(4) {
@@ -383,8 +398,10 @@ fn random_programs_run_as_on_volamos_ppc() {
                 *stops.entry(kind).or_insert(0) += 1;
             }
         }
+        natively += Native::ran(&ours);
     }
-    println!("{executed} instructions, {stops:?}");
+    println!("{executed} instructions, {natively} by native code, {stops:?}");
+    assert!(natively > executed / 4);
     // Or it has shown little.
     assert!(executed > 1_000_000, "{executed}");
     for stop in [
@@ -417,6 +434,7 @@ fn blocks_stop_where_single_steps_do() {
     let mut random = Random(0xD1B5_4A32_D192_ED03 ^ setting("PPC_SEED", 0) << 1);
     let mut stops = BTreeMap::new();
     let mut executed = 0;
+    let (mut native, mut natively) = (Native::new(), 0);
     for number in 0..1000 * setting("PPC_FUZZ", 1) {
         let mut memory = Memory {
             code: programs.code(&mut random),
@@ -433,6 +451,7 @@ fn blocks_stop_where_single_steps_do() {
         let [mut blocks, mut steps] = storage
             .each_mut()
             .map(|(slots, ops)| Ppc::new(BlockCache::new(slots, ops)));
+        native.give(&mut blocks, random.below(3) as u8);
         for _ in 0..30 {
             randomize(&mut random, &mut blocks.state);
             steps.state = blocks.state.clone();
@@ -468,8 +487,10 @@ fn blocks_stop_where_single_steps_do() {
             let kind = kind.split(['(', ' ']).next().unwrap().to_owned();
             *stops.entry(kind).or_insert(0) += 1;
         }
+        natively += Native::ran(&blocks);
     }
-    println!("{executed} instructions, {stops:?}");
+    println!("{executed} instructions, {natively} by native code, {stops:?}");
+    assert!(natively > executed / 4);
     for stop in ["Limit", "NoFloat", "FloatException"] {
         assert!(stops.contains_key(stop), "no {stop} in {stops:?}");
     }
