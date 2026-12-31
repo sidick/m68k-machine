@@ -22,7 +22,7 @@ case "$DISK" in
     *) echo "error: no DISK=$DISK" >&2; exit 1 ;;
 esac
 case "$CASE $FIRMWARE" in
-    "beside uefi") BOOT=3 AMIGA=4 ;;
+    "beside uefi") BOOT=3 AMIGA=5 ;; # the other system has 1, 2 and 4
     "gpt uefi" | "gpt bios") BOOT=2 AMIGA=3 ;;
     "mbr uefi" | "mbr bios") BOOT=1 AMIGA=2 ;;
     *) echo "error: no CASE=$CASE with FIRMWARE=$FIRMWARE" >&2; exit 1 ;;
@@ -107,7 +107,7 @@ mformat -i "$TMP/files.img" -F ::
 mcopy -s -i "$TMP/files.img" "$LINUX/vmlinuz" "$LINUX/initrd" "$LINUX/grubx64.efi" "$LINUX/grubmods" ::/
 # Commands in Linux, from standard input. It is started by QEMU, or by what is on the disk.
 linux() { # by what (qemu, disk), log
-    { echo 'sudo() { "$@"; }; set -ex'; echo "DISK=$NAME STICK=$STICK_NAME BOOT=$NAME$P$BOOT AMIGA=$NAME$P$AMIGA PART=$BOOT P=$NAME$P"; cat; } >"$TMP/job"
+    { echo 'sudo() { "$@"; }; set -ex'; echo "DISK=$NAME STICK=$STICK_NAME BOOT=$NAME$P$BOOT AMIGA=$NAME$P$AMIGA PART=$BOOT AMIGA_PART=$AMIGA P=$NAME$P"; cat; } >"$TMP/job"
     python3 -I -c 'import sys; data = open(sys.argv[1], "rb").read(); open(sys.argv[2], "wb").write(data.ljust(1 << 20, b"\0"))' "$TMP/job" "$TMP/job.img"
     local how=(-drive "file=$TMP/job.img,if=none,id=job,format=raw" -device virtio-blk-pci,drive=job
         -drive "file=$TMP/files.img,if=none,id=files,format=raw" -device virtio-blk-pci,drive=files)
@@ -115,7 +115,7 @@ linux() { # by what (qemu, disk), log
     machine uefi "$2" "${stick[@]}" "${how[@]}"
     local end=$((SECONDS + ${TIMEOUT:-300}))
     while kill -0 "$QPID" 2>/dev/null; do
-        [ $SECONDS -lt $end ] || fail "Linux did not end: $2"
+        [ $SECONDS -lt $end ] || { stop; fail "Linux did not end: $2"; } # mostly in a subshell, whose QPID the trap does not know
         sleep 1
     done
     QPID=
@@ -136,11 +136,12 @@ f = open(sys.argv[1], "rb"); f.seek(int(sys.argv[2])); sys.exit(sys.argv[3].enco
 # ---- the work ----
 if [ "$CASE" = beside ]; then
     linux qemu 0-other-system <<'END'
-sgdisk -n 1:0:+200M -t 1:EF00 -c 1:ESP -n 2:0:+1G -t 2:8300 -c 2:Linux $DISK
+sgdisk -n 1:0:+200M -t 1:EF00 -c 1:ESP -n 2:0:+1G -t 2:8300 -c 2:Linux -n 4:0:+64M -t 4:8300 -c 4:Data $DISK
 partx -u $DISK || true
 sleep 2
 mkfs.fat -F 32 -n ESP ${P}1
 mkfs.ext4 -q -L linux ${P}2
+mkfs.ext4 -q -L data ${P}4
 mkdir -p /mnt/f /mnt/e /mnt/l
 mount /dev/vdb /mnt/f; mount ${P}1 /mnt/e; mount ${P}2 /mnt/l
 mkdir -p /mnt/e/EFI/other /mnt/e/grub/x86_64-efi
@@ -164,10 +165,13 @@ umount /mnt/e /mnt/l
 efibootmgr -c -d $DISK -p 1 -L Linux -l '\EFI\other\grubx64.efi'
 END
     {
-        echo 'grep from=disk /proc/cmdline; cd /tmp'
+        # As on a computer that is in use: the system's disk is, and the desktop has opened the stick.
+        echo 'grep from=disk /proc/cmdline; cd /tmp; mkdir -p /mnt/root /mnt/desktop; mount ${P}2 /mnt/root; mount $STICK /mnt/desktop'
         from_doc gpt-beside
         echo 'sleep 2; sgdisk -p $DISK; ls -l $BOOT $AMIGA'
+        from_doc close-stick
         from_doc files
+        echo '[ $? = 0 ]; umount /mnt/root'
         from_doc menu
         echo 'efibootmgr'
         echo 'case $(efibootmgr | sed -n "s/^BootOrder: //p") in "$ORDER,$NEW") ;; *) exit 1 ;; esac'
@@ -178,7 +182,7 @@ END
         echo 'umount /mnt/e; efibootmgr --bootnext $NEW'
     } | linux disk 1-by-hand
 else
-    { from_doc "$CASE-whole"; echo 'sleep 2; sfdisk -d $DISK; ls -l $BOOT $AMIGA'; from_doc files; } | linux qemu 1-by-hand
+    { from_doc "$CASE-whole"; echo 'sleep 2; sfdisk -d $DISK; ls -l $BOOT $AMIGA'; from_doc files; echo '[ $? = 0 ]'; } | linux qemu 1-by-hand
     if [ "$FIRMWARE" = bios ]; then # by the same program, but on the image
         commands="$(from_doc bios)"
         grep -q "/v12.12.0/" "$DOC" && grep -q "^VERSION=12.12.0 " scripts/build-usb-image.sh || fail "the document has another Limine than the stick"
@@ -210,7 +214,7 @@ if [ "$CASE" = beside ]; then
     grep -a "BdsDxe: starting" "$LOG" | tr -d '\r' | cut -c1-80
     grep -qa 'BdsDxe: starting .*"m68k Machine"' "$LOG" || fail "that was not the line in the firmware's menu"
     CHECK='grep from=$FROM /proc/cmdline
-mkdir -p /mnt/e /mnt/l; fsck.ext4 -fn ${P}2; fsck.fat -n ${P}1; sgdisk -v $DISK
+mkdir -p /mnt/e /mnt/l; fsck.ext4 -fn ${P}2; fsck.ext4 -fn ${P}4; fsck.fat -n ${P}1; sgdisk -v $DISK
 mount -o ro ${P}2 /mnt/l; mount ${P}1 /mnt/e
 (cd /mnt/l; sha256sum -c sums); (cd /mnt/e; sha256sum -c /mnt/l/esp-sums >/tmp/esp; tail -1 /tmp/esp; find .  -maxdepth 2)'
     { echo FROM=disk; echo "$CHECK"; echo 'sed -i s/default=0/default=1/ /mnt/e/grub/grub.cfg; umount /mnt/e /mnt/l'; } | linux disk 3-other-system-again
@@ -223,8 +227,8 @@ if [ "$CASE" = beside ]; then
         echo FROM=qemu; echo "$CHECK"; echo 'umount /mnt/e /mnt/l'
         echo 'NUMBER=$(efibootmgr | sed -n "s/^Boot\([0-9A-F]*\).*m68k Machine.*/\1/p"); [ -n "$NUMBER" ]'
         from_doc away
-        echo 'efibootmgr; ! efibootmgr | grep "m68k Machine"; sgdisk -v $DISK; sgdisk -p $DISK; [ $(sgdisk -p $DISK | grep -c "^  *[0-9]") = 2 ]'
-        echo 'fsck.ext4 -fn ${P}2; fsck.fat -n ${P}1'
+        echo 'efibootmgr; ! efibootmgr | grep "m68k Machine"; sgdisk -v $DISK; sgdisk -p $DISK; [ $(sgdisk -p $DISK | grep -c "^  *[0-9]") = 3 ]'
+        echo 'fsck.ext4 -fn ${P}2; fsck.ext4 -fn ${P}4; fsck.fat -n ${P}1'
     } | linux qemu 5-other-system-at-the-end
 fi
 echo "ALL PASS: $CASE, $DISK, $FIRMWARE: set up as docs/install-by-hand.md says, and the Amiga starts from it without the stick"

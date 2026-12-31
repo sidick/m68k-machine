@@ -21,6 +21,8 @@ Two partitions, on a disk with a GPT or an MBR, in any place on it:
 Everything on the stick's first partition goes to the boot partition. The board looks for `KICKSTART.ROM`, `DRIVERS.ROM` and `M68K.CFG` at the
 top of the partition that it was started from, so with one of its own nothing is changed in the other system's.
 
+**The disk needs sectors of 512 bytes**, as AmiPart knows no others: `LOG-SEC` below. Most NVMe disks can be set to either size, which erases them.
+
 **Secure Boot has to be off**, as the files are not signed. Look first whether the other system minds: with Windows and BitLocker have
 the recovery key at hand, as Windows may ask for it after such a change.
 
@@ -30,7 +32,7 @@ As it is on the computer, or from a live system on a stick of its own. It needs 
 and `efibootmgr` for the menu. Find the names of the disks:
 
 ```sh
-lsblk -o NAME,SIZE,TYPE,FSTYPE,PARTLABEL,LABEL,MODEL
+lsblk -o NAME,SIZE,LOG-SEC,TYPE,FSTYPE,PARTLABEL,LABEL,MODEL
 ```
 
 The commands below use these. **Look twice at `DISK`.** The partitions of `/dev/sda` are `/dev/sda1` and so on, those of `/dev/nvme0n1` are
@@ -51,9 +53,11 @@ free space and leaves the others as they are. The first line saves the table, to
 sudo sgdisk --backup=gpt-before.bin $DISK
 sudo sgdisk -n 0:0:+300M -t 0:0700 -c 0:M68KHD $DISK
 sudo sgdisk -n 0:0:+8G -t 0:3F82EEBC-87C9-4097-8165-89D6540557C0 -c 0:Amiga $DISK
+sudo partx -u $DISK
 ```
 
-`+8G` is the size of the Amiga's drive. `0` in place of `+8G` takes all of that free space.
+`+8G` is the size of the Amiga's drive. `0` in place of `+8G` takes all of that free space. On a Linux that runs from this disk `sgdisk` warns that "the kernel is still using
+the old partition table"; the last line sets that right.
 
 ### 1b. A disk of its own, with a GPT
 
@@ -65,6 +69,7 @@ sudo sgdisk --zap-all $DISK
 sudo sgdisk -n 1:0:+1M -t 1:EF02 -c 1:BIOS $DISK
 sudo sgdisk -n 2:0:+300M -t 2:EF00 -c 2:M68KHD $DISK
 sudo sgdisk -n 3:0:0 -t 3:3F82EEBC-87C9-4097-8165-89D6540557C0 -c 3:Amiga $DISK
+sudo partx -u $DISK
 ```
 
 ### 1c. A disk of its own, with an MBR
@@ -79,26 +84,43 @@ printf 'label: dos\nstart=2048, size=300M, type=c, bootable\ntype=76\n' | sudo s
 
 ### 2. The files
 
-Look with `lsblk` again which partitions are the new ones, by size and name:
+Look with `lsblk` again which partitions are the new ones, by size and name. **Their numbers need not follow each other**: they are the lowest that were free. If they are not in the list, stop here.
 
 ```sh
-BOOT=/dev/nvme0n1p5     # the new one of 300 MB
-AMIGA=/dev/nvme0n1p6    # the new one behind it
+BOOT=/dev/nvme0n1p5     # M68KHD, the new one of 300 MB
+AMIGA=/dev/nvme0n1p6    # Amiga, the other new one
+```
+
+If the desktop has opened the stick by itself, close it there, or:
+
+<!-- test: close-stick -->
+```sh
+sudo umount $STICK
 ```
 
 <!-- test: files -->
 ```sh
-sudo mkfs.fat -F 32 -n M68KHD $BOOT
-sudo dd if=/dev/zero of=$AMIGA bs=1M count=16 conv=fsync
-sudo mkdir -p /mnt/stick /mnt/m68khd
-sudo mount -o ro $STICK /mnt/stick
-sudo mount $BOOT /mnt/m68khd
-sudo cp -r /mnt/stick/. /mnt/m68khd/
-sudo umount /mnt/m68khd /mnt/stick
+test -b $AMIGA &&
+sudo mkfs.fat -F 32 -n M68KHD $BOOT &&
+sudo dd if=/dev/zero of=$AMIGA bs=1M count=16 conv=fsync &&
+sudo mkdir -p /mnt/stick /mnt/m68khd &&
+sudo mount -o ro $STICK /mnt/stick &&
+sudo mount $BOOT /mnt/m68khd &&
+sudo cp -r /mnt/stick/. /mnt/m68khd/ &&
+sudo umount /mnt/m68khd /mnt/stick &&
+echo "The files are there"
 ```
 
-The line with `dd` makes sure that no Amiga disk that was in that place before comes back. If `AMIGA.ISO` on the stick is too big for the partition, leave it out: once there
-is a `KICKSTART.ROM`, only a start from the CD needs it.
+It stops at the first thing that goes wrong, and says the last line only if all went well.
+
+The line with `dd` makes sure that no Amiga disk that was in that place before comes back.
+
+With an `AMIGA.ISO` on the stick there are two ways:
+
+- **Leave it on the stick only**, which is the smaller one: `sudo rsync -r --exclude=AMIGA.ISO /mnt/stick/ /mnt/m68khd/` in place of `cp` (not tried). The new partition then needs a `KICKSTART.ROM`. To install from the CD, start the
+  computer from the *stick*: the board looks for the image only where it was started from.
+- **Copy it too**, to a boot partition with room for it. After AmigaOS is installed put `iso = no` into the `M68K.CFG` *on the new partition*, or the computer starts from the CD each time. From
+  Linux or Windows, as the Amiga does not show a partition of type `EF00` (below).
 
 ### 3a. A line in the computer's boot menu (UEFI)
 
@@ -171,8 +193,16 @@ bcdedit /set {IDENTIFIER} path \EFI\BOOT\BOOTX64.EFI
 
 ## The Amiga's drive
 
-Start the computer from the new partition, with the stick still in it: the Amiga's drive is empty, so the live Workbench or the CD
-comes from the stick. The drive is then `nvmevd.device` 0, `usbscsivd.device` 0, or with SATA the unit after its disk's; the table is in `virtual-drives.md`. Partition it there with HDToolBox
+Start the computer from the new partition, with the stick still in it: the Amiga's drive is empty, so the live Workbench comes from the stick. For an `AMIGA.ISO` see step 2. The drive's
+device and unit follow from the disk's (`virtual-drives.md`):
+
+| Disk | The Amiga's drive |
+|---|---|
+| NVMe | `nvmevd.device`, disk × 10: 0 for the first disk, 10 for the second |
+| SATA | `sata.device`, the unit after its disk's: 1 for the first disk |
+| USB | `usbscsivd.device`, disk × 10. **The stick is a USB disk too, and mostly the first: its own Workbench is then unit 0, and the new drive 10** |
+
+**Look at the size before you save anything**: it has to be the one that you gave the Amiga's partition. Partition it with HDToolBox
 or AmiPart, and install AmigaOS from its CD (`usb-image.md`), or copy the live Workbench: `Copy SYS: Workbench: ALL CLONE`. From then on it starts without the stick.
 
 **Beside another system, take care in HDToolBox and AmiPart:**
@@ -186,16 +216,19 @@ or AmiPart, and install AmigaOS from its CD (`usb-image.md`), or copy the live W
 
 ## Taking it away again
 
-**The Amiga's files are lost.** `efibootmgr` shows the line's number, and `PART` is the boot partition as in 3a, with the Amiga's right behind it. Look with `lsblk` that they are still those.
+**The Amiga's files are lost.** `efibootmgr` shows the line's number, and `sudo sgdisk -p $DISK` those of the partitions, by name.
+**Any other number deletes a partition of the other system.**
 
 ```sh
 NUMBER=0007             # of the line "m68k Machine"
+PART=5                  # of M68KHD
+AMIGA_PART=6            # of Amiga
 ```
 
 <!-- test: away -->
 ```sh
 sudo efibootmgr --delete-bootnum --bootnum $NUMBER
-sudo sgdisk -d $PART -d $((PART + 1)) $DISK
+sudo sgdisk -d $PART -d $AMIGA_PART $DISK
 ```
 
 Take the lines out of GRUB's menu too, if they are there.
@@ -211,7 +244,7 @@ its drive is there and empty, the test partitions it and copies Workbench there;
 | A disk of its own, GPT | NVMe | NVMe, SATA |
 | A disk of its own, MBR | NVMe | SATA |
 
-Beside Linux it starts from the firmware's menu and from GRUB's. The Linux starts by itself as before, also after the Amiga has written to the disk; its file systems and the partition table have no errors, and its
+Beside Linux the disk was in use, the partition numbers had a gap, and the stick was already mounted. It starts from the firmware's menu and from GRUB's. The Linux starts by itself as before, also after the Amiga has written to the disk; its file systems and the partition table have no errors, and its
 files are the same by checksum. At the end the last section takes it all away.
 
 In that test `sudo` does nothing, being root already; `limine` ran on the disk's image; and GRUB's lines go into its `grub.cfg` directly. Not tried: Windows, `update-grub`, Limine's `make`, USB disks, ARM,
