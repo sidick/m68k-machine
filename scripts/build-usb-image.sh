@@ -137,5 +137,36 @@ put LICENSE-APACHE LICENSES/LICENSE-APACHE.TXT
 put "$LIMINE_DIR/LICENSE" LICENSES/LIMINE.TXT
 put "$LIMINE_DIR/3RDPARTY.md" LICENSES/LIMINE-3RDPARTY.TXT
 "$LIMINE_DIR/limine" bios-install "$OUT" 2>"$TMP/install.log" || { cat "$TMP/install.log" >&2; exit 1; }
+
+# For a stick with a live Workbench: the start of an empty disk that its installer writes (docs/install-to-disk.md). MBR,
+# Limine for a BIOS, and an empty FAT32 partition up to 256 MB, of which only the beginning is not zero.
+if [ -z "${PARTS:-}" ]; then
+    BOOT="$TMP/BOOT.IMG"
+    python3 -I - "$BOOT" <<'END'
+import os, struct, sys
+with open(sys.argv[1], "wb") as f:
+    f.truncate(256 << 20)
+    f.seek(440)
+    f.write(os.urandom(4))
+    f.seek(446)
+    f.write(struct.pack("<B3sB3sII", 0x80, b"\xfe\xff\xff", 0x0C, b"\xfe\xff\xff", 2048, (255 << 11)))
+    f.seek(510)
+    f.write(b"\x55\xaa")
+END
+    mformat -i "$BOOT@@1M" -F -v M68KHD -T $((255 * 2048)) -h 255 -s 63 ::
+    "$LIMINE_DIR/limine" bios-install "$BOOT" 2>"$TMP/install.log" || { cat "$TMP/install.log" >&2; exit 1; }
+    python3 -I - "$BOOT" <<'END'
+import struct, sys
+with open(sys.argv[1], "r+b") as f:
+    data = f.read()
+    boot = data[1 << 20:]
+    reserved, fats, size = struct.unpack_from("<HB", boot, 14) + struct.unpack_from("<I", boot, 36)
+    end = (1 << 20) + ((reserved + fats * size + boot[13]) << 9)  # the root directory is the first cluster
+    assert boot[82:87] == b"FAT32" and not any(data[end:]), "not an empty FAT32"
+    f.truncate(end)
+END
+    mmd -i "$FAT" ::/INSTALL
+    put "$BOOT" INSTALL/BOOT.IMG
+fi
 echo "==> $OUT"
 [ "$IMG" = target/usb/m68k-machine-usb.img ] || echo "    has files of yours: do not give it to anyone"

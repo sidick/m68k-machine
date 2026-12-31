@@ -1,0 +1,96 @@
+; Prepares an empty disk of the computer (docs/install-to-disk.md): a boot partition with the files that start the machine
+; without this stick, and an empty virtual drive for the Amiga, which the user partitions. The questions are here, the
+; work is in DiskWork.rexx.
+
+(set @app-name "m68k Machine")
+(set #work "SYS:Rexxc/RX SYS:Install/DiskWork.rexx ")
+
+; Runs one of its parts, and ends here if that says anything but OK.
+(procedure P_WORK #part #more
+  (
+    ; Also when only pretending: the script ends before anything that writes to a disk.
+    (run (cat #work #part " " #more) (prompt "") (help "") (safe))
+    (set #result (getenv "M68KI_Result"))
+    ; With its name, so that this is not the answer of the part before.
+    (if (<> #result (cat "OK " #part))
+      (abort "\nIt did not work:\n\n" #result "\n\nSYS:Install/Log has what was done.")
+    )
+  )
+)
+
+(welcome "This prepares an empty disk of this computer: a partition that starts the Amiga without the stick, and an "
+         "empty drive for the Amiga, which you then partition as you like.\n\n")
+(working "Looking at the disks. This can take a while.")
+(P_WORK "SCAN" "")
+
+(set #count (getenv "M68KI_Count"))
+(if (= #count "0")
+  (exit "\nThere is no empty disk here.\n\nDisks that are not empty, too small, or cannot be used: "
+        (getenv "M68KI_Others")
+        "\n\nThis does not touch a disk with a partition table (MBR, GPT or an Amiga's) or a file system on it. "
+        "If one may go, erase it yourself first: AmiPart, in this drawer, can." (quiet))
+)
+
+(set #disk
+  (askchoice
+    (prompt "Which disk is the Amiga to be on? These are empty:")
+    (help "Only disks without any partition table and without a FAT file system are here. "
+          "A disk that a system uses as a whole, without partitions, as Linux can, looks empty too: "
+          "do not choose one of those.\n\nNot shown, as they are not empty, too small, or have sectors that are not 512 bytes: "
+          (getenv "M68KI_Others"))
+    (choices (getenv "M68KI_Disk0") (getenv "M68KI_Disk1") (getenv "M68KI_Disk2") (getenv "M68KI_Disk3")
+             (getenv "M68KI_Disk4") (getenv "M68KI_Disk5") (getenv "M68KI_Disk6") (getenv "M68KI_Disk7"))
+    (default 0)
+  )
+)
+(set #name (getenv (cat "M68KI_Disk" #disk)))
+(set #unit (getenv (cat "M68KI_Dev" #disk)))
+; Whole gigabytes behind the 256 MB for the boot files. The driver's size is rounded, so not to the last one.
+(set #most (/ (- (getenv (cat "M68KI_Size" #disk)) 260) 1024))
+
+(set #size "REST")
+(set #shown "all the rest of the disk")
+(if (> #most 0)
+  (if (= 1 (askchoice
+        (prompt "\nHow much of the disk is for the Amiga?\n\n" #name)
+        (help "The first 256 MB are for the files that start the computer. The Amiga has the rest, or as much of it as "
+              "you say. What is left over stays free, without a partition.")
+        (choices "All the rest of the disk" "A size of my own")
+        (default 0)))
+    (
+      (set #gb
+        (asknumber
+          (prompt "How many gigabytes are for the Amiga? 1 to " #most ".")
+          (help "This is the size of the whole Amiga drive. You divide it into partitions yourself, later.")
+          (range 1 #most)
+          (default #most)))
+      (set #size (* #gb 1024))
+      (set #shown (cat #gb " GB"))
+    )
+  )
+)
+
+(if (= 0 (askbool
+      (prompt "\nThis disk will be prepared:\n\n" #name "\n\nwith an Amiga drive of " #shown ".\n\n"
+              "Whatever is on this disk is lost. Is it the right one?")
+      (help "This is the last question before the disk is written to.")
+      (choices "Yes, use it" "No")
+      (default 0)))
+  (exit "Nothing was changed." (quiet))
+)
+(if @pretend
+  (exit "\nThis is where the disk would have been written to. As you only pretend to install, nothing was changed." (quiet))
+)
+(working "Writing the boot partition.")
+(P_WORK "PREPARE" (cat #unit " " #size))
+(if (askbool
+      (prompt "\nThe disk is ready. After a restart its Amiga drive is\n\n" (getenv "M68KI_Drive")
+              "\n\nand empty. Partition it with AmiPart, in this drawer, or HDToolBox, restart again, and format the partitions."
+              "\n\nRestart the Amiga now?")
+      (help "The disk's driver looks for its partitions only when the Amiga starts. Leave the stick in until AmigaOS "
+            "is on the new drive.")
+      (choices "Restart" "Later")
+      (default 1))
+  (run "C:Reboot" (prompt "") (help "") (safe))
+)
+(exit (quiet))
