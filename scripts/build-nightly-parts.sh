@@ -18,10 +18,15 @@ TAG="${1:?which release, such as image-parts-1}" TREE="${2:-nondistribution/aros
 PY="${AMIBAKE_PY:-$HOME/src/amibake/.venv/bin/python}"
 [ -d "$TREE" ] || { echo "error: AROS tree $TREE not found" >&2; exit 1; }
 # The copy that the tests were run with: its author replaces the file of the beta, so it may not be there to fetch any more.
+# These sums are of the two files in the archive that scripts/fetch-amipart.sh names, and change with it.
+AMIPART_SUMS="5e451a685750522cfb28be39a451d99e8bcd780b795864ea6c3bf5fa3cf87023  AmiPart
+732b14c89fb663b54bed6e945baa9ea196a90f2c62a435e0d79582dab2c00eaf  AmiPart.info"
 AMIPART="${AMIPART:-nondistribution/amipart}"
 for f in AmiPart AmiPart.info LICENSES.txt PROVENANCE.txt; do
     [ -s "$AMIPART/$f" ] || { echo "error: $AMIPART/$f not found; scripts/fetch-amipart.sh" >&2; exit 1; }
 done
+(cd "$AMIPART" && shasum -a 256 -c - >/dev/null 2>&1 <<<"$AMIPART_SUMS") ||
+    { echo "error: $AMIPART has another AmiPart than the one that was tried" >&2; exit 1; }
 PARTS="$PWD/target/parts"
 rm -rf "$PARTS"
 mkdir -p "$PARTS/drivers-source"

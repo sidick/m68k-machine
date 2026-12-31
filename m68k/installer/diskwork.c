@@ -482,9 +482,10 @@ static void find_empty(void)
             kind = kind_of(&d, why, sizeof(why));
             /* sata.device and virtioblk.device count the drive in a partition as one more disk, after its own and
                with the same name. An empty one is not an empty disk. What is not known of the one before counts
-               against this one: rather a disk too few than a partition taken for a disk. */
-            inside = !d.driver->drives && parted && (!before.model[0] || !strcmp(d.model, before.model)) &&
-                (!before.mb || d.mb < before.mb);
+               against this one: rather a disk too few than a partition taken for a disk. But one without a size
+               has no partitions. */
+            inside = !d.driver->drives && parted && d.mb < before.mb &&
+                (!before.model[0] || !strcmp(d.model, before.model));
             format(line, sizeof(line), "DISK: %s unit %lu: %s, %lu MB: %s%s", d.driver->name, unit, d.model, d.mb, why,
                 inside ? " (in a partition of the one before)" : "");
             note(line);

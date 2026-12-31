@@ -22,6 +22,8 @@ of this repository called TAG:
 
 `vm/nightly-parts.txt` names that release and has the sums. `scripts/fetch-nightly-parts.sh` takes nothing else.
 
+AmiPart is taken from `nondistribution/amipart`, by checksum: the copy that `scripts/test-install.sh` was run with.
+
 To change a part: build with the next TAG, publish it, and then commit the new `vm/nightly-parts.txt`:
 
 ```sh
