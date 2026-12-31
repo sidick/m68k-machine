@@ -11,7 +11,7 @@
 # NAME=virtioblk.device: both disks are virtio-blk ones, each a PCI function of its own.
 #
 # Needs what test-q35-boot-module.sh needs, and AmiPart and pfs3aio in nondistribution/amipart/
-# (https://github.com/ChuckyGang/AmiPart, release 1.0). Run by hand. ARCH=aarch64 needs
+# (scripts/fetch-amipart.sh has the first; passed with its 1.0 and 1.1 Beta1). Run by hand. ARCH=aarch64 needs
 # DRIVER=, a sata.device with https://github.com/AmigaPorts/sata.device/pull/2.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."

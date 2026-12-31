@@ -91,6 +91,11 @@ something goes wrong, `jit = off` in `M68K.CFG` leaves all to the interpreter. `
 computer. The serial log gets a line now and then, with `NONE WRONG` or with how many were and where the first is. If the computer does not let such code run, there is a line that
 says why, and the Amiga runs without. With the backup core (`m68k-rs`) there is none.
 
+## Starting without the stick
+
+A stick of your own with the live Workbench can have an installer that prepares an empty disk of the computer: `install-to-disk.md`.
+The public image, which has AROS, does not have it yet.
+
 ## Installing AmigaOS from the CD
 
 Done once from end to end (2026-12-26): the public image, the AmigaOS 3.2 CD as `AMIGA.ISO`, a blank 4 GB NVMe
