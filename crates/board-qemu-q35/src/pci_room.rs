@@ -6,7 +6,8 @@
 //! space, from the DXE Services of the PI specification, says what is memory-mapped I/O
 //! that nobody has taken, though not whose.
 
-use crate::pci::{acpi_rsdp, ecam_region, UefiPhys};
+use crate::pci::{acpi_rsdp, UefiPhys};
+use alloc::vec::Vec;
 use core::ffi::c_void;
 use machine_core::pci_ecam::MemWindow;
 use uefi::table::cfg::ConfigTableEntry;
@@ -57,11 +58,16 @@ pub fn unused_window() -> Option<MemWindow> {
     let rsdp = acpi_rsdp()?;
     // Config space, too, may be in firmware's map as nobody's. The guest must not reach it past
     // the bridge, which hides functions.
-    let ecam = ecam_region()?;
-    let ecam = MemWindow {
-        base: ecam.base,
-        len: ecam.len(),
-    };
+    let mut holes = Vec::new();
+    machine_core::acpi::find_config_space(&UefiPhys, rsdp, |ecam| {
+        holes.push(MemWindow {
+            base: ecam.base,
+            len: ecam.len(),
+        });
+    });
+    if cfg!(target_arch = "x86_64") {
+        holes.push(PC_FIXED);
+    }
     let services = uefi::system::with_config_table(|tables| {
         tables
             .iter()
@@ -95,11 +101,9 @@ pub fn unused_window() -> Option<MemWindow> {
                 base: first,
                 len: end.saturating_sub(first),
             };
-            let mut piece = piece.without(ecam);
-            if cfg!(target_arch = "x86_64") {
-                piece = piece.and_then(|p| p.without(PC_FIXED));
-            }
-            if let Some(piece) = piece.filter(|p| best.is_none_or(|b| p.len > b.len)) {
+            let piece = holes.iter().try_fold(piece, |p, hole| p.without(*hole));
+            if let Some(piece) = piece.filter(|p| p.len != 0 && best.is_none_or(|b| p.len > b.len))
+            {
                 best = Some(piece);
             }
         }

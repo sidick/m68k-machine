@@ -158,6 +158,18 @@ pub fn find_ecam(mem: &dyn PhysRead, rsdp: u64) -> Option<EcamRegion> {
     parse_mcfg(mem, table, length)
 }
 
+/// Every allocation of config space that `MCFG` names, of any segment, given to `found` as it is
+/// there: for what has to stay clear of all of them.
+pub fn find_config_space(mem: &dyn PhysRead, rsdp: u64, mut found: impl FnMut(EcamRegion)) {
+    if let Some((table, length)) = find_table(mem, rsdp, b"MCFG") {
+        let mut i = 0;
+        while let Some(region) = mcfg_entry_at(mem, table, length, i) {
+            found(region);
+            i += 1;
+        }
+    }
+}
+
 /// An IOMMU that the firmware's tables name: where its registers are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Iommu {
@@ -324,20 +336,29 @@ fn find_in_root(
     None
 }
 
-fn parse_mcfg(mem: &dyn PhysRead, table: u64, length: u32) -> Option<EcamRegion> {
+/// `MCFG`'s allocation number `i`, unchecked; `None` after the last, or if unreadable.
+fn mcfg_entry_at(mem: &dyn PhysRead, table: u64, length: u32, i: usize) -> Option<EcamRegion> {
     let body = (length as usize).checked_sub(SDT_HEADER + MCFG_PREAMBLE)?;
-    for i in 0..body / MCFG_ENTRY {
-        let at = table + (SDT_HEADER + MCFG_PREAMBLE + i * MCFG_ENTRY) as u64;
-        let mut e = [0u8; MCFG_ENTRY];
-        if !mem.read(at, &mut e) {
-            return None;
-        }
-        let region = EcamRegion {
-            base: le64(&e, 0)?,
-            segment: le16(&e, 8)?,
-            start_bus: e[10],
-            end_bus: e[11],
-        };
+    if i >= body / MCFG_ENTRY {
+        return None;
+    }
+    let at = table + (SDT_HEADER + MCFG_PREAMBLE + i * MCFG_ENTRY) as u64;
+    let mut e = [0u8; MCFG_ENTRY];
+    if !mem.read(at, &mut e) {
+        return None;
+    }
+    Some(EcamRegion {
+        base: le64(&e, 0)?,
+        segment: le16(&e, 8)?,
+        start_bus: e[10],
+        end_bus: e[11],
+    })
+}
+
+fn parse_mcfg(mem: &dyn PhysRead, table: u64, length: u32) -> Option<EcamRegion> {
+    let mut i = 0;
+    loop {
+        let region = mcfg_entry_at(mem, table, length, i)?;
         // Segment group 0 is the one config cycles from the bridge reach;
         // a window must be 1 MiB-aligned, non-empty and must not wrap.
         if region.segment == 0
@@ -348,8 +369,8 @@ fn parse_mcfg(mem: &dyn PhysRead, table: u64, length: u32) -> Option<EcamRegion>
         {
             return Some(region);
         }
+        i += 1;
     }
-    None
 }
 
 #[cfg(test)]
@@ -487,6 +508,25 @@ mod tests {
         let mut out = Vec::new();
         find_bridge_memory(&mem, RSDP, |base, len| out.push((base, len)));
         out
+    }
+
+    #[test]
+    fn names_every_allocation_of_config_space() {
+        let mem = world(&[
+            mcfg_entry(0xE000_0000, 0, 0, 0x7F),
+            mcfg_entry(0xD000_0000, 1, 0, 0x0F),
+            mcfg_entry(0xC000_0000, 0, 0x80, 0xFF),
+        ]);
+        let mut all = Vec::new();
+        find_config_space(&mem, RSDP, |r| all.push((r.base, r.len())));
+        assert_eq!(
+            all,
+            [
+                (0xE000_0000, 0x80 << 20),
+                (0xD000_0000, 0x10 << 20),
+                (0xC000_0000, 0x80 << 20)
+            ]
+        );
     }
 
     #[test]
