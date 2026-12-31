@@ -276,18 +276,13 @@ impl Mmu {
         let was = self.on;
         self.on = cpu.mmu_present && cpu.tc & TC_E != 0;
         (self.tc, self.urp, self.srp, self.ttr) = (cpu.tc, cpu.urp, cpu.srp, cpu.ttr);
-        self.forget_all();
-        was != self.on
-    }
-
-    fn forget_all(&mut self) {
         self.forget_data();
         self.code.fill(EMPTY);
-        // Native code forgets where it jumps to.
         #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             self.syncs += 1;
         }
+        was != self.on
     }
 
     /// The memory map is `generation`'s now, and pages lent under another go back.
@@ -999,9 +994,10 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     }
     fn reset_devices(&mut self) {
         self.out(|b| b.reset_devices());
-        // Memory may be elsewhere now, the tables included. Not every host changes its map's generation for that,
-        // and all have to go on alike, or a recording could not be replayed.
-        self.mmu.forget_all();
+        // As `see_map` does when the host's map changes. Not every host's does here, and all have to go on alike, or
+        // a recording could not be replayed. RESET leaves a 68040 as it is, so where code is stays known: a restart
+        // may need that to reach the ROM, its tables being gone.
+        self.mmu.forget_data();
     }
     fn resets_when_halted(&mut self) -> bool {
         self.bus.resets_when_halted()
@@ -1234,7 +1230,7 @@ mod tests {
 
     /// On a bus whose map keeps its generation too, as a recording machine's does.
     #[test]
-    fn a_reset_instruction_forgets_where_pages_were() {
+    fn a_reset_instruction_forgets_where_data_was_but_not_code() {
         let mut buf = std::vec![0u8; 0x8000];
         // Root, pointer and page tables, and page 1 at 0x5000, then at 0x6000.
         for (at, v) in [(0x1000, 0x1202u32), (0x1200, 0x1402), (0x1404, 0x5001)] {
@@ -1258,7 +1254,7 @@ mod tests {
         assert_eq!(t.code_addr(0x1000), Some(0x5000));
         t.reset_devices();
         assert_eq!(t.read8(0x1000), 6);
-        assert_eq!(t.code_addr(0x1000), Some(0x6000));
+        assert_eq!(t.code_addr(0x1000), Some(0x5000));
         assert!(t.mmu.fault.is_none());
     }
 }

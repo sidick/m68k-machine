@@ -773,23 +773,26 @@ impl<'a> VpCore<'a> {
     /// Work due between blocks: a pending code flush, then interrupts.
     #[inline(always)]
     pub(crate) fn boundary<B: VpBus>(&mut self, bus: &mut B) -> Option<VpExit> {
-        if self.cpu.halted {
-            if !bus.resets_when_halted() {
-                return Some(VpExit::Stopped);
-            }
-            self.cpu.reset(bus);
-        }
-        self.cpu.sync_mmu();
-        if self.cpu.flush_pending {
-            self.cpu.flush_pending = false;
-            self.flush_cache();
-            self.cache.keep = self.cpu.cacr & CACR_IE != 0;
-        }
-        if self.cpu.irq_level != 0 && self.cpu.irq_serviceable() && !self.cpu.restarting() {
-            self.cpu.service_irq(bus);
+        loop {
             if self.cpu.halted {
-                return Some(VpExit::Stopped);
+                if !bus.resets_when_halted() {
+                    return Some(VpExit::Stopped);
+                }
+                self.cpu.reset(bus);
             }
+            self.cpu.sync_mmu();
+            if self.cpu.flush_pending {
+                self.cpu.flush_pending = false;
+                self.flush_cache();
+                self.cache.keep = self.cpu.cacr & CACR_IE != 0;
+            }
+            if self.cpu.irq_level != 0 && self.cpu.irq_serviceable() && !self.cpu.restarting() {
+                self.cpu.service_irq(bus);
+                if self.cpu.halted {
+                    continue;
+                }
+            }
+            break;
         }
         if self.cpu.stopped {
             if self.cpu.supervisor() {

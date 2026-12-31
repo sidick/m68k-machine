@@ -635,6 +635,22 @@ fn a_machine_can_reset_a_halted_processor() {
         assert_eq!(core.cpu.r[0], if resets == 0 { 0 } else { 42 });
         assert_eq!(core.cpu.tc, if resets == 0 { 0x8000 } else { 0 });
     }
+    // And one that halts on its way into an interrupt: no page has a translation.
+    let mut buf = std::vec![0u8; 0x1000];
+    buf[..8].copy_from_slice(&[0, 0, 0x0F, 0, 0, 0, 0x09, 0]);
+    buf[0x900..0x906].copy_from_slice(&[0x70, 42, 0x4E, 0x72, 0x27, 0]);
+    let mut store = Storage::new();
+    let mut core = store.core();
+    core.cpu.set_mmu_present(true);
+    core.cpu.tc = 0x8000;
+    core.cpu.srp = 0x0A00;
+    core.cpu.mmu_pending = true;
+    core.cpu.set_sr(0x2000);
+    core.cpu.irq_level = 3;
+    let mut mem = Restarting(VpMemory::new(&mut buf), 1);
+    let r = core.run(&mut mem, 100, &[]);
+    assert_eq!((r.instructions, r.exit), (2, VpExit::Stopped));
+    assert_eq!((core.cpu.halted, core.cpu.r[0]), (false, 42));
 }
 
 /// The trace exception comes between RESET and what follows it.
