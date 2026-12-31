@@ -1,0 +1,10 @@
+; Prepares an empty disk of this computer: docs/install-to-disk.md in the source.
+; With the windows of AmigaOS's Installer, or where there is none, with questions as text. AROS has
+; another one in Utilities, whose windows do not fit on its screen here.
+FailAt 30
+If EXISTS SYS:System/Installer
+  SYS:System/Installer SCRIPT M68K:INSTALL/Install-to-disk APPNAME "m68k Machine" MINUSER AVERAGE DEFUSER AVERAGE NOPRETEND NOLOG
+Else
+  M68K:INSTALL/DiskWork ASK
+  Ask "Press RETURN to close this window."
+EndIf

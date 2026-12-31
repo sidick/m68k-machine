@@ -18,22 +18,23 @@ of this repository called TAG:
 | `DRIVERS-LICENSES.TXT` | What is in it, from where, and the licences. It is on the image too |
 | `drivers-source.tar` | The source of each driver, with our changes to `xhci.device` and `nvme.device`, and the build scripts. GPL, LGPL, MPL and APL ask for it |
 | `aros-disk.hdf.xz` | The AROS system disk (APL 1.1) |
+| `AmiPart`, `AmiPart.info`, `AMIPART-LICENSES.TXT` | John Hertell's partition program (MIT), for `Prepare-disk` (`install-to-disk.md`). 1.1 is a beta at an address whose file its author replaces, so CI cannot fetch it by checksum there. From `image-parts-4` on |
 
 `vm/nightly-parts.txt` names that release and has the sums. `scripts/fetch-nightly-parts.sh` takes nothing else.
 
 To change a part: build with the next TAG, publish it, and then commit the new `vm/nightly-parts.txt`:
 
 ```sh
-scripts/build-nightly-parts.sh image-parts-4
-gh release create image-parts-4 target/parts/{DRIVERS.ROM,DRIVERS-LICENSES.TXT,drivers-source.tar,aros-disk.hdf.xz,SHA256SUMS} \
-    --latest=false --title "Parts for the stick images (4)" --notes "Drivers and the AROS disk: docs/nightly-images.md"
+scripts/build-nightly-parts.sh image-parts-5
+gh release create image-parts-5 target/parts/{DRIVERS.ROM,DRIVERS-LICENSES.TXT,drivers-source.tar,aros-disk.hdf.xz,AmiPart,AmiPart.info,AMIPART-LICENSES.TXT,SHA256SUMS} \
+    --latest=false --title "Parts for the stick images (5)" --notes "Drivers, the AROS disk and AmiPart: docs/nightly-images.md"
 ```
 
 A release that is in use stays as it is: its images point to it for the source.
 
 **Later:** once every driver has a release of its own, CI can pack `DRIVERS.ROM` itself. Missing on 2026-12-26: `virtioblk.device`,
 `virtionet.device`, `realteknet.device`, `intelgigabit.device`, `ps2.resource`, and `xhci.device`, which first needs its pull request 1, and an `nvme.device` that runs on a PC. The next one
-of its author finds a clock in our device tree (`docs/timer.md`), but still needs the change to its tasks' stack for AROS (`docs/usb.md` §3).
+of its author finds a clock in our device tree (`docs/timer.md`), but still needs the changes to its tasks' stack and its DMA memory for AROS (`docs/usb.md` §3).
 
 ## Tests
 
@@ -55,3 +56,5 @@ so 18 times and mostly got away with it. The log said it each time: `[DoPkt] ...
 The newer AROS brought out two faults in the drivers, which `scripts/build-usb.sh` now repairs in both `xhci.device` and `nvme.device`
 (`docs/usb.md` §3): the place of a new task's arguments, and the Raspberry Pi's timer. The second had been there all along: **with an
 NVMe disk in the computer, the images up to then crashed at every start of AROS.** AmigaOS was not affected.
+
+A third came to light with the installer (2026-12-31): AROS's list of free memory broke now and then when the NVMe driver took more DMA memory, seen after a restart and under load. It is repaired from `image-parts-4` on (the same section).

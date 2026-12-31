@@ -28,7 +28,8 @@ for case in "$@"; do
     [ -f "$IMAGE" ] || { echo "error: $IMAGE not found; see the top of $0" >&2; exit 1; }
     # Nothing of anybody's. A Kickstart would also make the test another one.
     files="$(MTOOLS_SKIP_CHECK=1 mdir -b -i "$IMAGE@@1M" ::/)" || { echo "FAIL: $case: $IMAGE cannot be looked into" >&2; exit 1; }
-    for f in DRIVERS.ROM M68K.CFG README.TXT; do
+    files+=$'\n'"$(MTOOLS_SKIP_CHECK=1 mdir -b -i "$IMAGE@@1M" ::/INSTALL ::/LICENSES)" || { echo "FAIL: $case: no installer on $IMAGE" >&2; exit 1; }
+    for f in DRIVERS.ROM M68K.CFG README.TXT INSTALL/{BOOT.IMG,Prepare-disk,Prepare-disk.info,Install-to-disk,DiskWork,AmiPart} LICENSES/{DRIVERS,AMIPART}.TXT; do
         grep -q "/$f\$" <<<"$files" || { echo "FAIL: $case: no $f on $IMAGE" >&2; exit 1; }
     done
     if grep -i "KICKSTART.ROM\|AMIGA.ISO" <<<"$files"; then

@@ -13,6 +13,9 @@ system at https://aros.sourceforge.io/ (ROM: nightly 2026-12-26; system
 disk: of the same, Developer/ and Demos/ omitted, and 11 files whose
 names exceed FFS's 30-character limit left out). Unmodified.
 
+AmiPart, in INSTALL on the USB stick image: MIT, with a file system by others
+inside (AMIPART.TXT). https://github.com/ChuckyGang/AmiPart  Unmodified.
+
 Rust crates linked into them: MIT and/or Apache-2.0, except
 ucs2 0.3.3, which is MPL-2.0: its Source Code is available at
 https://crates.io/crates/ucs2 and https://github.com/rust-osdev/ucs2-rs.

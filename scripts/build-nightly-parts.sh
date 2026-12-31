@@ -5,6 +5,7 @@
 #   DRIVERS-LICENSES.TXT   which they are, where from, and their licences; it goes on the images
 #   drivers-source.tar     the source of each, as GPL, MPL and APL ask, changes included
 #   aros-disk.hdf.xz       the AROS system disk, from the nightly that the ROM is from too (assets/aros/PROVENANCE.md)
+#   AmiPart, AmiPart.info, AMIPART-LICENSES.TXT   as its author built it, for the installer (scripts/fetch-amipart.sh)
 #   SHA256SUMS             for vm/nightly-parts.txt
 #
 #   scripts/build-nightly-parts.sh TAG [AROS tree]
@@ -46,5 +47,10 @@ rm -r "$PARTS/drivers-source"
 # Below AmigaOS's usual 0: with a Kickstart, a disk that has AmigaOS on it goes first.
 "$PY" scripts/make-aros-image.py "$TREE" "$PARTS/aros-disk.hdf" --size-mb 512 --wanderer-stack 65536 --boot-pri -5
 xz -T0 -k "$PARTS/aros-disk.hdf"
-(cd "$PARTS" && shasum -a 256 DRIVERS.ROM DRIVERS-LICENSES.TXT drivers-source.tar aros-disk.hdf.xz >SHA256SUMS)
+OUT_DIR="$PARTS/amipart" scripts/fetch-amipart.sh
+mv "$PARTS/amipart/AmiPart" "$PARTS/amipart/AmiPart.info" "$PARTS/"
+{ head -1 "$PARTS/amipart/PROVENANCE.txt"; echo; cat "$PARTS/amipart/LICENSES.txt"; } >"$PARTS/AMIPART-LICENSES.TXT"
+rm -r "$PARTS/amipart"
+(cd "$PARTS" && shasum -a 256 DRIVERS.ROM DRIVERS-LICENSES.TXT drivers-source.tar aros-disk.hdf.xz \
+    AmiPart AmiPart.info AMIPART-LICENSES.TXT >SHA256SUMS)
 ls -l "$PARTS"

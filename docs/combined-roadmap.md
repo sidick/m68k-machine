@@ -138,8 +138,8 @@ Not yet done:
   drivers show them, several on one disk, by Emu68's convention. The drivers stay as their authors made them (owner's decision), so no write
   protection of ours. Not started: making one from the Amiga side.
 - **From the stick onto a disk of the computer** (owner's idea, 2026-12-29): runs in QEMU since 2026-12-30, `install-to-disk.md`; by hand, with a GPT or beside another system, `install-by-hand.md`. An
-  empty disk gets the boot files and an empty virtual drive for the Amiga, by Installer on the live Workbench; the user does the
-  rest (owner's decision). Open: the public image, a real computer.
+  empty disk gets the boot files and an empty virtual drive for the Amiga, by `Prepare-disk` on the stick, from AmigaOS or AROS, on the public image too (2026-12-31); the user does the
+  rest (owner's decision). Open: a real computer.
 - **An easier installation of AmigaOS** (from the first full one, 2026-12-26, `usb-image.md`). ~~The date~~: done
   2026-12-26, `clock-protocol.md`. ~~FAT sticks just appear~~: done 2026-12-26, `fat95` in `DRIVERS.ROM` (`boot-modules.md` §3). Not to
   be done: a `68040.library` of our own. AmigaOS's stays, as on every Amiga with a 68040 (owner's decision, 2026-12-26).

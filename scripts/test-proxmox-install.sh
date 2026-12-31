@@ -80,8 +80,8 @@ If EXISTS SYS:installed
   Wait 9999
 EndIf
 If EXISTS SYS:prepared
-  Install/AmiPart >SYS:info.txt DEV=${VDEV/ /:} INFO
-  Install/AmiPart >SYS:part.txt SCRIPT S:test-script FORCE
+  M68K:INSTALL/AmiPart >SYS:info.txt DEV=${VDEV/ /:} INFO
+  M68K:INSTALL/AmiPart >SYS:part.txt SCRIPT S:test-script FORCE
   Wait 5
   Copy SYS: Workbench: ALL CLONE QUIET
   Echo >Workbench:installed "\$RC"
@@ -89,14 +89,16 @@ If EXISTS SYS:prepared
   Echo >SYS:second "SECOND" "PART" "OVER"
   Wait 9999
 EndIf
-RX SYS:Install/DiskWork.rexx SCAN
+M68K:INSTALL/DiskWork SCAN
+Copy T:Install-to-disk.log SYS:install.log
 Copy ENV:M68KI_#? SYS:scan
 RX S:right.rexx scan Count=1/Dev0=sata.device 0
 If NOT EXISTS T:scan-is-right
   Echo >SYS:failed "NOT" "PREPARED"
   Wait 9999
 EndIf
-RX SYS:Install/DiskWork.rexx PREPARE sata.device 0 REST
+M68K:INSTALL/DiskWork PREPARE sata.device 0 REST
+Copy T:Install-to-disk.log SYS:install.log
 Copy ENV:M68KI_Result SYS:result.txt
 Copy ENV:M68KI_Drive SYS:drive.txt
 RX S:right.rexx prepare Result=OK PREPARE/Drive=${VDEV/ / unit }
@@ -111,7 +113,7 @@ Wait 5
 C:Reboot
 END
 } >"$TMP/startup.txt"
-scripts/patch-install-hdf.sh nondistribution/m68k-machine.hdf "$TMP/live.hdf" >/dev/null
+cp nondistribution/m68k-machine.hdf "$TMP/live.hdf"
 "$XDFTOOL" "$TMP/live.hdf" delete S/User-Startup + write "$TMP/startup.txt" S/User-Startup \
     + write "$TMP/script.txt" S/test-script + write "$TMP/right.rexx" S/right.rexx + write nondistribution/emu68/EventLog EventLog + makedir scan >/dev/null
 KICKSTART="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}" HDF="$TMP/live.hdf" \
@@ -123,7 +125,7 @@ choose_stick
 live() { "$XDFTOOL" -r "$TMP/live-now.hdf" "$@"; }
 look() {
     dd if="$STICK" of="$TMP/live-now.hdf" bs=1048576 skip=256 2>/dev/null
-    live type Install/Log >"$TMP/install.log" 2>/dev/null || true
+    live type install.log >"$TMP/install.log" 2>/dev/null || true
 }
 on_stick() {
     python3 -I -c 'import sys

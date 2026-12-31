@@ -64,8 +64,8 @@ If EXISTS SYS:installed
   Info >SYS:volumes.txt
   Wait 9999
 EndIf
-Install/AmiPart >SYS:info.txt DEV=${VDEV/ /:} INFO
-Install/AmiPart >SYS:part.txt SCRIPT S:test-script FORCE
+M68K:INSTALL/AmiPart >SYS:info.txt DEV=${VDEV/ /:} INFO
+M68K:INSTALL/AmiPart >SYS:part.txt SCRIPT S:test-script FORCE
 Wait 5
 Copy SYS: Workbench: ALL CLONE QUIET
 Echo >Workbench:installed "\$RC"
@@ -75,7 +75,7 @@ Echo >SYS:second "SECOND" "PART" "OVER"
 Wait 9999
 END
 } >"$TMP/startup"
-scripts/patch-install-hdf.sh nondistribution/m68k-machine.hdf "$TMP/live.hdf" >/dev/null
+cp nondistribution/m68k-machine.hdf "$TMP/live.hdf"
 "$XDFTOOL" "$TMP/live.hdf" delete S/User-Startup + write "$TMP/startup" S/User-Startup + write "$TMP/script.amipart" S/test-script >/dev/null
 KICKSTART="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}" HDF="$TMP/live.hdf" \
     DRIVERS=nondistribution/DRIVERS.ROM OUT="$STICK" scripts/build-usb-image.sh >/dev/null
