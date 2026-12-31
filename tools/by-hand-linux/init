@@ -1,0 +1,12 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin 2>/dev/null
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev
+for m in nvme ahci xhci_pci usb_storage uas sd_mod virtio_pci virtio_blk vfat nls_cp437 nls_iso8859_1 nls_utf8 ext4 efivarfs; do modprobe $m; done
+mount -t efivarfs e /sys/firmware/efi/efivars 2>/dev/null
+sleep 6
+echo "LINUX IS UP"
+dd if=/dev/vda bs=1M count=1 2>/dev/null | tr -d '\0' > /job.sh
+cd /tmp; sh /job.sh 2>&1
+echo "JOB ENDED $?"
+sync; sleep 1; poweroff -f
