@@ -1,7 +1,10 @@
 # The files that CI cannot make and the public stick images need (docs/nightly-images.md): the release of this
 # repository that has them, and their sums. scripts/build-nightly-parts.sh makes them, fetch-nightly-parts.sh gets them.
-release image-parts-3
-e6d45e688b2eb19b76919ec78cdf3764b05a6c38bfc57f7620a1f5bda3746acc  DRIVERS.ROM
-89f507beeb7204f3ed42e38e4f2f923ea24ff7968e61c07215e8c287a428a38d  DRIVERS-LICENSES.TXT
-cacf0652bf61317991b534991126ae349eb5693922f17b1270bc6778abbeaec6  drivers-source.tar
+release image-parts-4
+1c933689e6b71230c00b4c491ed5d9cabeb006e57538e33d6f040a0f284f7e39  DRIVERS.ROM
+1be62236163682f4a59c1c9837ae996fa50f24d7125dcf1baecff6c405c079bf  DRIVERS-LICENSES.TXT
+c403b191b804edbd7b873e6b36851f7cb6b36ca6b571b9ee6bfe64ff8cac1895  drivers-source.tar
 c7d3accf1ab325b74efede942a74649f135099548b76587b5f1ce468ebdbe6fc  aros-disk.hdf.xz
+5e451a685750522cfb28be39a451d99e8bcd780b795864ea6c3bf5fa3cf87023  AmiPart
+732b14c89fb663b54bed6e945baa9ea196a90f2c62a435e0d79582dab2c00eaf  AmiPart.info
+e02f31e55dfd7ba1177a78425099c3eb03ee01216567dde3515017f3bacb6297  AMIPART-LICENSES.TXT
