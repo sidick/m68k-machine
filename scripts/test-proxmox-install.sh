@@ -10,7 +10,7 @@
 # KEEP=DIR for the logs, the installer's log and pictures. TIMEOUT= seconds for the installation.
 #
 # WHAT IT DOES TO THE VM: it is stopped, and gets a new disk as sata0, which is DELETED at the end; one that is there before is taken from it, which leaves an
-# unused disk. No other disk is written to. Firmware, display, tablet and usb0 to usb2 are changed, and put back at the end.
+# unused disk. No other disk is written to: with one more on SATA or IDE the test does not start. Firmware, display, tablet and usb0 to usb2 are changed, and put back at the end.
 # It needs a serial port and an EFI disk, as scripts/test-proxmox.sh says. Never run two tests on the VM at a time.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -33,15 +33,20 @@ fail() {
     exit 1
 }
 clean_up() { # the test's disk, by its name: other unused ones are not ours
-    local volume unused
+    local config volume unused
     # BEFORE has a sata0 only if the one of before could not be taken away, and then there is none of ours.
     ! grep -q '^sata0 ' <<<"$BEFORE" || return 0
-    volume="$(vm config | sed -n 's/^sata0 = \([^,]*\).*/\1/p')"
+    config="$(vm config)" || return 1
+    volume="$(sed -n 's/^sata0 = \([^,]*\).*/\1/p' <<<"$config")"
     [ -n "$volume" ] || return 0
     vm set sata0= || return 1
-    unused="$(vm config | sed -n "s/^\(unused[0-9]*\) = $volume\$/\1/p")"
+    config="$(vm config)" || return 1
+    unused="$(awk -v "volume=$volume" '/^unused/ && $3 == volume { print $1 }' <<<"$config")"
     [ -n "$unused" ] && vm set "$unused="
 }
+# The Amiga finds its disks by number, and sees all of these.
+others="$(vm config | grep -E '^(sata[1-9]|ide)' | grep -v 'media=cdrom' || true)"
+[ -z "$others" ] || { echo "error: the VM has other disks that the Amiga could write to: $others" >&2; exit 1; }
 
 cat >"$TMP/script.txt" <<END
 OPEN $VDEV
@@ -50,6 +55,21 @@ ADDPART NAME=HD0 LOW=START HIGH=+48M TYPE=DOS3 BOOTPRI=0 BOOTABLE VOLNAME=Workbe
 WRITE
 CLOSE
 END
+# The Amiga goes on only if the installer's answers are these, and any error here is a no.
+cat >"$TMP/right.rexx" <<'RIGHT'
+/* NAME VARIABLE=VALUE/VARIABLE=VALUE...: makes T:NAME-is-right */
+PARSE ARG name pairs
+pairs = STRIP(pairs)
+DO UNTIL pairs = ''
+    PARSE VAR pairs variable '=' value '/' pairs
+    IF ~OPEN('f', 'ENV:M68KI_'variable, 'R') THEN EXIT 5
+    answer = READCH('f', 200)
+    CALL CLOSE('f')
+    IF answer ~== value THEN EXIT 5
+END
+CALL OPEN('f', 'T:'name'-is-right', 'W')
+CALL CLOSE('f')
+RIGHT
 {
     "$XDFTOOL" -r nondistribution/m68k-machine.hdf type S/User-Startup | sed '/^AMIGA/d'
     cat <<END
@@ -70,9 +90,19 @@ If EXISTS SYS:prepared
 EndIf
 RX SYS:Install/DiskWork.rexx SCAN
 Copy ENV:M68KI_#? SYS:scan
+RX S:right.rexx scan Count=1/Dev0=sata.device 0
+If NOT EXISTS T:scan-is-right
+  Echo >SYS:failed "NOT" "PREPARED"
+  Wait 9999
+EndIf
 RX SYS:Install/DiskWork.rexx PREPARE sata.device 0 REST
 Copy ENV:M68KI_Result SYS:result.txt
 Copy ENV:M68KI_Drive SYS:drive.txt
+RX S:right.rexx prepare Result=OK PREPARE/Drive=${VDEV/ / unit }
+If NOT EXISTS T:prepare-is-right
+  Echo >SYS:failed "NOT" "PREPARED"
+  Wait 9999
+EndIf
 Wait 3
 Echo >SYS:prepared "x"
 Echo >SYS:first "FIRST" "PART" "OVER"
@@ -82,7 +112,7 @@ END
 } >"$TMP/startup.txt"
 scripts/patch-install-hdf.sh nondistribution/m68k-machine.hdf "$TMP/live.hdf" >/dev/null
 "$XDFTOOL" "$TMP/live.hdf" delete S/User-Startup + write "$TMP/startup.txt" S/User-Startup \
-    + write "$TMP/script.txt" S/test-script + write nondistribution/emu68/EventLog EventLog + makedir scan >/dev/null
+    + write "$TMP/script.txt" S/test-script + write "$TMP/right.rexx" S/right.rexx + write nondistribution/emu68/EventLog EventLog + makedir scan >/dev/null
 KICKSTART="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}" HDF="$TMP/live.hdf" \
     DRIVERS=nondistribution/DRIVERS.ROM OUT="$STICK" scripts/build-usb-image.sh >/dev/null
 
@@ -102,6 +132,11 @@ END_AT=$((SECONDS + TIMEOUT))
 for part in FIRST SECOND; do
     until on_stick "$part PART OVER"; do
         ! stopped || { look; fail "the board stopped"; }
+        if on_stick "NOT PREPARED"; then
+            sleep 3
+            look
+            fail "found $(live type scan/M68KI_Count) blank disks; PREPARE: $(live read result.txt "$TMP/result.log" >/dev/null 2>&1 && cat "$TMP/result.log" || echo "not tried")"
+        fi
         { kill -0 $SERIAL && kill -0 $USB; } 2>/dev/null || { look; fail "a connection ended"; }
         [ $SECONDS -lt $END_AT ] || { look; fail "not in time: the $part part"; }
         sleep 2

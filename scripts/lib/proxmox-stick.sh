@@ -19,7 +19,7 @@ finish() {
 }
 trap finish EXIT
 # A boot order with a disk that is gone would be refused, and every other setting with it.
-without_sata0() { sed -E -e '/^boot = order=/s/([=;])sata0(;|$)/\1/' -e '/^boot = /s/;$//' -e '/^boot = order=$/d'; }
+without_sata0() { sed -E -e '/^sata0 = /d' -e '/^boot = order=/s/([=;])sata0(;|$)/\1/' -e '/^boot = /s/;$//' -e '/^boot = order=$/d'; }
 put_back() {
     local key line settings=()
     for key in bios vga tablet boot usb0 usb1 usb2; do
