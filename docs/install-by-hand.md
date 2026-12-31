@@ -225,7 +225,8 @@ or AmiPart, and install AmigaOS from its CD (`usb-image.md`), or copy the live W
 
 ## Taking it away again
 
-**The Amiga's files are lost.** `efibootmgr` shows the line's number; if there are several of that name for this disk, repeat the first command for each. `sudo sgdisk -p $DISK` shows the numbers of the partitions, by name.
+**The Amiga's files are lost.** Before that, `efibootmgr -v` shows the line's number, and the GUID of its partition,
+which `lsblk -o NAME,PARTUUID` has too. If there are several of that name, repeat the first command for each that is for this partition, or for one that is on none of your disks any more. `sudo sgdisk -p $DISK` shows the numbers of the partitions, by name.
 **Any other number deletes a partition of the other system.**
 
 ```sh
