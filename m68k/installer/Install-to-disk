@@ -1,9 +1,9 @@
 ; Prepares an empty disk of the computer (docs/install-to-disk.md): a boot partition with the files that start the machine
 ; without this stick, and an empty virtual drive for the Amiga, which the user partitions. The questions are here, the
-; work is in DiskWork.rexx.
+; work is in DiskWork, which can ask them too, as text (DiskWork ASK). Prepare-disk starts one or the other.
 
 (set @app-name "m68k Machine")
-(set #work "SYS:Rexxc/RX SYS:Install/DiskWork.rexx ")
+(set #work "M68K:INSTALL/DiskWork ")
 
 ; Runs one of its parts, and ends here if that says anything but OK.
 (procedure P_WORK #part #more
@@ -13,7 +13,7 @@
     (set #result (getenv "M68KI_Result"))
     ; With its name, so that this is not the answer of the part before.
     (if (<> #result (cat "OK " #part))
-      (abort "\nIt did not work:\n\n" #result "\n\nSYS:Install/Log has what was done.")
+      (abort "\nIt did not work:\n\n" #result "\n\nT:Install-to-disk.log has what was done.")
     )
   )
 )

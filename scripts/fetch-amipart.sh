@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetches AmiPart, John Hertell's partition editor (MIT, https://github.com/ChuckyGang/AmiPart), as its author built it,
-# into the git-ignored nondistribution/amipart/. The installer on the live Workbench needs it (docs/install-to-disk.md).
+# into the git-ignored nondistribution/amipart/. The installer on the stick needs it (docs/install-to-disk.md).
 #
 # It has to be 1.1, as 1.0 cannot make a partition of the type 0x76, and of that there is only a beta: its author
 # replaces the file with every change, and then this stops. Try the new one with scripts/test-install.sh and put its

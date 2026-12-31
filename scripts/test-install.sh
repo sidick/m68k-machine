@@ -5,23 +5,32 @@
 #
 #   scripts/build-driver-rom.sh; scripts/fetch-amipart.sh; scripts/test-install.sh
 #
+# SYSTEM=aros: the same with the image for everybody and the AROS on it, which is copied instead of Workbench. The questions as text are
+# answered from a file. Needs no licensed media, but PARTS= (default target/nightly-parts), as scripts/build-usb-image.sh does.
+#
 # DISK=nvme (default), sata, virtio or usb: what the blank disk is on. SIZE= the Amiga's drive in MB (default REST).
 # FIRMWARE=uefi (default) or bios: what starts the disk at the end.
 # ARCH=aarch64: an ARM computer, which has UEFI only, and where sata.device finds no disk (docs/boot-modules.md section 5).
 # CASE=refuse: disks with an MBR, a GPT (also in sectors of 4096 bytes), an RDB and a FAT file system, none of which may
 # change by a byte.
-# The questions (m68k/installer/Install-to-disk) are not in it: they need a mouse. TIMEOUT= seconds for each part.
-# KEEP=DIR for the logs. Needs licensed media CI does not have: run by hand.
+# The Installer's windows (m68k/installer/Install-to-disk) are not in it: they need a mouse. TIMEOUT= seconds for each part.
+# KEEP=DIR for the logs. With AmigaOS it needs licensed media CI does not have: run by hand.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # shellcheck source=lib/xdf.sh
 . scripts/lib/xdf.sh
 xdf_find
-DISK="${DISK:-nvme}" SIZE="${SIZE:-REST}" CASE="${CASE:-install}" FIRMWARE="${FIRMWARE:-uefi}" ARCH="${ARCH:-x86_64}" MB=6144
+DISK="${DISK:-nvme}" SIZE="${SIZE:-REST}" CASE="${CASE:-install}" FIRMWARE="${FIRMWARE:-uefi}" ARCH="${ARCH:-x86_64}" SYSTEM="${SYSTEM:-amigaos}" MB=6144
 case "$ARCH $FIRMWARE $DISK" in
     "aarch64 bios "* | "aarch64 "*" sata") echo "error: ARM has no FIRMWARE=bios and no DISK=sata" >&2; exit 1 ;;
     "x86_64 "* | "aarch64 "*) ;;
     *) echo "error: ARCH=$ARCH?" >&2; exit 1 ;;
+esac
+case "$SYSTEM $SIZE" in # the partition's size in MB, and where on the drive a file can be
+    amigaos*) HD0=48 LOOK=64 ;;
+    "aros REST") HD0=300 LOOK=512 GB="" ;;
+    aros*) HD0=300 LOOK=512 GB=$((SIZE / 1024)); [ $((GB * 1024)) = "$SIZE" ] || { echo "error: its questions want whole GB" >&2; exit 1; } ;;
+    *) echo "error: SYSTEM=$SYSTEM?" >&2; exit 1 ;;
 esac
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-install.XXXXXX")" QPID=
 SOCKET="/tmp/${TMP##*/}.qmp" # a socket's name has to be short
@@ -45,13 +54,17 @@ if [ "$CASE" = refuse ]; then DEV="nvme.device 0"; fi
 cat >"$TMP/script.txt" <<END
 OPEN $VDEV
 INIT NEW
-ADDPART NAME=HD0 LOW=START HIGH=+48M TYPE=DOS3 BOOTPRI=0 BOOTABLE VOLNAME=Workbench
+ADDPART NAME=HD0 LOW=START HIGH=+${HD0}M TYPE=DOS3 BOOTPRI=0 BOOTABLE VOLNAME=Workbench
 WRITE
 CLOSE
 END
-# After the live Workbench's own user startup, where ARexx runs. On the new disk it finds the copy's mark.
+printf '1\n%s\nYES\nN\n' "${GB:-}" >"$TMP/answers.txt"
+PREPARE="DiskWork >SYS:prepare.txt PREPARE $DEV $SIZE"
+if [ "$SYSTEM" = aros ]; then PARTS="${PARTS:-target/nightly-parts}" SOURCE="$PARTS/aros-disk.hdf"; else SOURCE=nondistribution/m68k-machine.hdf; fi
+[ "$SYSTEM $CASE" != "aros install" ] || PREPARE="DiskWork >SYS:prepare.txt <S:answers ASK"
+# After the system's own user startup, if it has one. On the new disk it finds the copy's mark.
 {
-    "$XDFTOOL" -r nondistribution/m68k-machine.hdf type S/User-Startup
+    "$XDFTOOL" -r "$SOURCE" type S/User-Startup 2>/dev/null || true
     cat <<END
 FailAt 30
 If EXISTS SYS:installed
@@ -59,50 +72,60 @@ If EXISTS SYS:installed
   Wait 9999
 EndIf
 If EXISTS SYS:prepared
-  Install/AmiPart >SYS:info.txt DEV=${VDEV/ /:} INFO
-  RX >SYS:rexx3.txt SYS:Install/DiskWork.rexx SCAN
+  M68K:INSTALL/AmiPart >SYS:info.txt DEV=${VDEV/ /:} INFO
+  M68K:INSTALL/DiskWork >SYS:scan3.txt SCAN
   Copy ENV:M68KI_Count SYS:count-after.txt
-  Install/AmiPart >SYS:part.txt SCRIPT S:test-script FORCE
+  M68K:INSTALL/AmiPart >SYS:part.txt SCRIPT S:test-script FORCE
   Wait 5
   Copy SYS: Workbench: ALL CLONE QUIET
   Echo >Workbench:installed "\$RC"
   Info >SYS:volumes.txt
-  Wait 5
+  Wait 15
   Echo >SYS:second "SECOND" "PART" "OVER"
   Wait 9999
 EndIf
-RX >SYS:rexx1.txt SYS:Install/DiskWork.rexx SCAN
+M68K:INSTALL/DiskWork >SYS:scan1.txt SCAN
 Copy ENV:M68KI_#? SYS:scan
-RX >SYS:rexx2.txt SYS:Install/DiskWork.rexx PREPARE $DEV $SIZE
+M68K:INSTALL/$PREPARE
 Copy ENV:M68KI_Result SYS:result.txt
 Copy ENV:M68KI_Drive SYS:drive.txt
-Copy T:m68ki.#? SYS:scan
+Copy T:Install-to-disk.log SYS:install.log
 Wait 3
 END
     if [ "$CASE" = refuse ]; then
         for unit in 1 2 3 4; do
-            echo "RX SYS:Install/DiskWork.rexx PREPARE nvme.device $unit REST"
+            echo "M68K:INSTALL/DiskWork PREPARE nvme.device $unit REST"
             echo "Copy ENV:M68KI_Result SYS:result$unit.txt"
         done
         printf 'Wait 5\nEcho >SYS:second "SECOND" "PART" "OVER"\nWait 9999\n'
     else
-        printf 'Echo >SYS:prepared "x"\nWait 5\nC:Reboot\n'
+        # AROS's file system takes more than 5 seconds to write back, and a start from a disk that is not all written can crash.
+        printf 'Echo >SYS:prepared "x"\nWait 15\nC:Reboot\n'
     fi
 } >"$TMP/startup.txt"
 sed -i.bak '/^AMIGA/d' "$TMP/startup.txt"
-scripts/patch-install-hdf.sh nondistribution/m68k-machine.hdf "$TMP/live.hdf" >/dev/null
-"$XDFTOOL" "$TMP/live.hdf" delete S/User-Startup + write "$TMP/startup.txt" S/User-Startup \
+cp "$SOURCE" "$TMP/live.hdf"
+"$XDFTOOL" "$TMP/live.hdf" delete S/User-Startup >/dev/null 2>&1 || true
+"$XDFTOOL" "$TMP/live.hdf" write "$TMP/startup.txt" S/User-Startup + write "$TMP/answers.txt" S/answers \
     + write "$TMP/script.txt" S/test-script + makedir scan >/dev/null
-KICKSTART="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}" HDF="$TMP/live.hdf" \
-    DRIVERS=nondistribution/DRIVERS.ROM OUT="$STICK" scripts/build-usb-image.sh >/dev/null
+if [ "$SYSTEM" = aros ]; then
+    mkdir "$TMP/parts"
+    cp "$PARTS"/{DRIVERS.ROM,DRIVERS-LICENSES.TXT,AmiPart,AmiPart.info,AMIPART-LICENSES.TXT} "$TMP/parts/"
+    mv "$TMP/live.hdf" "$TMP/parts/aros-disk.hdf"
+    PARTS="$TMP/parts" OUT="$STICK" scripts/build-usb-image.sh >/dev/null
+else
+    [ -f nondistribution/amipart/AmiPart ] || { echo "error: no AmiPart (scripts/fetch-amipart.sh)" >&2; exit 1; }
+    KICKSTART="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}" HDF="$TMP/live.hdf" \
+        DRIVERS=nondistribution/DRIVERS.ROM OUT="$STICK" scripts/build-usb-image.sh >/dev/null
+fi
 
 blank() { rm -f "$1"; python3 -I -c 'import os, sys; open(sys.argv[1], "wb").truncate(int(sys.argv[2]) << 20)' "$1" "$2"; }
-# Waits until the text is on that image from the place on, in the first 64 MB. So the test's partition is a small one.
+# Waits until the text is on that image from the place on, in the first LOOK MB. So the test's partition is a small one.
 wait_for_text() { # image place text
     local end=$((SECONDS + ${TIMEOUT:-300}))
     while [ $SECONDS -lt $end ]; do
         python3 -I -c 'import sys
-f = open(sys.argv[1], "rb"); f.seek(int(sys.argv[2])); sys.exit(sys.argv[3].encode() not in f.read(64 << 20))' "$@" && return 0
+f = open(sys.argv[1], "rb"); f.seek(int(sys.argv[2])); sys.exit(sys.argv[3].encode() not in f.read(int(sys.argv[4]) << 20))' "$@" $LOOK && return 0
         kill -0 "$QPID" 2>/dev/null || return 1
         sleep 2
     done
@@ -113,11 +136,9 @@ look() { dd if="$STICK" of="$TMP/live-now.hdf" bs=1048576 skip=256 2>/dev/null; 
 fail() {
     [ -z "$QPID" ] || python3 tools/qmp.py "$SOCKET" 'json:{"execute":"screendump","arguments":{"filename":"'"$TMP/screen.ppm"'"}}' >/dev/null || true
     look
-    # What ARexx itself had to say: only of its errors.
-    for part in rexx1 rexx2 rexx3 result; do echo "$part: $(live type "$part.txt" 2>/dev/null || true)"; done
+    for part in scan1 prepare scan3 result part; do echo "$part: $(live type "$part.txt" 2>/dev/null || true)"; done
     live list scan || true
-    echo "AmiPart's last answer: $(live type scan/m68ki.out)"
-    live type Install/Log >"$TMP/install-log.txt" 2>/dev/null && grep -v " blocks)" "$TMP/install-log.txt" | tail -40 || true
+    live type install.log >"$TMP/install-log.txt" 2>/dev/null && grep -v " blocks)" "$TMP/install-log.txt" | tail -40 || true
     echo "FAIL: $1" >&2
     exit 1
 }
@@ -185,8 +206,8 @@ END
         echo "disk ${n:-0}: $answer"
         [[ "$answer" == *"is not an empty disk. Nothing was changed." ]] || fail "disk ${n:-0} was not refused for what is on it"
     done
-    live type Install/Log >"$TMP/install-log.txt"
-    grep -q "nvme.device unit 4: sectors of 4096 bytes" "$TMP/install-log.txt" || fail "disk 4 was refused for something else"
+    live type install.log >"$TMP/install-log.txt"
+    grep -q "nvme.device unit 4: .*sectors of 4096 bytes" "$TMP/install-log.txt" || fail "disk 4 was refused for something else"
     for n in 0 1 2 3 4; do cmp -l "$TMP/before$n.img" "$TMP/used$n.img" >"$TMP/changed$n.txt" || fail "disk $n has changed"; done
     echo "ALL PASS: disks with an MBR, a GPT, an RDB, FAT and 4096-byte sectors are refused, and have not changed ($ARCH)"
     exit 0
@@ -205,12 +226,19 @@ sleep 5
 stop
 look
 echo "found: $(live type scan/M68KI_Disk0); $(live type scan/M68KI_Others) others"
-[ "$(live type result.txt)" = "OK PREPARE" ] || fail "PREPARE: $(live type result.txt)"
-echo "drive: $(live type drive.txt)"
-[ "$(live type drive.txt)" = "${VDEV/ / unit }" ] || fail "that is not $VDEV"
+if [ "$SYSTEM" = aros ]; then
+    live type prepare.txt >"$TMP/questions.txt"
+    grep -q "The disk is ready" "$TMP/questions.txt" && grep -q "^  ${VDEV/ / unit }\$" "$TMP/questions.txt" || fail "the questions did not end with $VDEV"
+    # AROS has 40 characters to a line, of which the window's borders take one.
+    ! grep -E '.{40}' "$TMP/questions.txt" || fail "a line is too long for its window"
+else
+    [ "$(live type result.txt)" = "OK PREPARE" ] || fail "PREPARE: $(live type result.txt)"
+    echo "drive: $(live type drive.txt)"
+    [ "$(live type drive.txt)" = "${VDEV/ / unit }" ] || fail "that is not $VDEV"
+fi
 live type info.txt
 live type info.txt | grep -q "No valid RDB found" || fail "the new drive was not empty"
-live type Install/Log >"$TMP/install-log.txt"
+live type install.log >"$TMP/install-log.txt"
 [ "$(live type count-after.txt)" = 0 ] || fail "the new drive is offered as an empty disk"
 # The partition table, by something else: FAT from 1 MiB, and the Amiga's behind it, of the size asked for.
 python3 -I - "$TARGET" "$SIZE" <<'END' || fail "the partition table is wrong"
@@ -229,11 +257,13 @@ END
 python3 -I -c 'import sys
 f = open(sys.argv[1], "rb"); f.seek(530145 << 9); sys.exit(any(f.read(64 << 9)))' "$TARGET" || fail "an old RDB is left behind the start"
 export MTOOLS_SKIP_CHECK=1
-for f in M68K.CFG KICKSTART.ROM DRIVERS.ROM BOARD-PC limine-bios.sys limine.conf EFI/BOOT/BOOTX64.EFI EFI/BOOT/BOOTAA64.EFI EFI/BOOT/BOOTIA32.EFI; do
+kickstart=KICKSTART.ROM
+[ "$SYSTEM" = amigaos ] || kickstart=
+for f in M68K.CFG $kickstart DRIVERS.ROM BOARD-PC limine-bios.sys limine.conf EFI/BOOT/BOOTX64.EFI EFI/BOOT/BOOTAA64.EFI EFI/BOOT/BOOTIA32.EFI; do
     for i in "$STICK" "$TARGET"; do mcopy -n -o -i "$i@@1M" "::/$f" "$TMP/$(basename "$i").file"; done
     cmp "$TMP/stick.img.file" "$TMP/target.img.file" || fail "$f is not the same on the disk"
 done
 
 start "$FIRMWARE" "$TMP/disk.log" "${disk[@]}"
 wait_for_text "$TARGET" "$STICK_AT" "STARTED WITHOUT THE STICK" || fail "the computer does not start from the disk"
-echo "ALL PASS: a blank $DISK disk is prepared by the Amiga, and starts from $FIRMWARE without the stick ($ARCH)"
+echo "ALL PASS: a blank $DISK disk is prepared by the Amiga with $SYSTEM, and starts from $FIRMWARE without the stick ($ARCH)"

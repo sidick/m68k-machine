@@ -11,7 +11,7 @@ rm -rf target/nightly-parts
 mkdir -p target/nightly-parts
 grep -E '^[0-9a-f]{64}  ' vm/nightly-parts.txt >target/nightly-parts/SHA256SUMS
 cd target/nightly-parts
-for f in DRIVERS.ROM DRIVERS-LICENSES.TXT aros-disk.hdf.xz; do
+for f in DRIVERS.ROM DRIVERS-LICENSES.TXT aros-disk.hdf.xz AmiPart AmiPart.info AMIPART-LICENSES.TXT; do
     grep -q "  $f\$" SHA256SUMS || { echo "error: no sum for $f" >&2; exit 1; }
     curl -fsSL --retry 3 -o "$f" "https://github.com/sidick/m68k-machine/releases/download/$TAG/$f"
     grep "  $f\$" SHA256SUMS | shasum -a 256 -c -

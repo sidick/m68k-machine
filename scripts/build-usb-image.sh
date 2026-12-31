@@ -14,6 +14,9 @@
 #   ISO=FILE        an AmigaOS CD to start from (AMIGA.ISO on the stick; needs KICKSTART and DRIVERS)
 #   CONFIG=FILE     instead of vm/M68K-USB.CFG
 #
+# Both have the installer that prepares an empty disk of the computer (docs/install-to-disk.md), in the drawer INSTALL. It needs
+# AmiPart: from PARTS, or nondistribution/amipart (scripts/fetch-amipart.sh). A stick of your own can do without.
+#
 # With any of the first four the result is target/usb/m68k-machine-usb-private.img. OUT=FILE is another name for it.
 #
 # LIMINE=yes, for tests: a PC with UEFI gets the program that others start from a BIOS (docs/boot-without-uefi.md).
@@ -34,11 +37,13 @@ for var in KICKSTART HDF DRIVERS ISO CONFIG; do
     [ "$var" = CONFIG ] || IMG=target/usb/m68k-machine-usb-private.img
 done
 if [ -n "${PARTS:-}" ]; then
-    for f in DRIVERS.ROM DRIVERS-LICENSES.TXT aros-disk.hdf; do
+    for f in DRIVERS.ROM DRIVERS-LICENSES.TXT aros-disk.hdf AmiPart AmiPart.info AMIPART-LICENSES.TXT; do
         [ -s "$PARTS/$f" ] || { echo "error: $PARTS/$f not found" >&2; exit 1; }
     done
     DRIVERS="$PARTS/DRIVERS.ROM" HDF="$PARTS/aros-disk.hdf"
 fi
+AMIPART=nondistribution/amipart AMIPART_LICENSES=LICENSES.txt
+[ -z "${PARTS:-}" ] || AMIPART="$PARTS" AMIPART_LICENSES=AMIPART-LICENSES.TXT
 OUT="${OUT:-$IMG}"
 [ -n "${HDF:-}" ] || [ -d "$TREE" ] || { echo "error: AROS tree $TREE not found" >&2; exit 1; }
 mkdir -p target/usb
@@ -138,9 +143,11 @@ put "$LIMINE_DIR/LICENSE" LICENSES/LIMINE.TXT
 put "$LIMINE_DIR/3RDPARTY.md" LICENSES/LIMINE-3RDPARTY.TXT
 "$LIMINE_DIR/limine" bios-install "$OUT" 2>"$TMP/install.log" || { cat "$TMP/install.log" >&2; exit 1; }
 
-# For a stick with a live Workbench: the start of an empty disk that its installer writes (docs/install-to-disk.md). MBR,
+# The installer, and the start of an empty disk that it writes (docs/install-to-disk.md): MBR,
 # Limine for a BIOS, and an empty FAT32 partition up to 256 MB, of which only the beginning is not zero.
-if [ -z "${PARTS:-}" ]; then
+if [ ! -s "$AMIPART/AmiPart" ]; then
+    echo "note: without the installer, as there is no $AMIPART/AmiPart (scripts/fetch-amipart.sh)" >&2
+else
     BOOT="$TMP/BOOT.IMG"
     python3 -I - "$BOOT" <<'END'
 import os, struct, sys
@@ -167,6 +174,15 @@ with open(sys.argv[1], "r+b") as f:
 END
     mmd -i "$FAT" ::/INSTALL
     put "$BOOT" INSTALL/BOOT.IMG
+    # Not INSTALL.info beside a file Install.info: a FAT does not tell them apart by case, nor does a Mac.
+    python3 tools/make-icon.py "$TMP/drawer.info" drawer
+    put "$TMP/drawer.info" INSTALL.info
+    python3 tools/make-icon.py "$TMP/Prepare-disk.info" project C:IconX "WINDOW=CON:0/11//180/m68k Machine/CLOSE" STACK=16384
+    put "$TMP/Prepare-disk.info" INSTALL/Prepare-disk.info
+    for f in Prepare-disk Install-to-disk DiskWork; do put "m68k/installer/$f" "INSTALL/$f"; done
+    put "$AMIPART/AmiPart" INSTALL/AmiPart
+    put "$AMIPART/AmiPart.info" INSTALL/AmiPart.info
+    put "$AMIPART/$AMIPART_LICENSES" LICENSES/AMIPART.TXT
 fi
 echo "==> $OUT"
 [ "$IMG" = target/usb/m68k-machine-usb.img ] || echo "    has files of yours: do not give it to anyone"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Gets a USB stack for the Amiga side (docs/usb.md), into the git-ignored nondistribution/usb/, and the NVMe
-# driver, which shares its author's code and so two of the changes:
+# driver, which shares its author's code and so three of the changes:
 #
 #   xhci.device   AmigaPorts' PC branch of rondoval's driver (GPL), built here
 #   nvme.device   rondoval's driver (GPL), at the commit of emu68-driver-stack 2.4.2, built here
@@ -10,12 +10,13 @@
 #
 #   scripts/build-usb.sh
 #
-# THE DRIVERS ARE CHANGED, in three places, as they were written for a Raspberry Pi. Nothing from their
+# THE DRIVERS ARE CHANGED, in four places, as they were written for a Raspberry Pi. Nothing from their
 # trees is copied into this repository; the changes are made to the clone:
 #   - emu68-common's timing.h reads the Pi's timer at a fixed address. m68k/usb/timing.h takes
 #     its place, over timer.device. With an MMU in use, as AROS does, that read is a crash.
 #   - xhci.device does not start without gic400.library, which only the Pi's own USB port needs.
 #   - Their tasks' arguments go where AROS leaves them too (docs/usb.md section 3).
+#   - Their DMA memory is taken from exec in a way that AROS notices (the same section).
 # The result is a separate GPL work that is only *run* (CLAUDE.md licensing firewall).
 #
 # SINK=serial makes a driver with its debug output on exec's raw serial output, and takes the
@@ -90,6 +91,28 @@ if text.count(old) != 1:
     sys.exit("error: driver_task.c is not as expected")
 open(path, "w").write(text.replace(old, "ULONG *sp = (ULONG *)((ULONG)task->tc_SPUpper & ~7UL); /* two arguments */"))
 PY
+# AROS remembers places in its list of free memory, to search from. Allocate() on one of exec's own headers, as
+# emu68-common does for its DMA memory, can take such a place away unnoticed, and AROS then follows what the driver writes
+# there as if it were the list. AllocAbs() and FreeMem() make it forget the place.
+python3 - "$WORK/common/src/dma_mem.c" <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+text = open(path).read()
+text, taken = re.subn(
+    r"arena = Allocate\(mh, arena_size\);",
+    "for (struct MemChunk *mc = mh->mh_First; mc; mc = mc->mc_Next)\n"
+    "\t\t\tif (mc->mc_Bytes >= arena_size)\n"
+    "\t\t\t{\n"
+    "\t\t\t\tarena = AllocAbs(arena_size, mc);\n"
+    "\t\t\t\tbreak;\n"
+    "\t\t\t}", text)
+text, given = re.subn(r"Deallocate\((?:pud->)?src, ((?:pud->)?arena), ((?:pud->)?arena_size)\);", r"FreeMem(\1, \2);", text)
+if (taken, given) != (1, 3):
+    sys.exit(f"error: dma_mem.c is not as expected ({taken}, {given})")
+open(path, "w").write(text)
+PY
 
 # With the changes in them. Of the two repositories that name no licence only the interface goes along, as generated.
 # shellcheck source=lib/sources.sh
@@ -142,9 +165,9 @@ cp "$DEVICE" "$OUT_DIR/Neptune/LIBS/neptune.library" "$OUT_DIR/Neptune/ROM/usbro
 cat >"$OUT_DIR/PROVENANCE.txt" <<PROV
 built $(date -u +%Y-%m-%dT%H:%M:%SZ) by scripts/build-usb.sh, debug output: $SINK
 xhci.device: https://github.com/AmigaPorts/xhci.device @ $XHCI (GPL)
-             CHANGED: timing.h replaced, gic400.library optional, task stack aligned; see the script
+             CHANGED: timing.h replaced, gic400.library optional, task stack aligned, DMA memory by AllocAbs; see the script
 nvme.device: https://github.com/rondoval/emu68-nvme-driver @ $NVME (GPL)
-             CHANGED: timing.h replaced, task stack aligned; see the script
+             CHANGED: timing.h replaced, task stack aligned, DMA memory by AllocAbs; see the script
 Neptune:     https://github.com/rondoval/neptune-usb-stack v6.5, $NEPTUNE.lha, as released
 compiler:    $("$CC" --version | head -1)
 PROV

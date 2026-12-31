@@ -10,6 +10,7 @@ on:
     paths:
       - .github/workflows/nightly.yml
       - vm/**
+      - m68k/installer/**
       - scripts/build-usb-image.sh
       - scripts/fetch-nightly-parts.sh
       - scripts/test-public-images.sh
@@ -114,7 +115,8 @@ jobs:
           expect surprises on a real PC, and please report them** with the build that VERSION.TXT on the stick names.
 
           \`m68k-machine-usb.img.xz\` is one stick for 64-bit PCs, with UEFI or only a BIOS, and for ARM machines with UEFI. It starts AROS
-          as it is. For AmigaOS copy the image of your CD to its first partition, as \`AMIGA.ISO\`.
+          as it is. For AmigaOS copy the image of your CD to its first partition, as \`AMIGA.ISO\`. \`Prepare-disk\`, in the drawer INSTALL
+          of the disk M68K, sets up an **empty** disk of the computer so that it starts without the stick.
 
           Unpack, then write to a stick, which loses everything on it. **Read README-USB.TXT first: the Amiga
           can reach the computer's own disks.** Kickstart and AmigaOS are licensed and not included. The licences of what is

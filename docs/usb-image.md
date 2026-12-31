@@ -93,8 +93,7 @@ says why, and the Amiga runs without. With the backup core (`m68k-rs`) there is 
 
 ## Starting without the stick
 
-A stick of your own with the live Workbench can have an installer that prepares an empty disk of the computer: `install-to-disk.md`.
-The public image, which has AROS, does not have it yet.
+`Prepare-disk` in the stick's drawer `INSTALL` prepares an empty disk of the computer, from AROS or AmigaOS: `install-to-disk.md`.
 By hand, from a PC's Linux, it works with any stick, and beside another system too: `install-by-hand.md`.
 
 ## Installing AmigaOS from the CD

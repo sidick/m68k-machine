@@ -116,6 +116,34 @@ Install:
    a message about a missing CPU library.
 10. Turn the computer off, and put "iso = no" into M68K.CFG.
 
+Start without this stick
+------------------------
+Prepare-disk makes an EMPTY disk of the computer start the Amiga by itself. It
+takes no disk that has partitions or an Amiga drive on it. A disk that another
+system uses as a whole, without partitions, can look empty: read the disk's name
+before you answer. Nothing but virtual machines has been tried so far.
+
+1. Open the icon M68K, its drawer INSTALL, and Prepare-disk. It lists the empty
+   disks, and asks how large the Amiga's drive is to be, or for all the rest.
+   It makes a boot partition with a copy of this stick's files, and an empty
+   drive for the Amiga. At the end it names that drive: note it down, for
+   instance   nvmevd.device unit 0
+2. Restart the Amiga, with the stick still in.
+3. Partition the new drive with AmiPart, which is in INSTALL too. LOOK TWICE that
+   it is the drive with the name you have noted, and its size.
+
+To have AROS on it: choose Quick Setup in AmiPart. That makes one partition of the
+whole drive, DH1, ready for use. COPY AROS BEFORE YOU RESTART, as the Amiga
+would start from the empty DH1 instead of the stick. Open a Shell (right
+Amiga key and W) and type:
+    Copy SYS: DH1: ALL CLONE
+It takes some minutes. Wait 15 seconds after it, turn the computer off, and take
+the stick out.
+
+To have AmigaOS on it: install it as above, on that drive. KICKSTART.ROM has to be
+on this stick before Prepare-disk copies it (a computer with UEFI makes it from
+AMIGA.ISO by itself). The CD's image is not copied to the disk.
+
 A larger desktop
 ----------------
 AmigaOS starts with the picture of an Amiga's own chips, in the middle of the
