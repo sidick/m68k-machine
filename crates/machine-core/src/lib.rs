@@ -613,6 +613,8 @@ pub struct MachineBus<'a> {
 
     /// For [`Self::resets_when_halted`]: a RESET instruction has mapped the overlay, and it still is.
     reset_by_cpu: bool,
+    /// That has been answered with yes, and the ROM has not started since.
+    restarted: bool,
 }
 
 /// The address range the ROM overlay covers while OVL is asserted:
@@ -715,6 +717,7 @@ impl<'a> MachineBus<'a> {
             map_generation: ram::new_generation(),
             before_reset: None,
             reset_by_cpu: false,
+            restarted: false,
         };
         bus.recompute_next_event();
         bus
@@ -1525,7 +1528,8 @@ impl<'a> MachineBus<'a> {
         self.blitter = Blitter::new();
         self.floppy = FloppyDrive::new(self.floppy.presence());
         self.set_overlay(true);
-        self.reset_by_cpu = true;
+        // A ROM can have a RESET of its own, and must not be restarted for ever.
+        self.reset_by_cpu = !self.restarted;
         self.recompute_next_event();
         // No `boundary_request`: the CPU has the next instruction already, and must run
         // it before it looks for more (`docs/warm-reset.md`).
@@ -1534,7 +1538,15 @@ impl<'a> MachineBus<'a> {
     /// Whether a CPU that has halted is to be reset: only one that did so between a RESET
     /// instruction and the ROM's first steps, once (`docs/warm-reset.md`).
     pub fn resets_when_halted(&mut self) -> bool {
-        core::mem::take(&mut self.reset_by_cpu)
+        let asked = core::mem::take(&mut self.reset_by_cpu);
+        self.restarted |= asked;
+        asked
+    }
+
+    /// The ROM has cleared the overlay, for [`Self::resets_when_halted`]. For a replay, whose
+    /// bus does not see the write that does it.
+    pub fn rom_has_started(&mut self) {
+        (self.reset_by_cpu, self.restarted) = (false, false);
     }
 
     /// [`Self::reset_devices`] for a CPU that fetches the instruction after RESET only
@@ -2020,7 +2032,9 @@ impl<'a> MachineBus<'a> {
     fn set_overlay(&mut self, on: bool) {
         if self.overlay != on {
             self.overlay = on;
-            self.reset_by_cpu = false;
+            if !on {
+                self.rom_has_started();
+            }
             self.map_generation = ram::new_generation();
         }
     }
@@ -4830,10 +4844,13 @@ mod tests {
         assert!(bus.resets_when_halted());
         assert!(!bus.resets_when_halted(), "the ROM does not get to its end");
         bus.reset_devices();
+        assert!(!bus.resets_when_halted(), "nor does one with a RESET in it");
         bus.set_overlay(false);
         assert!(!bus.resets_when_halted(), "the ROM has started");
         bus.set_overlay(true);
         assert!(!bus.resets_when_halted());
+        bus.reset_devices();
+        assert!(bus.resets_when_halted(), "the next restart");
     }
 
     /// For a CPU without a prefetch: one word from the map as it was, then no more.

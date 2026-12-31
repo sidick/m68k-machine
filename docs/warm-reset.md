@@ -80,7 +80,7 @@ Until then every restart of AROS ended with a dead screen, on the public stick i
 
 A CPU that has halted does nothing more until something resets it. So `m68k-vp` asks the machine
 (`MachineBus::resets_when_halted`), and that resets it if a `RESET` instruction has mapped the overlay and nothing has cleared it since. The CPU
-then starts at the ROM's vectors, as after power-on, with the MMU off. Once for each `RESET`, so a ROM that halts again stays halted, and so does
+then starts at the ROM's vectors, as after power-on, with the MMU off. Once until the ROM has cleared the overlay, so a ROM that halts again stays halted, even one with a `RESET` of its own, and so does
 any other program that halts. The m68k-rs backup does not do it: AROS does not restart there.
 
 ## Recording and replay
@@ -89,8 +89,8 @@ A recording has the new memory map from the instruction after `RESET` on
 (`Recorder::transition_after_reset`). A write that changes the map is in the log
 itself and holds the player back until it has run; `RESET` is not. In a replay
 `RESET` also resets the player's own bus, or fast RAM would not go where the log puts it.
-Whether the ROM has started since, and so whether a halted CPU is reset, a replay takes from the log's map: its own bus is not told.
-With the MMU on, `m68k-vp` forgets its translations for data at `RESET`, in every mode, as a live run at full speed and a replay did already.
+That bus does not see the ROM clear the overlay. The log's map says so (`MachineBus::rom_has_started`), or a CPU that halts later would be reset.
+With the MMU on, `m68k-vp` forgets all translations at `RESET`, in every mode. Before that it depended on the mode, and AROS halts on a fault that depends on them.
 
 ## Tests
 
@@ -98,7 +98,7 @@ With the MMU on, `m68k-vp` forgets its translations for data at `RESET`, in ever
   the guest's functions and no others; the virtual bus keeps firmware's BARs; messages are released.
 - `m68k-vp`: `the_instruction_after_reset_is_fetched_before_it`.
 - `m68k-vp`, `a_machine_can_reset_a_halted_processor`, and `machine-core`, `a_halted_cpu_is_reset_once_and_only_after_its_reset_instruction`.
-  `m68k-vp`, `a_reset_instruction_forgets_where_data_was`.
+  `m68k-vp`, `a_reset_instruction_forgets_where_pages_were`.
   By hand, AROS from its disk image with `C:Reboot` in its user startup: in the hosted runner, with and without native code, and on
   the UEFI board under QEMU, x86 and ARM, from a USB stick.
 - `real_rom.rs`, `a_warm_reboot_*`: Kickstart 3.2 boots to Workbench, runs `C:Reboot`, and

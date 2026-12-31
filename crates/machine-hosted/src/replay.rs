@@ -1024,6 +1024,9 @@ impl Player {
                 Event::ClassificationTransition { table, .. } => {
                     self.table = table.clone();
                     self.generation = machine_core::ram::new_generation();
+                    if self.table[0] == PageType::Ram {
+                        bus.rom_has_started();
+                    }
                     out.transitions_applied += 1;
                     self.transitions_applied += 1;
                     self.peeked = None;

@@ -276,13 +276,18 @@ impl Mmu {
         let was = self.on;
         self.on = cpu.mmu_present && cpu.tc & TC_E != 0;
         (self.tc, self.urp, self.srp, self.ttr) = (cpu.tc, cpu.urp, cpu.srp, cpu.ttr);
+        self.forget_all();
+        was != self.on
+    }
+
+    fn forget_all(&mut self) {
         self.forget_data();
         self.code.fill(EMPTY);
+        // Native code forgets where it jumps to.
         #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             self.syncs += 1;
         }
-        was != self.on
     }
 
     /// The memory map is `generation`'s now, and pages lent under another go back.
@@ -996,7 +1001,7 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
         self.out(|b| b.reset_devices());
         // Memory may be elsewhere now, the tables included. Not every host changes its map's generation for that,
         // and all have to go on alike, or a recording could not be replayed.
-        self.mmu.forget_data();
+        self.mmu.forget_all();
     }
     fn resets_when_halted(&mut self) -> bool {
         self.bus.resets_when_halted()
@@ -1229,7 +1234,7 @@ mod tests {
 
     /// On a bus whose map keeps its generation too, as a recording machine's does.
     #[test]
-    fn a_reset_instruction_forgets_where_data_was() {
+    fn a_reset_instruction_forgets_where_pages_were() {
         let mut buf = std::vec![0u8; 0x8000];
         // Root, pointer and page tables, and page 1 at 0x5000, then at 0x6000.
         for (at, v) in [(0x1000, 0x1202u32), (0x1200, 0x1402), (0x1404, 0x5001)] {
@@ -1247,10 +1252,13 @@ mod tests {
         };
         t.set_supervisor(true);
         assert_eq!(t.read8(0x1000), 5);
+        assert_eq!(t.code_addr(0x1000), Some(0x5000));
         t.bus.write32(0x1404, 0x6001);
         assert_eq!(t.read8(0x1000), 5, "nothing has flushed it");
+        assert_eq!(t.code_addr(0x1000), Some(0x5000));
         t.reset_devices();
         assert_eq!(t.read8(0x1000), 6);
+        assert_eq!(t.code_addr(0x1000), Some(0x6000));
         assert!(t.mmu.fault.is_none());
     }
 }

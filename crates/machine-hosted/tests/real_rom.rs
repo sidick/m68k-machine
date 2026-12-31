@@ -396,14 +396,16 @@ fn dominant_pixel(rgba: &[u8]) -> [u8; 4] {
         .expect("non-empty image")
 }
 
-/// A program, as a hunk file, that halts the CPU: `ILLEGAL`, with every vector odd.
+/// A program, as a hunk file, that halts the CPU: `ILLEGAL`, with every vector odd. First it maps
+/// the ROM overlay, as `RESET` does.
 fn halting_program() -> Vec<u8> {
-    let code: [u16; 12] = [
+    let code: [u16; 16] = [
         0x2C78, 0x0004, // move.l 4.w,a6
         0x4BFA, 0x0008, // lea super(pc),a5
         0x4EAE, 0xFFE2, // jsr Supervisor(a6)
         0x4E75, // rts
-        0x41FA, 0x0008, // super: lea table(pc),a0
+        0x08F9, 0x0000, 0x00BF, 0xE001, // super: bset #0,$bfe001
+        0x41FA, 0x0008, // lea table(pc),a0
         0x4E7B, 0x8801, // movec a0,vbr
         0x4AFC, // illegal
     ];
