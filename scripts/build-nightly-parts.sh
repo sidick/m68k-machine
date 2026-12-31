@@ -17,6 +17,11 @@ cd "$(dirname "$0")/.."
 TAG="${1:?which release, such as image-parts-1}" TREE="${2:-nondistribution/aros-20261226/aros}"
 PY="${AMIBAKE_PY:-$HOME/src/amibake/.venv/bin/python}"
 [ -d "$TREE" ] || { echo "error: AROS tree $TREE not found" >&2; exit 1; }
+# The copy that the tests were run with: its author replaces the file of the beta, so it may not be there to fetch any more.
+AMIPART="${AMIPART:-nondistribution/amipart}"
+for f in AmiPart AmiPart.info LICENSES.txt PROVENANCE.txt; do
+    [ -s "$AMIPART/$f" ] || { echo "error: $AMIPART/$f not found; scripts/fetch-amipart.sh" >&2; exit 1; }
+done
 PARTS="$PWD/target/parts"
 rm -rf "$PARTS"
 mkdir -p "$PARTS/drivers-source"
@@ -47,10 +52,8 @@ rm -r "$PARTS/drivers-source"
 # Below AmigaOS's usual 0: with a Kickstart, a disk that has AmigaOS on it goes first.
 "$PY" scripts/make-aros-image.py "$TREE" "$PARTS/aros-disk.hdf" --size-mb 512 --wanderer-stack 65536 --boot-pri -5
 xz -T0 -k "$PARTS/aros-disk.hdf"
-OUT_DIR="$PARTS/amipart" scripts/fetch-amipart.sh
-mv "$PARTS/amipart/AmiPart" "$PARTS/amipart/AmiPart.info" "$PARTS/"
-{ head -1 "$PARTS/amipart/PROVENANCE.txt"; echo; cat "$PARTS/amipart/LICENSES.txt"; } >"$PARTS/AMIPART-LICENSES.TXT"
-rm -r "$PARTS/amipart"
+cp "$AMIPART/AmiPart" "$AMIPART/AmiPart.info" "$PARTS/"
+{ head -1 "$AMIPART/PROVENANCE.txt"; echo; cat "$AMIPART/LICENSES.txt"; } >"$PARTS/AMIPART-LICENSES.TXT"
 (cd "$PARTS" && shasum -a 256 DRIVERS.ROM DRIVERS-LICENSES.TXT drivers-source.tar aros-disk.hdf.xz \
     AmiPart AmiPart.info AMIPART-LICENSES.TXT >SHA256SUMS)
 ls -l "$PARTS"

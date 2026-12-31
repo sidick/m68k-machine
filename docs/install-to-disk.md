@@ -39,7 +39,7 @@ empty `DH1:` would be started instead of it. Then take the stick out.
 
 Two things about AROS that cost a while to find (2026-12-31):
 
-- Its file system writes back more than 5 seconds after a change. A restart after 5 cut files short. The installer waits 15 before it restarts, and says so.
+- Its file system writes back more than 5 seconds after a change. A restart after 5 cut files short. The installer waits 15 before it says that the disk is ready.
 - After the restart AROS crashed now and then ("Sanity check on memory list failed"), from the way the NVMe driver takes its DMA memory: `usb.md` section 3. Fixed in the build of the drivers, so the
   public image needs a `DRIVERS.ROM` from after that.
 
@@ -53,7 +53,7 @@ too: the disk has to have sectors of 512 bytes, be readable, and have no table i
 - **A disk that is used whole, without any table,** by Linux with ext4 or LUKS for instance, looks empty to AmiPart. The help text says so, and
   the last question names the disk.
 - `sata.device` and `virtioblk.device` show a virtual drive as one more disk, after its own and with the same model name. An empty one
-  is not offered: a unit with the name of the disk before it, which has partitions, and smaller than it. A real second disk of the same
+  is not offered: a unit with the name of the disk before it, which has partitions, and smaller than it. If AmiPart cannot tell what is on the one before, no smaller one after it is offered. A real second disk of the same
   model that is smaller would be left out as well; with virtio all have the same name.
 - Sectors of 512 bytes, as `BOOT.IMG` and AmiPart need them. Most NVMe disks can be set to either size, by tools on a PC.
 - At least 768 MB, and at most 8 are offered. `internal_disks = no` hides the computer's disks from the Amiga, and so from this.

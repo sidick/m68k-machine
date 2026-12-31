@@ -47,7 +47,9 @@
 
 #define MAX_EMPTY 8
 #define UNITS 16
-#define ANSWER 8192
+#ifndef ANSWER
+#define ANSWER 32768 /* a GPT can have 128 partitions, and AmiPart a line for each */
+#endif
 
 /* The drivers that a virtual drive can be on, and what that is called there. */
 static const struct driver {
@@ -68,7 +70,7 @@ struct disk {
     char model[64];
 };
 
-enum kind { EMPTY, PARTED, USED }; /* PARTED: there can be Amiga drives in its partitions */
+enum kind { EMPTY, PARTED, USED }; /* PARTED: there can be Amiga drives in its partitions, or nobody knows */
 
 static struct disk empties[MAX_EMPTY];
 static ULONG empty_count, other_count;
@@ -433,8 +435,8 @@ static enum kind kind_of(struct disk *d, char *why, ULONG size)
 
     format(why, size, "AmiPart cannot tell what is on it");
     if (!amipart("DEV=%s:%lu INFO", d->driver->name, d->unit)) {
-        d->model[0] = 0;
-        return USED;
+        take_model(d->model, sizeof(d->model)); /* as far as it got */
+        return PARTED;
     }
     take_model(d->model, sizeof(d->model));
     if (!says_empty()) {
@@ -479,8 +481,10 @@ static void find_empty(void)
             close_disk(io);
             kind = kind_of(&d, why, sizeof(why));
             /* sata.device and virtioblk.device count the drive in a partition as one more disk, after its own and
-               with the same name. An empty one is not an empty disk. */
-            inside = !d.driver->drives && parted && !strcmp(d.model, before.model) && d.mb < before.mb;
+               with the same name. An empty one is not an empty disk. What is not known of the one before counts
+               against this one: rather a disk too few than a partition taken for a disk. */
+            inside = !d.driver->drives && parted && (!before.model[0] || !strcmp(d.model, before.model)) &&
+                (!before.mb || d.mb < before.mb);
             format(line, sizeof(line), "DISK: %s unit %lu: %s, %lu MB: %s%s", d.driver->name, unit, d.model, d.mb, why,
                 inside ? " (in a partition of the one before)" : "");
             note(line);
@@ -737,7 +741,9 @@ static BOOL prepare(const char *device, ULONG unit, ULONG mb)
     reason[0] = 0;
     if (!same_files(STICK, root, &files, 0) || !files)
         return reason[0] ? FALSE : give_up("The boot files could not be compared");
-    Delay(250); /* the file system writes back */
+    if (talk)
+        say("Waiting until all is written...\n");
+    Delay(on_aros() ? SETTLED : 250);
 
     ok = amipart("DEV=%s:%lu INFO", device, unit);
     for (i = 0; ok && answer[i] && !starts(answer + i, "MBR2"); i++)
@@ -840,11 +846,8 @@ static LONG questions(void)
     drive_name(name, sizeof(name), &d);
     say("\nThe disk is ready. After a restart its\nAmiga drive is\n\n  %s\n\n"
         "and empty. README.TXT on the stick has\nwhat comes next.\n\nRestart now? Y or N: ", name);
-    if (ask(line, sizeof(line)) && (line[0] | 32) == 'y') {
-        say("\nIn a moment, once all is written...\n");
-        Delay(SETTLED);
+    if (ask(line, sizeof(line)) && (line[0] | 32) == 'y')
         shell("C:Reboot");
-    }
     return RETURN_OK;
 stopped:
     say("\nNothing was changed.\n");
