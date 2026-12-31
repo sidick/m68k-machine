@@ -31,6 +31,7 @@ mod fast_ram;
 mod interactive;
 mod irq;
 mod pci;
+mod pci_room;
 mod sleep;
 mod storage;
 mod virtio_input;

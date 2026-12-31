@@ -151,6 +151,25 @@ pub struct MemWindow {
     pub len: u64,
 }
 
+impl MemWindow {
+    /// The bigger of the two parts that are left without `hole`, or `None` if nothing is.
+    pub fn without(self, hole: MemWindow) -> Option<MemWindow> {
+        let end = self.base.saturating_add(self.len);
+        let hole_end = hole.base.saturating_add(hole.len);
+        if self.len == 0 || hole.len == 0 || hole.base >= end || hole_end <= self.base {
+            return (self.len != 0).then_some(self);
+        }
+        let below = hole.base.saturating_sub(self.base);
+        let above = end.saturating_sub(hole_end);
+        let (base, len) = if below >= above {
+            (self.base, below)
+        } else {
+            (hole_end, above)
+        };
+        (len != 0).then_some(MemWindow { base, len })
+    }
+}
+
 /// Where `size` bytes, a power of two, fit in `window` below 4 GiB, aligned to
 /// their size and beside everything in `taken`.
 pub fn find_room(window: MemWindow, taken: &[MemWindow], size: u64) -> Option<u64> {
@@ -1610,6 +1629,21 @@ mod tests {
             device,
             function,
         }
+    }
+
+    #[test]
+    fn a_window_without_a_hole_is_its_bigger_part() {
+        let w = |base, len| MemWindow { base, len };
+        let all = w(0x1000, 0x1000);
+        assert_eq!(all.without(w(0x3000, 0x100)), Some(all)); // elsewhere
+        assert_eq!(all.without(w(0x2000, 0x100)), Some(all)); // just after
+        assert_eq!(all.without(w(0x0F00, 0x100)), Some(all)); // just before
+        assert_eq!(all.without(w(0x1000, 0x400)), Some(w(0x1400, 0xC00)));
+        assert_eq!(all.without(w(0x1C00, 0x1000)), Some(w(0x1000, 0xC00)));
+        assert_eq!(all.without(w(0x1200, 0x100)), Some(w(0x1300, 0xD00)));
+        assert_eq!(all.without(w(0x0800, 0x2000)), None);
+        assert_eq!(all.without(w(0x1800, u64::MAX)), Some(w(0x1000, 0x800)));
+        assert_eq!(w(0x1000, 0).without(w(0, 1)), None);
     }
 
     #[test]

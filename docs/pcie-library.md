@@ -1376,6 +1376,18 @@ if a BAR in the window is not among those firmware reports, or an expansion ROM
 is switched on. A BAR that finds no room stays, and slices reach it as before.
 The log says which it was.
 
+**When firmware tells of no window below 4 GiB** (2026-12-31). A root bridge's `Configuration()` lists
+only what firmware has given to cards. On QEMU's ARM machine with nothing but 64-bit BARs, it put
+all of them above 4 GiB, so there was no window at all: the library took its fixed region for one, where
+nothing answers, and Kickstart found no disk. Now the board looks for the unused range itself (`pci_room.rs`),
+only on ARM, and only if there is one root bridge and all that it tells of is above 4 GiB. Two sources have to agree: the ranges that
+ACPI's `DSDT` says a bridge passes on (`machine_core::acpi::find_bridge_memory`, which looks for the descriptors and does
+not run the table's code), and firmware's map of the address space (`GetMemorySpaceMap` of the DXE Services), where the
+range has to be memory-mapped I/O, uncached and nobody's. All config space that `MCFG` names is cut out. If they do not agree, all stays as it was.
+Not on a PC: there the chipset's own registers can be within the bridge's ranges without firmware saying so, and some card is
+always below 4 GiB.
+`ARCH=aarch64 scripts/test-install.sh` runs on such a machine.
+
 `scripts/test-q35-virtionet.sh` (real Kickstart, by hand; both architectures) runs
 that unmodified driver on QEMU's virtio-net card: `VNetTest` sends a frame out of
 the virtual machine, `scripts/net-reply-peer.py` answers it, and on x86 the card

@@ -52,7 +52,7 @@ use super::{print_line, report_check, CHIP_RAM};
 pub type EcamHost = EcamBackend<VolatileMmio>;
 
 /// Reads firmware tables straight out of (identity-mapped) physical memory.
-struct UefiPhys;
+pub(crate) struct UefiPhys;
 
 impl PhysRead for UefiPhys {
     fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
@@ -189,7 +189,7 @@ fn offer_ports(host: &mut EcamHost) {
 
 /// The ACPI RSDP physical address from the UEFI configuration table
 /// (ACPI 2.0+ preferred).
-fn acpi_rsdp() -> Option<u64> {
+pub(crate) fn acpi_rsdp() -> Option<u64> {
     uefi::system::with_config_table(|tables| {
         let find = |guid| {
             tables
@@ -213,6 +213,7 @@ fn root_bridge_memory(bus: Option<u8>) -> Vec<MemWindow> {
     let Ok(handles) = boot::find_handles::<PciRootBridgeIo>() else {
         return out;
     };
+    let one = handles.len() == 1;
     for handle in handles {
         // `GetProtocol`: firmware's own PCI driver has the protocol open,
         // and an exclusive open would be refused. We only read the
@@ -253,6 +254,15 @@ fn root_bridge_memory(bus: Option<u8>) -> Vec<MemWindow> {
                 });
             }
         }
+    }
+    // Firmware tells only of what it has given to cards. If all of them take 64 bits it may have
+    // put all of them above 4 GiB, and then there is no room below for the guest's.
+    if cfg!(target_arch = "aarch64")
+        && one
+        && !out.is_empty()
+        && out.iter().all(|w| w.base > u64::from(u32::MAX))
+    {
+        out.extend(crate::pci_room::unused_window());
     }
     out
 }
