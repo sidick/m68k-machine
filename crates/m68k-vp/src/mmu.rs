@@ -994,6 +994,13 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     }
     fn reset_devices(&mut self) {
         self.out(|b| b.reset_devices());
+        // As `see_map` does when the host's map changes. Not every host's does here, and all have to go on alike, or
+        // a recording could not be replayed. RESET leaves a 68040 as it is, so where code is stays known: a restart
+        // may need that to reach the ROM, its tables being gone.
+        self.mmu.forget_data();
+    }
+    fn resets_when_halted(&mut self) -> bool {
+        self.bus.resets_when_halted()
     }
     fn take_boundary_request(&mut self) -> bool {
         self.bus.take_boundary_request()
@@ -1219,5 +1226,35 @@ mod tests {
         cpu.reset(&mut crate::VpMemory::new(&mut [0; 16]));
         cpu.sync_mmu();
         assert!(!skips(&mut cpu.mmu, 8));
+    }
+
+    /// On a bus whose map keeps its generation too, as a recording machine's does.
+    #[test]
+    fn a_reset_instruction_forgets_where_data_was_but_not_code() {
+        let mut buf = std::vec![0u8; 0x8000];
+        // Root, pointer and page tables, and page 1 at 0x5000, then at 0x6000.
+        for (at, v) in [(0x1000, 0x1202u32), (0x1200, 0x1402), (0x1404, 0x5001)] {
+            buf[at..at + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        (buf[0x5000], buf[0x6000]) = (5, 6);
+        let mut bus = crate::VpMemory::new(&mut buf);
+        let mut cpu = crate::cpu::VpCpu::new();
+        cpu.set_mmu_present(true);
+        (cpu.tc, cpu.srp) = (TC_E, 0x1000);
+        cpu.sync_mmu();
+        let mut t = MmuBus {
+            bus: &mut bus,
+            mmu: &mut cpu.mmu,
+        };
+        t.set_supervisor(true);
+        assert_eq!(t.read8(0x1000), 5);
+        assert_eq!(t.code_addr(0x1000), Some(0x5000));
+        t.bus.write32(0x1404, 0x6001);
+        assert_eq!(t.read8(0x1000), 5, "nothing has flushed it");
+        assert_eq!(t.code_addr(0x1000), Some(0x5000));
+        t.reset_devices();
+        assert_eq!(t.read8(0x1000), 6);
+        assert_eq!(t.code_addr(0x1000), Some(0x5000));
+        assert!(t.mmu.fault.is_none());
     }
 }

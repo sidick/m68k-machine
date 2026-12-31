@@ -78,6 +78,12 @@ pub trait VpBus {
     /// The RESET instruction's external reset line.
     fn reset_devices(&mut self) {}
 
+    /// The processor has halted on a double bus fault. True: the machine resets it, instead of leaving
+    /// it so.
+    fn resets_when_halted(&mut self) -> bool {
+        false
+    }
+
     /// The page with `addr` in it, if it is plain memory: no device sees what is read or written there. The core
     /// takes it for accesses, not for the instruction stream, and only with translation on.
     fn lend_page(&mut self, addr: u32) -> Option<HostPage> {

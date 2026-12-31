@@ -396,9 +396,34 @@ fn dominant_pixel(rgba: &[u8]) -> [u8; 4] {
         .expect("non-empty image")
 }
 
+/// A program, as a hunk file, that halts the CPU: `ILLEGAL`, with every vector odd. First it maps
+/// the ROM overlay, as `RESET` does.
+fn halting_program() -> Vec<u8> {
+    let code: [u16; 16] = [
+        0x2C78, 0x0004, // move.l 4.w,a6
+        0x4BFA, 0x0008, // lea super(pc),a5
+        0x4EAE, 0xFFE2, // jsr Supervisor(a6)
+        0x4E75, // rts
+        0x08F9, 0x0000, 0x00BF, 0xE001, // super: bset #0,$bfe001
+        0x41FA, 0x0008, // lea table(pc),a0
+        0x4E7B, 0x8801, // movec a0,vbr
+        0x4AFC, // illegal
+    ];
+    let longs = (code.len() / 2 + 64) as u32;
+    let mut file: Vec<u8> = [0x3F3, 0, 1, 0, 0, longs, 0x3E9, longs]
+        .iter()
+        .flat_map(|v: &u32| v.to_be_bytes())
+        .collect();
+    file.extend(code.iter().flat_map(|w| w.to_be_bytes()));
+    file.extend((0..64).flat_map(|_| 1u32.to_be_bytes()));
+    file.extend(0x3F2u32.to_be_bytes());
+    file
+}
+
 /// `docs/warm-reset.md`: `C:Reboot` late in a Workbench boot, when SetPatch has moved
 /// exec's `ColdReboot` to fast RAM, which goes away under it. The second boot has to
-/// find the boards again, or it has no disk to leave its file on.
+/// find the boards again, or it has no disk to leave its file on. If it is recorded, the CPU
+/// then halts: that restart was long ago, and a replay must leave it halted as well.
 fn run_warm_reboot(name: &str, options: &[&str]) {
     let (rom, hd) = (kickstart_a1200(), hd_image());
     if !have_fixtures(&[&rom, &hd]) {
@@ -410,16 +435,24 @@ fn run_warm_reboot(name: &str, options: &[&str]) {
         path.to_str().unwrap().to_string()
     };
     let (image, startup, serial) = (temp("hdf"), temp("startup"), temp("serial.log"));
+    let halt = temp("halt");
+    std::fs::write(&halt, halting_program()).expect("write the program");
+    let recorded = options.contains(&"--record");
     std::fs::copy(&hd, &image).expect("copy the disk");
     let mut script = xdftool_read_bytes(&hd, "S/User-Startup");
+    script.extend_from_slice(b"\nIf EXISTS SYS:rebooted\n  Echo \"BACK AGAIN\" >SYS:second\n");
+    if recorded {
+        script.extend_from_slice(b"  C:Wait 3\n  SYS:Halt\n");
+    }
     script.extend_from_slice(
-        b"\nIf EXISTS SYS:rebooted\n  Echo \"BACK AGAIN\" >SYS:second\nElse\n  \
+        b"Else\n  \
           Echo \"x\" >SYS:rebooted\n  C:Wait 1\n  C:Reboot\nEndIf\n",
     );
     std::fs::write(&startup, script).expect("write the script");
     let patched = Command::new(find_xdftool())
         .args([&image, "delete", "S/User-Startup"])
         .args(["+", "write", &startup, "S/User-Startup"])
+        .args(["+", "write", &halt, "Halt"])
         .output()
         .expect("spawn xdftool");
     assert!(patched.status.success(), "{patched:?}");
@@ -435,7 +468,8 @@ fn run_warm_reboot(name: &str, options: &[&str]) {
         assert_eq!(starts, 2, "one per boot:\n{log}\n{stdout}");
     }
     assert_eq!(xdftool_read(&image, "second").trim(), "BACK AGAIN");
-    for path in [startup, serial] {
+    assert_eq!(stdout.contains("final PC 0x00000001"), recorded, "{stdout}");
+    for path in [startup, serial, halt] {
         let _ = std::fs::remove_file(path);
     }
     // The recording, if one was made, is of a disk that had not rebooted yet.

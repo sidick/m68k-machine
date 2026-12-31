@@ -71,20 +71,41 @@ Kickstart 3.2's own `ColdReboot` is in ROM, but SetPatch replaces it with one in
   word is then used for the jump's target instead: no matter for a target in the ROM, but
   one in low memory would be read from RAM, not from the overlay.
 
+## A CPU that halts right after `RESET`
+
+AROS restarts with `RESET` and `JMP (A0)` too, but with the MMU still on (AROS of 2026-12-26, seen 2026-12-31), and `RESET` takes away the memory
+that its translation tables are in: low chip RAM is behind the ROM overlay, and a Zorro III board has no address. So the jump to address 2 is
+translated by whatever is read there instead. It faults, or runs something that is no code; the way to the handler is no better, and the 68040 halts on a double fault.
+Until then every restart of AROS ended with a dead screen, on the public stick images as well.
+
+A CPU that has halted does nothing more until something resets it. So `m68k-vp` asks the machine
+(`MachineBus::resets_when_halted`), and that resets it if a `RESET` instruction has mapped the overlay and nothing has cleared it since. The CPU
+then starts at the ROM's vectors, as after power-on, with the MMU off. Once until the ROM has cleared the overlay, so a ROM that halts again stays halted, even one with a `RESET` of its own, and so does
+any other program that halts. Only the CPU is reset then, not the devices once more: `RESET` has done that just before. If what ran in between had written to one, to
+AUTOCONFIG for instance, the ROM would find it so. That has not been seen. The m68k-rs backup does not do it: AROS does not restart there.
+
 ## Recording and replay
 
 A recording has the new memory map from the instruction after `RESET` on
 (`Recorder::transition_after_reset`). A write that changes the map is in the log
 itself and holds the player back until it has run; `RESET` is not. In a replay
 `RESET` also resets the player's own bus, or fast RAM would not go where the log puts it.
+That bus does not see the ROM clear the overlay. The log's map says so (`MachineBus::rom_has_started`), or a CPU that halts later would be reset.
+With the MMU on, `m68k-vp` forgets its translations for data at `RESET`, in every mode. Before that it depended on the mode, and AROS halts on a fault that depends on them.
+Those for code stay, as in a 68040, which `RESET` does not change: a restart may reach the ROM only by them. Which of them there are can depend on whether native code ran, so a replay with
+`--jit on` of a restart with the MMU on could end differently from its recording. AROS's does not.
 
 ## Tests
 
 - `machine-core`: every board is offered again and RAM keeps its contents; the ECAM bus stops
   the guest's functions and no others; the virtual bus keeps firmware's BARs; messages are released.
 - `m68k-vp`: `the_instruction_after_reset_is_fetched_before_it`.
+- `m68k-vp`, `a_machine_can_reset_a_halted_processor`, and `machine-core`, `a_halted_cpu_is_reset_once_and_only_after_its_reset_instruction`.
+  `m68k-vp`, `a_reset_instruction_forgets_where_data_was_but_not_code`.
+  By hand, AROS from its disk image with `C:Reboot` in its user startup: in the hosted runner, with and without native code, and on
+  the UEFI board under QEMU, x86 and ARM, from a USB stick.
 - `real_rom.rs`, `a_warm_reboot_*`: Kickstart 3.2 boots to Workbench, runs `C:Reboot`, and
   the second boot writes a file to the disk. At `fixed` and `max` speed, on m68k-rs, and
-  recorded and replayed on both cores.
+  recorded and replayed on both cores. In the recorded one a program halts the CPU after the restart, and it has to stay halted in the replays.
 - By hand on the UEFI board under QEMU, x86 and ARM: a reboot in the middle of a download with PrismNet,
   after which the network starts again and the same download arrives whole.
