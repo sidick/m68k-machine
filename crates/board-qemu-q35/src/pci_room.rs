@@ -6,7 +6,7 @@
 //! space, from the DXE Services of the PI specification, says what is memory-mapped I/O
 //! that nobody has taken, though not whose.
 
-use crate::pci::{acpi_rsdp, UefiPhys};
+use crate::pci::{acpi_rsdp, ecam_region, UefiPhys};
 use core::ffi::c_void;
 use machine_core::pci_ecam::MemWindow;
 use uefi::table::cfg::ConfigTableEntry;
@@ -45,9 +45,23 @@ struct DxeServices {
 /// "DXE_SERV".
 const SIGNATURE: u64 = u64::from_le_bytes(*b"DXE_SERV");
 
+/// Where a PC's interrupt controllers, timer and firmware chip are, up to 4 GiB. Firmware need not
+/// say that they are taken.
+const PC_FIXED: MemWindow = MemWindow {
+    base: 0xFEC0_0000,
+    len: 0x0140_0000,
+};
+
 /// The biggest piece of a range of the bridge's that is free.
 pub fn unused_window() -> Option<MemWindow> {
     let rsdp = acpi_rsdp()?;
+    // Config space, too, may be in firmware's map as nobody's. The guest must not reach it past
+    // the bridge, which hides functions.
+    let ecam = ecam_region()?;
+    let ecam = MemWindow {
+        base: ecam.base,
+        len: ecam.len(),
+    };
     let services = uefi::system::with_config_table(|tables| {
         tables
             .iter()
@@ -77,11 +91,16 @@ pub fn unused_window() -> Option<MemWindow> {
             .filter(|s| s.kind == MMIO && s.image.is_null() && s.attributes & UNCACHED != 0);
         for s in free {
             let (first, end) = (s.base.max(from), s.base.saturating_add(s.length).min(to));
-            if end > first && best.is_none_or(|b| end - first > b.len) {
-                best = Some(MemWindow {
-                    base: first,
-                    len: end - first,
-                });
+            let piece = MemWindow {
+                base: first,
+                len: end.saturating_sub(first),
+            };
+            let mut piece = piece.without(ecam);
+            if cfg!(target_arch = "x86_64") {
+                piece = piece.and_then(|p| p.without(PC_FIXED));
+            }
+            if let Some(piece) = piece.filter(|p| best.is_none_or(|b| p.len > b.len)) {
+                best = Some(piece);
             }
         }
     });
