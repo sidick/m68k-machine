@@ -104,7 +104,7 @@ cargo clippy -p board-pc --target x86_64-unknown-none -- -D warnings
   `hostblk-diagrom.s`'s header for the two addressing regimes and the
   vasm `dc.w` no-spaces trap), and gcc-built drivers/libraries
   (`rtgboard-card`, `prometheus-library`, `pcie-library`, `virtionet-device`,
-  `devicetree-resource`), `installer` (Installer and ARexx scripts that prepare an empty disk, `docs/install-to-disk.md`), and `boot-modules`, which starts drivers from the pcibridge
+  `devicetree-resource`), `installer` (Installer and ARexx scripts, and a small checker, that prepare an empty disk, `docs/install-to-disk.md`), and `boot-modules`, which starts drivers from the pcibridge
   board's ROM before DOS (`docs/boot-modules.md`;
   `pcie-library`, `boot-modules` and `devicetree-resource` are built with the AmigaDev 16.2 GCC under
   `/opt/m68k-amigaos-gcc-16.2`, a symlink to the current release candidate,

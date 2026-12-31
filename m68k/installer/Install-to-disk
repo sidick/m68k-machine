@@ -6,12 +6,13 @@
 (set #work "SYS:Rexxc/RX SYS:Install/DiskWork.rexx ")
 
 ; Runs one of its parts, and ends here if that says anything but OK.
-(procedure P_WORK #part
+(procedure P_WORK #part #more
   (
     ; Also when only pretending: the script ends before anything that writes to a disk.
-    (run (cat #work #part) (prompt "") (help "") (safe))
+    (run (cat #work #part " " #more) (prompt "") (help "") (safe))
     (set #result (getenv "M68KI_Result"))
-    (if (<> #result "OK")
+    ; With its name, so that this is not the answer of the part before.
+    (if (<> #result (cat "OK " #part))
       (abort "\nIt did not work:\n\n" #result "\n\nSYS:Install/Log has what was done.")
     )
   )
@@ -20,11 +21,11 @@
 (welcome "This prepares an empty disk of this computer: a partition that starts the Amiga without the stick, and an "
          "empty drive for the Amiga, which you then partition as you like.\n\n")
 (working "Looking at the disks. This can take a while.")
-(P_WORK "SCAN")
+(P_WORK "SCAN" "")
 
 (set #count (getenv "M68KI_Count"))
 (if (= #count "0")
-  (exit "\nThere is no empty disk here.\n\nDisks looked at that are not empty, or too small: "
+  (exit "\nThere is no empty disk here.\n\nDisks that are not empty, too small, or cannot be used: "
         (getenv "M68KI_Others")
         "\n\nThis does not touch a disk with a partition table (MBR, GPT or an Amiga's) or a file system on it. "
         "If one may go, erase it yourself first: AmiPart, in this drawer, can." (quiet))
@@ -35,7 +36,7 @@
     (prompt "Which disk is the Amiga to be on? These are empty:")
     (help "Only disks without any partition table and without a FAT file system are here. "
           "A disk that a system uses as a whole, without partitions, as Linux can, looks empty too: "
-          "do not choose one of those.\n\nNot shown, as they are not empty or too small: "
+          "do not choose one of those.\n\nNot shown, as they are not empty, too small, or have sectors that are not 512 bytes: "
           (getenv "M68KI_Others"))
     (choices (getenv "M68KI_Disk0") (getenv "M68KI_Disk1") (getenv "M68KI_Disk2") (getenv "M68KI_Disk3")
              (getenv "M68KI_Disk4") (getenv "M68KI_Disk5") (getenv "M68KI_Disk6") (getenv "M68KI_Disk7"))
@@ -81,7 +82,7 @@
   (exit "\nThis is where the disk would have been written to. As you only pretend to install, nothing was changed." (quiet))
 )
 (working "Writing the boot partition.")
-(P_WORK (cat "PREPARE " #unit " " #size))
+(P_WORK "PREPARE" (cat #unit " " #size))
 (if (askbool
       (prompt "\nThe disk is ready. After a restart its Amiga drive is\n\n" (getenv "M68KI_Drive")
               "\n\nand empty. Partition it with AmiPart, in this drawer, or HDToolBox, restart again, and format the partitions."

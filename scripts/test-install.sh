@@ -7,7 +7,8 @@
 #
 # DISK=nvme (default), sata, virtio or usb: what the blank disk is on. SIZE= the Amiga's drive in MB (default REST).
 # FIRMWARE=uefi (default) or bios: what starts the disk at the end.
-# CASE=refuse: disks with an MBR, a GPT, an RDB and a FAT file system, none of which may change by a byte.
+# CASE=refuse: disks with an MBR, a GPT (also in sectors of 4096 bytes), an RDB and a FAT file system, none of which may
+# change by a byte.
 # The questions (m68k/installer/Install-to-disk) are not in it: they need a mouse. TIMEOUT= seconds for each part.
 # KEEP=DIR for the logs. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
@@ -73,7 +74,7 @@ Copy T:m68ki.#? SYS:scan
 Wait 3
 END
     if [ "$CASE" = refuse ]; then
-        for unit in 1 2 3; do
+        for unit in 1 2 3 4; do
             echo "RX SYS:Install/DiskWork.rexx PREPARE nvme.device $unit REST"
             echo "Copy ENV:M68KI_Result SYS:result$unit.txt"
         done
@@ -145,16 +146,18 @@ def make(n, parts):
             f.write(data)
 def entry(kind, first, count): return struct.pack("<B3sB3sII", 0, b"\0\2\0", kind, b"\xff\xff\xff", first, count)
 make(0, [(446, entry(0x83, 2048, 1 << 20)), (510, b"\x55\xaa")])
+make(4, [(446, entry(0xEE, 1, (2048 * MB >> 12) - 1)), (510, b"\x55\xaa"), (4096, b"EFI PART")])
 make(1, [(446, entry(0xEE, 1, (2048 * MB >> 9) - 1)), (510, b"\x55\xaa"), (512, b"EFI PART")])
 END
     for n in 2 3; do blank "$TMP/used$n.img" 2048; done
     "$(dirname "$(command -v "$XDFTOOL")")/rdbtool" "$TMP/used2.img" init + add size=100MiB name=OLD >/dev/null
     mformat -i "$TMP/used3.img" -F -T $((2048 * 2048)) -h 255 -s 63 ::
-    for n in 0 1 2 3; do
+    for n in 0 1 2 3 4; do
         cp "$TMP/used$n.img" "$TMP/before$n.img"
         disk+=(-drive "file=$TMP/used$n.img,if=none,id=used$n,format=raw")
         [ $n = 0 ] || disk+=(-device "nvme,drive=used$n,serial=$n")
     done
+    disk[${#disk[@]}-1]+=",logical_block_size=4096,physical_block_size=4096"
     disk[1]="nvme,drive=used0,serial=0"
     # From a BIOS: QEMU's UEFI writes its settings, a file NvVars, to every FAT disk that it finds.
     start bios "$TMP/first.log" "${stick[@]}" "${disk[@]}"
@@ -163,24 +166,30 @@ END
     stop
     look
     [ "$(live type scan/M68KI_Count)" = 0 ] || fail "$(live type scan/M68KI_Count) of them count as empty"
-    for n in "" 1 2 3; do
+    for n in "" 1 2 3 4; do
         answer="$(live type "result$n.txt")"
         echo "disk ${n:-0}: $answer"
         [[ "$answer" == *"is not an empty disk. Nothing was changed." ]] || fail "disk ${n:-0} was not refused for what is on it"
     done
-    for n in 0 1 2 3; do cmp -l "$TMP/before$n.img" "$TMP/used$n.img" >"$TMP/changed$n.txt" || fail "disk $n has changed"; done
-    echo "ALL PASS: disks with an MBR, a GPT, an RDB and FAT are refused, and have not changed"
+    live type Install/Log >"$TMP/install-log.txt"
+    grep -q "nvme.device unit 4: sectors of 4096 bytes" "$TMP/install-log.txt" || fail "disk 4 was refused for something else"
+    for n in 0 1 2 3 4; do cmp -l "$TMP/before$n.img" "$TMP/used$n.img" >"$TMP/changed$n.txt" || fail "disk $n has changed"; done
+    echo "ALL PASS: disks with an MBR, a GPT, an RDB, FAT and 4096-byte sectors are refused, and have not changed"
     exit 0
 fi
 
 blank "$TARGET" $MB
+# What an erased disk can still have: the RDB of the Amiga drive that was in the same place.
+blank "$TMP/old.img" 64
+"$(dirname "$(command -v "$XDFTOOL")")/rdbtool" "$TMP/old.img" init + add size=16MiB name=OLD >/dev/null
+dd if="$TMP/old.img" of="$TARGET" bs=1048576 seek=256 conv=notrunc 2>/dev/null
 start uefi "$TMP/first.log" "${stick[@]}" "${disk[@]}"
 wait_for_text "$STICK" "$STICK_AT" "SECOND PART OVER" || fail "the second part did not get to its end"
 sleep 5
 stop
 look
 echo "found: $(live type scan/M68KI_Disk0); $(live type scan/M68KI_Others) others"
-[ "$(live type result.txt)" = OK ] || fail "PREPARE: $(live type result.txt)"
+[ "$(live type result.txt)" = "OK PREPARE" ] || fail "PREPARE: $(live type result.txt)"
 echo "drive: $(live type drive.txt)"
 [ "$(live type drive.txt)" = "${VDEV/ / unit }" ] || fail "that is not $VDEV"
 live type info.txt

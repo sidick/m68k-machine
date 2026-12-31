@@ -31,9 +31,11 @@ cp "$SRC" "$TMP/out.hdf"
     + write m68k/installer/Install-to-disk Install/Install-to-disk \
     + write "$TMP/Install-to-disk.info" Install/Install-to-disk.info \
     + write m68k/installer/DiskWork.rexx Install/DiskWork.rexx \
+    + write m68k/installer/DiskCheck Install/DiskCheck \
     + write "$KIT/LICENSES.txt" Install/AmiPart-Licenses >/dev/null
 xdf_verify "$TMP/out.hdf" Install/AmiPart "$KIT/AmiPart" "$TMP"
 xdf_verify "$TMP/out.hdf" Install/Install-to-disk m68k/installer/Install-to-disk "$TMP"
+xdf_verify "$TMP/out.hdf" Install/DiskCheck m68k/installer/DiskCheck "$TMP"
 xdf_verify "$TMP/out.hdf" Install/DiskWork.rexx m68k/installer/DiskWork.rexx "$TMP"
 mv "$TMP/out.hdf" "$OUT"
 echo "==> $OUT"

@@ -4,8 +4,8 @@
    PREPARE device unit size  a boot partition with its files on such a disk, and an empty virtual drive for the
                              Amiga: size in MB, or REST
 
-   Every answer is a variable in ENV: with a name that starts with M68KI_. M68KI_Result is OK, or says
-   what went wrong. AmiPart (John Hertell, MIT) does all that touches a disk's tables. */
+   Every answer is a variable in ENV: with a name that starts with M68KI_. M68KI_Result is OK with
+   the command behind it, or says what went wrong. AmiPart (John Hertell, MIT) does all that touches a disk's tables. */
 
 OPTIONS RESULTS
 IF ~SHOW('L', 'rexxsupport.library') THEN CALL ADDLIB('rexxsupport.library', 0, -30, 0)
@@ -25,7 +25,7 @@ SELECT
     WHEN what = 'PREPARE' THEN CALL prepare
     OTHERWISE CALL give_up 'Unknown command:' what
 END
-CALL say_env 'Result', 'OK'
+CALL say_env 'Result', 'OK' what
 EXIT 0
 
 /* ---- finding a disk ---- */
@@ -51,7 +51,7 @@ scan:
     RETURN
 
 /* The empty disks: empty.0 to empty.(empties - 1), each "device unit", with disk_name. and disk_size. in MB; and others, how many
-   there are that are not empty or too small. */
+   there are that are not empty, too small, or without sectors of 512 bytes. */
 find_empty:
     text = run('LISTDEV UNITS')
     IF rcode > 5 THEN CALL give_up 'AmiPart could not list the disks'
@@ -121,7 +121,15 @@ kind_of:
             OTHERWISE RETURN found model
         END
     END
-    IF seen THEN RETURN 'EMPTY' model
+    /* A disk that AmiPart cannot read gives the same answer. */
+    IF seen THEN DO
+        CALL shell here'DiskCheck >'tmp'.check' bdev bunit
+        IF rcode = 0 THEN RETURN 'EMPTY' model
+        IF OPEN('c', tmp'.check', 'R') THEN DO
+            CALL note bdev 'unit' bunit':' READLN('c')
+            CALL CLOSE('c')
+        END
+    END
     RETURN found model
 
 /* ---- the work ---- */
@@ -138,18 +146,24 @@ prepare:
     END
     IF ~ok THEN CALL give_up want 'is not an empty disk. Nothing was changed.'
     PARSE VAR want dev unit .
+    /* A name for each disk, as it stays until the restart. If it is there, its file system still knows what was on the disk before. */
+    volume = 'M68K_'UPPER(LEFT(dev, 1))unit
+    IF SHOWLIST('H', volume) THEN CALL give_up want 'was prepared before. Restart the Amiga first. Nothing was changed.'
 
     CALL amiga 'DEV='dev':'unit 'IMAGEIN=M68K:INSTALL/BOOT.IMG FORCE', 'Writing the start of the disk'
     /* AmiPart counts in cylinders, and each driver has its own idea of those. */
     PARSE VALUE run('DEV='dev':'unit 'INFO') WITH 'MBR1' 'cyls' . '-' last .
     IF ~DATATYPE(last, 'W') THEN CALL give_up 'The boot partition is not there after writing it'
+    /* An RDB of an earlier life would come back with the partition. */
+    CALL shell here'DiskCheck >NIL:' dev unit 'CLEAR='bootMB
+    IF rcode ~= 0 THEN CALL give_up 'The start of the Amiga partition could not be cleared'
     IF amount = 'REST' THEN upto = 'END'
     ELSE upto = '+'amount'M'
     CALL amiga 'DEV='dev':'unit 'ADDMBR MBRTYPE=EMU68 STARTCYL='last + 1 'ENDCYL='upto 'FORCE', 'Making the Amiga partition'
 
     /* Mounted by hand, as not every driver shows PC partitions by itself. */
     CALL OPEN('f', tmp'.mount', 'W')
-    CALL WRITELN('f', 'M68KI:')
+    CALL WRITELN('f', volume':')
     CALL WRITELN('f', ' Device = 'dev)
     CALL WRITELN('f', ' Unit = 'unit)
     CALL WRITELN('f', ' Flags = 0  Surfaces = 1  BlocksPerTrack = 2048  Reserved = 0')
@@ -158,12 +172,12 @@ prepare:
     CALL WRITELN('f', ' DosType = 0x46415401  GlobVec = -1  Activate = 1')
     CALL WRITELN('f', '#')
     CALL CLOSE('f')
-    CALL shell 'C:Mount M68KI: FROM' tmp'.mount'
-    IF rcode ~= 0 | ~wait_for('M68KHD') THEN CALL give_up 'The new boot partition cannot be mounted'
+    CALL shell 'C:Mount' volume': FROM' tmp'.mount'
+    IF rcode ~= 0 | ~wait_for(volume':') THEN CALL give_up 'The new boot partition cannot be mounted'
     /* All but the CD's image: it can be bigger than the partition, and is not needed to start. */
-    CALL shell 'C:Copy M68K:~(#?.ISO) M68KI: ALL CLONE QUIET'
+    CALL shell 'C:Copy M68K:~(#?.ISO) ' || volume': ALL CLONE QUIET'
     IF rcode ~= 0 THEN CALL give_up 'The boot files could not be copied'
-    CALL same 'M68K:', 'M68KI:', '~(#?.ISO)'
+    CALL same 'M68K:', volume':', '~(#?.ISO)'
 
     CALL shell 'C:Wait 5'         /* the file system writes back */
 
@@ -238,9 +252,9 @@ shell:
     RETURN
 
 wait_for: PROCEDURE EXPOSE rcode log lf
-    PARSE ARG volume
+    PARSE ARG place
     DO 15
-        IF SHOWLIST('V', volume) THEN RETURN 1
+        IF EXISTS(place) THEN RETURN 1
         ADDRESS COMMAND 'C:Wait 1'
     END
     RETURN 0

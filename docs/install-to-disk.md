@@ -29,26 +29,32 @@ these scripts need Commodore's Installer and ARexx, and have not been tried with
 ## Which disks it takes
 
 **Only empty ones, and there is no way to override that** (owner's decision, 2026-12-30). A disk with an MBR, a GPT, an RDB or a FAT file system
-is not offered. The check is AmiPart's `INFO`, whose answer has to be the one for an empty disk and nothing else: an error, or a line that is not known, counts as
-"not empty". It is done again right before the first write. Whoever wants to use such a disk erases it first, with AmiPart for one.
+is not offered. AmiPart's `INFO` has to give the answer for an empty disk and nothing else: an error, or a line that is not known, counts as
+"not empty". AmiPart gives that same answer for a disk that it cannot read, with a GPT in sectors of 4096 bytes for instance, so `DiskCheck` looks
+too: the disk has to have sectors of 512 bytes, be readable, and have no table in its first 64 sectors. Both are done again right before the first write. Whoever wants to use such a disk erases it first, with AmiPart for one.
 
 - **A disk that is used whole, without any table,** by Linux with ext4 or LUKS for instance, looks empty to AmiPart. The help text says so, and
   the last question names the disk.
 - `sata.device` and `virtioblk.device` show a virtual drive as one more disk, after its own and with the same model name. An empty one
   is not offered: a unit with the name of the disk before it, which has partitions, and smaller than it. A real second disk of the same
   model that is smaller would be left out as well; with virtio all have the same name.
+- Sectors of 512 bytes, as `BOOT.IMG` and AmiPart need them. Most NVMe disks can be set to either size, by tools on a PC.
 - At least 768 MB, and at most 8 are offered. `internal_disks = no` hides the computer's disks from the Amiga, and so from this.
 
 ## How it works
 
 - `m68k/installer/Install-to-disk` is the Installer script: the questions. `DiskWork.rexx` beside it does the work, and answers with variables in
   `ENV:` (`M68KI_…`). `SYS:Install/Log` has each command and its answer.
+- `DiskCheck` (`diskcheck.c`, `scripts/build-diskcheck.sh`) is a small program of our own for what AmiPart does not tell.
 - AmiPart (John Hertell, MIT) does all that touches the tables. It has to be 1.1, for the partition type `0x76`: a beta for now, fetched as its
   author built it, by checksum.
 - `INSTALL/BOOT.IMG` on the stick's FAT partition is the first 2 MB of a prepared disk: the MBR, Limine's boot code for a BIOS, and an
   empty FAT32. `scripts/build-usb-image.sh` makes it, and `AmiPart IMAGEIN` writes it. The rest of a disk does not matter, so it is the same for all sizes.
+- `DiskCheck CLEAR` writes zeros where the Amiga's drive will start. Erasing a disk's MBR leaves the RDB of an earlier Amiga drive in that place, and it
+  would come back with the partition.
 - `AmiPart ADDMBR` adds the partition for the Amiga. It counts in cylinders, whose size depends on the driver (4 MB, 504 KB), so the first one is read from `INFO`.
-- The new FAT partition is mounted from the whole disk with a mount entry of its own, as only `nvme.device` and Neptune show FAT by themselves. All files but
+- The new FAT partition is mounted from the whole disk with a mount entry of its own, as only `nvme.device` and Neptune show FAT by themselves. Its name there is `M68K_`
+  with the driver's first letter and the unit. It stays until the restart, and until then the same disk is not prepared again. All files but
   `*.ISO` are copied, and then compared by name and size.
 
 A combined table, with the RDB in block 1 beside the MBR, would do without a partition for the Amiga. It is where Limine's boot code is.
@@ -57,7 +63,7 @@ A combined table, with the RDB in block 1 beside the MBR, would do without a par
 
 - **All disks prepared from one stick have the same disk signature** in their MBR, and the same FAT serial number. Windows takes a second disk
   with a signature that it knows offline.
-- An MBR reaches 2 TB. Bigger disks have not been tried.
+- An MBR reaches 2 TB, and `nvme.device` shows no more of a bigger disk: with 4 TB, "the rest" ended there. Not tried with the other drivers.
 - `KICKSTART.ROM` has to be on the stick's first partition. A computer with UEFI puts it there by itself when it starts from `AMIGA.ISO`; one with a BIOS does not.
 - `M68K.CFG` is copied as it is. If it has an `iso` line for a CD that is only on the stick, change it on the disk.
 - With both the stick and the prepared disk in the computer, the firmware chooses which one starts, and Kickstart takes the Amiga partition with
@@ -68,7 +74,8 @@ A combined table, with the RDB in block 1 beside the MBR, would do without a par
 - `scripts/test-install.sh`: from a USB stick, a blank 6 GB disk is prepared, and after the restart its drive is there, empty, and not offered as a disk. The
   test partitions it, copies Workbench there, takes the stick out, and AmigaOS starts from the disk. The partition table is read by something else, and the boot files are
   the same byte for byte. passed with NVMe, SATA, virtio and USB disks, started at the end from UEFI (all four) and a BIOS (NVMe, SATA).
-  `CASE=refuse`: disks with an MBR, a GPT, an RDB and FAT are refused, and have not changed by a byte.
+  `CASE=refuse`: disks with an MBR, a GPT, an RDB, FAT, and a GPT in sectors of 4096 bytes are refused, and have not changed by a byte. The blank disk has an old
+  RDB where the new drive starts, which has to be gone.
 - By hand, with mouse: the Installer from its icon, two empty disks offered and the stick not, 19 of 20 GB chosen on the second, that size found in the partition table,
-  and the restart. With "Pretend to Install", which the icon turns off, nothing is written.
+  and the restart. A second disk after the first, without one. With "Pretend to Install", which the icon turns off, nothing is written.
 - Not tried: ARM, a real computer, more than one stick.
