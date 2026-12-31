@@ -183,6 +183,8 @@ blank "$TARGET" $MB
 blank "$TMP/old.img" 64
 "$(dirname "$(command -v "$XDFTOOL")")/rdbtool" "$TMP/old.img" init + add size=16MiB name=OLD >/dev/null
 dd if="$TMP/old.img" of="$TARGET" bs=1048576 seek=256 conv=notrunc 2>/dev/null
+# And where it starts with the biggest cylinders: 33 of 255 heads and 63 sectors.
+dd if="$TMP/old.img" of="$TARGET" bs=512 seek=530145 count=64 conv=notrunc 2>/dev/null
 start uefi "$TMP/first.log" "${stick[@]}" "${disk[@]}"
 wait_for_text "$STICK" "$STICK_AT" "SECOND PART OVER" || fail "the second part did not get to its end"
 sleep 5
@@ -210,6 +212,8 @@ assert (active, kind) == (0, 0x76) and 524288 <= first < 524288 + 16384 and firs
 want = end - first if size == "REST" else int(size) << 11
 assert want - 16384 < count <= want, (want, count)
 END
+python3 -I -c 'import sys
+f = open(sys.argv[1], "rb"); f.seek(530145 << 9); sys.exit(any(f.read(64 << 9)))' "$TARGET" || fail "an old RDB is left behind the start"
 export MTOOLS_SKIP_CHECK=1
 for f in M68K.CFG KICKSTART.ROM DRIVERS.ROM BOARD-PC limine-bios.sys limine.conf EFI/BOOT/BOOTX64.EFI EFI/BOOT/BOOTAA64.EFI EFI/BOOT/BOOTIA32.EFI; do
     for i in "$STICK" "$TARGET"; do mcopy -n -o -i "$i@@1M" "::/$f" "$TMP/$(basename "$i").file"; done

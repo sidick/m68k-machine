@@ -50,11 +50,12 @@ too: the disk has to have sectors of 512 bytes, be readable, and have no table i
   author built it, by checksum.
 - `INSTALL/BOOT.IMG` on the stick's FAT partition is the first 2 MB of a prepared disk: the MBR, Limine's boot code for a BIOS, and an
   empty FAT32. `scripts/build-usb-image.sh` makes it, and `AmiPart IMAGEIN` writes it. The rest of a disk does not matter, so it is the same for all sizes.
-- `DiskCheck CLEAR` writes zeros where the Amiga's drive will start. Erasing a disk's MBR leaves the RDB of an earlier Amiga drive in that place, and it
+- `DiskCheck CLEAR` writes 9 MB of zeros where the Amiga's drive will start, which is the next cylinder: up to 8 MB further on. Erasing a disk's MBR leaves the RDB of an earlier Amiga drive in that place, and it
   would come back with the partition.
 - `AmiPart ADDMBR` adds the partition for the Amiga. It counts in cylinders, whose size depends on the driver (4 MB, 504 KB), so the first one is read from `INFO`.
 - The new FAT partition is mounted from the whole disk with a mount entry of its own, as only `nvme.device` and Neptune show FAT by themselves. Its name there is `M68K_`
-  with the driver's first letter and the unit. It stays until the restart, and until then the same disk is not prepared again. All files but
+  with the driver's first letter and the unit. It stays until the restart, and until then the same disk is not prepared again, nor another one of `sata.device` or
+  `virtioblk.device`: the new drive changes the numbers of the units behind it. All files but
   `*.ISO` are copied, and then compared by name and size.
 
 A combined table, with the RDB in block 1 beside the MBR, would do without a partition for the Amiga. It is where Limine's boot code is.
@@ -77,5 +78,5 @@ A combined table, with the RDB in block 1 beside the MBR, would do without a par
   `CASE=refuse`: disks with an MBR, a GPT, an RDB, FAT, and a GPT in sectors of 4096 bytes are refused, and have not changed by a byte. The blank disk has an old
   RDB where the new drive starts, which has to be gone.
 - By hand, with mouse: the Installer from its icon, two empty disks offered and the stick not, 19 of 20 GB chosen on the second, that size found in the partition table,
-  and the restart. A second disk after the first, without one. With "Pretend to Install", which the icon turns off, nothing is written.
+  and the restart. A second disk on another driver after the first, without one. With "Pretend to Install", which the icon turns off, nothing is written.
 - Not tried: ARM, a real computer, more than one stick.

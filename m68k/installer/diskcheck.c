@@ -4,7 +4,7 @@
  * without a table, and it takes every sector for 512 bytes.
  *
  *   DiskCheck DEVICE UNIT              can the installer use this disk?
- *   DiskCheck DEVICE UNIT CLEAR=<MB>   writes 1 MB of zeros from there on
+ *   DiskCheck DEVICE UNIT CLEAR=<MB>   writes 9 MB of zeros from there on
  *
  * Returns 0 for yes, 5 for a disk that is not for the installer, 20 for an
  * error, with one line that says why. It reads and writes below 4 GB only.
@@ -23,6 +23,8 @@
 #define TABLES (64UL * SECTOR) /* where a table can be: an RDB is in the first 16 sectors */
 #define CHUNK 65536UL
 #define MB 1048576UL
+/* A partition starts at the next cylinder, and the biggest (255 heads, 63 sectors) has 7.84 MB. */
+#define CLEARED (9UL * MB)
 
 static BYTE do_io(struct IOStdReq *io, UWORD command, APTR data, ULONG length, ULONG offset)
 {
@@ -83,14 +85,14 @@ static LONG clear(struct IOStdReq *io, UBYTE *buffer, ULONG from)
     ULONG done, i;
     BYTE error = 0;
 
-    for (done = 0; done < MB && !error; done += CHUNK) {
+    for (done = 0; done < CLEARED && !error; done += CHUNK) {
         for (i = 0; i < CHUNK; i++)
             buffer[i] = 0;
         error = do_io(io, CMD_WRITE, buffer, CHUNK, from * MB + done);
     }
     if (!error)
         error = do_io(io, CMD_UPDATE, NULL, 0, 0);
-    for (done = 0; done < MB && !error; done += CHUNK) {
+    for (done = 0; done < CLEARED && !error; done += CHUNK) {
         buffer[0] = 1;
         error = do_io(io, CMD_READ, buffer, CHUNK, from * MB + done);
         for (i = 0; i < CHUNK && !error; i++)
@@ -124,8 +126,8 @@ int main(void)
     buffer = AllocMem(CHUNK, MEMF_PUBLIC | MEMF_CLEAR);
     if (!io || !buffer) {
         Printf((CONST_STRPTR)"no memory\n");
-    } else if (args[2] && (*(LONG *)args[2] < 1 || *(LONG *)args[2] > 4094)) {
-        Printf((CONST_STRPTR)"CLEAR is 1 to 4094\n");
+    } else if (args[2] && (*(LONG *)args[2] < 1 || *(LONG *)args[2] > 4086)) {
+        Printf((CONST_STRPTR)"CLEAR is 1 to 4086\n");
     } else if (OpenDevice((CONST_STRPTR)args[0], *(ULONG *)args[1], (struct IORequest *)io, 0) != 0) {
         Printf((CONST_STRPTR)"cannot be opened: error %ld\n", (LONG)io->io_Error);
     } else {

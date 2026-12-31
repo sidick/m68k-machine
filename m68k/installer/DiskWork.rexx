@@ -149,6 +149,11 @@ prepare:
     /* A name for each disk, as it stays until the restart. If it is there, its file system still knows what was on the disk before. */
     volume = 'M68K_'UPPER(LEFT(dev, 1))unit
     IF SHOWLIST('H', volume) THEN CALL give_up want 'was prepared before. Restart the Amiga first. Nothing was changed.'
+    /* These two count the new drive as a disk after the restart, so the units behind it get other numbers. */
+    IF dev = 'sata.device' | dev = 'virtioblk.device' THEN DO i = 0 TO 63
+        IF SHOWLIST('H', 'M68K_'UPPER(LEFT(dev, 1))i) THEN
+            CALL give_up 'Another disk of' dev 'was prepared, which changes the unit numbers. Restart the Amiga first. Nothing was changed.'
+    END
 
     CALL amiga 'DEV='dev':'unit 'IMAGEIN=M68K:INSTALL/BOOT.IMG FORCE', 'Writing the start of the disk'
     /* AmiPart counts in cylinders, and each driver has its own idea of those. */
