@@ -286,6 +286,21 @@ drawer on the RTG screen, pinned by
 `scripted_pointer_and_double_click_work_on_the_rtgboard_rtg_screen`. See
 §10 for the measured evidence.
 
+## 9a. With PrismRTG instead of Picasso96
+
+[PrismRTG](https://github.com/lainejones/PrismRTG) (GPL-3.0) is another graphics card system for AmigaOS 3.x. It can
+open a Picasso96 `.card` driver by itself, and `rtgboard.card` runs in it since 0.5 (2026-12-31, PrismRTG 1.5 beta 13). In `ENVARC:Prism.prefs`:
+
+    BOARD=P96
+    P96CARD=LIBS:Picasso96/rtgboard.card
+
+PrismRTG takes a driver's own modes only with `BIF_INTERNALMODESONLY`, and otherwise tries the timings of real monitors, of
+which this board has none ("offers no usable modes"). So the driver sets the flag when no `rtg.library` is there. It
+does not when Picasso96 is loaded, whose monitor files PrismRTG wants out of `DEVS:Monitors` anyway. Workbench's depth in
+`ScreenMode.prefs` is 8 at most there, also on a 32-bit mode.
+
+`scripts/test-prismrtg.sh` runs it in the hosted runner, with PrismBench's comparisons of every drawing call.
+
 ## 10. Verification
 
 Unit tests in `rtgboard.rs` cover mode programming and readback (a
@@ -428,7 +443,8 @@ as well, both ways:
   never got those calls, does not hold here.
 - **`BT_Prototype7`** as the board's type: Picasso96 looks up a settings file by the type, and this one has none. A file
   of another card's that is still on the disk does no harm (tried with Graffity's).
-- **Not `BIF_INTERNALMODESONLY`.** With it Picasso96 takes `FakeNativeModes` for off, without a word.
+- **Not `BIF_INTERNALMODESONLY`.** With it Picasso96 takes `FakeNativeModes` for off, without a word. Without a `rtg.library`
+  the driver does set it (since 0.5), for PrismRTG: section 9a.
 - **Display IDs go by the size**, as ScreenMode saves the number: `$60001000` for 640x480, as before, and others from width and height.
   With an order in the catalog for a number, another display would give a saved one to another size. Picasso96 adds the
   format: `$000`, `$102` for 16 bits, `$303` for 32.
