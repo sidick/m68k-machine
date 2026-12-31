@@ -81,6 +81,6 @@ A combined table, with the RDB in block 1 beside the MBR, would do without a par
   RDB where the new drive starts, which has to be gone.
 - By hand, with mouse: the Installer from its icon, two empty disks offered and the stick not, 19 of 20 GB chosen on the second, that size found in the partition table,
   and the restart. A second disk on another driver after the first, without one. With "Pretend to Install", which the icon turns off, nothing is written.
-- In a VM on a Proxmox server, 2026-12-31, by a script that is not in the repository yet: `DiskWork.rexx`, without the questions, from a USB stick by UEFI, on a blank 32 GB SATA disk, which then
-  started without the stick from UEFI and from a BIOS.
+- `scripts/test-proxmox-install.sh`: `DiskWork.rexx`, without the questions, on a real x86-64 processor in a VM, 2026-12-31. From a USB stick, started from UEFI and from a BIOS, a blank SATA disk is prepared, and
+  the VM then starts from it without the stick, from UEFI and from a BIOS. The disk is made for the test and deleted.
 - Not tried: ARM, a real computer, more than one stick.
