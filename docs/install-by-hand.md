@@ -132,17 +132,17 @@ PART=5                  # the number of the boot partition: 5 of /dev/nvme0n1p5
 
 <!-- test: menu -->
 ```sh
-for OLD in $(efibootmgr | sed -n 's/^Boot\([0-9A-F]*\).*m68k Machine.*/\1/p'); do
-    sudo efibootmgr --delete-bootnum --bootnum $OLD
-done
-ORDER=$(efibootmgr | sed -n 's/^BootOrder: //p')
-sudo efibootmgr --create-only --disk $DISK --part $PART --label "m68k Machine" --loader '\EFI\BOOT\BOOTX64.EFI'
-NEW=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]*\).*m68k Machine.*/\1/p')
-sudo efibootmgr --bootorder ${ORDER:+$ORDER,}$NEW
+ORDER=$(efibootmgr | sed -n 's/^BootOrder: //p') &&
+BEFORE=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\).*/\1/p') &&
+sudo efibootmgr --create-only --disk $DISK --part $PART --label "m68k Machine" --loader '\EFI\BOOT\BOOTX64.EFI' &&
+NEW=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\).*/\1/p' | grep -vxF "$BEFORE") &&
+sudo efibootmgr --bootorder ${ORDER:+$ORDER,}$NEW &&
+echo "The new line is $NEW"
 ```
 
-The first three lines take away a line of that name from an earlier try, also one for another disk. The new one is the last in the order, so the computer starts what it did before, and the Amiga when it is chosen in the firmware's boot menu (often F12, F11, F8 or
-Esc). `sudo efibootmgr --bootnext $NEW` does it for the next start only. On ARM the file is `BOOTAA64.EFI`.
+It is the last in the order, so the computer starts what it did before, and the Amiga when it is chosen in the firmware's boot menu (often F12, F11, F8 or
+Esc). `sudo efibootmgr --bootnext $NEW` does it for the next start only. A line of an earlier try
+stays there and does no harm; `sudo efibootmgr --delete-bootnum --bootnum NUMBER` takes one away. On ARM the file is `BOOTAA64.EFI`.
 
 ### 3b. Or a line in GRUB's menu
 
@@ -195,12 +195,12 @@ bcdedit /set {IDENTIFIER} path \EFI\BOOT\BOOTX64.EFI
 bcdedit /set {fwbootmgr} displayorder {IDENTIFIER} /addlast
 ```
 
-Nothing here clears the start of the Amiga's partition, as `dd` does from Linux. If an Amiga disk was in the same place before, it may come back with its old partitions: then
-do not use them, but set up the drive anew in HDToolBox or AmiPart.
+Nothing here clears the start of the Amiga's partition, as `dd` does from Linux. If an Amiga disk was in the same place before, it may come back with its old partitions, and the Amiga may start from
+one of them instead of the stick. Then hold both mouse buttons at the start, choose the stick's partition in the boot menu, and set up the drive anew in HDToolBox or AmiPart.
 
 ## The Amiga's drive
 
-Start the computer from the new partition, with the stick still in it: the Amiga's drive is empty, so the live Workbench comes from the stick. For an `AMIGA.ISO` see step 2. The drive's
+Start the computer from the new partition, with the stick still in it: the Amiga's drive is empty (but see "From Windows"), so the live Workbench comes from the stick. For an `AMIGA.ISO` see step 2. The drive's
 device and unit follow from the disk's (`virtual-drives.md`):
 
 | Disk | The Amiga's drive |

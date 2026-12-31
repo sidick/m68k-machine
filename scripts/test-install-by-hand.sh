@@ -173,14 +173,15 @@ END
         from_doc files
         echo '[ $? = 0 ]; umount /mnt/root'
         from_doc menu
-        from_doc menu # whoever does it twice still has one line
-        echo 'efibootmgr; [ $(efibootmgr | grep -c "m68k Machine") = 1 ]'
+        echo '[ $? = 0 ]; FIRST=$NEW'
+        from_doc menu # a second time: another line, and the first is as it was
+        echo '[ $? = 0 ]; [ -n "$FIRST" ]; [ "$FIRST" != "$NEW" ]; [ $(efibootmgr | grep -c "m68k Machine") = 2 ]; efibootmgr'
         echo 'case $(efibootmgr | sed -n "s/^BootOrder: //p") in "$ORDER,$NEW") ;; *) exit 1 ;; esac'
         echo 'mkdir -p /mnt/e; mount ${P}1 /mnt/e'
         echo "cat >>/mnt/e/grub/grub.cfg <<'CFG'"
         from_doc grub
         echo 'CFG'
-        echo 'umount /mnt/e; efibootmgr --bootnext $NEW'
+        echo 'umount /mnt/e; efibootmgr --delete-bootnum --bootnum $FIRST; efibootmgr --bootnext $NEW'
     } | linux disk 1-by-hand
 else
     { from_doc "$CASE-whole"; echo 'sleep 2; sfdisk -d $DISK; ls -l $BOOT $AMIGA'; from_doc files; echo '[ $? = 0 ]'; } | linux qemu 1-by-hand
