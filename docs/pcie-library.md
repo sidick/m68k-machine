@@ -1380,10 +1380,12 @@ The log says which it was.
 only what firmware has given to cards. On QEMU's ARM machine with nothing but 64-bit BARs, it put
 all of them above 4 GiB, so there was no window at all: the library took its fixed region for one, where
 nothing answers, and Kickstart found no disk. Now the board looks for the unused range itself (`pci_room.rs`),
-only if there is one root bridge and all that it tells of is above 4 GiB. Two sources have to agree: the ranges that
+only on ARM, and only if there is one root bridge and all that it tells of is above 4 GiB. Two sources have to agree: the ranges that
 ACPI's `DSDT` says a bridge passes on (`machine_core::acpi::find_bridge_memory`, which looks for the descriptors and does
 not run the table's code), and firmware's map of the address space (`GetMemorySpaceMap` of the DXE Services), where the
-range has to be memory-mapped I/O, uncached and nobody's. Config space, and on a PC the fixed area from `$FEC00000`, are cut out. If they do not agree, all stays as it was.
+range has to be memory-mapped I/O, uncached and nobody's. All config space that `MCFG` names is cut out. If they do not agree, all stays as it was.
+Not on a PC: there the chipset's own registers can be within the bridge's ranges without firmware saying so, and some card is
+always below 4 GiB.
 `ARCH=aarch64 scripts/test-install.sh` runs on such a machine.
 
 `scripts/test-q35-virtionet.sh` (real Kickstart, by hand; both architectures) runs

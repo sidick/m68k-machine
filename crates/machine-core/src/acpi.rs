@@ -159,7 +159,8 @@ pub fn find_ecam(mem: &dyn PhysRead, rsdp: u64) -> Option<EcamRegion> {
 }
 
 /// Every allocation of config space that `MCFG` names, of any segment, given to `found` as it is
-/// there: for what has to stay clear of all of them.
+/// there: for what has to stay clear of all of them. By the PCI Firmware Specification its base
+/// is where bus 0 would be, also if `start_bus` is another.
 pub fn find_config_space(mem: &dyn PhysRead, rsdp: u64, mut found: impl FnMut(EcamRegion)) {
     if let Some((table, length)) = find_table(mem, rsdp, b"MCFG") {
         let mut i = 0;
@@ -518,13 +519,13 @@ mod tests {
             mcfg_entry(0xC000_0000, 0, 0x80, 0xFF),
         ]);
         let mut all = Vec::new();
-        find_config_space(&mem, RSDP, |r| all.push((r.base, r.len())));
+        find_config_space(&mem, RSDP, |r| all.push((r.base, r.start_bus, r.end_bus)));
         assert_eq!(
             all,
             [
-                (0xE000_0000, 0x80 << 20),
-                (0xD000_0000, 0x10 << 20),
-                (0xC000_0000, 0x80 << 20)
+                (0xE000_0000, 0, 0x7F),
+                (0xD000_0000, 0, 0x0F),
+                (0xC000_0000, 0x80, 0xFF)
             ]
         );
     }

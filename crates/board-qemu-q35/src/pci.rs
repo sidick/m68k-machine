@@ -257,7 +257,11 @@ fn root_bridge_memory(bus: Option<u8>) -> Vec<MemWindow> {
     }
     // Firmware tells only of what it has given to cards. If all of them take 64 bits it may have
     // put all of them above 4 GiB, and then there is no room below for the guest's.
-    if one && !out.is_empty() && out.iter().all(|w| w.base > u64::from(u32::MAX)) {
+    if cfg!(target_arch = "aarch64")
+        && one
+        && !out.is_empty()
+        && out.iter().all(|w| w.base > u64::from(u32::MAX))
+    {
         out.extend(crate::pci_room::unused_window());
     }
     out

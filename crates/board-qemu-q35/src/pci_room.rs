@@ -1,6 +1,9 @@
 //! The memory below 4 GiB that the PC's one PCI root bridge passes on, when firmware has not
 //! given any of it to a card and so does not tell of it (`pci.rs`, `root_bridge_memory`).
 //!
+//! Only for ARM. A PC's bridge can have the chipset's own registers within its ranges, which
+//! firmware need not list, and there some card is always below 4 GiB.
+//!
 //! Two sources have to agree. ACPI's `DSDT` names the bridge's ranges, but only as a table
 //! that nobody has run (`machine_core::acpi::find_bridge_memory`). Firmware's own map of the address
 //! space, from the DXE Services of the PI specification, says what is memory-mapped I/O
@@ -46,13 +49,6 @@ struct DxeServices {
 /// "DXE_SERV".
 const SIGNATURE: u64 = u64::from_le_bytes(*b"DXE_SERV");
 
-/// Where a PC's interrupt controllers, timer and firmware chip are, up to 4 GiB. Firmware need not
-/// say that they are taken.
-const PC_FIXED: MemWindow = MemWindow {
-    base: 0xFEC0_0000,
-    len: 0x0140_0000,
-};
-
 /// The biggest piece of a range of the bridge's that is free.
 pub fn unused_window() -> Option<MemWindow> {
     let rsdp = acpi_rsdp()?;
@@ -61,13 +57,11 @@ pub fn unused_window() -> Option<MemWindow> {
     let mut holes = Vec::new();
     machine_core::acpi::find_config_space(&UefiPhys, rsdp, |ecam| {
         holes.push(MemWindow {
+            // The address is bus 0's, whichever bus the range starts with.
             base: ecam.base,
-            len: ecam.len(),
+            len: (u64::from(ecam.end_bus) + 1) << 20,
         });
     });
-    if cfg!(target_arch = "x86_64") {
-        holes.push(PC_FIXED);
-    }
     let services = uefi::system::with_config_table(|tables| {
         tables
             .iter()
