@@ -132,13 +132,16 @@ PART=5                  # the number of the boot partition: 5 of /dev/nvme0n1p5
 
 <!-- test: menu -->
 ```sh
+for OLD in $(efibootmgr | sed -n 's/^Boot\([0-9A-F]*\).*m68k Machine.*/\1/p'); do
+    sudo efibootmgr --delete-bootnum --bootnum $OLD
+done
 ORDER=$(efibootmgr | sed -n 's/^BootOrder: //p')
 sudo efibootmgr --create-only --disk $DISK --part $PART --label "m68k Machine" --loader '\EFI\BOOT\BOOTX64.EFI'
 NEW=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]*\).*m68k Machine.*/\1/p')
-sudo efibootmgr --bootorder $ORDER,$NEW
+sudo efibootmgr --bootorder ${ORDER:+$ORDER,}$NEW
 ```
 
-It is the last in the order, so the computer starts what it did before, and the Amiga when it is chosen in the firmware's boot menu (often F12, F11, F8 or
+The first three lines take away a line of that name from an earlier try, also one for another disk. The new one is the last in the order, so the computer starts what it did before, and the Amiga when it is chosen in the firmware's boot menu (often F12, F11, F8 or
 Esc). `sudo efibootmgr --bootnext $NEW` does it for the next start only. On ARM the file is `BOOTAA64.EFI`.
 
 ### 3b. Or a line in GRUB's menu
@@ -189,7 +192,11 @@ in a Command Prompt as administrator, with the identifier in braces that the fir
 bcdedit /copy {bootmgr} /d "m68k Machine"
 bcdedit /set {IDENTIFIER} device partition=M:
 bcdedit /set {IDENTIFIER} path \EFI\BOOT\BOOTX64.EFI
+bcdedit /set {fwbootmgr} displayorder {IDENTIFIER} /addlast
 ```
+
+Nothing here clears the start of the Amiga's partition, as `dd` does from Linux. If an Amiga disk was in the same place before, it may come back with its old partitions: then
+do not use them, but set up the drive anew in HDToolBox or AmiPart.
 
 ## The Amiga's drive
 

@@ -173,7 +173,8 @@ END
         from_doc files
         echo '[ $? = 0 ]; umount /mnt/root'
         from_doc menu
-        echo 'efibootmgr'
+        from_doc menu # whoever does it twice still has one line
+        echo 'efibootmgr; [ $(efibootmgr | grep -c "m68k Machine") = 1 ]'
         echo 'case $(efibootmgr | sed -n "s/^BootOrder: //p") in "$ORDER,$NEW") ;; *) exit 1 ;; esac'
         echo 'mkdir -p /mnt/e; mount ${P}1 /mnt/e'
         echo "cat >>/mnt/e/grub/grub.cfg <<'CFG'"
@@ -227,7 +228,7 @@ if [ "$CASE" = beside ]; then
         echo FROM=qemu; echo "$CHECK"; echo 'umount /mnt/e /mnt/l'
         echo 'NUMBER=$(efibootmgr | sed -n "s/^Boot\([0-9A-F]*\).*m68k Machine.*/\1/p"); [ -n "$NUMBER" ]'
         from_doc away
-        echo 'efibootmgr; ! efibootmgr | grep "m68k Machine"; sgdisk -v $DISK; sgdisk -p $DISK; [ $(sgdisk -p $DISK | grep -c "^  *[0-9]") = 3 ]'
+        echo 'efibootmgr; if efibootmgr | grep "m68k Machine"; then exit 1; fi; sgdisk -v $DISK; sgdisk -p $DISK; [ $(sgdisk -p $DISK | grep -c "^  *[0-9]") = 3 ]'
         echo 'fsck.ext4 -fn ${P}2; fsck.ext4 -fn ${P}4; fsck.fat -n ${P}1'
     } | linux qemu 5-other-system-at-the-end
 fi
