@@ -64,10 +64,10 @@ struct ExpansionBase *ExpansionBase;
 /* ---- identity ------------------------------------------------------------ */
 
 const char LibName[] = "rtgboard.card";
-static const char LibIdString[] = "$VER: rtgboard.card 0.4 (28.12.2026)\r\n";
+static const char LibIdString[] = "$VER: rtgboard.card 0.5 (31.12.2026)\r\n";
 
 #define LIBVERSION  0
-#define LIBREVISION 4
+#define LIBREVISION 5
 
 /* ---- register accessors (design note A) -----------------------------------
  * volatile accessors over bi->RegisterBase -- see the file-top comment for
@@ -843,8 +843,8 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
 
     KPrintF((CONST_STRPTR)"rtgboard: InitCard entry\n");
 
-    /* rtg.library is our caller, so it's guaranteed to be on the Exec
-     * library list right now -- FindName under Forbid rather than
+    /* With Picasso96, rtg.library is our caller, so it's guaranteed to be on the
+     * Exec library list right now -- FindName under Forbid rather than
      * OpenLibrary (nothing to hold open: only lib_Version is wanted, for the log, and
      * the core can't be expunged out from under a driver it's mid-way
      * through initialising). */
@@ -877,6 +877,10 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
      * FakeNativeModes (docs/native-screens.md). */
     bi->Flags         = (bi->Flags & 0xFFFF0000UL) | BIF_INDISPLAYCHAIN |
                         BIF_GRANTDIRECTACCESS | BIF_NOBLITTER;
+    /* PrismRTG opens this driver without a rtg.library. It takes the modes from
+     * the driver only with this flag, and has none for the board otherwise. */
+    if (!rtg_version)
+        bi->Flags |= BIF_INTERNALMODESONLY;
     /* The chipset's picture until Picasso96 opens a screen here. */
     bi->MoniSwitch    = 0;
     rtg_reg_write8(bi, RTG_REG_OUTPUT, 0);
