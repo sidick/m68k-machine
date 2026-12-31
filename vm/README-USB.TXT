@@ -170,6 +170,9 @@ HDToolBox as above, but with these names:
 Look at the size first. SAVING TO THE WHOLE DISK DESTROYS THE PC'S PARTITION
 TABLE, and nothing stops HDToolBox from doing that.
 
+To start the Amiga from the computer's disk without this stick, also beside
+another system: docs/install-by-hand.md in the source (address below).
+
 Keep it away from them
 ----------------------
 For a first try on a computer whose disks matter. On the stick, change one line of

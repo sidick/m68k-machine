@@ -1,6 +1,8 @@
 # Preparing a disk of the computer from the live Workbench
 
-**Status:** works in QEMU, 2026-12-30. Not on a real computer yet.
+**Status:** works in QEMU, 2026-12-30, and on a real x86-64 processor in a VM, 2026-12-31. Not on a real computer yet.
+
+For a disk with a GPT, a computer that keeps its other system, or without an installer: `install-by-hand.md`.
 
 The stick starts the computer and has a Workbench on it (`usb-image.md`). `Install-to-disk`, in the drawer `Install` of that Workbench, makes
 the computer start without the stick. It does two things, on a disk with nothing on it:
@@ -79,4 +81,6 @@ A combined table, with the RDB in block 1 beside the MBR, would do without a par
   RDB where the new drive starts, which has to be gone.
 - By hand, with mouse: the Installer from its icon, two empty disks offered and the stick not, 19 of 20 GB chosen on the second, that size found in the partition table,
   and the restart. A second disk on another driver after the first, without one. With "Pretend to Install", which the icon turns off, nothing is written.
+- In a VM on a Proxmox server, 2026-12-31, by a script that is not in the repository yet: `DiskWork.rexx`, without the questions, from a USB stick by UEFI, on a blank 32 GB SATA disk, which then
+  started without the stick from UEFI and from a BIOS.
 - Not tried: ARM, a real computer, more than one stick.

@@ -20,7 +20,7 @@ A disk can have several. In an MBR use a primary partition: `nvme.device` and Ne
 
 ## Making one
 
-On an empty disk from the Amiga, with the installer of `install-to-disk.md`. Otherwise on the PC, in free space. Shrinking a partition to get some is for the PC's own tools.
+On an empty disk from the Amiga, with the installer of `install-to-disk.md`. With the boot files as well, so that the computer starts from it, also beside another system: `install-by-hand.md`. Otherwise on the PC, in free space. Shrinking a partition to get some is for the PC's own tools.
 AmiPart 1.1, a beta in 2026-12, makes one in an MBR too: `AmiPart DEV=nvme.device:0 ADDMBR MBRTYPE=EMU68 STARTCYL=... ENDCYL=END`.
 
 - Linux, GPT: `sudo sgdisk -n 0:0:+8G -t 0:3F82EEBC-87C9-4097-8165-89D6540557C0 /dev/sdX`

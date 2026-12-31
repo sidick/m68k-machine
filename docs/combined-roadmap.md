@@ -137,7 +137,7 @@ Not yet done:
 - **Amiga disks in partitions of a PC's disk** (owner's idea, 2026-12-26): looked at and written down 2026-12-27, `virtual-drives.md`. All four
   drivers show them, several on one disk, by Emu68's convention. The drivers stay as their authors made them (owner's decision), so no write
   protection of ours. Not started: making one from the Amiga side.
-- **From the stick onto a disk of the computer** (owner's idea, 2026-12-29): runs in QEMU since 2026-12-30, `install-to-disk.md`. An
+- **From the stick onto a disk of the computer** (owner's idea, 2026-12-29): runs in QEMU since 2026-12-30, `install-to-disk.md`; by hand, with a GPT or beside another system, `install-by-hand.md`. An
   empty disk gets the boot files and an empty virtual drive for the Amiga, by Installer on the live Workbench; the user does the
   rest (owner's decision). Open: the public image, a real computer.
 - **An easier installation of AmigaOS** (from the first full one, 2026-12-26, `usb-image.md`). ~~The date~~: done
