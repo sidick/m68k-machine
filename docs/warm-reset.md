@@ -81,7 +81,8 @@ Until then every restart of AROS ended with a dead screen, on the public stick i
 A CPU that has halted does nothing more until something resets it. So `m68k-vp` asks the machine
 (`MachineBus::resets_when_halted`), and that resets it if a `RESET` instruction has mapped the overlay and nothing has cleared it since. The CPU
 then starts at the ROM's vectors, as after power-on, with the MMU off. Once until the ROM has cleared the overlay, so a ROM that halts again stays halted, even one with a `RESET` of its own, and so does
-any other program that halts. The m68k-rs backup does not do it: AROS does not restart there.
+any other program that halts. Only the CPU is reset then, not the devices once more: `RESET` has done that just before. If what ran in between had written to one, to
+AUTOCONFIG for instance, the ROM would find it so. That has not been seen. The m68k-rs backup does not do it: AROS does not restart there.
 
 ## Recording and replay
 
