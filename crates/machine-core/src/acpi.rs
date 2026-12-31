@@ -206,6 +206,71 @@ pub fn find_iommus(mem: &dyn PhysRead, rsdp: u64, mut found: impl FnMut(Iommu)) 
     }
 }
 
+/// Every range of memory below 4 GiB that the `DSDT` says a PCI root bridge passes on to its
+/// bus, given to `found` as its base and length.
+///
+/// They are in the bridge's `_CRS`. What that returns is for an interpreter of ACPI's language
+/// to say, and this is none: it looks for the descriptors as they lie in the table. So one
+/// that the table's code would have changed or left out first comes out too, and the
+/// caller has to have a second source for each. Only a range that is *passed on* counts (a
+/// producer's), which devices other than bridges do not have, with fixed ends and the
+/// same addresses on both sides.
+pub fn find_bridge_memory(mem: &dyn PhysRead, rsdp: u64, mut found: impl FnMut(u32, u32)) {
+    const DWORD: u8 = 0x87;
+    const QWORD: u8 = 0x8A;
+    let dsdt = || {
+        let (fadt, length) = find_table(mem, rsdp, b"FACP")?;
+        let field = |at: u32, bytes: usize| {
+            let mut b = [0u8; 8];
+            (at + bytes as u32 <= length && mem.read(fadt + u64::from(at), &mut b[..bytes]))
+                .then(|| u64::from_le_bytes(b))
+                .filter(|&address| address != 0)
+        };
+        let at = field(140, 8).or_else(|| field(40, 4))?;
+        let (name, length) = read_sdt_header(mem, at)?;
+        (&name == b"DSDT").then_some((at, length))
+    };
+    let Some((table, length)) = dsdt() else {
+        return;
+    };
+    let mut d = [0u8; 46];
+    for at in SDT_HEADER as u32..length {
+        if !mem.read(table + u64::from(at), &mut d[..1]) {
+            return;
+        }
+        let (bytes, field) = match d[0] {
+            DWORD => (26, 4),
+            QWORD => (46, 8),
+            _ => continue,
+        };
+        if at + bytes as u32 > length || !mem.read(table + u64::from(at), &mut d[..bytes]) {
+            continue;
+        }
+        let value = |n: usize| match field {
+            4 => le32(&d, 6 + n * 4).map(u64::from),
+            _ => le64(&d, 6 + n * 8),
+        };
+        // Its own length without the first three bytes, memory, and both ends fixed.
+        if usize::from(d[1]) + 3 != bytes || d[2] != 0 || d[3] != 0 || d[4] & !2 != 0x0C {
+            continue;
+        }
+        let (Some(granularity), Some(min), Some(max), Some(offset), Some(len)) =
+            (value(0), value(1), value(2), value(3), value(4))
+        else {
+            continue;
+        };
+        if granularity == 0
+            && offset == 0
+            && min >= 1 << 20
+            && min.is_multiple_of(0x1000)
+            && max <= u64::from(u32::MAX)
+            && max.checked_sub(min).map(|n| n + 1) == Some(len)
+        {
+            found(min as u32, len as u32);
+        }
+    }
+}
+
 /// The first table called `name` with a good checksum: its address and length.
 fn find_table(mem: &dyn PhysRead, rsdp: u64, name: &[u8; 4]) -> Option<(u64, u32)> {
     for (root, entry_bytes) in root_tables(mem, rsdp).into_iter().flatten() {
@@ -393,6 +458,70 @@ mod tests {
         s[2..4].copy_from_slice(&len.to_le_bytes());
         s[8..16].copy_from_slice(&base.to_le_bytes());
         s
+    }
+
+    /// An address space descriptor of 32 or 64 bits.
+    fn descriptor(wide: bool, kind: u8, flags: u8, min: u64, max: u64, len: u64) -> Vec<u8> {
+        let mut d = if wide {
+            vec![0x8A, 43, 0, kind, flags, 1]
+        } else {
+            vec![0x87, 23, 0, kind, flags, 1]
+        };
+        for v in [0, min, max, 0, len] {
+            d.extend_from_slice(&v.to_le_bytes()[..if wide { 8 } else { 4 }]);
+        }
+        d
+    }
+
+    fn bridge_memory(aml: &[Vec<u8>], x_dsdt: bool) -> Vec<(u32, u32)> {
+        const DSDT: u64 = 0x5000;
+        let mut fadt = vec![0u8; 148 - SDT_HEADER];
+        if x_dsdt {
+            fadt[140 - SDT_HEADER..].copy_from_slice(&DSDT.to_le_bytes());
+        } else {
+            fadt[40 - SDT_HEADER..44 - SDT_HEADER].copy_from_slice(&(DSDT as u32).to_le_bytes());
+        }
+        let mut mem = world(&[]);
+        mem.0[2].1 = sdt(b"FACP", &fadt);
+        mem.0.push((DSDT, sdt(b"DSDT", &aml.concat())));
+        let mut out = Vec::new();
+        find_bridge_memory(&mem, RSDP, |base, len| out.push((base, len)));
+        out
+    }
+
+    #[test]
+    fn finds_the_memory_that_a_root_bridge_passes_on() {
+        let low = descriptor(false, 0, 0x0C, 0x1000_0000, 0x3EFE_FFFF, 0x2EFF_0000);
+        let wide = descriptor(true, 0, 0x0C, 0x8000_0000, 0x8FFF_FFFF, 0x1000_0000);
+        let high = descriptor(true, 0, 0x0C, 1 << 39, (1 << 40) - 1, 1 << 39);
+        let code = vec![0x08, 0x87, 0x8A, b'_', b'C', b'R', b'S'];
+        for x_dsdt in [true, false] {
+            assert_eq!(
+                bridge_memory(
+                    &[code.clone(), low.clone(), high.clone(), wide.clone()],
+                    x_dsdt
+                ),
+                [(0x1000_0000, 0x2EFF_0000), (0x8000_0000, 0x1000_0000)]
+            );
+        }
+    }
+
+    #[test]
+    fn no_other_descriptor_is_a_bridges_memory() {
+        let at = |flags, kind, min, max, len| descriptor(false, kind, flags, min, max, len);
+        let (min, max, len) = (0x1000_0000, 0x1FFF_FFFF, 0x1000_0000);
+        for bad in [
+            at(0x0D, 0, min, max, len),                // a device's own
+            at(0x0C, 1, min, max, len),                // ports
+            at(0x04, 0, min, max, len),                // an end that is not fixed
+            at(0x0C, 0, min, max, len - 1),            // its length is another
+            at(0x0C, 0, 0xA_0000, 0xB_FFFF, 0x2_0000), // the old VGA range
+            at(0x0C, 0, max + 1, min, len),            // the ends the wrong way round
+            at(0x0C, 0, 0, u64::from(u32::MAX), 0),    // all of it, whose length does not fit
+            at(0x0C, 0, min, max, len)[..20].to_vec(), // cut off by the table's end
+        ] {
+            assert_eq!(bridge_memory(&[bad], true), []);
+        }
     }
 
     #[test]

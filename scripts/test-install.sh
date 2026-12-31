@@ -7,6 +7,7 @@
 #
 # DISK=nvme (default), sata, virtio or usb: what the blank disk is on. SIZE= the Amiga's drive in MB (default REST).
 # FIRMWARE=uefi (default) or bios: what starts the disk at the end.
+# ARCH=aarch64: an ARM computer, which has UEFI only, and where sata.device finds no disk (docs/boot-modules.md section 5).
 # CASE=refuse: disks with an MBR, a GPT (also in sectors of 4096 bytes), an RDB and a FAT file system, none of which may
 # change by a byte.
 # The questions (m68k/installer/Install-to-disk) are not in it: they need a mouse. TIMEOUT= seconds for each part.
@@ -16,7 +17,12 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # shellcheck source=lib/xdf.sh
 . scripts/lib/xdf.sh
 xdf_find
-DISK="${DISK:-nvme}" SIZE="${SIZE:-REST}" CASE="${CASE:-install}" FIRMWARE="${FIRMWARE:-uefi}" MB=6144
+DISK="${DISK:-nvme}" SIZE="${SIZE:-REST}" CASE="${CASE:-install}" FIRMWARE="${FIRMWARE:-uefi}" ARCH="${ARCH:-x86_64}" MB=6144
+case "$ARCH $FIRMWARE $DISK" in
+    "aarch64 bios "* | "aarch64 "*" sata") echo "error: ARM has no FIRMWARE=bios and no DISK=sata" >&2; exit 1 ;;
+    "x86_64 "* | "aarch64 "*) ;;
+    *) echo "error: ARCH=$ARCH?" >&2; exit 1 ;;
+esac
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/test-install.XXXXXX")" QPID=
 SOCKET="/tmp/${TMP##*/}.qmp" # a socket's name has to be short
 stop() {
@@ -115,12 +121,18 @@ fail() {
     echo "FAIL: $1" >&2
     exit 1
 }
-OVMF="${OVMF_CODE:-/opt/homebrew/share/qemu/edk2-x86_64-code.fd}"
+OVMF="${OVMF_CODE:-/opt/homebrew/share/qemu/edk2-$ARCH-code.fd}"
 start() { # firmware log, then the disks
     local firmware="$1" log="$2" how=()
     shift 2
-    [ "$firmware" = bios ] || how=(-drive "if=pflash,format=raw,readonly=on,file=$OVMF")
-    qemu-system-x86_64 -M q35 -m 1024 -display none -vga std -net none -serial "file:$log" ${how[@]+"${how[@]}"} \
+    if [ "$ARCH" = aarch64 ]; then
+        how=(-M virt -cpu cortex-a76 -bios "$OVMF" -device ramfb)
+        [ "$(uname -sm)" != "Darwin arm64" ] || how=(-M virt -accel hvf -cpu host -bios "$OVMF" -device ramfb)
+    else
+        how=(-M q35 -vga std)
+        [ "$firmware" = bios ] || how+=(-drive "if=pflash,format=raw,readonly=on,file=$OVMF")
+    fi
+    "qemu-system-$ARCH" -m 1024 -display none -net none -serial "file:$log" "${how[@]}" \
         -qmp "unix:$SOCKET,server=on,wait=off" -device qemu-xhci,id=usb -device usb-kbd,bus=usb.0 "$@" &
     QPID=$!
 }
@@ -160,7 +172,9 @@ END
     disk[${#disk[@]}-1]+=",logical_block_size=4096,physical_block_size=4096"
     disk[1]="nvme,drive=used0,serial=0"
     # From a BIOS: QEMU's UEFI writes its settings, a file NvVars, to every FAT disk that it finds.
-    start bios "$TMP/first.log" "${stick[@]}" "${disk[@]}"
+    firmware=bios
+    [ "$ARCH" = x86_64 ] || firmware=uefi
+    start $firmware "$TMP/first.log" "${stick[@]}" "${disk[@]}"
     wait_for_text "$STICK" "$STICK_AT" "SECOND PART OVER" || fail "the Amiga did not get to the end"
     sleep 3
     stop
@@ -174,7 +188,7 @@ END
     live type Install/Log >"$TMP/install-log.txt"
     grep -q "nvme.device unit 4: sectors of 4096 bytes" "$TMP/install-log.txt" || fail "disk 4 was refused for something else"
     for n in 0 1 2 3 4; do cmp -l "$TMP/before$n.img" "$TMP/used$n.img" >"$TMP/changed$n.txt" || fail "disk $n has changed"; done
-    echo "ALL PASS: disks with an MBR, a GPT, an RDB, FAT and 4096-byte sectors are refused, and have not changed"
+    echo "ALL PASS: disks with an MBR, a GPT, an RDB, FAT and 4096-byte sectors are refused, and have not changed ($ARCH)"
     exit 0
 fi
 
@@ -222,4 +236,4 @@ done
 
 start "$FIRMWARE" "$TMP/disk.log" "${disk[@]}"
 wait_for_text "$TARGET" "$STICK_AT" "STARTED WITHOUT THE STICK" || fail "the computer does not start from the disk"
-echo "ALL PASS: a blank $DISK disk is prepared by the Amiga, and starts from $FIRMWARE without the stick"
+echo "ALL PASS: a blank $DISK disk is prepared by the Amiga, and starts from $FIRMWARE without the stick ($ARCH)"

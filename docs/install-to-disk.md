@@ -83,4 +83,6 @@ A combined table, with the RDB in block 1 beside the MBR, would do without a par
   and the restart. A second disk on another driver after the first, without one. With "Pretend to Install", which the icon turns off, nothing is written.
 - `scripts/test-proxmox-install.sh`: `DiskWork.rexx`, without the questions, on a real x86-64 processor in a VM, 2026-12-31. From a USB stick, started from UEFI and from a BIOS, a blank SATA disk is prepared, and
   the VM then starts from it without the stick, from UEFI and from a BIOS. The disk is made for the test and deleted.
-- Not tried: ARM, a real computer, more than one stick.
+- `ARCH=aarch64 scripts/test-install.sh`: the same on an ARM machine in QEMU, 2026-12-31, with NVMe (also with a size chosen), virtio and USB disks, and `CASE=refuse`. Not SATA: `sata.device` finds
+  no disk there (`docs/boot-modules.md` section 5). It first needed a fix in the board (`docs/pcie-library.md` §14.5): without any 32-bit PCI card, the Amiga reached no card and so no disk.
+- Not tried: a real computer, more than one stick.
