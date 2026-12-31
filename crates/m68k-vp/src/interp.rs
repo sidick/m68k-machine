@@ -774,7 +774,10 @@ impl<'a> VpCore<'a> {
     #[inline(always)]
     pub(crate) fn boundary<B: VpBus>(&mut self, bus: &mut B) -> Option<VpExit> {
         if self.cpu.halted {
-            return Some(VpExit::Stopped);
+            if !bus.resets_when_halted() {
+                return Some(VpExit::Stopped);
+            }
+            self.cpu.reset(bus);
         }
         self.cpu.sync_mmu();
         if self.cpu.flush_pending {

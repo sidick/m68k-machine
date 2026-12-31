@@ -610,6 +610,9 @@ pub struct MachineBus<'a> {
     /// For [`Self::prefetched_word`]: where fast RAM was before RESET, and whether the
     /// ROM overlay was mapped.
     before_reset: Option<(Option<(u32, u32)>, bool)>,
+
+    /// For [`Self::resets_when_halted`]: a RESET instruction has mapped the overlay, and it still is.
+    reset_by_cpu: bool,
 }
 
 /// The address range the ROM overlay covers while OVL is asserted:
@@ -711,6 +714,7 @@ impl<'a> MachineBus<'a> {
             boundary_request: false,
             map_generation: ram::new_generation(),
             before_reset: None,
+            reset_by_cpu: false,
         };
         bus.recompute_next_event();
         bus
@@ -1521,9 +1525,16 @@ impl<'a> MachineBus<'a> {
         self.blitter = Blitter::new();
         self.floppy = FloppyDrive::new(self.floppy.presence());
         self.set_overlay(true);
+        self.reset_by_cpu = true;
         self.recompute_next_event();
         // No `boundary_request`: the CPU has the next instruction already, and must run
         // it before it looks for more (`docs/warm-reset.md`).
+    }
+
+    /// Whether a CPU that has halted is to be reset: only one that did so between a RESET
+    /// instruction and the ROM's first steps, once (`docs/warm-reset.md`).
+    pub fn resets_when_halted(&mut self) -> bool {
+        core::mem::take(&mut self.reset_by_cpu)
     }
 
     /// [`Self::reset_devices`] for a CPU that fetches the instruction after RESET only
@@ -2009,6 +2020,7 @@ impl<'a> MachineBus<'a> {
     fn set_overlay(&mut self, on: bool) {
         if self.overlay != on {
             self.overlay = on;
+            self.reset_by_cpu = false;
             self.map_generation = ram::new_generation();
         }
     }
@@ -4806,6 +4818,22 @@ mod tests {
         bus.write_byte(0x00BF_E201, 0x03);
         bus.write_byte(0x00BF_E001, 0x02);
         assert_eq!(bus.read_byte(0x100), 0x12);
+    }
+
+    #[test]
+    fn a_halted_cpu_is_reset_once_and_only_after_its_reset_instruction() {
+        let mut ram = boxed_chip_ram();
+        let rom = [0u8; ROM_WINDOW_SIZE];
+        let mut bus = new_bus(&mut ram, &rom);
+        assert!(!bus.resets_when_halted(), "after power-on");
+        bus.reset_devices();
+        assert!(bus.resets_when_halted());
+        assert!(!bus.resets_when_halted(), "the ROM does not get to its end");
+        bus.reset_devices();
+        bus.set_overlay(false);
+        assert!(!bus.resets_when_halted(), "the ROM has started");
+        bus.set_overlay(true);
+        assert!(!bus.resets_when_halted());
     }
 
     /// For a CPU without a prefetch: one word from the map as it was, then no more.

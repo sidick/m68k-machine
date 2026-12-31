@@ -995,6 +995,9 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     fn reset_devices(&mut self) {
         self.out(|b| b.reset_devices());
     }
+    fn resets_when_halted(&mut self) -> bool {
+        self.bus.resets_when_halted()
+    }
     fn take_boundary_request(&mut self) -> bool {
         self.bus.take_boundary_request()
     }

@@ -592,6 +592,51 @@ fn the_instruction_after_reset_is_fetched_before_it() {
     }
 }
 
+/// A processor that halts stays so, or starts at its vectors if the machine says so.
+#[test]
+fn a_machine_can_reset_a_halted_processor() {
+    struct Restarting<'a>(VpMemory<'a>, u32);
+    impl crate::VpBus for Restarting<'_> {
+        fn read8(&mut self, addr: u32) -> u8 {
+            self.0.read_u8(addr)
+        }
+        fn read16(&mut self, addr: u32) -> u16 {
+            self.0.read_u16(addr)
+        }
+        fn read32(&mut self, addr: u32) -> u32 {
+            self.0.read_u32(addr)
+        }
+        fn write8(&mut self, addr: u32, v: u8) {
+            self.0.write_u8(addr, v);
+        }
+        fn write16(&mut self, addr: u32, v: u16) {
+            self.0.write_u16(addr, v);
+        }
+        fn write32(&mut self, addr: u32, v: u32) {
+            self.0.write_u32(addr, v);
+        }
+        fn resets_when_halted(&mut self) -> bool {
+            self.1 = self.1.wrapping_sub(1);
+            self.1 != u32::MAX
+        }
+    }
+    for resets in [0, 1] {
+        let mut buf = std::vec![0u8; 0x1000];
+        buf[..8].copy_from_slice(&[0, 0, 0x0F, 0, 0, 0, 0x09, 0]);
+        // MOVEQ #42,D0; STOP #$2700
+        buf[0x900..0x906].copy_from_slice(&[0x70, 42, 0x4E, 0x72, 0x27, 0]);
+        let mut store = Storage::new();
+        let mut core = store.core();
+        core.cpu.tc = 0x8000;
+        core.cpu.halt();
+        let mut mem = Restarting(VpMemory::new(&mut buf), resets);
+        assert_eq!(core.run(&mut mem, 100, &[]).exit, VpExit::Stopped);
+        assert_eq!(core.cpu.halted, resets == 0);
+        assert_eq!(core.cpu.r[0], if resets == 0 { 0 } else { 42 });
+        assert_eq!(core.cpu.tc, if resets == 0 { 0x8000 } else { 0 });
+    }
+}
+
 /// The trace exception comes between RESET and what follows it.
 #[test]
 fn a_traced_reset_is_traced_before_the_next_instruction() {

@@ -61,6 +61,9 @@ impl VpBus for Bus<'_> {
     fn reset_devices(&mut self) {
         self.reset(machine_core::MachineBus::reset_devices);
     }
+    fn resets_when_halted(&mut self) -> bool {
+        self.0.resets_when_halted()
+    }
     /// Through the direct map, so not when that is off: something wants to see each access then. A replay has no such map, and
     /// is only told of accesses to devices.
     fn lend_page(&mut self, addr: u32) -> Option<HostPage> {

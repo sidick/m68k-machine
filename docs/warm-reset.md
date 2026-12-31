@@ -71,6 +71,17 @@ Kickstart 3.2's own `ColdReboot` is in ROM, but SetPatch replaces it with one in
   word is then used for the jump's target instead: no matter for a target in the ROM, but
   one in low memory would be read from RAM, not from the overlay.
 
+## A CPU that halts right after `RESET`
+
+AROS restarts with `RESET` and `JMP (A0)` too, but with the MMU still on, and in its tables the page at 0 is
+not there (AROS of 2026-12-26, seen 2026-12-31). So the jump to address 2 faults, the fault's vector is no better, and the 68040 halts on a double fault.
+Until then every restart of AROS ended with a dead screen, on the public stick images as well.
+
+A CPU that has halted does nothing more until something resets it. So `m68k-vp` asks the machine
+(`MachineBus::resets_when_halted`), and that resets it if a `RESET` instruction has mapped the overlay and nothing has cleared it since. The CPU
+then starts at the ROM's vectors, as after power-on, with the MMU off. Once for each `RESET`, so a ROM that halts again stays halted, and so does
+any other program that halts. The m68k-rs backup does not do it: AROS does not restart there.
+
 ## Recording and replay
 
 A recording has the new memory map from the instruction after `RESET` on
@@ -83,6 +94,9 @@ itself and holds the player back until it has run; `RESET` is not. In a replay
 - `machine-core`: every board is offered again and RAM keeps its contents; the ECAM bus stops
   the guest's functions and no others; the virtual bus keeps firmware's BARs; messages are released.
 - `m68k-vp`: `the_instruction_after_reset_is_fetched_before_it`.
+- `m68k-vp`, `a_machine_can_reset_a_halted_processor`, and `machine-core`, `a_halted_cpu_is_reset_once_and_only_after_its_reset_instruction`.
+  By hand, AROS from its disk image with `C:Reboot` in its user startup: in the hosted runner, with and without native code, and on
+  the UEFI board under QEMU, x86 and ARM, from a USB stick.
 - `real_rom.rs`, `a_warm_reboot_*`: Kickstart 3.2 boots to Workbench, runs `C:Reboot`, and
   the second boot writes a file to the disk. At `fixed` and `max` speed, on m68k-rs, and
   recorded and replayed on both cores.

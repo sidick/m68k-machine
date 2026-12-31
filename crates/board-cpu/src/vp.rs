@@ -39,6 +39,9 @@ impl VpBus for Bus<'_> {
     fn reset_devices(&mut self) {
         self.reset(MachineBus::reset_devices);
     }
+    fn resets_when_halted(&mut self) -> bool {
+        self.0.resets_when_halted()
+    }
     fn lend_page(&mut self, addr: u32) -> Option<HostPage> {
         let page = self.0.lend_page(addr)?;
         // SAFETY: `MachineBus` lends whole pages of what it borrows for longer than it lives, says so with a number
