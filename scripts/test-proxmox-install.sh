@@ -45,7 +45,8 @@ clean_up() { # the test's disk, by its name: other unused ones are not ours
     [ -n "$unused" ] && vm set "$unused="
 }
 # The Amiga finds its disks by number, and sees all of these.
-others="$(vm config | grep -E '^(sata[1-9]|ide)' | grep -v 'media=cdrom' || true)"
+CONFIG_NOW="$(vm config)" # by itself: no answer must not look like no disks
+others="$(grep -E '^(sata[1-9]|ide)' <<<"$CONFIG_NOW" | grep -v 'media=cdrom' || true)"
 [ -z "$others" ] || { echo "error: the VM has other disks that the Amiga could write to: $others" >&2; exit 1; }
 
 cat >"$TMP/script.txt" <<END
