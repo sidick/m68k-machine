@@ -141,8 +141,10 @@ echo "The new line is $NEW"
 ```
 
 It is the last in the order, so the computer starts what it did before, and the Amiga when it is chosen in the firmware's boot menu (often F12, F11, F8 or
-Esc). `sudo efibootmgr --bootnext $NEW` does it for the next start only. A line of an earlier try
-stays there and does no harm; `sudo efibootmgr --delete-bootnum --bootnum NUMBER` takes one away. On ARM the file is `BOOTAA64.EFI`.
+Esc). `sudo efibootmgr --bootnext $NEW` does it for the next start only. On ARM the file is `BOOTAA64.EFI`.
+
+**After a second try there are two lines of the same name**, the older one first, and that one may lead nowhere. The new one has the number that the last command said. Once it works, take the
+older one away: `sudo efibootmgr --delete-bootnum --bootnum NUMBER`. `efibootmgr -v` shows which partition each is for, by the GUID that `lsblk -o NAME,PARTUUID` has too.
 
 ### 3b. Or a line in GRUB's menu
 
@@ -223,7 +225,7 @@ or AmiPart, and install AmigaOS from its CD (`usb-image.md`), or copy the live W
 
 ## Taking it away again
 
-**The Amiga's files are lost.** `efibootmgr` shows the line's number, and `sudo sgdisk -p $DISK` those of the partitions, by name.
+**The Amiga's files are lost.** `efibootmgr` shows the line's number; if there are several of that name for this disk, repeat the first command for each. `sudo sgdisk -p $DISK` shows the numbers of the partitions, by name.
 **Any other number deletes a partition of the other system.**
 
 ```sh
