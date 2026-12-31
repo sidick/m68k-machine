@@ -10,6 +10,7 @@ use m68k_vp::{
 use crate::bus::Bus;
 use crate::cli::CpuModel;
 use crate::cpu::{GuestBatchResult, GuestCpu, GuestExit, HookControl, HookCpu};
+use crate::directmap::PageType;
 
 /// Translation storage: 8,192 lookup slots over 256 Ki ops.
 const SLOTS: usize = 8 * 1024;
@@ -62,7 +63,12 @@ impl VpBus for Bus<'_> {
         self.reset(machine_core::MachineBus::reset_devices);
     }
     fn resets_when_halted(&mut self) -> bool {
-        self.0.resets_when_halted()
+        let asked = self.0.resets_when_halted();
+        match &self.7 {
+            // A replay's own bus is not told that the ROM has cleared the overlay. The log is.
+            Some(player) => asked && player.classify(0) != PageType::Ram,
+            None => asked,
+        }
     }
     /// Through the direct map, so not when that is off: something wants to see each access then. A replay has no such map, and
     /// is only told of accesses to devices.
