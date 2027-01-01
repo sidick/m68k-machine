@@ -1578,7 +1578,9 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     };
 
     // The direct map was wanted, and could not be made after all: `auto` has turns then.
-    if ppc_thread && args.ppc_thread == PpcThreadSwitch::Auto && bus.5.is_none() {
+    // Not with a jitter, which turns do not have: `Beside::start` refuses that.
+    let may_fall_back = args.ppc_thread == PpcThreadSwitch::Auto && args.ppc_jitter.is_none();
+    if ppc_thread && may_fall_back && bus.5.is_none() {
         second = args.ppc_rom.as_ref().map(|_| PpcCpu::new(None));
     }
     if let Some(ppc) = &mut second {
