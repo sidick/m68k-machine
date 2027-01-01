@@ -9,6 +9,7 @@
 #
 # Needs Kickstart, the 3.2 disk and nondistribution/amipart/pfs3aio (PFS3= for another; Toni Wilen's, from
 # https://github.com/tonioni/pfs3aio/releases), and amiga-gcc. KEEP=DIR leaves the files there.
+# SFS=DIR: with SFS instead of PFS3. DIR is the drawer Smartfilesystem of https://aminet.net/disk/misc/SFS.lha
 # BOARD=q35: then 3 once more on the UEFI board in QEMU, where the host serves the disk. ARCH=aarch64 [ACCEL=hvf] for ARM.
 # Run by hand.
 set -euo pipefail
@@ -19,8 +20,13 @@ xdf_find
 ROM="${KICKSTART_ROM:-nondistribution/A1200.47.115.rom}"
 IMAGE=nondistribution/m68k-machine.hdf
 PFS3="${PFS3:-nondistribution/amipart/pfs3aio}"
+NAME=PFS3 TYPE=0x50465303 VERSION=19.2 FORMAT="SYS:System/Format <RAM:return DRIVE PF0: NAME One QUICK NOICONS" TOOLS=()
+if [ -n "${SFS:-}" ]; then
+    PFS3="$SFS/AmigaOS3.x/L/SmartFilesystem"
+    NAME=SFS TYPE=0x53465300 VERSION=1.279 FORMAT="C:SFSformat DRIVE PF0: NAME One" TOOLS=("$SFS/SFSformat" "$SFS/SFScheck")
+fi
 CC="${M68K_CC:-/opt/amiga/bin/m68k-amigaos-gcc}"
-for f in "$ROM" "$IMAGE" "$PFS3" "$CC"; do
+for f in "$ROM" "$IMAGE" "$PFS3" "$CC" ${TOOLS[@]+"${TOOLS[@]}"}; do
     [ -f "$f" ] || { echo "error: $f not found" >&2; exit 1; }
 done
 if [ -n "${KEEP:-}" ]; then
@@ -43,7 +49,8 @@ mkdir "$TMP/files"
 "$XDFTOOL" -r "$IMAGE" unpack "$TMP/files" >/dev/null
 FILES="$TMP/files/LiveWorkbench"
 [ -d "$FILES/C" ] || fail "the system disk's files are not where they were"
-cat >"$FILES/S/Startup-Sequence" <<'LINES'
+for f in ${TOOLS[@]+"${TOOLS[@]}"}; do cp "$f" "$FILES/C/"; done
+cat >"$FILES/S/Startup-Sequence" <<LINES
 FailAt 30
 Stack 60000
 C:Assign T: RAM:
@@ -53,9 +60,9 @@ If EXISTS SYS:from-pfs
   C:Wait 600
 EndIf
 SYS:SegDump >SYS:log 58585801 SYS:hunks.dump
-SYS:SegDump >>SYS:log 50465303 SYS:pfs.dump
+SYS:SegDump >>SYS:log ${TYPE#0x} SYS:pfs.dump
 Echo >RAM:return ""
-SYS:System/Format <RAM:return >>SYS:log DRIVE PF0: NAME One QUICK NOICONS
+$FORMAT
 C:Copy SYS: PF0: ALL CLONE QUIET
 C:Copy PF0:Libs SYS:back ALL QUIET
 Echo >PF0:from-pfs "yes"
@@ -67,14 +74,16 @@ LINES
 disk() { # OUT
     rm -f "$1"
     rdbtool "$1" create size=100Mi + init rdb_cyls=16 + fsadd "$TMP/hunks" dostype=0x58585801 version=1.2 \
-        + fsadd "$PFS3" dostype=PFS3 version=19.2 \
+        + fsadd "$PFS3" dostype="$TYPE" version="$VERSION" \
         + add start=16 end=2415 name=DH0 dostype=DOS3 bootable=True pri=0 \
-        + add start=2416 end=6399 name=PF0 dostype=PFS3 bootable=True pri=-5 >/dev/null
+        + add start=2416 end=6399 name=PF0 dostype="$TYPE" bootable=True pri=-5 >/dev/null
     "$XDFTOOL" "$1" open part=DH0 + format Test DOS3 >/dev/null
 }
-run() { # DISK FRAMES LOG
+# SFSformat waits for the Return key, and takes it from the console only.
+printf 'SLEEP 500\nKEYDOWN 0x44\nSLEEP 5\nKEYUP 0x44\n' >"$TMP/return-key"
+run() { # DISK FRAMES LOG [OPTIONS]
     target/release/machine-hosted --rom "$ROM" --hostblk "$1" --hostblk-writable --cpu-speed max \
-        --max-frames "$2" >"$3" 2>&1 || true
+        --max-frames "$2" "${@:4}" >"$3" 2>&1 || true
 }
 get() { "$XDFTOOL" -r "$1" open part=DH0 + read "$2" "$3" >/dev/null 2>&1; }
 
@@ -82,25 +91,27 @@ D="$TMP/disk.hdf"
 disk "$D"
 for f in "$FILES"/*; do "$XDFTOOL" "$D" open part=DH0 + write "$f" >/dev/null; done
 "$XDFTOOL" "$D" open part=DH0 + write "$TMP/SegDump" SegDump >/dev/null
-run "$D" "${FRAMES:-2500}" "$TMP/first.log"
+KEY=()
+[ -z "${SFS:-}" ] || KEY=(--input-script "$TMP/return-key")
+run "$D" "${FRAMES:-2500}" "$TMP/first.log" ${KEY[@]+"${KEY[@]}"}
 rm -rf "$TMP"/{log,done,booted,back,hunks.dump,pfs.dump}
 get "$D" log "$TMP/log" && cat "$TMP/log"
 get "$D" done "$TMP/done" || fail "the first start did not get to its end"
 get "$D" hunks.dump "$TMP/hunks.dump" || fail "the executable of every kind was not loaded"
 "${CHECK[@]}" check "$TMP/hunks" "$TMP/hunks.dump"
-get "$D" pfs.dump "$TMP/pfs.dump" || fail "PFS3 was not loaded"
+get "$D" pfs.dump "$TMP/pfs.dump" || fail "$NAME was not loaded"
 "${CHECK[@]}" check "$PFS3" "$TMP/pfs.dump"
-get "$D" back "$TMP/" || fail "nothing came back from the PFS3 partition"
-diff -r "$FILES/Libs" "$TMP/back" || fail "files on the PFS3 partition are not the ones that went there"
-echo "ok: PFS3 partition"
+get "$D" back "$TMP/" || fail "nothing came back from the $NAME partition"
+diff -r "$FILES/Libs" "$TMP/back" || fail "files on the $NAME partition are not the ones that went there"
+echo "ok: $NAME partition"
 
 # The same disk, with PF0 before DH0.
 rdbtool "$D" change 1 pri=5 >/dev/null
 "$XDFTOOL" "$D" open part=DH0 + delete done >/dev/null
 run "$D" "${FRAMES:-1500}" "$TMP/second.log"
-get "$D" done "$TMP/done" || fail "AmigaOS did not start from the PFS3 partition"
-get "$D" booted "$TMP/booted" && cmp "$TMP/booted" "$FILES/C/Copy" || fail "C: on the PFS3 partition is not right"
-echo "ok: started from PFS3"
+get "$D" done "$TMP/done" || fail "AmigaOS did not start from the $NAME partition"
+get "$D" booted "$TMP/booted" && cmp "$TMP/booted" "$FILES/C/Copy" || fail "C: on the $NAME partition is not right"
+echo "ok: started from $NAME"
 if [ "${BOARD:-}" = q35 ]; then
     "$XDFTOOL" "$D" open part=DH0 + delete done + delete booted >/dev/null
     M68K_CFG=vm/M68K.CFG KICKSTART_ROM="$ROM" BUILD_PROFILE=release ./scripts/run-qemu-q35.sh \
@@ -114,9 +125,9 @@ if [ "${BOARD:-}" = q35 ]; then
     kill "$QPID" 2>/dev/null || true
     wait "$QPID" 2>/dev/null || true
     rm -f "$TMP"/{done,booted}
-    get "$D" done "$TMP/done" || fail "the UEFI board did not start from the PFS3 partition"
+    get "$D" done "$TMP/done" || fail "the UEFI board did not start from the $NAME partition"
     get "$D" booted "$TMP/booted" && cmp "$TMP/booted" "$FILES/C/Copy" || fail "C: is not right on the UEFI board"
-    echo "ok: the UEFI board, ${ARCH:-x86_64}, started from PFS3"
+    echo "ok: the UEFI board, ${ARCH:-x86_64}, started from $NAME"
 fi
 
 # Only what it takes to say that DOS is there.
