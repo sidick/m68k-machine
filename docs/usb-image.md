@@ -50,6 +50,11 @@ without a ROM's header, as one that a reset has cut off, is not used if the CD h
 file that is there. `board-pc` has no file system to write with, and takes it from the CD each time, so there `AMIGA.ISO` has
 to stay. If the CD has another version than the file, the log says so and the file is used.
 
+**OpenKick** (https://github.com/lainejones/OpenKick, a free replacement for 3.1, not on the image) goes there as `KICKSTART.ROM` too.
+Tried 2027-01-01 in QEMU: the public image with the A1200 ROM of 1.0.3 as released, and Workbench 3.1 on another disk, which it
+started and wrote to: x86-64 from UEFI and from a BIOS (SATA), and ARM (NVMe; not SATA, `boot-modules.md`). Without that disk it
+starts the AROS partition, which only gives a bare Shell. Done by hand, no script repeats it.
+
 ## The disks of the computer
 
 The Amiga has all the disks its drivers find, and starts from the partition with the

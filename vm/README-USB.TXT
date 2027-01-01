@@ -78,6 +78,29 @@ the CD, or a disk with AmigaOS in the computer.
 A STICK WITH YOUR CD, KICKSTART OR AMIGA DISK ON IT IS YOURS ONLY. DO NOT GIVE
 IT TO ANYONE.
 
+Workbench 3.1 with OpenKick, a free Kickstart
+---------------------------------------------
+OpenKick takes the place of Kickstart 3.1. It is somebody else's project, and not
+on this stick: https://github.com/lainejones/OpenKick
+
+It is only the Kickstart. You also need YOUR OWN WORKBENCH 3.1, ready to start
+on a disk in the computer or on USB, with an Amiga partition table (RDB): made on
+an Amiga or in an emulator, for instance. It cannot be installed from here,
+as 3.1 comes on floppies. AmigaOS 3.2 and 3.3 do not run on OpenKick.
+
+1. From OpenKick's releases page get the zip file, and out of it
+   OpenKick-a1200.rom. Take 1.0.3 or later.
+2. Copy it to the stick's first partition, with the name KICKSTART.ROM. If there
+   is one already, keep that somewhere else.
+3. If AMIGA.ISO is there, put "iso = no" into M68K.CFG, or the Amiga starts
+   from that CD.
+
+The Amiga then starts Workbench 3.1 from that disk. If it finds none, there is only an
+empty window with "1>", from the AROS disk on this stick: OpenKick cannot start AROS's
+desktop. To have AROS again, delete KICKSTART.ROM (and AMIGA.ISO, if it is there).
+
+Tried in virtual machines with 1.0.3: PCs with UEFI and with only a BIOS, and ARM.
+
 Install AmigaOS 3.2 on a hard disk
 ----------------------------------
 EVERYTHING ON THAT DISK IS LOST. Unplug the disks that you want to keep.
