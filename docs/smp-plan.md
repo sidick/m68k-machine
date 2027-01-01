@@ -645,7 +645,9 @@ the PowerPC's at once, with the files of turns; switchprobe; and PPCProbe eight 
   Turns have the same. Step 2's model has a kernel that looks by itself now, and finds the old rule's mistake.
 - With the gap made 5 ms wide, the old rule lost 3 of 16 starts, and bzip2 hung after each of them. The new one lost none of 16, and of 342 others none.
 
-**`--ppc-thread auto`** is the default: a thread of its own at `max`, with the direct map, on a host with two processors or more. Otherwise turns, and the log says which it is. A host without the direct map, as a Linux without `/dev/shm`, has turns too.
+**`--ppc-thread auto`** is the default: a thread of its own at `max`, with the direct map, on a host with two processors or more. Otherwise turns, and the log says which it is. A host where the direct map cannot be made, as a Linux without `/dev/shm`, has turns too; `on` refuses there.
+
+**What drawing costs with the thread on**, which step 3 left out: the 68k's fill and copy in `rtgboard`'s memory take 0.3% longer than without a PowerPC, and 0.3% with turns (least of 10 to 15).
 
 ## 8. Risks
 

@@ -1286,7 +1286,6 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             Ok(side) => {
                 console.diag(&format!("ppc: beside the 68k, ROM {}", path.display()));
                 if !ppc_thread {
-                    console.diag("ppc: in turns with the 68k");
                     second = Some(PpcCpu::new(args.ppc_turns));
                 }
                 machine_bus.with_ppc(side)
@@ -1578,7 +1577,12 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         None => None,
     };
 
+    // The direct map was wanted, and could not be made after all: `auto` has turns then.
+    if ppc_thread && args.ppc_thread == PpcThreadSwitch::Auto && bus.5.is_none() {
+        second = args.ppc_rom.as_ref().map(|_| PpcCpu::new(None));
+    }
     if let Some(ppc) = &mut second {
+        console.diag("ppc: in turns with the 68k");
         let wanted = ppc_native(args, &bus);
         let started = if wanted { ppc.start_jit() } else { Ok(()) };
         if let Err(reason) = started {
