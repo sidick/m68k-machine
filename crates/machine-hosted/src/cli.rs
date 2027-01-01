@@ -591,6 +591,11 @@ pub struct Args {
     #[arg(long, default_value = "auto", requires = "ppc_rom")]
     pub ppc_jit: PpcJitSwitch,
 
+    /// Give the PowerPC turns of random length, 1 to 4096 instructions, from this seed, where it has as many as the 68k otherwise. Only at
+    /// `--cpu-speed fixed`, so a seed repeats. It finds what depends on where one processor is when the other goes on.
+    #[arg(long, value_name = "SEED", requires = "ppc_rom")]
+    pub ppc_turns: Option<u64>,
+
     /// Record a `docs/cpu-core-proposal.md` §5.3 replay log of this run to
     /// `PATH` (`docs/replay-log.md`). Requires `--cpu-speed fixed` (the
     /// only mode fixed enough to apply a logged IPL/classification event

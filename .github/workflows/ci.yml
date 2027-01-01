@@ -53,6 +53,14 @@ jobs:
           cargo run --release -p m68k-vp --features jit --example bench
           cargo run --release -p ppc-vp --features jit --example bench
 
+      # docs/smp-plan.md step 2. One test at a time: each has a thread for either processor already.
+      - name: two processors on two threads, and every order of events between them
+        run: |
+          for i in $(seq 100); do
+            cargo test -q --release -p machine-hosted --test two_processors -- --nocapture --test-threads 1
+          done
+          cargo test --release -p machine-hosted --test link_model -- --nocapture
+
       # m68k-rs records a boot of AROS, and native code has to do the same, access by access.
       - name: native code replays a boot
         run: cargo test --release -p machine-hosted --test real_rom -- replays_an_m68k_rs_aros_boot

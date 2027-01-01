@@ -1,6 +1,6 @@
 # Two processors at once: plan
 
-**Status:** step 1 is built, 2027-01-01 (section 7.1); the two processors still take turns. Steps 2 to 9 are not. A prototype ran the real cores on two threads over one RAM to
+**Status:** steps 1 and 2 are built, 2027-01-01 (sections 7.1 and 7.2); the two processors still take turns. Steps 3 to 9 are not. A prototype ran the real cores on two threads over one RAM to
 get the numbers in section 3; it is not in the repository, and step 2 brings a test like it. What sections 2 and 5 say of "now" is from before step 1.
 **Relates to:** `powerpc-library-notes.md` (section 4 is the problem, section 6 items 4 and 5 are this), `ppc-vp.md`,
 `jit-plan.md`, `deterministic-mode.md`, ADR 0006.
@@ -357,26 +357,22 @@ on a PiStorm in the same way, and it would do so silently, which is why question
   once when it is in `STOP`. Slow, and rare: what WarpOS programs touch besides RAM and a graphics board is little.
   If a program proves otherwise, native 68k code can test a byte at each block's head, which was free in
   `jit-plan.md` section 3 and has to be measured again.
-- **Standing still.** One processor asks the other to stop, for `CAS2`, a changed map, a reset, a screenshot or
-  `--inspect`. The other stops at its next boundary and says so. **A processor that waits for anything counts as
-  stopped**: for a request, for a doorbell, for the other to stop. So the two cannot wait for each other: whoever
-  asks second finds the first one waiting and goes on. **And it stays stopped**: a wait can end by itself, by its time limit or the decrementer. So
-  whoever leaves a wait first takes back its "waiting" in one atomic step that fails while the other has the machine to itself, and waits on then. The PowerPC looks every 2,048 instructions (`SLICE`,
-  `machine-hosted/src/ppc.rs:33`), the 68k at each chunk's end.
+- **Standing still.** The 68k's thread asks the PowerPC to stop, for `CAS2`, a changed map, a reset, a screenshot or
+  `--inspect`. The PowerPC stops at its next boundary and says so. **The PowerPC never asks**: all those are the 68k's affairs, and what it
+  cannot do itself is a request. **A PowerPC that waits for anything counts as stopped**: for a request, for a doorbell, for the word of its start. So the two cannot
+  wait for each other. **And it stays stopped**: a wait can end by itself, by its time limit or the decrementer. So it
+  leaves a wait by one atomic step that takes back its "still" and fails while the 68k has the machine to itself, and waits on then. It reads no RAM
+  while it is stopped, also not the word that it watches. The PowerPC looks every 2,048 instructions (`SLICE`, `machine-hosted/src/ppc.rs`).
 - **The start-up race** of `powerpc-library-notes.md` section 5 is sharper with threads. The 68k writes the word that
   the PowerPC waits for and rings some microseconds later; a ring before the PowerPC's kernel has started is taken in
-  the wrong place, and the library's 68k half waits for good. A parked thread needs 6.6 µs to run at all. So the rule
-  stays and changes form: **a 68k write to the watched word makes the 68k wait** until the PowerPC has reached its
-  first wait for an interrupt, or 100,000 of its instructions (`START`, `ppc.rs:37`), or 10 ms. The write is in the
-  shared area, which is a call to the bus, so the place for it exists (`machine-core/src/ppc.rs:92-101`,
-  `lib.rs:2683`). As now it only ends the 68k's chunk, and the waiting is done by the loop that runs the machine, not in
-  the middle of a bus access: **the 68k's thread serves requests while it waits**. The PowerPC writes to the log in its
-  start, which is a request, and would otherwise stand there until the 10 ms are over, and then get the ring too early.
-- **`take_written` and `watch`** cannot stay a store and then a comparison: the PowerPC may see the word and stop watching in between, and the 68k would
-  not wait. So the state is the PowerPC's own, in the link: watching, starting, started. It goes from one to the next before it acts on
-  what it has read, and the 68k looks at it again before it rings, and not only when it writes.
-- **These rules are a design, not yet checked.** Three reviews of this text found a gap each time. So nothing of the machine uses the
-  link before step 2's model has gone through every order of events in it, and where the model and this text differ, the model is right and the text changes.
+  the wrong place, and the library's 68k half waits for good. A parked thread needs 6.6 µs to run at all. So **the PowerPC keeps the ring back**: from when it
+  sees that the word has changed until it waits again, for anything, or for 100,000 of its instructions (`START`, `ppc.rs`), it does not take
+  one. It looks for a ring before it looks at the word, as who rings has written first, and then at the word before it acts on the ring. So the 68k waits for nothing
+  here. (The first version of this text had the 68k wait, serve requests meanwhile, and look again before it rang.)
+- **The watched word.** The PowerPC says that it watches, and then looks; the 68k writes, and then looks whether somebody watches. With a full barrier
+  between the two on either side, at least one sees the other.
+- **These rules are checked** by step 2's model, which goes through every order of events in the code that the machine will run (7.2). Where it
+  and this text differed, the text has changed.
 
 ### 5.6 Doorbells, sleep, time, reset
 
@@ -542,6 +538,43 @@ run to run, so fixed work was counted in the processor's own cycles, five runs e
 | CPUBench's `mem_copy`, best score | 0.5% slower |
 
 The medians of CPUBench's scores say nothing here: they went from 34% slower to 21% faster, with CoreMark 3.3% slower and `mem_copy` 11.7% faster.
+
+### 7.2 Step 2, as built
+
+- **The link** is `machine-core/src/link.rs`, 400 lines without a dependency. Everything that both sides change is in one atomic word, so there is one order
+  of events. It has two ends that are not alike, the 68k's (`Main`) and the PowerPC's (`Second`), one of each. Dropping either tells the other, so a
+  thread that panics leaves nobody waiting. How to sleep and wake is the host's.
+- **The model** (`machine-hosted/tests/link_model.rs`): [loom](https://crates.io/crates/loom) runs that same code over its own atomics, in every order with up to three
+  preemptions, or two where a third thread is the clock; each once more by hand with four. A sleep has no time limit unless the clock gives it one, so a
+  lost wake-up is a standstill. Release builds only, as loom's stacks are small; a debug build lists the tests as ignored.
+- **The stress test** (`machine-hosted/tests/two_processors.rs`): both real cores on two threads over one RAM, interpreted and native: a lock with
+  `TAS` and `lwarx`/`stwcx.`, a word that both add to (`CAS`), store before load with `NOP` and `sync`, a longword in one piece, and the link with rings, requests, stops and
+  resets at random. Both are in CI on ARM and x86-64. Unaligned `CAS`, and `CAS2`, are not in it: they need the PowerPC to stand still, and so the machine (step 3).
+- **Miri** passes the link's own unit tests, one of them with two threads.
+- **It found two mistakes in the link** that reading had not. A request that the PowerPC made just after a reset had begun was still there after the reset, and the next one got its
+  answer: found by the stress test, then put into the model, which had no such test and finds it now. And a 68k's thread that panicked left the
+  PowerPC's waiting for good.
+- **Each mistake put in is found**, and for its own reason, which the tests print:
+
+| Mistake | Shown by |
+|---|---|
+| `TAS`, `CAS` by a read and a write | counts that are missing, or a lock that nobody gets |
+| `stwcx.` without the comparison | counts that are missing |
+| `NOP` without a barrier | neither sees the other's write |
+| A longword by bytes | half of one and half of another |
+| A doorbell without order | what was written before it is not there |
+| No barrier between writing the word and looking who watches | standstill |
+| A wake-up that is lost when the other does not sleep yet | standstill |
+| One that waits and does not count as stopped | the two wait for each other |
+| A wait that ends while the other has the machine | both in one page |
+| A ring that is taken before the start | the ring in the middle of the start |
+| A dead PowerPC, a reset or an end that a wait does not look at | standstill |
+
+- **In the machine, the rule for the start is new for turns too.** It was "one long turn", and at `fixed` nothing; now rings are kept back, as in the link. It matters: without it
+  15 of 24 starts of PPCProbe at `max` lost the library's reply, as `powerpc-library-notes.md` section 5 describes, and with it none of 274.
+- **`--ppc-turns SEED`** gives the PowerPC turns of 1 to 4,096 instructions at `fixed`, short ones as often as long ones.
+  PPCProbe passed with 300 seeds, and the 16 WarpOS programs wrote the same files with three as without one (599,100,571 PowerPC instructions there, as before).
+- **The gate:** 100 runs of the stress test without a failure on an Apple M3 Pro, and 100 of the x86-64 build there, by Rosetta. On CI's own two processors: see the pull request.
 
 ## 8. Risks
 
