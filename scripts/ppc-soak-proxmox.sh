@@ -100,7 +100,7 @@ serial: yes
 /Soak
     protocol: linux
     path: boot():/VMLINUZ
-    cmdline: console=ttyS0,115200 quiet panic=10 rdinit=/soak/init
+    cmdline: console=ttyS0,115200 quiet panic=0 rdinit=/soak/init
     module_path: boot():/ALPINE
     module_path: boot():/SOAK
 END
@@ -140,13 +140,22 @@ fi
 vm set "sata0=$DISKS:0,import-from=$UPLOAD:import/$NAME" boot=order=sata0 bios=ovmf ${CORES:+cores=$CORES}
 STARTED=yes
 vm start
-# The connection may end in the hours that this takes.
-(while :; do python3 tools/proxmox.py serial || true; sleep 2; done) >"$TMP/serial.log" 2>&1 &
+# The connection may end in the hours that this takes. What it says itself is not the VM speaking.
+(while :; do python3 tools/proxmox.py serial || true; sleep 2; done) >"$TMP/serial.log" 2>"$TMP/connection.log" &
 SERIAL=$!
-# A round has its own limits, 2000 seconds in all. Nothing to do with it is a stop that Linux does not survive.
+# A round has its own limits, 2000 seconds in all. Nothing to do with it is a stop that Linux does not survive:
+# after a panic it stays down, and is quiet.
+over() { grep -qa "SUMMARY end\|RUN over" "$TMP/serial.log"; }
 quiet=0 before=0
-until grep -qa "SUMMARY end\|RUN over" "$TMP/serial.log"; do
+until over; do
     sleep 10
+    if [ "$(vm status 2>/dev/null)" = stopped ]; then
+        sleep 5
+        over && break
+        echo "FAIL: the VM has stopped" >&2
+        tail -20 "$TMP/serial.log" >&2
+        exit 1
+    fi
     now=$(wc -c <"$TMP/serial.log")
     if [ "$now" = "$before" ]; then quiet=$((quiet + 10)); else quiet=0; fi
     before=$now
