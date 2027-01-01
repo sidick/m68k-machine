@@ -16,10 +16,9 @@
 * against SUBMIT_CAPACITY (section 8) with a pending-request list rather
 * than ever over-submitting; and an RDB partition mounter run from
 * rt_Init that calls expansion.library's MakeDosNode/AddBootNode per
-* partition. NOT implemented this increment: HD_SCSICMD direct-SCSI CDBs,
-* TD_ADDCHANGEINT/TD_EJECT, and loading a file system from the RDB for a
-* non-ROM-resident one (PFS3/SFS) -- see the file's end-of-file
-* summary comment for exactly what that means for the acceptance gate.
+* partition, with the file system that the RDB has for it, if any (PFS3,
+* SFS). NOT implemented: HD_SCSICMD direct-SCSI CDBs,
+* TD_ADDCHANGEINT/TD_EJECT.
 *
 * Assembled with vasm (Motorola syntax) to a flat binary; see
 * ../../scripts/build-hostblk-rom.sh. Two different addressing regimes
@@ -360,6 +359,7 @@ CB_SIZE         equ     16
 * field list up to that point).
 RDB_ID                  equ     0
 RDB_PARTITIONLIST        equ     28
+RDB_FILESYSHEADERLIST    equ     32
 IDNAME_RIGIDDISK         equ     $5244534b       ; 'RDSK'
 RDB_LOCATION_LIMIT       equ     16
 
@@ -382,6 +382,36 @@ IDNAME_PARTITION equ    $50415254       ; 'PART'
 PBFB_BOOTABLE   equ     0
 PBFF_NOMOUNT    equ     2
 
+* devices/hardblocks.h: struct FileSysHeaderBlock, and LoadSegBlock, one of
+* the blocks that hold the file system itself. From fhb_DosType to
+* fhb_GlobalVec it is the same as FileSysEntry from fse_DosType on, but for
+* the first LoadSegBlock's number in place of the BPTR to the segments.
+RB_SUMMEDLONGS  equ     4       ; the same in every kind of these blocks
+FHB_NEXT        equ     16
+FHB_DOSTYPE     equ     32
+IDNAME_FILESYSHEADER equ $46534844      ; 'FSHD'
+LSB_NEXT        equ     16
+LSB_LOADDATA    equ     20
+IDNAME_LOADSEG  equ     $4c534547       ; 'LSEG'
+MAX_FSHD        equ     32      ; a chain that is longer goes in a circle
+MAX_LSEG        equ     8192    ; 4 MB, likewise
+
+* dos/doshunks.h.
+HUNK_NAME       equ     $3e8
+HUNK_CODE       equ     $3e9
+HUNK_DATA       equ     $3ea
+HUNK_BSS        equ     $3eb
+HUNK_RELOC32    equ     $3ec
+HUNK_SYMBOL     equ     $3f0
+HUNK_DEBUG      equ     $3f1
+HUNK_END        equ     $3f2
+HUNK_HEADER     equ     $3f3
+HUNK_DREL32     equ     $3f7    ; RELOC32SHORT, by its number in V37
+HUNK_RELOC32SHORT equ   $3fc
+HUNKF_CHIP      equ     30      ; bits of a size in the header
+HUNKF_FAST      equ     31
+MAX_HUNK_LONGS  equ     $400000 ; 16 MB
+
 * dos/filehandler.h: struct DosEnvec index numbers (longwords, matching
 * struct PartitionBlock's pb_Environment array one-for-one -- the RDB's
 * own documented convention, hardblocks.h's own comment on
@@ -398,20 +428,25 @@ PP_UNIT         equ     8
 PP_FLAGS        equ     12
 PP_ENV          equ     16      ; longword 4 (env table size) onward
 
-* CDs (mount_cd). struct FileSysResource and FileSysEntry (NDK
-* resources/filesysres.h), and struct DeviceNode (dos/filehandler.h).
+* struct FileSysResource and FileSysEntry (NDK resources/filesysres.h), and
+* struct DeviceNode (dos/filehandler.h).
 CD_BLOCK        equ     2048
 CD_ENV_LONGS    equ     DE_DOSTYPE+1
 CD_BOOTPRI      equ     2       ; before a hard disk's usual 0: whoever puts an
                                 ; installation CD in wants it. A floppy's 5 wins.
 NO_BOOTPRI      equ     -128    ; never booted from
 ID_CD01         equ     $43443031       ; 'CD01'
+ID_DOS          equ     $444f5300       ; 'DOS\0'
 DE_HIGHCYL      equ     10
 FSR_ENTRIES     equ     18
 FSE_DOSTYPE     equ     14
+FSE_VERSION     equ     18
 FSE_PATCHFLAGS  equ     22
 FSE_TYPE        equ     26
 FSE_PATCHES     equ     9
+FSE_SEGLIST     equ     54
+FSE_SIZE        equ     62
+FSE_COPIED      equ     (FSE_SIZE-FSE_DOSTYPE)/4
 DN_TYPE         equ     4
 
 * This device's own private data, appended after the standard Device
@@ -473,6 +508,8 @@ _LVOAddDevice   equ     -432
 _LVOAddTail     equ     -246
 _LVORemove      equ     -252
 _LVORemHead     equ     -258
+_LVOAddHead     equ     -240
+_LVOCacheClearU equ     -636    ; V37
 
 _LVOAddBootNode equ     -36
 _LVOGetCurrentBinding equ -138
@@ -1450,7 +1487,16 @@ MA_PARMPKT      equ     MA_NAMEBUF-(4*4+20*4)           ; -660 (MakeDosNode's
                                                          ; then up to 20
                                                          ; environment
                                                          ; longwords)
-MA_FRAMESIZE    equ     -MA_PARMPKT                     ; 660
+; load_seg's: the executable is read as a stream of longwords.
+LS_NEXT         equ     MA_PARMPKT-4                    ; next LoadSegBlock
+LS_COUNT        equ     LS_NEXT-4                       ; how many may still come
+LS_PTR          equ     LS_COUNT-4                      ; into MA_SECBUF
+LS_LEFT         equ     LS_PTR-4                        ; longwords there
+LS_HALF         equ     LS_LEFT-4                       ; next_word's: a second
+LS_ISHALF       equ     LS_HALF-4                       ; half, if there is one
+LS_SEGS         equ     LS_ISHALF-4                     ; BPTR to the segments
+LS_SP           equ     LS_SEGS-4                       ; where a failure goes to
+MA_FRAMESIZE    equ     -LS_SP
 
 *-----------------------------------------------------------------------------
 * mount_all -- input a3=devbase. Walks all 8 units; for each present
@@ -1503,6 +1549,8 @@ mount_all:
 .found_rdsk:
         move.l  RDB_PARTITIONLIST(a2),d5  ; d5 = next partition block
                                            ; ($FFFFFFFF terminates the chain)
+        move.l  RDB_FILESYSHEADERLIST(a2),d1
+        bsr     load_filesystems          ; before the nodes that need them
 .part_loop:
         move.l  d5,d0
         not.l   d0
@@ -1639,8 +1687,26 @@ mount_partition:
                                            ; by the time mount_partition runs)
         move.l  (sp)+,a6
         tst.l   d6
-        beq.s   .out                      ; MakeDosNode OOM -- skip this
+        beq     .out                      ; MakeDosNode OOM -- skip this
                                            ; partition, keep walking the chain
+
+        ; Its file system. DOS takes its own, FFS, for a node without one.
+        moveq   #DE_DOSTYPE,d0
+        cmp.l   PB_ENVIRONMENT(a2),d0     ; de_TableSize
+        bhi.s   .fs_done                  ; no type given: FFS
+        move.l  PB_ENVIRONMENT+DE_DOSTYPE*4(a2),d2
+        move.l  d2,d0
+        bsr     find_fs
+        beq.s   .no_fs
+        bsr     patch_node
+        bra.s   .fs_done
+.no_fs:
+        clr.b   d2
+        cmp.l   #ID_DOS,d2
+        beq.s   .fs_done
+        lea     NoPartFsText(pc),a0
+        bsr     say
+.fs_done:
 
         move.l  a6,-(sp)
         move.l  DEV_EXPBASE(a3),a6
@@ -1733,26 +1799,10 @@ cd_blocks:
 * which are those from dn_Type on.
 *-----------------------------------------------------------------------------
 mount_cd:
-        lea     FsResName(pc),a1
-        jsr     _LVOOpenResource(a6)
-        tst.l   d0
+        move.l  #ID_CD01,d0
+        bsr     find_fs
         beq     .no_fs
-        move.l  d0,a2
-        jsr     _LVOForbid(a6)
-        move.l  FSR_ENTRIES+LH_HEAD(a2),a2
-.entry:
-        move.l  (a2),d0                   ; ln_Succ: 0 for the list's own end
-        beq.s   .none
-        cmp.l   #ID_CD01,FSE_DOSTYPE(a2)
-        beq.s   .found
-        move.l  d0,a2
-        bra.s   .entry
-.none:
-        suba.l  a2,a2
-.found:
-        jsr     _LVOPermit(a6)            ; entries are never removed
-        move.l  a2,d0
-        beq     .no_fs
+        move.l  a0,a2
 
         lea     CdEnv(pc),a0
         lea     MA_PARMPKT+PP_ENV(a4),a1
@@ -1814,20 +1864,8 @@ mount_cd:
         tst.l   d0
         beq.s   .no_node
         move.l  d0,d6
-
-        move.l  d0,a1
-        addq.l  #DN_TYPE,a1
-        lea     FSE_TYPE(a2),a0
-        move.l  FSE_PATCHFLAGS(a2),d0
-        moveq   #FSE_PATCHES-1,d1
-.patch:
-        move.l  (a0)+,d2
-        lsr.l   #1,d0
-        bcc.s   .keep
-        move.l  d2,(a1)
-.keep:
-        addq.l  #4,a1
-        dbra    d1,.patch
+        move.l  a2,a0
+        bsr     patch_node
 
         move.l  MA_PARMPKT+PP_ENV+DE_BOOTPRI*4(a4),d0
         moveq   #1,d1                     ; ADNF_STARTPROC, as for a disk
@@ -1846,13 +1884,486 @@ mount_cd:
 
 .no_fs:
         ; Say so, or nobody would know why there is no CD0.
-        lea     NoFsText(pc),a2
-.say:
+        lea     NoFsText(pc),a0
+*       falls into say
+
+*-----------------------------------------------------------------------------
+* say -- input a0=text, a6=sysbase. To the serial port. d0-d1/a0-a1 are
+* scratch.
+*-----------------------------------------------------------------------------
+say:
+        move.l  a2,-(sp)
+        move.l  a0,a2
+.char:
         moveq   #0,d0
         move.b  (a2)+,d0
-        beq.s   .out
+        beq.s   .said
         jsr     _LVORawPutChar(a6)
-        bra.s   .say
+        bra.s   .char
+.said:
+        move.l  (sp)+,a2
+        rts
+
+*-----------------------------------------------------------------------------
+* find_fs -- input d0=DOS type, a6=sysbase. Output a0 and d0: the newest
+* FileSysEntry for it, or 0, and the flags for that. d1/a1 are scratch.
+*-----------------------------------------------------------------------------
+find_fs:
+        movem.l d2/a2,-(sp)
+        move.l  d0,d2
+        suba.l  a2,a2
+        lea     FsResName(pc),a1
+        jsr     _LVOOpenResource(a6)
+        tst.l   d0
+        beq.s   .out
+        move.l  d0,a0
+        jsr     _LVOForbid(a6)            ; keeps every register
+        move.l  FSR_ENTRIES+LH_HEAD(a0),a0
+.entry:
+        move.l  (a0),d0                   ; ln_Succ: 0 for the list's own end
+        beq.s   .end
+        cmp.l   FSE_DOSTYPE(a0),d2
+        bne.s   .next
+        move.l  a2,d1
+        beq.s   .take
+        move.l  FSE_VERSION(a0),d1
+        cmp.l   FSE_VERSION(a2),d1
+        bls.s   .next
+.take:
+        move.l  a0,a2
+.next:
+        move.l  d0,a0
+        bra.s   .entry
+.end:
+        jsr     _LVOPermit(a6)            ; entries are never removed
+.out:
+        move.l  a2,a0
+        movem.l (sp)+,d2/a2
+        move.l  a0,d0
+        rts
+
+*-----------------------------------------------------------------------------
+* patch_node -- input a0=FileSysEntry, d6=DeviceNode. Puts into the node what
+* the entry's fse_PatchFlags say (mount_cd's header). d0-d1/a0-a1 are scratch.
+*-----------------------------------------------------------------------------
+patch_node:
+        move.l  d2,-(sp)
+        move.l  d6,a1
+        addq.l  #DN_TYPE,a1
+        move.l  FSE_PATCHFLAGS(a0),d0
+        lea     FSE_TYPE(a0),a0
+        moveq   #FSE_PATCHES,d1
+.patch:
+        move.l  (a0)+,d2
+        lsr.l   #1,d0
+        bcc.s   .keep
+        move.l  d2,(a1)
+.keep:
+        addq.l  #4,a1
+        subq.l  #1,d1                     ; not DBRA: after its last round
+        bne.s   .patch                    ; m68k-rs reads the next word as
+                                          ; data, here from this board, and
+                                          ; vp does not (docs/replay-log.md)
+        move.l  (sp)+,d2
+        rts
+
+*-----------------------------------------------------------------------------
+* load_filesystems -- input d1=the first FileSysHeaderBlock's number, a3=
+* devbase, a4=mount_all's frame, a5=boardbase, a6=sysbase, d7=unit. d0-d1 and
+* a0-a1 are scratch, and MA_SECBUF.
+*
+* Enters each file system of this RDB in FileSystem.resource, as the drivers
+* of other controllers do, unless what is there is as new. Kickstart has its
+* own versions of FFS there, so an old one on a disk does not replace them.
+*-----------------------------------------------------------------------------
+load_filesystems:
+        movem.l d2-d6/a2-a3,-(sp)
+        move.l  d1,d5                     ; d5 = next header
+        moveq   #MAX_FSHD,d6
+        lea     FsResName(pc),a1
+        jsr     _LVOOpenResource(a6)
+        move.l  d0,d4                     ; d4 = the resource
+        beq     .out
+.header:
+        move.l  d5,d0
+        addq.l  #1,d0
+        beq     .out                      ; $ffffffff: the end
+        subq.l  #1,d6
+        bcs     .out
+        move.l  d5,d1
+        move.l  #IDNAME_FILESYSHEADER,d2
+        bsr     read_checked
+        bne     .bad
+        lea     MA_SECBUF(a4),a2
+        move.l  FHB_NEXT(a2),d5
+
+        move.l  FHB_DOSTYPE(a2),d0
+        bsr     find_fs
+        beq.s   .wanted
+        move.l  FSE_VERSION(a0),d0
+        cmp.l   FHB_DOSTYPE+FSE_VERSION-FSE_DOSTYPE(a2),d0
+        bcc.s   .header
+.wanted:
+        moveq   #FSE_SIZE,d0
+        move.l  #MEMF_PUBLIC+MEMF_CLEAR,d1
+        jsr     _LVOAllocMem(a6)
+        tst.l   d0
+        beq.s   .bad
+        move.l  d0,a3
+        lea     FHB_DOSTYPE(a2),a0
+        lea     FSE_DOSTYPE(a3),a1
+        moveq   #FSE_COPIED,d1
+.copy:
+        move.l  (a0)+,(a1)+
+        subq.l  #1,d1
+        bne.s   .copy
+
+        move.l  FSE_SEGLIST(a3),d1
+        bsr     load_seg
+        move.l  d0,FSE_SEGLIST(a3)
+        beq.s   .free
+        lea     DevName(pc),a0
+        move.l  a0,LN_NAME(a3)
+        jsr     _LVOForbid(a6)
+        move.l  d4,a0
+        lea     FSR_ENTRIES(a0),a0
+        move.l  a3,a1
+        jsr     _LVOAddHead(a6)
+        jsr     _LVOPermit(a6)
+        bra     .header
+.free:
+        move.l  a3,a1
+        moveq   #FSE_SIZE,d0
+        jsr     _LVOFreeMem(a6)
+        lea     BadFsText(pc),a0
+        bsr     say
+        bra     .header
+.bad:
+        lea     BadFsText(pc),a0
+        bsr     say
+.out:
+        movem.l (sp)+,d2-d6/a2-a3
+        rts
+
+*-----------------------------------------------------------------------------
+* read_checked -- read_block, for block d1, and then whether it is one of the
+* kind d2 and has the right sum. Output d0: 0 if so, and the flags for it.
+*-----------------------------------------------------------------------------
+read_checked:
+        bsr     read_block
+        tst.l   d0
+        bne.s   .bad
+        lea     MA_SECBUF(a4),a0
+        cmp.l   (a0),d2
+        bne.s   .bad
+        move.l  RB_SUMMEDLONGS(a0),d1
+        beq.s   .bad
+        cmp.l   #512/4,d1
+        bhi.s   .bad
+.sum:
+        add.l   (a0)+,d0                  ; from 0, read_block's
+        subq.l  #1,d1
+        bne.s   .sum
+        tst.l   d0
+        rts
+.bad:
+        moveq   #1,d0
+        rts
+
+*-----------------------------------------------------------------------------
+* load_seg -- input d1=the first LoadSegBlock's number, a4=mount_all's frame,
+* a5=boardbase, a6=sysbase, d7=unit. Output d0: BPTR to the segments as
+* LoadSeg() makes them, or 0. d1/a0-a1 are scratch.
+*
+* The blocks hold an executable (hunk) file. DOS, whose LoadSeg() would read
+* it, is not there yet. Every number in it is checked, as the disk may be
+* damaged: next_long and all of this end at .fail, from any depth.
+*-----------------------------------------------------------------------------
+load_seg:
+        movem.l d2-d6/a2-a3,-(sp)
+        move.l  sp,LS_SP(a4)
+        move.l  d1,LS_NEXT(a4)
+        move.l  #MAX_LSEG,LS_COUNT(a4)
+        clr.l   LS_LEFT(a4)
+        clr.l   LS_SEGS(a4)
+
+        bsr     next_long
+        cmp.l   #HUNK_HEADER,d0
+        bne     .fail
+        bsr     next_long                 ; names of resident libraries
+        bne     .fail
+        bsr     next_long                 ; size of the table
+        move.l  d0,d4
+        beq     .fail
+        bsr     next_long                 ; first hunk
+        bne     .fail
+        bsr     next_long                 ; last hunk
+        addq.l  #1,d0
+        cmp.l   d0,d4
+        bne     .fail
+
+        lea     LS_SEGS(a4),a3            ; a3 = where the next one's BPTR goes
+.alloc:
+        bsr     next_long
+        move.l  d0,d3                     ; d3 = size in longwords, and flags
+        move.l  #MEMF_PUBLIC+MEMF_CLEAR,d2
+        btst    #HUNKF_CHIP,d3
+        beq.s   .kind_done
+        btst    #HUNKF_FAST,d3
+        beq.s   .chip
+        bsr     next_long                 ; both: the kind in full. Anything
+        bra.s   .kind_done                ; public has to do.
+.chip:
+        or.l    #MEMF_CHIP,d2
+.kind_done:
+        and.l   #$3fffffff,d3
+        cmp.l   #MAX_HUNK_LONGS,d3
+        bhi     .fail
+        addq.l  #2,d3                     ; its size and the next one's BPTR
+        lsl.l   #2,d3
+        move.l  d3,d0
+        move.l  d2,d1
+        jsr     _LVOAllocMem(a6)
+        tst.l   d0
+        beq     .fail
+        move.l  d0,a0
+        move.l  d3,(a0)+
+        move.l  a0,d0
+        lsr.l   #2,d0
+        move.l  d0,(a3)
+        move.l  a0,a3
+        subq.l  #1,d4
+        bne.s   .alloc
+
+        move.l  LS_SEGS(a4),d0
+.hunk:
+        lsl.l   #2,d0
+        beq     .loaded
+        move.l  d0,a2                     ; a2 = the hunk, from its BPTR on
+        move.l  -4(a2),d5
+        subq.l  #8,d5                     ; d5 = bytes it has
+.block:
+        bsr     next_long
+        and.l   #$3fffffff,d0
+        cmp.l   #HUNK_END,d0
+        beq.s   .hunk_end
+        cmp.l   #HUNK_CODE,d0
+        beq.s   .contents
+        cmp.l   #HUNK_DATA,d0
+        beq.s   .contents
+        cmp.l   #HUNK_BSS,d0
+        beq.s   .bss
+        cmp.l   #HUNK_RELOC32,d0
+        beq.s   .reloc
+        cmp.l   #HUNK_RELOC32SHORT,d0
+        beq     .short
+        cmp.l   #HUNK_DREL32,d0
+        beq     .short
+        cmp.l   #HUNK_SYMBOL,d0
+        beq     .symbol
+        cmp.l   #HUNK_DEBUG,d0
+        beq     .skip
+        cmp.l   #HUNK_NAME,d0
+        beq     .skip
+        bra     .fail
+
+.hunk_end:
+        move.l  (a2),d0
+        bra.s   .hunk
+
+.bss:
+        bsr     next_long                 ; it is clear already
+        bra.s   .block
+
+.contents:
+        bsr     next_long
+        and.l   #$3fffffff,d0
+        move.l  d0,d3
+        move.l  d5,d1
+        lsr.l   #2,d1
+        cmp.l   d1,d3
+        bhi     .fail
+        lea     4(a2),a3
+.load:
+        subq.l  #1,d3
+        bcs     .block
+        bsr     next_long
+        move.l  d0,(a3)+
+        bra.s   .load
+
+.reloc:
+        bsr     next_long
+        move.l  d0,d3                     ; d3 = how many
+        beq     .block
+        bsr     next_long
+        bsr     hunk_address              ; -> d6
+        beq     .fail
+.reloc_next:
+        bsr     next_long
+        bsr     relocate
+        bne     .fail
+        subq.l  #1,d3
+        bne.s   .reloc_next
+        bra.s   .reloc
+
+.short:
+        clr.l   LS_ISHALF(a4)
+.short_group:
+        bsr     next_word
+        move.l  d0,d3
+        beq     .block                    ; with what is left of a longword
+        bsr     next_word
+        bsr     hunk_address
+        beq     .fail
+.short_next:
+        bsr     next_word
+        bsr     relocate
+        bne     .fail
+        subq.l  #1,d3
+        bne.s   .short_next
+        bra.s   .short_group
+
+.symbol:
+        bsr     next_long
+        and.l   #$ffffff,d0
+        beq     .block
+        move.l  d0,d3                     ; the name, and the value after it
+.symbol_skip:
+        bsr     next_long
+        subq.l  #1,d3
+        bcc.s   .symbol_skip
+        bra.s   .symbol
+
+.skip:
+        bsr     next_long
+        move.l  d0,d3
+.skip_next:
+        subq.l  #1,d3
+        bcs     .block
+        bsr     next_long
+        bra.s   .skip_next
+
+.loaded:
+        cmp.w   #37,LIB_VERSION(a6)
+        bcs.s   .cached
+        jsr     _LVOCacheClearU(a6)       ; this is code from now on
+.cached:
+        move.l  LS_SEGS(a4),d0
+        bra     load_seg_out
+
+.fail:
+        ; Local labels end here: next_long needs the name.
+load_seg_fail:
+        move.l  LS_SP(a4),sp
+        move.l  LS_SEGS(a4),d2
+.free:
+        lsl.l   #2,d2
+        beq.s   .freed
+        move.l  d2,a1
+        move.l  (a1),d2
+        move.l  -(a1),d0
+        jsr     _LVOFreeMem(a6)
+        bra.s   .free
+.freed:
+        moveq   #0,d0
+load_seg_out:
+        movem.l (sp)+,d2-d6/a2-a3
+        rts
+
+*-----------------------------------------------------------------------------
+* hunk_address -- input d0=a hunk's number. Output d6: the address of its
+* contents, or 0, and the flags for it. d0-d1/a0 are scratch.
+*-----------------------------------------------------------------------------
+hunk_address:
+        move.l  d0,d1
+        move.l  LS_SEGS(a4),d6
+.next:
+        lsl.l   #2,d6
+        beq.s   .out
+        subq.l  #1,d1
+        bcs.s   .found
+        move.l  d6,a0
+        move.l  (a0),d6
+        bra.s   .next
+.found:
+        addq.l  #4,d6
+.out:
+        rts
+
+*-----------------------------------------------------------------------------
+* relocate -- input d0=an offset into the hunk a2, which has d5 bytes, d6=
+* what to add there. Output d0: 0 if the offset was good, and the flags for
+* it. d1/a0 are scratch.
+*-----------------------------------------------------------------------------
+relocate:
+        btst    #0,d0
+        bne.s   .bad
+        move.l  d5,d1
+        subq.l  #4,d1
+        bcs.s   .bad
+        cmp.l   d1,d0
+        bhi.s   .bad
+        lea     4(a2),a0
+        add.l   d6,(a0,d0.l)
+        moveq   #0,d0
+        rts
+.bad:
+        moveq   #1,d0
+        rts
+
+*-----------------------------------------------------------------------------
+* next_long -- for load_seg only: the next longword of the executable in d0,
+* and the flags for it. d1/a0-a1 are scratch. Goes to load_seg's failure if
+* there is none.
+*-----------------------------------------------------------------------------
+next_long:
+        tst.l   LS_LEFT(a4)
+        bne.s   .have
+        subq.l  #1,LS_COUNT(a4)
+        beq     load_seg_fail
+        move.l  LS_NEXT(a4),d1
+        move.l  d1,d0
+        addq.l  #1,d0
+        beq     load_seg_fail
+        move.l  d2,-(sp)
+        move.l  #IDNAME_LOADSEG,d2
+        bsr     read_checked
+        move.l  (sp)+,d2
+        tst.l   d0
+        bne     load_seg_fail
+        lea     MA_SECBUF(a4),a0
+        move.l  LSB_NEXT(a0),LS_NEXT(a4)
+        move.l  RB_SUMMEDLONGS(a0),d1     ; 1 to 128
+        subq.l  #LSB_LOADDATA/4,d1
+        bls     load_seg_fail
+        move.l  d1,LS_LEFT(a4)
+        lea     LSB_LOADDATA(a0),a0
+        move.l  a0,LS_PTR(a4)
+.have:
+        subq.l  #1,LS_LEFT(a4)
+        move.l  LS_PTR(a4),a0
+        move.l  (a0)+,d0
+        move.l  a0,LS_PTR(a4)
+        tst.l   d0
+        rts
+
+*-----------------------------------------------------------------------------
+* next_word -- likewise a word, as an unsigned longword. LS_ISHALF has to be
+* clear before the first.
+*-----------------------------------------------------------------------------
+next_word:
+        not.l   LS_ISHALF(a4)
+        beq.s   .second
+        bsr     next_long
+        move.l  d0,LS_HALF(a4)
+        clr.w   d0
+        swap    d0
+        tst.l   d0
+        rts
+.second:
+        moveq   #0,d0
+        move.w  LS_HALF+2(a4),d0
+        rts
 
 *=============================================================================
 * Static data -- lives permanently in the board's own ROM window (this
@@ -1870,6 +2381,14 @@ DevIdString:
 
 NoFsText:
         dc.b    "hostblk: the CD is NOT mounted, as no file system for it (CD01) was started",10,0
+        even
+
+NoPartFsText:
+        dc.b    "hostblk: no file system for a partition's type, neither in Kickstart nor on its disk",10,0
+        even
+
+BadFsText:
+        dc.b    "hostblk: a file system in a disk's RDB could NOT be loaded",10,0
         even
 
 FsResName:

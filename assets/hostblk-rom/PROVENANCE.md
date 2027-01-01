@@ -10,7 +10,7 @@ never needs one (`docs/ci.md`).
 ## What this file is
 
 The hostblk card's DiagArea boot ROM, `hostblk.device` exec driver, and
-RDB partition mounter (docs/hostblk-protocol.md, ADR 0003): a small
+RDB partition mounter, with a loader for file systems (docs/hostblk-protocol.md, ADR 0003): a small
 `struct DiagArea` + `struct Resident` copy region (found by Kickstart's
 cold-start "Events At ROMTAG INIT Time" scan, RKRM 3rd ed. "Expansion
 Library") followed by the device driver and mounter code, which executes
@@ -42,7 +42,7 @@ SHA256 of the file exactly as committed here (recompute and compare after
 a rebuild to confirm the toolchain reproduced the same bytes):
 
 ```
-a0dd1e4fcc2831954bed93c69a104c6fe32b216aa213ea5d47d589f7a99cd486  hostblk-diagrom.bin
+434b8336827c33cda0922e8c8d37c06d2f6ad4a19181b659ffb334300ca75352  hostblk-diagrom.bin
 ```
 
 ## License

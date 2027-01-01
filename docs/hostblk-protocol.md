@@ -2,7 +2,7 @@
 
 **Status:** built, and the machine's default disk: the host side
 (`crates/machine-core/src/hostblk.rs`) and the m68k driver in the card's boot ROM
-(`m68k/hostblk-rom/`), which mounts an RDB, or a CD (§4a), and boots Kickstart 3.2 and
+(`m68k/hostblk-rom/`), which mounts an RDB with the file systems in it (§4b), or a CD (§4a), and boots Kickstart 3.2 and
 AROS from it. Soaked with devsoak (`docs/hostblk-soak.md`). Sections
 carrying "driver feedback" record where this contract turned out to be
 wrong or underspecified once real 68k code used it.
@@ -135,6 +135,26 @@ also with `disk = guest`, where it is the card's only one. The image only has to
 checksum, is never looked at. One that is shorter than its volume is reported (a copy that did not fit). The stick images have a first
 partition of 256 MB, so that one can be added. `scripts/test-iso.sh` boots from one and copies a file to a hard disk: 3.2 from BIOS on `board-pc` and on the
 UEFI board (x86-64 and ARM), 3.3 (before its release) from UEFI on `board-pc`, all in QEMU.
+
+## 4b. File systems from the RDB
+
+A disk can bring file systems in its RDB, such as PFS3 or SFS, for partitions of a type that Kickstart does not know. Before it
+makes the nodes for a disk's partitions, the boot ROM goes through that list (`FSHD` blocks), loads each (an executable in `LSEG`
+blocks) and enters it in `FileSystem.resource`, as the drivers of other controllers do. Then each partition gets what the newest entry for
+its type says (`fse_PatchFlags`).
+
+- **Only what is newer than what is there.** Kickstart enters its own FFS versions for `DOS\1` and up (seen in 3.1, 3.2 and OpenKick
+  1.0.2), so an old FFS in an RDB changes nothing, and a newer one replaces them, as on an Amiga.
+- **DOS is not there yet,** so its `LoadSeg()` is not either: the ROM has a loader of its own. It knows all that a compiler's
+  output has (code, data, BSS, `RELOC32`, `RELOC32SHORT` by both its numbers, symbols, debug), but no overlays.
+- **A damaged disk must not stop the start.** Blocks need the right kind and sum, chains that go in a circle end, and every size, hunk number and
+  offset is checked. What cannot be loaded is left out, and the ROM says so on the serial port. So it does for a partition whose type has no file
+  system at all, which then is there as "Not a DOS disk". Damage that leaves a good sum and a valid file is not noticed.
+
+**Evidence:** `scripts/test-hostblk-filesystems.sh`, in the hosted runner: what is in memory is the same as what a second loader, in Python, makes of the same
+file, for PFS3 and for an executable with every kind of hunk; files on a PFS3 partition come back the same; Kickstart 3.2 starts from PFS3;
+and 40 damaged disks start from their FFS partition. `BOARD=q35` starts from PFS3 on the UEFI board in QEMU, x86-64 and ARM. By hand: 3.1 and OpenKick 1.0.2 start
+from PFS3 too, and pfs3aio 26.0 works like 3.1 (19.2). SFS was not tried.
 
 ## 5. Result delivery: the completion queue is the only source of truth
 
