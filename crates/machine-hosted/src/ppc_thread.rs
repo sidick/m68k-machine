@@ -496,7 +496,9 @@ impl Runner {
     }
 
     fn wait(&mut self, until: u64, word: Option<u32>) -> Result<(), Leave> {
+        // Any wait ends a start, also one that does not get to sleep.
         self.starting = None;
+        self.view.second.started();
         let pc = self.system.ppc.state.pc;
         self.view.shared.pc.store(pc, Ordering::Relaxed);
         let until = self.view.shared.clock.when(until);
