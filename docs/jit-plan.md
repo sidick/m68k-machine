@@ -266,7 +266,7 @@ Calls from native code to the host's go through a register, as the two may be mo
 - `crates/vp-jit`, `no_std`: the only place that writes and enters native code. The assemblers are safe code that
   fills a byte slice. `m68k-vp` and `ppc-vp` each gain one module behind a `jit` feature, with the lowering (safe)
   and the thunks that native code calls (unsafe: they turn a pointer back into the CPU state and the bus). Without
-  the feature both crates are as they are: the only `unsafe` in `m68k-vp` is `mmu.rs`'s use of a lent page, and in `ppc-vp` `host.rs`.
+  the feature both crates are as they are: the only `unsafe` in `m68k-vp` is about lent pages (`mmu.rs`, `bus.rs`, and `mem.rs` for tests), and in `ppc-vp` `host.rs`.
 - `exec` is private and generic over the bus. The thunk is a generic `extern "C"` function, so each bus type gets its own.
 - **RAM behind a raw pointer** (built, step 1). RAM was a `&mut [u8]` inside `MachineBus`, and native code writing the same bytes through a raw
   pointer would have been undefined behaviour however well it is ordered. `machine-core`'s `ram.rs` keeps the address, and makes a reference for as long as one
