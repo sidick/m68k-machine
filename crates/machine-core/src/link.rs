@@ -150,7 +150,7 @@ impl<H: Host> Link<H> {
         let link = &*self;
         let second = Second {
             link,
-            starting: false,
+            rings: Rings::Kept,
         };
         (Main { link, holds: 0 }, second)
     }
@@ -361,11 +361,21 @@ other! {
     let_go(&mut);
 }
 
+/// Whether the PowerPC takes the 68k's rings. Not while its kernel starts: a ring would get it out of that, for good. What starts it is a word of
+/// the shared RAM, and the kernel itself looks at that too, before it waits and after each wait. So it may start whenever it does not wait for
+/// such a word, and nobody else has to have seen why.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rings {
+    Taken,
+    /// The one that is there, as that was before the word changed.
+    One,
+    Kept,
+}
+
 /// The PowerPC's end. When it is dropped the other one knows, so a thread that panics does not leave the 68k's waiting.
 pub struct Second<'l, H: Host> {
     link: &'l Link<H>,
-    /// Its kernel has begun to start, and a ring has to wait.
-    starting: bool,
+    rings: Rings,
 }
 
 impl<H: Host> Drop for Second<'_, H> {
@@ -427,11 +437,14 @@ impl<H: Host> Second<'_, H> {
         H::fence();
     }
 
-    /// Whether the 68k has rung since this was last asked. Not while the kernel starts: a ring would get it out of that, for
-    /// good. It is kept until [`Second::started`].
+    /// Whether the 68k has rung since this was last asked. Not while the kernel may be starting, which is from the beginning, a reset or the end
+    /// of a [`Second::watch`] until [`Second::started`]. It is kept until then.
     pub fn take_ring(&mut self) -> bool {
-        if self.starting || self.link.state.load() & TO_PPC == 0 {
+        if self.rings == Rings::Kept || self.link.state.load() & TO_PPC == 0 {
             return false;
+        }
+        if self.rings == Rings::One {
+            self.rings = Rings::Kept;
         }
         self.link.change(TO_PPC, 0);
         H::fence();
@@ -440,7 +453,7 @@ impl<H: Host> Second<'_, H> {
 
     /// The kernel waits again, for anything, or has run for so long that this was no start.
     pub fn started(&mut self) {
-        self.starting = false;
+        self.rings = Rings::Taken;
     }
 
     /// Waits for a ring, or until `until`. Whether there is a ring, which [`Second::take_ring`] then takes. This also ends a start.
@@ -449,8 +462,8 @@ impl<H: Host> Second<'_, H> {
         self.stand(until, 0, 0, |s| s & TO_PPC != 0)
     }
 
-    /// Waits until the word at `address` in the shared RAM is another, which `changed` finds out, or for a ring. If it
-    /// has changed the kernel starts, and rings wait.
+    /// Waits until the word at `address` in the shared RAM is another, which `changed` finds out, or for a ring. From
+    /// then on rings wait, but for the one that has ended this.
     pub fn watch(
         &mut self,
         address: u32,
@@ -466,13 +479,16 @@ impl<H: Host> Second<'_, H> {
             // The ring first: who rings has written before. And the word here, not in the wait: it may not touch RAM.
             let rung = link.state.load() & TO_PPC != 0;
             H::fence();
+            self.rings = Rings::Kept;
             if changed() {
-                self.starting = true;
                 break Ok(Watched::Changed);
             }
             match ended {
                 Err(leave) => break Err(leave),
-                _ if rung => break Ok(Watched::Rung),
+                _ if rung => {
+                    self.rings = Rings::One;
+                    break Ok(Watched::Rung);
+                }
                 Ok(Some(false)) => break Ok(Watched::Late),
                 Ok(_) => {}
             }
@@ -515,7 +531,7 @@ impl<H: Host> Second<'_, H> {
     /// After [`Leave::Reset`], when the processor is as after a reset: waits to be let go.
     pub fn reset(&mut self) -> Result<(), Leave> {
         let link = self.link;
-        self.starting = false;
+        self.rings = Rings::Kept;
         loop {
             // It may be told again before it has gone on.
             let told = link.update(|s| (s & RESET != 0).then_some(s | RESET_SEEN | STILL));
@@ -605,6 +621,7 @@ mod tests {
         let mut link = link();
         let (mut main, mut second) = link.ends();
         main.ring();
+        assert!(!second.take_ring(), "before the first wait");
         let watched = second.watch(0, Some(0), || true);
         assert_eq!(watched, Ok(Watched::Changed));
         assert!(!second.take_ring() && !second.take_ring());
@@ -613,7 +630,13 @@ mod tests {
         assert_eq!(second.wait(Some(0)), Ok(false));
         assert_eq!(second.watch(0, Some(0), || false), Ok(Watched::Late));
         main.ring();
+        assert!(!second.take_ring(), "it may have seen the word itself");
         assert_eq!(second.watch(0, Some(0), || false), Ok(Watched::Rung));
+        assert!(second.take_ring());
+        main.ring();
+        assert!(!second.take_ring(), "the next one may be for the start");
+        second.started();
+        assert!(second.take_ring());
         drop(main);
         assert_eq!(second.wait(None), Err(Leave::Shut));
     }

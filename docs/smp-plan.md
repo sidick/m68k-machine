@@ -1,6 +1,6 @@
 # Two processors at once: plan
 
-**Status:** steps 1 to 3 are built, 2027-01-01 (sections 7.1 to 7.3): `machine-hosted --ppc-thread on` has both processors at once. Without it, and on the boards, they take turns. Steps 4 to 9 are not. A prototype ran the real cores on two threads over one RAM to
+**Status:** steps 1 to 4 are built, 2027-01-01 (sections 7.1 to 7.4): `machine-hosted` has both processors at once by default, at `max` on a host with two processors (`--ppc-thread`). At `fixed` they take turns. Steps 5 to 9 are not: the boards have no PowerPC. A prototype ran the real cores on two threads over one RAM to
 get the numbers in section 3; it is not in the repository, and step 2 brings a test like it. What sections 2 and 5 say of "now" is from before step 1.
 **Relates to:** `powerpc-library-notes.md` (section 4 is the problem, section 6 items 4 and 5 are this), `ppc-vp.md`,
 `jit-plan.md`, `deterministic-mode.md`, ADR 0006.
@@ -579,7 +579,7 @@ The medians of CPUBench's scores say nothing here: they went from 34% slower to 
 
 ### 7.3 Step 3, as built
 
-`--ppc-thread on`, with `--cpu-speed max` and the direct map; refused otherwise. Off by default.
+`--ppc-thread on`, with `--cpu-speed max` and the direct map; refused otherwise. Step 4 made `auto` the default.
 
 - **The PowerPC's thread** (`machine-hosted/src/ppc_thread.rs`) has a `View` with its own copy of the direct map's page types. It reaches RAM, ROM, its own ROM, the shared area and
   `rtgboard`'s memory itself, and open bus, where there is nothing to ask for. All else is a request, which the 68k's thread serves between two chunks.
@@ -628,6 +628,25 @@ The medians of CPUBench's scores say nothing here: they went from 34% slower to 
 - **The 68k's drawing got faster** for a reason that has nothing to do with the thread. After each write that is not to RAM the runner compared where all boards are, to see whether the direct map has to
   change. It does not do so for `rtgboard`'s window any more. Before that, this step cost the fill 3.4% and the copy 5.7%.
 
+### 7.4 Step 4, as built
+
+**The soak** is `crates/machine-hosted/examples/ppc-soak.rs`, with images by `scripts/ppc-soak-images.sh`. A round is four boots: the 16 WarpOS programs, whose files have to be those of `fixed`; the 68k's bzip2 and
+the PowerPC's at once, with the files of turns; switchprobe; and PPCProbe eight times with a restart of the Amiga after each. Three rounds in four have `--ppc-jitter`, and one in five the PowerPC's interpreter.
+`scripts/ppc-soak-proxmox.sh` has the same on Linux in a VM on a real x86-64 processor, an Intel N150, after the stress test of section 5.8, item 3.
+
+**It found a mistake in step 3**, in about 1 boot in 200 on the busy Mac: a program hung, and no processor was at fault.
+
+- The rule for the start (5.6) began when the PowerPC's *wait* saw that the start word had changed. But the kernel looks at that word itself, before each wait, and a wait ends every 10 ms. If the word changed
+  between two waits nobody else knew of the start, and the 68k's ring went into it.
+- Not every such ring does harm. The kernel's interrupt handler returns to the start, unless a 68k task has ended meanwhile: then it turns to freeing that one's memory, and the start is never gone on with. So a boot needs both accidents, as when the host
+  takes the thread off its processor there for some milliseconds.
+- **PPCProbe passes without that start**, as do most programs. So step 3's restarts and runs could not show it, and the test now asks for the library's answer itself.
+- **The rule is now:** rings are kept back from a reset, and from the end of each wait for a word of the shared RAM, until the next wait, or for 100,000 instructions. A ring that has ended the wait is the exception, as it was before the word changed.
+  Turns have the same. Step 2's model has a kernel that looks by itself now, and finds the old rule's mistake.
+- With the gap made 5 ms wide, the old rule lost 3 of 16 starts, and bzip2 hung after each of them. The new one lost none of 16, and of 342 others none.
+
+**`--ppc-thread auto`** is the default: a thread of its own at `max`, with the direct map, on a host with two processors or more. Otherwise turns, and the log says which it is. A host without the direct map, as a Linux without `/dev/shm`, has turns too.
+
 ## 8. Risks
 
 - **The library's timing.** Its author's machine wakes in nanoseconds and runs both sides alike. Ours wakes late,
@@ -667,7 +686,7 @@ follows the recommendations for 3, 4 and 5.
 
 ## 10. Not checked
 
-- Anything on a real x86-64 processor: barriers, `LOCK`, a split lock, how often the tests of 3.1 fail there.
+- Any x86-64 processor but an Intel N150, in a VM (7.4).
 - The rules in the machine: the prototype has flat memory, no MMU, no devices, no interrupts, no library. No WarpOS
   program ran in parallel. `waitrsv`, `CAS`, `CAS2`, requests, standing still and sleep were not prototyped.
 - Emu68 was read in MBeijer's fork (`~/src/external/emu68_86/Emu68`, `a226064` of 2026-12-04), not at `3428f78`, and
@@ -682,5 +701,5 @@ follows the recommendations for 3, 4 and 5.
 - WarpOS on real cards (caches between the processors) is recalled.
 - The Apple chip's total-store-order mode for our own process; any ARM chip but the M3 Pro.
 - How much time a board spends presenting the display.
-- The Proxmox machine was not used, as asked.
+- The Proxmox machine was not used for the plan, as asked. Step 4 did.
 

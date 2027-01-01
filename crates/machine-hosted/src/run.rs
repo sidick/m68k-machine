@@ -109,7 +109,7 @@ use machine_core::pace::Pace;
 use machine_core::{pci, timer, GuestMemory, MachineBus, CHIP_RAM_SIZE};
 
 use crate::bus::Bus;
-use crate::cli::{Args, CpuCoreKind, CpuSpeed};
+use crate::cli::{Args, CpuCoreKind, CpuSpeed, PpcThreadSwitch};
 use crate::console::Console;
 use crate::cpu::{GuestCpu, GuestExit, HookControl, HookCpu, M68kRsCore};
 use crate::hd_image::FileBlockDevice;
@@ -1255,8 +1255,15 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         machine_bus
     };
     let mut second = None;
-    let ppc_thread = args.ppc_thread == crate::cli::PpcThreadSwitch::On;
     let cpu_max = args.cpu_speed == CpuSpeed::Max;
+    let ppc_thread = match args.ppc_thread {
+        PpcThreadSwitch::On => true,
+        PpcThreadSwitch::Off => false,
+        PpcThreadSwitch::Auto => {
+            let processors = std::thread::available_parallelism().map_or(1, usize::from);
+            cpu_max && direct_map_enabled && processors >= 2
+        }
+    };
     let machine_bus = match &args.ppc_rom {
         Some(_) if args.core() != CpuCoreKind::Vp || args.cpu_speed == CpuSpeed::Cycle => {
             let reason = "--ppc-rom needs --cpu-core vp, and --cpu-speed max or fixed";
@@ -1270,12 +1277,16 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             return setup_error(console, reason.into());
         }
         Some(_) if args.ppc_jitter.is_some() && !ppc_thread => {
-            return setup_error(console, "--ppc-jitter needs --ppc-thread on".into());
+            return setup_error(
+                console,
+                "--ppc-jitter needs the PowerPC on a thread of its own (--ppc-thread on)".into(),
+            );
         }
         Some(path) => match crate::ppc::load(path) {
             Ok(side) => {
                 console.diag(&format!("ppc: beside the 68k, ROM {}", path.display()));
                 if !ppc_thread {
+                    console.diag("ppc: in turns with the 68k");
                     second = Some(PpcCpu::new(args.ppc_turns));
                 }
                 machine_bus.with_ppc(side)
@@ -2280,10 +2291,10 @@ fn run_guest_max<C: GuestCpu>(
     bus.0.time_by_host(host_nanos, HOST_HZ);
 
     let mut beside = None;
-    if args.ppc_thread == crate::cli::PpcThreadSwitch::On && bus.0.has_ppc() {
+    if second.is_none() && bus.0.has_ppc() {
         let jitter = args.ppc_jitter.map_or(0, |seed| seed.wrapping_mul(2) | 1);
         match Beside::start(bus, ppc_native(args, bus), jitter) {
-            Err(reason) => return setup_error(console, format!("--ppc-thread on: {reason}")),
+            Err(reason) => return setup_error(console, format!("--ppc-thread: {reason}")),
             Ok((_, Some(reason))) if args.ppc_jit == crate::cli::PpcJitSwitch::On => {
                 return setup_error(console, format!("--ppc-jit on: {reason}"));
             }

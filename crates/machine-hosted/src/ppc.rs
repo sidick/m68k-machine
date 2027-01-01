@@ -31,9 +31,10 @@ const TURN: Duration = Duration::from_micros(20);
 const LOG: usize = 4096;
 /// Instructions between two looks at the clock.
 pub const SLICE: u64 = 2048;
-/// After the 68k's write to the word that the PowerPC waits for, its rings are kept back until the PowerPC waits again, or for so many
-/// instructions. In `powerpc.library` that write is the start of the PowerPC's kernel, which takes some 7,500 up to its first wait. The 68k
-/// rings some microseconds after it, and a ring in the middle of the start gets the PowerPC out of it, for good.
+/// When the PowerPC goes on after a wait for a word of the shared RAM, or a reset, the 68k's rings are kept back until it waits again, or for so many
+/// instructions. In `powerpc.library` such a word is the start of the PowerPC's kernel, which takes some 7,500 up to its first wait. The 68k
+/// rings some microseconds after it has written it, and a ring in the middle of the start gets the PowerPC out of it, for good. That the word
+/// has changed is not what decides: the kernel looks itself, and may see it first.
 /// (`machine_core::link` has the same rule for a PowerPC on a thread of its own.)
 pub const START: u64 = 100_000;
 /// The most instructions of a turn whose length is random, a power of two.
@@ -134,12 +135,19 @@ pub fn report(system: &System, instructions: u64, in_and_out: [u64; 2]) -> Strin
     line
 }
 
+/// Whether the 68k starts the PowerPC's kernel by a word like this.
+pub fn is_shared(word: u32) -> bool {
+    word.wrapping_sub(SHARED_BASE) < SHARED_BYTES as u32
+}
+
 /// The PowerPC.
 pub struct PpcCpu {
     system: System<'static>,
     instructions: u64,
-    /// Its kernel starts, until it has run so many.
+    /// Its kernel may be starting, until it has run so many.
     starting: u64,
+    /// The last turn ended in a wait for a word of the shared RAM.
+    waited: bool,
     /// For turns of random length: what the next one comes from.
     random: Option<u64>,
     /// Interrupts from the 68k, and to it.
@@ -227,7 +235,8 @@ impl PpcCpu {
         PpcCpu {
             system: new_system(),
             instructions: 0,
-            starting: 0,
+            starting: START,
+            waited: false,
             random: turns,
             in_and_out: [0; 2],
             said: Said::default(),
@@ -279,29 +288,36 @@ impl PpcCpu {
         if let Some(side) = bus.0.ppc() {
             if side.take_restart() {
                 self.system.reset(now);
-                self.starting = 0;
-            }
-            if side.take_written() {
                 self.starting = self.instructions + START;
+                self.waited = false;
             }
-            if self.instructions >= self.starting && side.take_interrupt() {
+            let written = side.take_written();
+            // A ring without a write was before the start.
+            if !written && self.instructions >= self.starting && side.take_interrupt() {
                 self.system.external = true;
                 self.in_and_out[0] += 1;
+            }
+            if written || core::mem::take(&mut self.waited) {
+                self.starting = self.instructions + START;
             }
         }
         let (event, count) = self.system.run(&mut View(bus), instructions);
         self.instructions += count;
         self.said.show(bus, console);
         if let Some(side) = bus.0.ppc() {
-            side.watch(match event {
+            let word = match event {
                 Event::Wait { word, .. } => word,
                 _ => None,
-            });
-        }
-        if self.instructions < self.starting && matches!(event, Event::Wait { .. }) {
-            // There may be a ring to take.
-            self.starting = 0;
-            return Turn::Busy;
+            };
+            side.watch(word);
+            if matches!(event, Event::Wait { .. }) {
+                let kept = self.instructions < self.starting && side.interrupt_waits();
+                self.starting = 0;
+                self.waited = word.is_some_and(is_shared);
+                if kept {
+                    return Turn::Busy;
+                }
+            }
         }
         match event {
             Event::Limit | Event::Stub => Turn::Busy,

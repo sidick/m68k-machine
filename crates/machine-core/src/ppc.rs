@@ -165,6 +165,11 @@ impl<'a> PpcSide<'a> {
         self.written = false;
     }
 
+    /// Whether the 68k has rung, and that was not taken.
+    pub fn interrupt_waits(&self) -> bool {
+        self.to_ppc
+    }
+
     /// Whether the 68k has written the word that is watched. Asking takes it.
     pub fn take_written(&mut self) -> bool {
         core::mem::take(&mut self.written)

@@ -404,6 +404,43 @@ fn the_kernel_starts_when_the_word_is_written_and_before_it_is_rung() {
     });
 }
 
+/// The kernel as it is: it looks at the word itself, each time before it waits, and its waits have a limit. So nobody else may see that it starts.
+/// `wrong`: who has the PowerPC run takes the next ring if the word had not changed when the wait was over.
+fn starts_by_itself(wrong: bool) {
+    model(
+        true,
+        |m, ram| {
+            ram.words[0].store(1, Relaxed);
+            m.wrote(0xFFEF_0100, 4);
+            m.ring();
+        },
+        move |s, ram| {
+            let changed = || ram.words[0].load(Relaxed) != 0;
+            let mut waits = 0;
+            while !changed() {
+                waits += 1;
+                // Enough of the limits that end by themselves.
+                let until = (waits <= 2).then_some(1);
+                match s.watch(0xFFEF_0100, until, changed) {
+                    Ok(Watched::Changed) => {}
+                    Ok(Watched::Late) if wrong => s.started(),
+                    Ok(Watched::Late) => assert!(!s.take_ring(), "before the start"),
+                    Ok(Watched::Rung) => panic!("rung before the word has changed"),
+                    Err(_) => return,
+                }
+            }
+            assert!(!s.take_ring(), "a ring in the middle of the start");
+        },
+    );
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "needs --release: loom's stacks are small")]
+fn no_ring_comes_into_a_start_that_only_the_kernel_has_seen() {
+    starts_by_itself(false);
+    finds(Mistake::None, || starts_by_itself(true));
+}
+
 /// It may be held while it watches, and the word is not looked at then.
 fn held_while_it_watches() {
     model(

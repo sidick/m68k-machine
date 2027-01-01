@@ -13,7 +13,7 @@ use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use m68k::AddressBus;
-use machine_core::link::{bits, Host, Leave, Link, Request, Second, Sleep, Watched};
+use machine_core::link::{bits, Host, Leave, Link, Request, Second, Sleep};
 use machine_core::ppc::{ROM_BASE, SHARED_BASE, SHARED_BYTES};
 use machine_core::rtgboard::{Marks, VRAM_BASE};
 use machine_core::timer::HostClock;
@@ -22,7 +22,7 @@ use ppc_vp::{Event, HostPage, System};
 use crate::bus::Bus;
 use crate::console::Console;
 use crate::directmap::{DirectMap, PageType, PAGE_BITS, PAGE_COUNT};
-use crate::ppc::{new_system, report, start_jit, Said, SLICE, START};
+use crate::ppc::{is_shared, new_system, report, start_jit, Said, SLICE, START};
 use crate::run::host_nanos;
 
 /// Who waits looks for so long before it sleeps: to wake a thread takes some microseconds.
@@ -451,7 +451,7 @@ impl Runner {
     fn run(mut self) -> String {
         while self.work() == Leave::Reset {
             self.system.reset(self.view.shared.clock.count());
-            self.starting = None;
+            self.starting = Some(self.instructions + START);
             if self.view.second.reset().is_err() {
                 break;
             }
@@ -511,7 +511,7 @@ impl Runner {
             Some(addr) if addr == word => state.reserved,
             _ => ppc_vp::system::BRANCH_TO_ITSELF,
         };
-        if word.wrapping_sub(SHARED_BASE) >= SHARED_BYTES as u32 {
+        if !is_shared(word) {
             // The 68k writes there without a word to anyone.
             let news = self.view.differs(word, was)
                 || self.view.second.wait(soon(self.look))?
@@ -524,10 +524,9 @@ impl Runner {
         let at = unsafe { self.view.shared.shared.add(at) }.cast::<[u8; 4]>();
         // SAFETY: the same.
         let changed = || u32::from_be_bytes(unsafe { at.read_volatile() }) != was;
-        let watched = (self.view.second).watch(word, soon(LONGEST), changed)?;
-        if watched == Watched::Changed {
-            self.starting = Some(self.instructions + START);
-        }
+        (self.view.second).watch(word, soon(LONGEST), changed)?;
+        // Whether it has changed or not: the kernel looks itself, and may see that before the next watch.
+        self.starting = Some(self.instructions + START);
         Ok(())
     }
 }
@@ -600,7 +599,7 @@ impl Beside {
                 view,
                 system,
                 instructions: 0,
-                starting: None,
+                starting: Some(START),
                 look: LOOKS[0],
                 in_and_out: [0; 2],
             };
