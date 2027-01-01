@@ -79,8 +79,11 @@ disk() { # OUT
         + add start=2416 end=6399 name=PF0 dostype="$TYPE" bootable=True pri=-5 >/dev/null
     "$XDFTOOL" "$1" open part=DH0 + format Test DOS3 >/dev/null
 }
-# SFSformat waits for the Return key, and takes it from the console only.
-printf 'SLEEP 500\nKEYDOWN 0x44\nSLEEP 5\nKEYUP 0x44\n' >"$TMP/return-key"
+# SFSformat waits for the Return key, and takes it from the console only. Nobody knows when it is
+# ready for it, so it is pressed again and again.
+for ((n = 0; n < ${FRAMES:-2500}; n += 100)); do
+    printf 'SLEEP 95\nKEYDOWN 0x44\nSLEEP 5\nKEYUP 0x44\n'
+done >"$TMP/return-key"
 run() { # DISK FRAMES LOG [OPTIONS]
     target/release/machine-hosted --rom "$ROM" --hostblk "$1" --hostblk-writable --cpu-speed max \
         --max-frames "$2" "${@:4}" >"$3" 2>&1 || true
