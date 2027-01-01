@@ -40,6 +40,10 @@ for USB 1 and 2 controllers; Secure Boot; ARM boards without UEFI firmware.
 [pre-release `nightly`](https://github.com/sidick/m68k-machine/releases/tag/nightly). It starts AROS as it is, and AmigaOS with
 the image of your own CD. Read its README first: the Amiga can reach the computer's own disks.
 
+**OpenKick**, a free replacement for Kickstart 3.1, works on that stick too: copy `OpenKick-a1200.rom` from
+[its releases](https://github.com/lainejones/OpenKick/releases) (1.0.3 or later) to the first partition as `KICKSTART.ROM`. It is only the
+ROM: you need your own Workbench 3.1 on a disk, and AmigaOS 3.2 does not run on it. The stick's README has the steps.
+
 For building you need Rust (`rust-toolchain.toml` has the
 version and the targets). QEMU runs the results.
 
