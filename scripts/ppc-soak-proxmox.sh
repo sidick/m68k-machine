@@ -145,7 +145,8 @@ vm start
 (while :; do python3 tools/proxmox.py serial || true; sleep 2; done) >"$TMP/serial.log" 2>"$TMP/connection.log" &
 SERIAL=$!
 # A round has its own limits, 2000 seconds in all. Nothing to do with it is a stop that Linux does not survive:
-# after a panic it stays down, and is quiet. Only lines not seen before count: each new connection has the same greeting.
+# after a panic it stays down, and is quiet.
+# Proxmox greets each new connection on the same stream, which does not count.
 over() { grep -qa "SUMMARY end\|RUN over" "$TMP/serial.log"; }
 quiet=0 most=0
 until over; do
@@ -157,13 +158,13 @@ until over; do
         tail -20 "$TMP/serial.log" >&2
         exit 1
     fi
-    now=$(tr -d '\r' <"$TMP/serial.log" | LC_ALL=C sort -u | wc -l)
-    # A greeting that is only half there is a line of its own for a moment, so the count can fall.
+    now=$(LC_ALL=C sed 's/OKstarting serial terminal on interface.*//; s/^OK$//; /^$/d' "$TMP/serial.log" | wc -c)
+    # A greeting that is only half there counts for a moment, so the size can fall.
     if [ "$now" -gt "$most" ]; then quiet=0 most=$now; else quiet=$((quiet + 10)); fi
     [ $quiet -lt "${QUIET:-1500}" ] || { echo "FAIL: nothing from the VM for $quiet s" >&2; tail -20 "$TMP/serial.log" >&2; exit 1; }
 done
-[ -z "${RUN:-}" ] || { tr -d '\r' <"$TMP/serial.log"; exit 0; }
-tr -d '\r' <"$TMP/serial.log" | sed -n '/SUMMARY begin/,/SUMMARY end/p' | sed '/SUMMARY end/q'
+[ -z "${RUN:-}" ] || { LC_ALL=C tr -d '\r' <"$TMP/serial.log"; exit 0; }
+LC_ALL=C tr -d '\r' <"$TMP/serial.log" | sed -n '/SUMMARY begin/,/SUMMARY end/p' | sed '/SUMMARY end/q'
 grep -qa "STRESS over: 0" "$TMP/serial.log" || { echo "FAIL: two_processors" >&2; exit 1; }
 grep -qa "SOAK over: $ROUNDS rounds, .* 0 BAD" "$TMP/serial.log" || { echo "FAIL: the soak" >&2; exit 1; }
 echo "ALL PASS: the soak on Proxmox, $ROUNDS rounds"
