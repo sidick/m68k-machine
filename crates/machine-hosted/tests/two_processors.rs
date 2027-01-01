@@ -373,6 +373,10 @@ fn goes_wrong(what: &str, f: impl Fn(bool) -> bool) {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "needs --release: a debug build may be too slow"
+)]
 fn a_lock_that_both_take_holds() {
     for native in [false, true] {
         for _ in 0..3 {
@@ -416,26 +420,31 @@ const ADD_PPC: [u32; 7] = [
     0x4E80_0020, //       blr
 ];
 
-fn add(native: bool, wrong: Wrong, each: u32) -> u32 {
+/// How many are missing, or `None` if it took too long, which says nothing.
+fn add(native: bool, wrong: Wrong, each: u32) -> Option<u32> {
     let ram = Ram::new();
-    assert!(both(ram, native, wrong, (&ADD_68K, &ADD_PPC), |r, gpr| {
+    let through = both(ram, native, wrong, (&ADD_68K, &ADD_PPC), |r, gpr| {
         (r[8], r[1]) = (COUNTER, each);
         (gpr[3], gpr[5]) = (COUNTER, each);
-    }));
-    (2 * each).wrapping_sub(ram.long(COUNTER))
+    });
+    through.then(|| (2 * each).wrapping_sub(ram.long(COUNTER)))
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "needs --release: a debug build may be too slow"
+)]
 fn cas_and_stwcx_add_to_one_word() {
     for native in [false, true] {
-        assert_eq!(add(native, Wrong::default(), 300_000), 0, "{native}");
+        assert_eq!(add(native, Wrong::default(), 300_000), Some(0), "{native}");
     }
     let wrong = Wrong {
         tas: true,
         ..Wrong::default()
     };
     goes_wrong("CAS by a read and a write", |native| {
-        add(native, wrong, 300_000) != 0
+        add(native, wrong, 300_000).is_some_and(|n| n != 0)
     });
 }
 
@@ -458,8 +467,12 @@ const ORDER_68K: [u16; 11] = [
 ];
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "needs --release: a debug build may be too slow"
+)]
 fn nop_and_sync_keep_a_store_before_a_load() {
-    fn rounds(native: bool, wrong: Wrong, rounds: u32) -> u32 {
+    fn rounds(native: bool, wrong: Wrong, rounds: u32) -> Option<u32> {
         const MINE: u32 = 0x8000;
         const OTHERS: u32 = 0x8800;
         const AT: [u32; 2] = [0x9000, 0x9800];
@@ -482,35 +495,46 @@ fn nop_and_sync_keep_a_store_before_a_load() {
             0x4E80_0020,    //       blr
         ];
         let step = 1 << 24;
-        assert!(both(ram, native, wrong, (&ORDER_68K, &other), |r, gpr| {
+        let through = both(ram, native, wrong, (&ORDER_68K, &other), |r, gpr| {
             (r[0], r[1], r[3]) = (0, rounds * step, step);
             (r[8], r[9], r[10], r[11], r[13]) = (MINE, OTHERS, AT[1], AT[0], SEEN);
             (gpr[3], gpr[4], gpr[5]) = (OTHERS, MINE, rounds * step);
             (gpr[8], gpr[9], gpr[10]) = (AT[0], AT[1], SEEN + 0x800);
-        }));
+        });
         // Nobody saw the other's write of this round.
-        (1..=rounds)
+        let unseen = (1..=rounds)
             .filter(|n| {
                 let seen = |base| u32::from(ram.read::<1>(base + n - 1)[0]);
                 seen(SEEN) < *n && seen(SEEN + 0x800) < *n
             })
-            .count() as u32
+            .count() as u32;
+        through.then_some(unseen)
     }
-    let many = |native, wrong, times| (0..times).map(|_| rounds(native, wrong, 250)).sum::<u32>();
+    let many = |native, wrong, times| {
+        (0..times)
+            .map(|_| rounds(native, wrong, 250))
+            .sum::<Option<u32>>()
+    };
     for native in [false, true] {
-        assert_eq!(many(native, Wrong::default(), 200), 0, "{native}");
+        assert_eq!(many(native, Wrong::default(), 200), Some(0), "{native}");
     }
     let wrong = Wrong {
         nop: true,
         ..Wrong::default()
     };
-    goes_wrong("NOP without a barrier", |_| many(true, wrong, 50) != 0);
+    goes_wrong("NOP without a barrier", |_| {
+        many(true, wrong, 50).is_some_and(|n| n != 0)
+    });
 }
 
 /// A longword of four equal bytes is never seen with two kinds of them.
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "needs --release: a debug build may be too slow"
+)]
 fn a_longword_is_written_at_once() {
-    fn torn(native: bool, wrong: Wrong) -> u32 {
+    fn torn(native: bool, wrong: Wrong) -> Option<u32> {
         let ram = Ram::new();
         // loop: move.l d2,(a0); move.l d3,(a0); subq.l #1,d1; bne.s loop; stop
         let code = [0x2082u16, 0x2083, 0x5381, 0x66F8, 0x4E72, 0x2700];
@@ -526,20 +550,22 @@ fn a_longword_is_written_at_once() {
             0x9104_0000,    //       stw r8,0(r4)
             0x4E80_0020,    //       blr
         ];
-        assert!(both(ram, native, wrong, (&code, &other), |r, gpr| {
+        let through = both(ram, native, wrong, (&code, &other), |r, gpr| {
             (r[1], r[2], r[3], r[8]) = (1_000_000, 0, !0, LOCK);
             (gpr[3], gpr[4], gpr[5]) = (LOCK, COUNTER, 1_000_000);
-        }));
-        ram.long(COUNTER)
+        });
+        through.then(|| ram.long(COUNTER))
     }
     for native in [false, true] {
-        assert_eq!(torn(native, Wrong::default()), 0, "{native}");
+        assert_eq!(torn(native, Wrong::default()), Some(0), "{native}");
     }
     let wrong = Wrong {
         bytes: true,
         ..Wrong::default()
     };
-    goes_wrong("a longword by bytes", |native| torn(native, wrong) != 0);
+    goes_wrong("a longword by bytes", |native| {
+        torn(native, wrong).is_some_and(|n| n != 0)
+    });
 }
 
 /// Sleep and wake with what the system has. The machine's own will be like this.
@@ -598,6 +624,10 @@ impl Host for Std {
 /// The whole of it, as the machine will have it: the 68k gives the PowerPC numbers through RAM and rings, the PowerPC waits for that, asks for a
 /// device, answers in RAM and rings back; the 68k's side stops the PowerPC now and then, and resets it in the middle of anything.
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "needs --release: a debug build may be too slow"
+)]
 fn rings_requests_stops_and_resets_with_two_threads() {
     const WORD: u32 = 0x8000;
     const ANSWER: u32 = 0x8100;

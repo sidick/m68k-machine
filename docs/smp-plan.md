@@ -574,7 +574,8 @@ The medians of CPUBench's scores say nothing here: they went from 34% slower to 
   15 of 24 starts of PPCProbe at `max` lost the library's reply, as `powerpc-library-notes.md` section 5 describes, and with it none of 274.
 - **`--ppc-turns SEED`** gives the PowerPC turns of 1 to 4,096 instructions at `fixed`, short ones as often as long ones.
   PPCProbe passed with 300 seeds, and the 16 WarpOS programs wrote the same files with three as without one (599,100,571 PowerPC instructions there, as before).
-- **The gate:** 100 runs of the stress test without a failure on an Apple M3 Pro, and 100 of the x86-64 build there, by Rosetta. On CI's own two processors: see the pull request.
+- **The gate:** 100 runs of the stress test without a failure on an Apple M3 Pro, and 100 of the x86-64 build there, by Rosetta; and 100 on each of CI's two runners (ARM and x86-64, pull request 117).
+  In all of CI's 200 every mistake was found. The missing barrier at `NOP` takes the longest on x86-64, up to some dozens of tries.
 
 ## 8. Risks
 
