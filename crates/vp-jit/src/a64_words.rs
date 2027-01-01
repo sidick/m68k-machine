@@ -90,6 +90,7 @@
     assert_eq!(one(|a| a.b_negative(1, 2)), 0x37F8_0041, "tbnz w1, #31, .+8");
     assert_eq!(one(|a| a.br(1)), 0xD61F_0020, "br x1");
     assert_eq!(one(|a| a.blr(1)), 0xD63F_0020, "blr x1");
+    assert_eq!(one(|a| a.fence()), 0xD503_3BBF, "dmb ish");
     assert_eq!(one(|a| a.ret()), 0xD65F_03C0, "ret");
     assert_eq!(one(|a| a.orr_bits(3, 7, 4, 9)), 0x321C_20E3, "orr w3, w7, #0x1ff0");
     assert_eq!(one(|a| a.orr_bits(3, 7, 30, 4)), 0x3202_0CE3, "orr w3, w7, #0xc0000003");

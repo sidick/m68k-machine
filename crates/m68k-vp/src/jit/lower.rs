@@ -134,6 +134,8 @@ struct Lower<'a, 'w> {
     stubs: &'a Stubs,
     /// Translation is on: another page's code is looked up.
     mapped: bool,
+    /// Another processor has the same memory, so NOP orders this one's accesses.
+    beside_another: bool,
     page: u32,
     head: usize,
     /// Two ways out: with all of the budget back, and with all of it still there. The branch at the end of both.
@@ -216,6 +218,7 @@ pub(super) fn block(
     stubs: &Stubs,
     number: usize,
     mapped: bool,
+    beside_another: bool,
     ir: &[IrInstr],
     ops: &mut [IrInstr],
     mut n_ops: usize,
@@ -240,6 +243,7 @@ pub(super) fn block(
         a: Asm::new(words, at),
         stubs,
         mapped,
+        beside_another,
         page: pc & !0xFFF,
         head: 0,
         over: 0,
@@ -521,7 +525,12 @@ impl Lower<'_, '_> {
         let host = self.host.take();
         self.known = None;
         match i.op {
-            Op::Nop => self.host = host,
+            Op::Nop => {
+                if self.beside_another {
+                    self.a.fence();
+                }
+                self.host = host;
+            }
             Op::MovImm { dst, imm, fl } => {
                 self.a.movi(guest(dst)?, imm);
                 if fl & F_NZVC != 0 {

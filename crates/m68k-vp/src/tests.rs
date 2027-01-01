@@ -517,6 +517,132 @@ fn a_failed_compare_and_swap_still_writes() {
     }
 }
 
+/// Memory that another processor writes to between any read and the write after it. `TAS` and `CAS` must not do one and then the other.
+struct Shared<'a>(VpMemory<'a>);
+
+impl crate::VpBus for Shared<'_> {
+    fn read8(&mut self, addr: u32) -> u8 {
+        let v = self.0.read_u8(addr);
+        self.0.write_u8(addr, 0x55);
+        v
+    }
+    fn read16(&mut self, addr: u32) -> u16 {
+        let v = self.0.read_u16(addr);
+        self.0.write_u16(addr, 0x5555);
+        v
+    }
+    fn read32(&mut self, addr: u32) -> u32 {
+        let v = self.0.read_u32(addr);
+        self.0.write_u32(addr, 0x5555_5555);
+        v
+    }
+    fn fetch16(&mut self, addr: u32) -> u16 {
+        self.0.read_u16(addr)
+    }
+    fn write8(&mut self, _: u32, _: u8) {
+        panic!("a write of its own");
+    }
+    fn write16(&mut self, _: u32, _: u16) {
+        panic!("a write of its own");
+    }
+    fn write32(&mut self, _: u32, _: u32) {
+        panic!("a write of its own");
+    }
+    fn lend_page(&mut self, addr: u32) -> Option<crate::HostPage> {
+        self.0.lend_page(addr)
+    }
+    fn map_generation(&self) -> u64 {
+        self.0.map_generation()
+    }
+}
+
+#[test]
+fn a_locked_access_to_memory_is_one_operation() {
+    // The code; D0, D1; what is there; what is there then; D0 then; Z then.
+    type Case = (&'static [u16], [u32; 2], u32, u32, u32, bool);
+    let cases: [Case; 8] = [
+        (&[0x4AD0], [0, 0], 0x0012_3456, 0x8012_3456, 0, true), // TAS (A0)
+        (&[0x4AD0], [0, 0], 0x8112_3456, 0x8112_3456, 0, false),
+        // CAS D0,D1,(A0), of a byte, a word and a longword, with and without success
+        (
+            &[0x0AD0, 0x0040],
+            [0xFF12, 0xEE99],
+            0x1234_5678,
+            0x9934_5678,
+            0xFF12,
+            true,
+        ),
+        (
+            &[0x0CD0, 0x0040],
+            [0xFFFF_1234, 0xEEEE_ABCD],
+            0x1234_5678,
+            0xABCD_5678,
+            0xFFFF_1234,
+            true,
+        ),
+        (
+            &[0x0ED0, 0x0040],
+            [0x1234_5678, 0xCAFE_BABE],
+            0x1234_5678,
+            0xCAFE_BABE,
+            0x1234_5678,
+            true,
+        ),
+        (
+            &[0x0AD0, 0x0040],
+            [0xFF13, 0xEE99],
+            0x1234_5678,
+            0x1234_5678,
+            0xFF12,
+            false,
+        ),
+        (
+            &[0x0CD0, 0x0040],
+            [0xFFFF_1235, 0],
+            0x1234_5678,
+            0x1234_5678,
+            0xFFFF_1234,
+            false,
+        ),
+        (
+            &[0x0ED0, 0x0040],
+            [0x1234_5679, 0],
+            0x1234_5678,
+            0x1234_5678,
+            0x1234_5678,
+            false,
+        ),
+    ];
+    for mmu in [false, true] {
+        for (code, d, before, after, d0, z) in cases {
+            let mut buf = std::vec![0u32; 0x800];
+            // SAFETY: the same memory as bytes. As longwords, so that the host can lock any of them.
+            let buf =
+                unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), 0x2000) };
+            for (i, w) in code.iter().enumerate() {
+                buf[i * 2..][..2].copy_from_slice(&w.to_be_bytes());
+            }
+            buf[0x1100..0x1104].copy_from_slice(&before.to_be_bytes());
+            let mut store = Storage::new();
+            let mut core = store.core();
+            (core.cpu.r[0], core.cpu.r[1], core.cpu.r[8]) = (d[0], d[1], 0x1100);
+            if mmu {
+                // Everything by transparent translation, which goes through the MMU's own paths.
+                core.cpu.set_mmu_present(true);
+                core.cpu.ttr = [0x00FF_C000, 0, 0x00FF_C000, 0];
+                core.cpu.tc = 0x8000;
+                core.cpu.mmu_changed();
+            }
+            let mut mem = Shared(VpMemory::new(buf));
+            core.run_hooked(&mut mem, 1, |_, _| true);
+            let what = std::format!("{code:04X?} with {d:X?}, MMU {mmu}");
+            assert_eq!(mem.0.read_u32(0x1100), after, "{what}");
+            assert_eq!(core.cpu.r[0], d0, "{what}");
+            assert_eq!(core.cpu.ccr & 4 != 0, z, "{what}");
+        }
+    }
+}
+
 /// Memory whose low part goes away with RESET, as fast RAM does.
 struct Vanishing<'a>(VpMemory<'a>, bool);
 

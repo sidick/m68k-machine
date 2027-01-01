@@ -1017,6 +1017,12 @@ impl<'a> Asm<'a> {
         self.tst(r);
         self.b_cond(cond::NE, to);
     }
+    /// Every access before it is done, for the other processors, before any after it. The flags stay.
+    pub fn fence(&mut self) {
+        for b in [0x0F, 0xAE, 0xF0] {
+            self.byte(b);
+        }
+    }
     pub fn ret(&mut self) {
         self.byte(0xC3);
     }

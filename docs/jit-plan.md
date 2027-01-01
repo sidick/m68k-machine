@@ -269,8 +269,8 @@ Calls from native code to the host's go through a register, as the two may be mo
   the feature both crates are as they are: the only `unsafe` in `m68k-vp` is about lent pages (`mmu.rs`, `bus.rs`, and `mem.rs` for tests), and in `ppc-vp` `host.rs`.
 - `exec` is private and generic over the bus. The thunk is a generic `extern "C"` function, so each bus type gets its own.
 - **RAM behind a raw pointer** (built, step 1). RAM was a `&mut [u8]` inside `MachineBus`, and native code writing the same bytes through a raw
-  pointer would have been undefined behaviour however well it is ordered. `machine-core`'s `ram.rs` keeps the address, and makes a reference for as long as one
-  access takes. It reads as a slice, so no device changed. `MachineBus::lend_page` lends 4 KB of RAM or ROM; the hosted runner lends its direct map's.
+  pointer would have been undefined behaviour however well it is ordered. `machine-core`'s `ram.rs` keeps the address, and reads and writes with
+  volatile accesses (`docs/smp-plan.md` section 7.1). `MachineBus::lend_page` lends 4 KB of RAM or ROM; the hosted runner lends its direct map's.
 - **The switch:** `--jit auto|on|off|check` in the hosted runner, `jit =` in `M68K.CFG`, the same words. `auto` is the default, and on where
   the host has an emitter and memory to run code from; not with the backup core. In the hosted runner it also needs the direct map, without which
   each access would be a call. The `jit:` line reports blocks translated, calls and revalidations.

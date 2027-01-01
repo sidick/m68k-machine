@@ -8,6 +8,8 @@
 //! These addresses are the library's own, written into both of its halves. AUTOCONFIG has no
 //! say in them, and places nothing that high.
 
+use crate::ram::{Page, Ram, Region, PAGE_SIZE};
+
 /// Where the RAM is in which the two halves find each other. The PowerPC's boot stack is in it too.
 pub const SHARED_BASE: u32 = 0xFFEF_0000;
 /// How much of it there is.
@@ -36,7 +38,7 @@ pub const EMU68_VERSION: [u32; 3] = [26, 0, 0];
 
 /// See the module's documentation.
 pub struct PpcSide<'a> {
-    shared: &'a mut [u8],
+    shared: Ram<'a, [u8]>,
     rom: &'a [u8],
     to_ppc: bool,
     pub(crate) to_68k: bool,
@@ -58,7 +60,7 @@ impl<'a> PpcSide<'a> {
     pub fn new(shared: &'a mut [u8], rom: &'a [u8], log: &'a mut [u8]) -> Option<Self> {
         let fits = shared.len() == SHARED_BYTES && !rom.is_empty() && rom.len() <= ROM_MAX;
         fits.then_some(PpcSide {
-            shared,
+            shared: Ram::new(shared),
             rom,
             to_ppc: false,
             to_68k: false,
@@ -80,24 +82,45 @@ impl<'a> PpcSide<'a> {
         self.watch(None);
     }
 
-    pub(crate) fn read(&self, address: u32) -> Option<u8> {
+    /// The ROM or the RAM here, and where in it.
+    #[inline]
+    fn region(&self, address: u32) -> Option<(Region<'_>, usize)> {
         let offset = address.checked_sub(SHARED_BASE)? as usize;
-        match offset.checked_sub(SHARED_BYTES) {
-            None => self.shared.get(offset).copied(),
-            Some(offset) => self.rom.get(offset).copied(),
-        }
+        Some(match offset.checked_sub(SHARED_BYTES) {
+            None => (self.shared.region(), offset),
+            Some(offset) => (self.rom.into(), offset),
+        })
     }
 
-    /// Whether the PowerPC has waited for this.
-    pub(crate) fn write(&mut self, address: u32, value: u8) -> bool {
+    /// In one access, if all of it is in one of the two.
+    #[inline]
+    pub(crate) fn read<const N: usize>(&self, address: u32) -> Option<[u8; N]> {
+        let (region, offset) = self.region(address)?;
+        region.read(offset)
+    }
+
+    /// A write of the 68k's to the RAM, in one access. Whether the PowerPC has waited for this, or `None` if not all of it is there.
+    pub(crate) fn write<const N: usize>(&mut self, address: u32, bytes: [u8; N]) -> Option<bool> {
         let offset = address.wrapping_sub(SHARED_BASE) as usize;
-        let Some(byte) = self.shared.get_mut(offset) else {
-            return false;
-        };
-        *byte = value;
-        let seen = self.watched == Some(address & !3);
+        self.shared.region_mut().write(offset, bytes)?;
+        Some(self.note_write(address, N as u32))
+    }
+
+    /// The 68k writes `len` bytes there. Whether the PowerPC has waited for this.
+    pub(crate) fn note_write(&mut self, address: u32, len: u32) -> bool {
+        let seen = (self.watched).is_some_and(|w| address & !3 <= w && w <= address + (len - 1));
         self.written |= seen;
         seen
+    }
+
+    /// The page with `address` in it, for the PowerPC to use without asking. It is there for as long as the machine.
+    /// The 68k does not get it for plain accesses, as its writes have to be seen here.
+    pub fn page(&self, address: u32) -> Option<Page> {
+        let (region, offset) = self.region(address & !(PAGE_SIZE as u32 - 1))?;
+        Some(Page {
+            memory: region.page(offset)?,
+            writable: address < ROM_BASE,
+        })
     }
 
     /// The PowerPC waits for this word to change, or for none. Where both processors run together it sees that at once. So a
@@ -116,21 +139,15 @@ impl<'a> PpcSide<'a> {
     /// its tables in them. `None`: ask the bus.
     #[inline]
     pub fn read_long(&self, address: u32) -> Option<u32> {
-        let offset = address.checked_sub(SHARED_BASE)? as usize;
-        let (memory, offset) = match offset.checked_sub(SHARED_BYTES) {
-            None => (&*self.shared, offset),
-            Some(offset) => (self.rom, offset),
-        };
-        let bytes = memory.get(offset..)?.first_chunk()?;
-        Some(u32::from_be_bytes(*bytes))
+        self.read(address).map(u32::from_be_bytes)
     }
 
     /// Writes one to the RAM. Whether it was there.
     #[inline]
     pub fn write_long(&mut self, address: u32, value: u32) -> bool {
         let offset = address.wrapping_sub(SHARED_BASE) as usize;
-        let slot = (self.shared.get_mut(offset..)).and_then(|m| m.first_chunk_mut());
-        slot.map(|slot| *slot = value.to_be_bytes()).is_some()
+        let mut ram = self.shared.region_mut();
+        ram.write(offset, value.to_be_bytes()).is_some()
     }
 
     /// The 68k reads [`DOORBELL`].
@@ -167,7 +184,9 @@ impl<'a> PpcSide<'a> {
     pub(crate) fn log(&mut self, at: u32, ram: impl Fn(u32) -> Option<u8>) {
         for i in 0..LOG_LINE as u32 {
             let address = at.wrapping_add(i);
-            let byte = ram(address).or_else(|| self.read(address)).unwrap_or(0);
+            let byte = ram(address)
+                .or_else(|| self.read(address).map(|[byte]| byte))
+                .unwrap_or(0);
             if byte == 0 {
                 break;
             }
@@ -267,6 +286,86 @@ mod tests {
             side.watch(None);
             bus.write_long(word, 3);
             assert!(!bus.take_boundary_request() && !bus.ppc().unwrap().take_written());
+        });
+    }
+
+    #[test]
+    fn the_68k_may_lock_what_is_shared() {
+        with_bus(&vec![0x5A; ROM_MAX], |bus| {
+            let word = SHARED_BASE + 0x1080;
+            bus.write_long(word, 0x0102_0304);
+            assert!(bus.lend_page(word).is_none());
+            let page = bus.lock_page(word).unwrap();
+            // SAFETY: the page is there, and no reference to it.
+            assert_eq!(unsafe { page.memory.add(0x81).read() }, 2);
+            assert!(!bus.take_boundary_request());
+            bus.ppc().unwrap().watch(Some(word));
+            assert!(bus.lock_page(word + 4).is_some() && !bus.take_boundary_request());
+            assert!(bus.lock_page(word).is_some() && bus.take_boundary_request());
+            assert!(bus.ppc().unwrap().take_written());
+
+            for elsewhere in [SHARED_BASE - 1, ROM_BASE, 0x00DF_F000] {
+                assert!(bus.lock_page(elsewhere).is_none(), "{elsewhere:#x}");
+            }
+            // The ROM is there until the overlay goes.
+            assert!(bus.lock_page(0x1000).is_none());
+            bus.set_overlay(false);
+            assert!(bus.lock_page(0x1000).is_some());
+            let side = bus.ppc().unwrap();
+            assert!(side.page(word).unwrap().writable && !side.page(ROM_BASE).unwrap().writable);
+            assert!(side.page(SHARED_BASE - 1).is_none());
+        });
+    }
+
+    /// What the PowerPC writes at once, the 68k must not see half of, and the other way round.
+    #[test]
+    #[cfg_attr(miri, ignore = "two threads race here on purpose")]
+    fn a_word_that_is_shared_is_never_seen_half_written() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        const ALL: [u32; 2] = [0, 0xFFFF_FFFF];
+        let (here, there) = (SHARED_BASE + 0x100, SHARED_BASE + 0x200);
+        with_bus(&[0], |bus| {
+            let page = bus.ppc().unwrap().page(here).unwrap().memory;
+            let (over, torn) = (AtomicBool::new(false), AtomicBool::new(false));
+            let address = page.as_ptr() as usize;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let at = |offset: usize| (address + offset) as *mut [u8; 4];
+                    for value in ALL.iter().cycle() {
+                        if over.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        // SAFETY: the shared area outlives this thread, and both sides' accesses are volatile.
+                        let seen = unsafe {
+                            at(0x100).write_volatile(value.to_be_bytes());
+                            at(0x200).read_volatile()
+                        };
+                        if !ALL.contains(&u32::from_be_bytes(seen)) {
+                            torn.store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+                let mut wrong = 0;
+                for i in 0..2_000_000 {
+                    bus.write_long(there, ALL[i % 2]);
+                    wrong += u32::from(!ALL.contains(&bus.read_long(here)));
+                    wrong += u32::from(![0, 0xFFFF].contains(&bus.read_word(here)));
+                }
+                let whole = !torn.load(Ordering::Relaxed);
+                // By bytes it does go wrong, so this test can tell.
+                let (start, mut mixed) = (std::time::Instant::now(), false);
+                while !(mixed && torn.load(Ordering::Relaxed)) && start.elapsed().as_secs() < 60 {
+                    let value = ALL[usize::from(bus.read_byte(there) == 0)].to_be_bytes();
+                    for (i, byte) in value.into_iter().enumerate() {
+                        bus.write_byte(there + i as u32, byte);
+                    }
+                    let seen = [0, 1, 2, 3].map(|i| bus.read_byte(here + i));
+                    mixed |= seen != [seen[0]; 4];
+                }
+                over.store(true, Ordering::Relaxed);
+                assert!(whole && wrong == 0, "{wrong}");
+                assert!(mixed && torn.load(Ordering::Relaxed));
+            });
         });
     }
 

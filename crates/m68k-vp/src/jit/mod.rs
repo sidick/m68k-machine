@@ -467,6 +467,7 @@ impl<'a> Jit<'a> {
                 &self.stubs,
                 number,
                 t.mmu.on,
+                t.bus.beside_another(),
                 ir,
                 &mut self.t.ops,
                 self.ops,

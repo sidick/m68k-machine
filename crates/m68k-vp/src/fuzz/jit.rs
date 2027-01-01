@@ -58,6 +58,10 @@ impl VpBus for Partly<'_> {
         }
         self.memory.lend_page(addr)
     }
+    /// So NOP is a fence, which must leave the flags alone.
+    fn beside_another(&self) -> bool {
+        true
+    }
     fn map_generation(&self) -> u64 {
         self.memory.map_generation()
     }

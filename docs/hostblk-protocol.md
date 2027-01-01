@@ -385,8 +385,8 @@ yet — that is driver/interrupt-server work for when the driver exists.
 - No write caching, hence no real flush underneath `FLUSH` (§10).
 
 Descriptor and buffer addresses are **no longer restricted to chip
-RAM**: the card asks `MachineBus` through `GuestMemory::ram_slice`/
-`ram_slice_mut`, which resolves chip RAM and any attached fast RAM
+RAM**: the card asks `MachineBus` through `GuestMemory::read_ram`, and `ram_slice`/
+`ram_slice_mut` for a transfer's data, which resolves chip RAM and any attached fast RAM
 without either range being hardcoded here. A driver may allocate its
 buffers `MEMF_FAST`. A span straddling two regions is refused rather
 than silently stitched together.

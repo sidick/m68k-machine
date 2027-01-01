@@ -783,7 +783,8 @@ impl<'a> Hostblk<'a> {
         // its own. Until fast RAM existed this compared against
         // `CHIP_RAM_SIZE`, which was true only while chip RAM was the
         // only RAM -- see `device-ledger.md`, "The rule for addresses".
-        let d = mem.ram_slice(ptr, DESC_LEN)?;
+        let mut d = [0; DESC_LEN as usize];
+        mem.read_ram(ptr, &mut d)?;
         let command = d[0];
         let unit = d[1];
         // d[2..4]: reserved, ignored.

@@ -106,6 +106,7 @@
     check(|a| a.call_m(M::At(RBP, 160)), &[0xFF, 0x95, 0xA0, 0x00, 0x00, 0x00], "call qword ptr [rbp + 160]");
     check(|a| a.jmp_m(M::At(RSP, 0)), &[0xFF, 0x24, 0x24], "jmp qword ptr [rsp]");
     check(|a| a.addx_h(RAX, M::At(RBP, 40)), &[0x48, 0x03, 0x45, 0x28], "add rax, qword ptr [rbp + 40]");
+    check(|a| a.fence(), &[0x0F, 0xAE, 0xF0], "mfence");
     check(|a| a.ret(), &[0xC3], "ret");
     check(|a| a.movi(2, 9), &[0xC7, 0x45, 0x90, 0x09, 0x00, 0x00, 0x00], "mov dword ptr [rbp - 112], 9");
     check(|a| a.subi(0, 15, 4), &[0x8D, 0x77, 0xFC], "lea esi, [rdi - 4]");

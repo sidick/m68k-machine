@@ -82,6 +82,16 @@ pub trait Bus {
     /// Writes a word.
     fn write32(&mut self, addr: u32, value: u32) -> Option<()>;
 
+    /// `stwcx.` with the reservation still there: stores `new` in the word at `addr`, a multiple of 4. Whether it was stored, and `None` if there is
+    /// no memory. `old` is what `lwarx` read.
+    ///
+    /// This is for a processor that is alone with the memory while it runs. Where another one runs at the same time, it has to be a
+    /// compare-and-exchange with `old` (`docs/smp-plan.md` section 5.3).
+    fn store_conditional(&mut self, addr: u32, old: u32, new: u32) -> Option<bool> {
+        let _ = old;
+        self.write32(addr, new).map(|()| true)
+    }
+
     /// The time base, which `mftb` reads the halves of. How fast it counts is
     /// the system's affair (PEM 2.2).
     fn time_base(&mut self) -> u64;
@@ -130,7 +140,8 @@ impl HostPage {
     /// `memory` has [`PAGE_SIZE`] bytes that may be read, and written if `writable`. That holds, and what is there
     /// is what the bus would find at the page's address, until [`Bus::map_generation`] gives another
     /// number. No bus that a [`Ppc`] is ever run with may give the same number for another map. While it
-    /// runs no reference to the memory is live, and nothing else in the program writes to it.
+    /// runs no reference to the memory is live. What else writes to it then does so with volatile or atomic accesses,
+    /// or is not of this program.
     #[allow(unsafe_code)]
     pub unsafe fn new(memory: NonNull<u8>, writable: bool) -> Self {
         HostPage { memory, writable }

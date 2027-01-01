@@ -64,15 +64,15 @@
 //!    pick exactly one of the two per call, never interleave them
 //!    within one access. Between calls, both views simply hold the same
 //!    bytes, the way any two `mmap`s of one `MAP_SHARED` object do.
-//! 3. **Raw-pointer, unaligned accesses on the map side.** The
+//! 3. **Raw-pointer, volatile accesses on the map side.** The
 //!    reservation's second view is read and written through raw
-//!    pointers ([`std::ptr::read_unaligned`]/`write_unaligned`), not a
+//!    pointers ([`std::ptr::read_volatile`]/`write_volatile`), not a
 //!    Rust reference -- so there is no aliasing-`&mut` UB even though a
 //!    second, independently-addressed view of the same bytes exists.
-//!    The primary view *is* a Rust `&mut [u8]` (borrowed out to
-//!    `MachineBus`, same as the old `Box`/`Vec`), but by (2) nothing
-//!    reads or writes through the reservation's raw pointers while that
-//!    `&mut` is concurrently in use by a `MachineBus` call in progress
+//!    `MachineBus` keeps the primary view as an address too
+//!    (`machine_core::ram`). It makes a reference only for a device's
+//!    transfer, the blitter and the renderer, and by (2) nothing reads or
+//!    writes through the reservation's raw pointers during such a call
 //!    on the same thread -- and there is only one thread.
 //!
 //! This is the same shape `bus.rs`'s own `fast_mem()` `SAFETY` comment
@@ -876,7 +876,7 @@ macro_rules! read_impl {
                 // mapped and readable. Unaligned load: guest accesses
                 // are not required to be host-aligned.
                 let bytes: [u8; $width as usize] =
-                    unsafe { std::ptr::read_unaligned(self.reservation_ptr(addr) as *const _) };
+                    unsafe { std::ptr::read_volatile(self.reservation_ptr(addr) as *const _) };
                 return ReadOutcome::Ram(<$t>::from_be_bytes(bytes));
             }
             if matches!(t0, PageType::OpenBus) && matches!(t1, PageType::OpenBus) {
@@ -902,7 +902,7 @@ macro_rules! write_impl {
                 // span is mapped read-write. Unaligned store, same
                 // reasoning as the read side.
                 unsafe {
-                    std::ptr::write_unaligned(self.reservation_ptr(addr) as *mut _, bytes);
+                    std::ptr::write_volatile(self.reservation_ptr(addr) as *mut _, bytes);
                 }
                 return WriteOutcome::Ram;
             }
