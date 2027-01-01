@@ -228,8 +228,9 @@ Three places say outright that there is one thread: `ram.rs:15-16`, `directmap.r
 - **The interpreters' accesses become volatile** (six lines in `mmu.rs`; the PowerPC gets a view of its own, 5.5).
   Native code does not change.
 - **The shared area is lent in pages to the PowerPC only.** For the 68k it stays what it is, a call to the bus (`Io` in
-  `directmap.rs:484`), because the rule for the start (5.5) and the end of a `waitrsv` need to see its writes. Its bytes are reached
-  as RAM is. `PpcSide`'s flags become atomics in a small
+  `directmap.rs:484`), because the rule for the start (5.5) and the end of a `waitrsv` need to see its writes. That call splits a longword into four
+  bytes now (`lib.rs:2742-2785`), and the PowerPC, which waits for one there, would see a quarter of it. So the bus gets a path for words and
+  longwords there that makes one access, and notes the write after it. Step 2's test for torn words covers it. `PpcSide`'s flags become atomics in a small
   `no_std` structure that both sides hold (called the link below).
 - **Real DMA is what it was**: a card writes where a driver told it to, and the driver waits for the card. The
   PowerPC is one more such writer.
@@ -346,7 +347,7 @@ on a PiStorm in the same way, and it would do so silently, which is why question
 |---|---|
 | Chip RAM, fast RAM, ROM | itself, by pages it has asked for once; the interpreter too, which today calls the bus for each access |
 | Its ROM and the shared area | itself |
-| `rtgboard`'s memory | itself. A write there also sets a bit for the block (`rtgboard.rs:582-585`), so those bits become atomics. The writer stores the pixel first, and then sets the bit with a `fetch_or`, always: to look first whether it is set loses pixels. Who shows the picture takes the bits with a `swap` before it reads the pixels; today it clears them after (`board-cpu/src/picture.rs:335-354`), and a pixel written in between would never be shown. Native code of either processor does not get these pages, as now, or has to set the bit. AThrust writes there from the PowerPC now |
+| `rtgboard`'s memory | itself. A write there also sets a bit for the block (`rtgboard.rs:582-585`), so those bits become atomics. The writer stores the pixel first, and then sets the bit with a `fetch_or`, always: to look first whether it is set loses pixels. That is a release, and who shows the picture takes the bits with a `swap`, an acquire, before it reads the pixels: without that order aarch64 loses pixels too, and the stress test has the pair, with a relaxed one that must fail. All this only when a PowerPC has its own thread, and once when both ends of a write are in one block, so that the 68k's drawing is not slower without one; today the bits are cleared after (`board-cpu/src/picture.rs:335-354`), and a pixel written in between would never be shown. Native code of either processor does not get these pages, as now, or has to set the bit. AThrust writes there from the PowerPC now |
 | The log at `$BFFF04`, every other device, open bus | **asks the 68k's thread**, and waits |
 | Its doorbell (SPR 921), the time base | the link; its own reading of the clock |
 
@@ -387,15 +388,16 @@ on a PiStorm in the same way, and it would do so silently, which is why question
 - **The first processor's message interrupts** already come this way on x86 (`board-qemu-q35/src/irq.rs`: a handler
   that notes a vector and nothing else). One more vector is the ring. On ARM that board takes no interrupts yet
   (`irq.rs:35-38`), hence `wfe`.
-- **Reset and warm boot.** `PpcSide::reset` (`ppc.rs:76`) becomes: the 68k's thread says "reset" in the link, which also cancels a request that waits. The
+- **Reset and warm boot.** `PpcSide::reset` (`ppc.rs:76`) becomes: the 68k's thread says "reset" in the link, cancels a request that waits, and wakes the PowerPC: every kind of wait looks at that flag. The
   PowerPC's own thread leaves `System::run`, as at any boundary, and a cancelled request makes its instruction fail, so that ends at once too. It resets its `System`
   itself, says so and waits. Only then does the 68k clear both flags, reset the machine and let it go. That it was waiting
   is not enough here: an instruction half done would go on into RAM that Kickstart is setting up. The PowerPC's thread or processor stays for the life of the machine.
-- **A program that crashes** is the library's affair, as now. **A stop that the core cannot go on from** ends the
-  PowerPC with a line in the log; the 68k goes on, and the library's calls time out or hang as on a card whose
+- **A program that crashes** is the library's affair, as now. **A stop that the core cannot go on from** ends its run, with a line
+  in the log. The thread stays and says "ended" in the link, which counts as stopped for `CAS2` and a changed map. A reset starts it again, as now; the 68k goes on, and the library's calls time out or hang as on a card whose
   processor has died.
 - **A panic in our code** on the second processor: hosted, a guard on that thread says "dead" in the link and wakes the 68k's, whatever it waits for. Every
-  wait for the PowerPC looks at that, and the run ends with the panic's text. `join` alone would come too late: the 68k would wait for an answer for good. On a
+  wait for the PowerPC looks at that, and the run ends with the panic's text. `join` alone would come too late: the 68k would wait for an answer for good.
+  A panic on the 68k's thread ends in the same order as a shutdown (below): a guard that is dropped before the direct map stops, wakes and joins the PowerPC's thread. On a
   board the panic handler may not call firmware from there. It writes its text to the link, sets a flag and halts; the
   first processor prints it and stops as it does for its own.
 - **Shutdown**, hosted: a flag, `unpark`, `join`, and only then is the direct map taken away, as the PowerPC has
@@ -458,8 +460,8 @@ Today no board runs a PowerPC, not even in turns. That comes first (step 5), and
    processors each. Every test has its failing variant (3.1), and planted bugs must be caught as for the JITs.
 4. **loom** for the link alone: doorbells, requests, standing still, sleep and wake, with RAM left out. A lost
    wake-up, a request while the 68k waits (5.5) or two processors waiting for each other is a small state machine's bug, which a model checker finds and
-   a stress test may not. It only sees atomics of its own. So the link is generic over its atomic types: `core`'s in the machine,
-   loom's in a test of the hosted runner, which has it as a dev-dependency. `machine-core` stays free of dependencies, and what is checked is the
+   a stress test may not. It only sees atomics of its own. So the link is generic over its atomic types and over how it sleeps and wakes: `core`'s atomics and the board's or the system's way in the machine,
+   loom's in a test, where a sleep has no time limit, so that a lost wake-up shows as a standstill. That is a test of the hosted runner, which has it as a dev-dependency. `machine-core` stays free of dependencies, and what is checked is the
    code that runs, not a copy.
 5. **Differential.** The WarpOS programs, PPCProbe and the graphics tests in parallel must write what they write in
    `fixed`. Their output does not depend on timing; a difference is a bug.
@@ -494,7 +496,7 @@ Each is a pull request that can be reviewed and reverted alone. Hosted first.
 
 | | What | Alone it is | Test | Gate |
 |---|---|---|---|---|
-| 1 | Seams, no thread: `Ram` without references and `GuestMemory` by copies; volatile accesses; `TAS`, `CAS` and `stwcx.` through the bus as host atomics; the barriers of 5.2 when a PowerPC is attached; the link, with `PpcSide`'s state in atomics; the shared area lent to the PowerPC | harmless | every test as before; `fixed` runs the same 599,100,571 instructions; Miri on `Ram` | **68k-only speed**: CoreMark in the guest, bzip2 of 1.5 MB, CPUBench's `mem_copy`, a boot, each within 2% of before, old and new taken in turn five times. Otherwise stop and rethink 5.1 |
+| 1 | Seams, no thread: `Ram` without references and `GuestMemory` by copies; volatile accesses; `TAS` and `CAS` through the bus as host atomics; `stwcx.` as a call to the bus too, with today's rule for turns and the comparison for a thread, which only step 2's test uses yet; the barriers of 5.2 when a PowerPC is attached; the link, with `PpcSide`'s state in atomics; the shared area lent to the PowerPC | harmless | every test as before; `fixed` runs the same 599,100,571 instructions; Miri on `Ram` | **68k-only speed**: CoreMark in the guest, bzip2 of 1.5 MB, CPUBench's `mem_copy`, a fill and a copy in `rtgboard`'s memory, a boot, each within 2% of before, old and new taken in turn five times. Otherwise stop and rethink 5.1 |
 | 2 | The link's own rules, not used by the machine yet: requests, standing still, sleep and wake, the start, reset, a dead processor. The stress test over them and the loom model, in CI on both architectures; `--ppc-turns SEED` | tests only | ten planted bugs, each caught: `TAS` by read and write, `stwcx.` without the comparison, no barrier at `NOP`, a doorbell without one, a word written by bytes, a lost wake-up, two that wait for each other, a ring before the start | no failure in 100 runs on each runner. A failure that is not understood stops the work |
 | 3 | The PowerPC on a thread in the hosted runner at `max`: its view, the link of step 2 in use, the time base, the log. `--ppc-thread on` | opt-in | PPCProbe; switchprobe; the 16 programs and the graphics tests against `fixed`; jitter | **the gain**: the 68k's bzip2 and the PowerPC's at once, with texts chosen so that each alone takes the same time: in at most 0.7 of the time turns take, where 0.5 is the best there can be. And a plain `RunPPC` no slower than 1.5 times today's 36 µs. Otherwise stop: steps 1 and 2 stay |
 | 4 | Soak, then `auto`: on at `max` where the host has two processors | the default | a hundred soaks without a hang or a difference, on the Mac and on a Linux PC | the owner's word |
