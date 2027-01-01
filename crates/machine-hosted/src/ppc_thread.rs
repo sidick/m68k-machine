@@ -417,6 +417,33 @@ impl ppc_vp::Bus for View {
     }
 }
 
+/// How long to sleep before the next look at a word that nobody tells of, and for which wait that was.
+#[derive(Default)]
+struct Look {
+    nanos: u64,
+    /// Program counter, word, and its value.
+    wait: (u32, u32, u32),
+    instructions: u64,
+}
+
+impl Look {
+    /// One that looked and found nothing has run so many instructions at most.
+    const POLL: u64 = 32;
+
+    /// Longer each time the same wait goes on. If the PowerPC has had something to do since, it may soon have more.
+    fn next(&mut self, wait: (u32, u32, u32), instructions: u64) -> u64 {
+        let on =
+            self.nanos != 0 && wait == self.wait && instructions - self.instructions <= Self::POLL;
+        self.nanos = if on {
+            (self.nanos * 2).min(LOOKS[1])
+        } else {
+            LOOKS[0]
+        };
+        (self.wait, self.instructions) = (wait, instructions);
+        self.nanos
+    }
+}
+
 /// The PowerPC on its thread.
 struct Runner {
     view: View,
@@ -424,8 +451,7 @@ struct Runner {
     instructions: u64,
     /// The kernel has begun to start, and has until this many.
     starting: Option<u64>,
-    /// How long the next wait for a word in RAM may be.
-    look: u64,
+    look: Look,
     in_and_out: [u64; 2],
 }
 
@@ -473,7 +499,6 @@ impl Runner {
             }
             Event::Wait { until, word } => return self.wait(until, word),
         }
-        self.look = LOOKS[0];
         Ok(())
     }
 
@@ -488,12 +513,9 @@ impl Runner {
         };
         if word.wrapping_sub(SHARED_BASE) >= SHARED_BYTES as u32 {
             // The 68k writes there without a word to anyone.
-            let rung = self.view.second.wait(soon(self.look))?;
-            self.look = match rung {
-                true => LOOKS[0],
-                false => (self.look * 2).min(LOOKS[1]),
-            };
-            return Ok(());
+            let value = self.system.ppc.state.reserved;
+            let nanos = self.look.next((pc, word, value), self.instructions);
+            return self.view.second.wait(soon(nanos)).map(|_| ());
         }
         let state = &self.system.ppc.state;
         let was = match state.reservation {
@@ -582,7 +604,7 @@ impl Beside {
                 system,
                 instructions: 0,
                 starting: None,
-                look: LOOKS[0],
+                look: Look::default(),
                 in_and_out: [0; 2],
             };
             runner.run()
@@ -697,4 +719,31 @@ fn serve(bus: &mut Bus) -> bool {
         other.answer(value);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A wait that goes on is looked at less often, and the next one after some work at once again.
+    #[test]
+    fn work_between_two_waits_makes_the_looks_frequent_again() {
+        let (mut look, wait) = (Look::default(), (0x1000, 0x4000_0000, 0));
+        let mut instructions = 100;
+        let mut idle = |look: &mut Look, after| {
+            instructions += after;
+            look.next(wait, instructions)
+        };
+        assert_eq!(idle(&mut look, 5), LOOKS[0]);
+        assert_eq!(idle(&mut look, 5), 2 * LOOKS[0]);
+        for _ in 0..10 {
+            idle(&mut look, 5);
+        }
+        assert_eq!(idle(&mut look, 5), LOOKS[1]);
+        // Less than a slice of work, and the same wait again.
+        assert_eq!(idle(&mut look, 300), LOOKS[0]);
+        idle(&mut look, 5);
+        let other = (0x1000, 0x4000_0000, 1);
+        assert_eq!(look.next(other, look.instructions + 5), LOOKS[0]);
+    }
 }

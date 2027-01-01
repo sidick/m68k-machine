@@ -542,7 +542,8 @@ impl<'a> RtgBoard<'a> {
     /// Where VRAM is, and how much, for a processor that draws by itself and says so in `marks` after each write. It is there as long as the board.
     pub fn lend(&mut self, marks: &'a Marks) -> (NonNull<u8>, usize) {
         self.others = Some(marks);
-        (self.vram.first(), self.vram.region().len())
+        // What is past the board's window is another's address.
+        (self.vram.first(), self.vram.region().len().min(MAX_VRAM))
     }
 
     /// The colours of [`format::CLUT_8`], `$00RRGGBB` each.
@@ -953,6 +954,22 @@ mod tests {
         write_u32(dev, reg::SET_STRIDE, stride);
         write_u32(dev, reg::SET_FB_OFFSET, fb_offset);
         commit(dev);
+    }
+
+    /// What another processor draws is for the next look, and it gets no more than the guest can reach.
+    #[test]
+    fn memory_is_lent_as_far_as_the_window_goes() {
+        let marks = Marks::new();
+        let mut vram = vec![0; MAX_VRAM + CHANGE_BLOCK];
+        let mut dev = RtgBoard::new(&mut vram, MODES);
+        assert_eq!(dev.lend(&marks).1, MAX_VRAM);
+        stage_and_commit(&mut dev, 640, 480, format::RGBX_8888, 2560, 0);
+        marks.mark(2560 * 100, 4);
+        assert_eq!(dev.changed_rows(0), None);
+        dev.changes_seen();
+        assert!(dev.changed_rows(0).is_some_and(|rows| rows.contains(&100)));
+        dev.changes_seen();
+        assert_eq!(dev.changed_rows(0), None);
     }
 
     // ---- mode catalog enumeration -----------------------------------------
