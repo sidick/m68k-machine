@@ -319,6 +319,15 @@ impl View {
         Some(())
     }
 
+    /// Whether the word at `addr` is another than `was`, if this thread can look.
+    fn differs(&self, addr: u32, was: u32) -> bool {
+        self.place(addr & !3, 4).is_some_and(|place| {
+            // SAFETY: `place` has found all of it.
+            let now = unsafe { place.memory.cast::<[u8; 4]>().read_volatile() };
+            u32::from_be_bytes(now) != was
+        })
+    }
+
     /// Has the 68k's thread do it. `None` if the PowerPC has to leave, which no program sees.
     #[cold]
     fn ask(&mut self, address: u32, size: u32, write: Option<u32>) -> Option<u32> {
@@ -417,30 +426,12 @@ impl ppc_vp::Bus for View {
     }
 }
 
-/// How long to sleep before the next look at a word that nobody tells of, and for which wait that was.
-#[derive(Default)]
-struct Look {
-    nanos: u64,
-    /// Program counter, word, and its value.
-    wait: (u32, u32, u32),
-    instructions: u64,
-}
-
-impl Look {
-    /// One that looked and found nothing has run so many instructions at most.
-    const POLL: u64 = 32;
-
-    /// Longer each time the same wait goes on. If the PowerPC has had something to do since, it may soon have more.
-    fn next(&mut self, wait: (u32, u32, u32), instructions: u64) -> u64 {
-        let on =
-            self.nanos != 0 && wait == self.wait && instructions - self.instructions <= Self::POLL;
-        self.nanos = if on {
-            (self.nanos * 2).min(LOOKS[1])
-        } else {
-            LOOKS[0]
-        };
-        (self.wait, self.instructions) = (wait, instructions);
-        self.nanos
+/// How long the next sleep before a look at a word is, after one of `nanos`. `news`: there was something, and may soon be more.
+fn next_look(nanos: u64, news: bool) -> u64 {
+    if news {
+        LOOKS[0]
+    } else {
+        (nanos * 2).min(LOOKS[1])
     }
 }
 
@@ -451,7 +442,8 @@ struct Runner {
     instructions: u64,
     /// The kernel has begun to start, and has until this many.
     starting: Option<u64>,
-    look: Look,
+    /// How long the next wait for a word outside the shared RAM may be.
+    look: u64,
     in_and_out: [u64; 2],
 }
 
@@ -499,6 +491,7 @@ impl Runner {
             }
             Event::Wait { until, word } => return self.wait(until, word),
         }
+        self.look = LOOKS[0];
         Ok(())
     }
 
@@ -511,17 +504,19 @@ impl Runner {
         let Some(word) = word else {
             return self.view.second.wait(Some(until)).map(|_| ());
         };
-        if word.wrapping_sub(SHARED_BASE) >= SHARED_BYTES as u32 {
-            // The 68k writes there without a word to anyone.
-            let value = self.system.ppc.state.reserved;
-            let nanos = self.look.next((pc, word, value), self.instructions);
-            return self.view.second.wait(soon(nanos)).map(|_| ());
-        }
         let state = &self.system.ppc.state;
         let was = match state.reservation {
             Some(addr) if addr == word => state.reserved,
             _ => ppc_vp::system::BRANCH_TO_ITSELF,
         };
+        if word.wrapping_sub(SHARED_BASE) >= SHARED_BYTES as u32 {
+            // The 68k writes there without a word to anyone.
+            let news = self.view.differs(word, was)
+                || self.view.second.wait(soon(self.look))?
+                || self.view.differs(word, was);
+            self.look = next_look(self.look, news);
+            return Ok(());
+        }
         let at = (word - SHARED_BASE) as usize & !3;
         // SAFETY: it is in the shared RAM.
         let at = unsafe { self.view.shared.shared.add(at) }.cast::<[u8; 4]>();
@@ -604,7 +599,7 @@ impl Beside {
                 system,
                 instructions: 0,
                 starting: None,
-                look: Look::default(),
+                look: LOOKS[0],
                 in_and_out: [0; 2],
             };
             runner.run()
@@ -725,25 +720,12 @@ fn serve(bus: &mut Bus) -> bool {
 mod tests {
     use super::*;
 
-    /// A wait that goes on is looked at less often, and the next one after some work at once again.
+    /// Looks get rare while nothing happens, and frequent at once when something does.
     #[test]
-    fn work_between_two_waits_makes_the_looks_frequent_again() {
-        let (mut look, wait) = (Look::default(), (0x1000, 0x4000_0000, 0));
-        let mut instructions = 100;
-        let mut idle = |look: &mut Look, after| {
-            instructions += after;
-            look.next(wait, instructions)
-        };
-        assert_eq!(idle(&mut look, 5), LOOKS[0]);
-        assert_eq!(idle(&mut look, 5), 2 * LOOKS[0]);
-        for _ in 0..10 {
-            idle(&mut look, 5);
-        }
-        assert_eq!(idle(&mut look, 5), LOOKS[1]);
-        // Less than a slice of work, and the same wait again.
-        assert_eq!(idle(&mut look, 300), LOOKS[0]);
-        idle(&mut look, 5);
-        let other = (0x1000, 0x4000_0000, 1);
-        assert_eq!(look.next(other, look.instructions + 5), LOOKS[0]);
+    fn news_makes_the_looks_frequent_again() {
+        assert_eq!(next_look(LOOKS[0], false), 2 * LOOKS[0]);
+        let idle = (0..10).fold(LOOKS[0], |nanos, _| next_look(nanos, false));
+        assert_eq!(idle, LOOKS[1]);
+        assert_eq!(next_look(idle, true), LOOKS[0]);
     }
 }

@@ -593,7 +593,7 @@ The medians of CPUBench's scores say nothing here: they went from 34% slower to 
   screenshot, while the PowerPC stands still; the boards will look while it draws.
 - **A wake-up for the 68k while it runs** is the flag that ends its chunk. It is taken there and not kept: what the PowerPC wants is in the link, which is looked at after every chunk.
 - **In `STOP`** the 68k sleeps in the link, still for 1 ms at most. It spins first only if the PowerPC runs. If the interrupt is pending already and the 68k does not take it, a ring does not end the sleep.
-- **Words outside the shared area** that the PowerPC waits for are looked at after 20 µs, then less often, down to once in 1 ms, as nobody says that they were written; after any work of the PowerPC's at 20 µs again. And a `TAS` by the 68k on the watched word says so before it writes:
+- **Words outside the shared area** that the PowerPC waits for are looked at after 20 µs, then less often, down to once in 1 ms, as nobody says that they were written; if the word is another then, or either has rung, at 20 µs again. And a `TAS` by the 68k on the watched word says so before it writes:
   no wait for that word is longer than 10 ms.
 - **A watch for the silent hang**: `ppc: STUCK` with both program counters, if the PowerPC has slept for a second though it was rung for. If its thread dies, the run ends and says so. Both were
   tried with a fault put in. A stop that the core cannot go on from does not exist: `System::run` has no such event.
