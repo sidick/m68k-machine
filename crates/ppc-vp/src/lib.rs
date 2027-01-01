@@ -82,6 +82,16 @@ pub trait Bus {
     /// Writes a word.
     fn write32(&mut self, addr: u32, value: u32) -> Option<()>;
 
+    /// `stwcx.` with the reservation still there: stores `new` in the word at `addr`, a multiple of 4. Whether it was stored, and `None` if there is
+    /// no memory. `old` is what `lwarx` read.
+    ///
+    /// This is for a processor that is alone with the memory while it runs. Where another one runs at the same time, it has to be a
+    /// compare-and-exchange with `old` (`docs/smp-plan.md` section 5.3).
+    fn store_conditional(&mut self, addr: u32, old: u32, new: u32) -> Option<bool> {
+        let _ = old;
+        self.write32(addr, new).map(|()| true)
+    }
+
     /// The time base, which `mftb` reads the halves of. How fast it counts is
     /// the system's affair (PEM 2.2).
     fn time_base(&mut self) -> u64;

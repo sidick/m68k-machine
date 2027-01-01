@@ -1657,24 +1657,35 @@ pub(crate) fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Fl
             store(cpu, bus, dst, 0, size);
             put_flags(cpu, F_Z, fl);
         }
-        Op::Un { op, dst, size, fl } => {
-            if op == UnOp::Tas && !matches!(dst, Ea::Reg(_)) {
-                bus.lock();
-            }
-            modify(cpu, bus, dst, size, |cpu, a| match op {
-                UnOp::Neg => alu(cpu, AluOp::Sub, 0, a, size, fl),
-                UnOp::NegX => addx(cpu, true, 0, a, size, fl),
-                UnOp::Nbcd => bcd(cpu, true, 0, a, fl),
-                UnOp::Tas => {
-                    put_flags(cpu, nz(a, Size::B), fl);
-                    a | 0x80
-                }
-                _ => {
-                    put_flags(cpu, nz(!a, size), fl);
-                    !a
-                }
-            })
+        Op::Un {
+            op: UnOp::Tas,
+            dst,
+            fl,
+            ..
+        } if !matches!(dst, Ea::Reg(_)) => {
+            let a = addr(cpu, dst);
+            bus.lock();
+            let old = bus.tas(a).unwrap_or_else(|| {
+                let old = bus.read8(a);
+                bus.note_operand(a, 1, old as u64);
+                bus.write8(a, old | 0x80);
+                old
+            });
+            put_flags(cpu, nz(old as u32, Size::B), fl);
         }
+        Op::Un { op, dst, size, fl } => modify(cpu, bus, dst, size, |cpu, a| match op {
+            UnOp::Neg => alu(cpu, AluOp::Sub, 0, a, size, fl),
+            UnOp::NegX => addx(cpu, true, 0, a, size, fl),
+            UnOp::Nbcd => bcd(cpu, true, 0, a, fl),
+            UnOp::Tas => {
+                put_flags(cpu, nz(a, Size::B), fl);
+                a | 0x80
+            }
+            _ => {
+                put_flags(cpu, nz(!a, size), fl);
+                !a
+            }
+        }),
         Op::Ext { dst, from, to, fl } => {
             let v = sext(r!(cpu, dst), from);
             set_reg(cpu, dst, v, to);
@@ -1835,13 +1846,21 @@ pub(crate) fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Fl
         } => {
             let a = addr(cpu, ea);
             bus.lock();
-            let old = read(bus, a, size);
-            alu(cpu, AluOp::Cmp, old, r!(cpu, dc), size, fl);
-            if (old ^ r!(cpu, dc)) & size.mask() == 0 {
-                write(bus, a, r!(cpu, du), size);
+            let (want, new) = (r!(cpu, dc), r!(cpu, du));
+            // One that is not aligned can lie in two pages, and the host may have no such operation.
+            let done = if a & (size.bytes() - 1) == 0 {
+                bus.cas(a, size.bytes(), want & size.mask(), new & size.mask())
             } else {
-                // A locked cycle ends with a write even so (M68000PRM, CAS).
-                write(bus, a, old, size);
+                None
+            };
+            let old = done.unwrap_or_else(|| read(bus, a, size));
+            let same = (old ^ want) & size.mask() == 0;
+            alu(cpu, AluOp::Cmp, old, want, size, fl);
+            if done.is_none() {
+                // A locked cycle ends with a write even if they differ (M68000PRM, CAS).
+                write(bus, a, if same { new } else { old }, size);
+            }
+            if !same {
                 set_reg(cpu, dc, old, size);
             }
         }

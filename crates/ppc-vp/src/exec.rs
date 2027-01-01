@@ -600,13 +600,17 @@ impl PpcState {
             // With a reservation for another address, whether it stores is
             // undefined; here it does not.
             Op::Stwcx => {
-                let reserved = self.reservation == Some(ea_x);
-                if reserved {
-                    self.store::<false>(insn, ea_x, |ea, value| bus.write32(ea, value))?;
+                let mut stored = false;
+                if self.reservation == Some(ea_x) {
+                    let old = self.reserved;
+                    self.store::<false>(insn, ea_x, |ea, new| {
+                        stored = bus.store_conditional(ea, old, new)?;
+                        Some(())
+                    })?;
                 }
                 self.reservation = None;
                 let so = u32::from(self.xer & XER_SO != 0);
-                self.set_cr_field(0, u32::from(reserved) << 1 | so);
+                self.set_cr_field(0, u32::from(stored) << 1 | so);
             }
             // The other cache instructions change no memory, and there is
             // nothing to put in order.

@@ -6,6 +6,7 @@
 //! rather than threading a result through every one of them.
 
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering::SeqCst};
 
 /// What [`VpBus::lend_page`] lends at a time.
 pub const PAGE_SIZE: usize = 4096;
@@ -23,7 +24,8 @@ impl HostPage {
     /// `memory` has [`PAGE_SIZE`] bytes that may be read, and written if `writable`. That holds, and what is there
     /// is what the bus would find at the page's address, until [`VpBus::map_generation`] gives another
     /// number. No bus that a core is ever run with may give the same number for another map. While the core
-    /// runs no reference to the memory is live, and nothing else in the program writes to it.
+    /// runs no reference to the memory is live. What else writes to it then does so with volatile or atomic accesses,
+    /// or is not of this program.
     pub unsafe fn new(memory: NonNull<u8>, writable: bool) -> Self {
         HostPage {
             read: memory,
@@ -31,12 +33,46 @@ impl HostPage {
         }
     }
 
+    /// `TAS` of the byte at `at` in it: what was there, and the top bit is set. One operation of the host's, as another
+    /// processor may have the same lock.
+    fn tas(&self, at: usize) -> Option<u8> {
+        assert!(at < PAGE_SIZE);
+        // SAFETY: the byte is the page's, which is there as `new`'s caller has said.
+        Some(unsafe { AtomicU8::from_ptr(self.write?.add(at).as_ptr()) }.fetch_or(0x80, SeqCst))
+    }
+
+    /// `CAS` of `size` bytes at `at` in it: what was there. `None` if the host has no such operation for that address.
+    fn cas(&self, at: usize, size: u32, want: u32, new: u32) -> Option<u32> {
+        assert!(at + size as usize <= PAGE_SIZE);
+        // SAFETY: as above.
+        let p = unsafe { self.write?.add(at) };
+        // Two that are equal are so in either order of bytes.
+        macro_rules! exchange {
+            ($int:ty, $atomic:ty) => {{
+                let p = p.cast::<$int>();
+                if !p.is_aligned() {
+                    return None;
+                }
+                let (want, new) = ((want as $int).to_be(), (new as $int).to_be());
+                // SAFETY: as above, and it is aligned.
+                let at = unsafe { <$atomic>::from_ptr(p.as_ptr()) };
+                let (Ok(old) | Err(old)) = at.compare_exchange(want, new, SeqCst, SeqCst);
+                <$int>::from_be(old) as u32
+            }};
+        }
+        Some(match size {
+            1 => exchange!(u8, AtomicU8),
+            2 => exchange!(u16, AtomicU16),
+            _ => exchange!(u32, AtomicU32),
+        })
+    }
+
     /// The word at `at` in it, which is even.
     #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
     pub(crate) fn word(&self, at: usize) -> u16 {
         assert!(at < PAGE_SIZE - 1);
         // SAFETY: both bytes are the page's, which is there as `new`'s caller has said.
-        u16::from_be_bytes(unsafe { self.read.add(at).cast().read_unaligned() })
+        u16::from_be_bytes(unsafe { self.read.add(at).cast().read_volatile() })
     }
 }
 
@@ -89,6 +125,25 @@ pub trait VpBus {
     fn lend_page(&mut self, addr: u32) -> Option<HostPage> {
         let _ = addr;
         None
+    }
+
+    /// A page that `TAS` and `CAS` may use in the same way: also one where the machine sees accesses, if it is memory all
+    /// the same and the machine has taken note of this one.
+    fn lock_page(&mut self, addr: u32) -> Option<HostPage> {
+        self.lend_page(addr)
+    }
+
+    /// `TAS` in one operation, which another processor cannot come between: what was there. `None` if that is not
+    /// possible and nothing was done. Then the core reads and writes, as it does with a device.
+    fn tas(&mut self, addr: u32) -> Option<u8> {
+        self.lock_page(addr)?.tas(addr as usize % PAGE_SIZE)
+    }
+
+    /// `CAS` in one operation: `new` is stored in the `size` bytes at `addr`, if they are `want`. What was
+    /// there, or `None`, as for [`VpBus::tas`]. Only asked if `addr` is a multiple of `size`.
+    fn cas(&mut self, addr: u32, size: u32, want: u32, new: u32) -> Option<u32> {
+        let page = self.lock_page(addr)?;
+        page.cas(addr as usize % PAGE_SIZE, size, want, new)
     }
 
     /// Which memory map this is. A change takes back every page lent. The top bit is for [`crate::VpMemory`].

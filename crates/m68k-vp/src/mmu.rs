@@ -686,6 +686,16 @@ impl<B: VpBus> MmuBus<'_, B> {
         self.translate(pc, false, sup, true)
     }
 
+    /// Where a locked read-modify-write can be one operation of the host's. `None`: reading and then writing finds out
+    /// what there is to find, faults among it.
+    fn locked_address(&mut self, addr: u32) -> Option<u32> {
+        let fc = self.mmu.function_code();
+        if self.mmu.fault.is_some() || self.mmu.live.is_some() || fc & 3 == 2 {
+            return None;
+        }
+        self.translate(addr, true, fc & 4 != 0, false)
+    }
+
     /// Translate a data access, recording the fault if it is refused.
     fn operand(&mut self, addr: u32, size: u32, write: bool, data: u32) -> Option<u32> {
         let fc = self.mmu.function_code();
@@ -902,7 +912,7 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     fn read8(&mut self, addr: u32) -> u8 {
         match self.hit(addr, 0, false) {
             // SAFETY: `hit` says that all of it is in a page that is lent now.
-            Some((_, Some(p))) => unsafe { p.read() },
+            Some((_, Some(p))) => unsafe { p.read_volatile() },
             Some((p, None)) => self.out(|b| b.read8(p)),
             None => self.slow_read(addr, 1) as u8,
         }
@@ -911,7 +921,7 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     fn read16(&mut self, addr: u32) -> u16 {
         match self.hit(addr, 1, false) {
             // SAFETY: `hit` says that all of it is in a page that is lent now.
-            Some((_, Some(p))) => u16::from_be_bytes(unsafe { p.cast().read_unaligned() }),
+            Some((_, Some(p))) => u16::from_be_bytes(unsafe { p.cast().read_volatile() }),
             Some((p, None)) => self.out(|b| b.read16(p)),
             None => self.slow_read(addr, 2) as u16,
         }
@@ -920,7 +930,7 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     fn read32(&mut self, addr: u32) -> u32 {
         match self.hit(addr, 3, false) {
             // SAFETY: `hit` says that all of it is in a page that is lent now.
-            Some((_, Some(p))) => u32::from_be_bytes(unsafe { p.cast().read_unaligned() }),
+            Some((_, Some(p))) => u32::from_be_bytes(unsafe { p.cast().read_volatile() }),
             Some((p, None)) => self.out(|b| b.read32(p)),
             None => self.slow_read(addr, 4),
         }
@@ -929,7 +939,7 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     fn write8(&mut self, addr: u32, value: u8) {
         match self.hit(addr, 0, true) {
             // SAFETY: as in `read8`.
-            Some((_, Some(p))) => unsafe { p.write(value) },
+            Some((_, Some(p))) => unsafe { p.write_volatile(value) },
             Some((p, None)) => self.out(|b| b.write8(p, value)),
             None => self.slow_write(addr, value as u32, 1),
         }
@@ -938,7 +948,7 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     fn write16(&mut self, addr: u32, value: u16) {
         match self.hit(addr, 1, true) {
             // SAFETY: as in `read8`.
-            Some((_, Some(p))) => unsafe { p.cast().write_unaligned(value.to_be_bytes()) },
+            Some((_, Some(p))) => unsafe { p.cast().write_volatile(value.to_be_bytes()) },
             Some((p, None)) => self.out(|b| b.write16(p, value)),
             None => self.slow_write(addr, value as u32, 2),
         }
@@ -947,7 +957,7 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     fn write32(&mut self, addr: u32, value: u32) {
         match self.hit(addr, 3, true) {
             // SAFETY: as in `read8`.
-            Some((_, Some(p))) => unsafe { p.cast().write_unaligned(value.to_be_bytes()) },
+            Some((_, Some(p))) => unsafe { p.cast().write_volatile(value.to_be_bytes()) },
             Some((p, None)) => self.out(|b| b.write32(p, value)),
             None => self.slow_write(addr, value, 4),
         }
@@ -1020,6 +1030,14 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     fn set_space(&mut self, fc: Option<u8>) {
         self.mmu.space = fc;
         self.mmu.set_mode();
+    }
+    fn tas(&mut self, addr: u32) -> Option<u8> {
+        let phys = self.locked_address(addr)?;
+        self.out(|b| b.tas(phys))
+    }
+    fn cas(&mut self, addr: u32, size: u32, want: u32, new: u32) -> Option<u32> {
+        let phys = self.locked_address(addr)?;
+        self.out(|b| b.cas(phys, size, want, new))
     }
     #[inline(always)]
     fn note_operand(&mut self, addr: u32, size: u32, value: u64) {
