@@ -154,7 +154,7 @@ its type says (`fse_PatchFlags`).
 **Evidence:** `scripts/test-hostblk-filesystems.sh`, in the hosted runner: what is in memory is the same as what a second loader, in Python, makes of the same
 file, for PFS3 and for an executable with every kind of hunk; files on a PFS3 partition come back the same; Kickstart 3.2 starts from PFS3;
 and 40 damaged disks start from their FFS partition. `BOARD=q35` starts from PFS3 on the UEFI board in QEMU, x86-64 and ARM. By hand: 3.1 and OpenKick 1.0.2 start
-from PFS3 too, and pfs3aio 26.0 works like 3.1 (19.2). SFS was not tried.
+from PFS3 too, and pfs3aio 26.0 works like 3.1 (19.2). With `SFS=DIR` the script does the same with SFS 1.279, which passes as well, on both boards.
 
 ## 5. Result delivery: the completion queue is the only source of truth
 
