@@ -103,6 +103,9 @@ libc = "0.2"
 # build.
 serde_json = "1"
 
+# The model checker that goes through every order of events in `machine-core`'s `link.rs` (tests/link_model.rs).
+loom = "0.7"
+
 [lints.clippy]
 all = "warn"
 

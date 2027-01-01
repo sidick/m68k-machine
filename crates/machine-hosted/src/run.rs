@@ -1259,10 +1259,13 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
             let reason = "--ppc-rom needs --cpu-core vp, and --cpu-speed max or fixed";
             return setup_error(console, reason.into());
         }
+        Some(_) if args.ppc_turns.is_some() && args.cpu_speed != CpuSpeed::Fixed => {
+            return setup_error(console, "--ppc-turns needs --cpu-speed fixed".into());
+        }
         Some(path) => match crate::ppc::load(path) {
             Ok(side) => {
                 console.diag(&format!("ppc: beside the 68k, ROM {}", path.display()));
-                second = Some(PpcCpu::new());
+                second = Some(PpcCpu::new(args.ppc_turns));
                 machine_bus.with_ppc(side)
             }
             Err(e) => return setup_error(console, e),
@@ -2834,7 +2837,7 @@ fn run_guest_fixed<C: GuestCpu>(
             instr_this_line = 0;
             // As many instructions of the PowerPC's in a line as of the 68k's.
             if let Some(ppc) = second.as_deref_mut() {
-                ppc.run(bus, console, n64);
+                ppc.line(bus, console, n64);
             }
         }
 
@@ -2879,7 +2882,7 @@ fn run_guest_fixed<C: GuestCpu>(
                 }
                 bus.0.tick(ONE_LINE_CLOCKS);
                 if let Some(ppc) = second.as_deref_mut() {
-                    ppc.run(bus, console, n64);
+                    ppc.line(bus, console, n64);
                 }
                 cpu.set_irq(bus.0.pending_irq_level());
                 if bus.6.is_some() {

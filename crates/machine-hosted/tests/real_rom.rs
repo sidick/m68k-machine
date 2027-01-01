@@ -6082,8 +6082,8 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
     if !have_fixtures(&[&rom, &hd, &library, &ppc_rom]) {
         return;
     }
-    let boot = |speed: &str, jit: &str, ppc_jit: &str| {
-        let args = [
+    let boot = |speed: &str, jit: &str, ppc_jit: &str, more: &[&str]| {
+        let mut args = vec![
             "--rom",
             &rom,
             "--hostblk",
@@ -6107,6 +6107,7 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
             "--max-frames",
             "900",
         ];
+        args.extend(more);
         let (status, stdout) = run(&args).unwrap();
         eprintln!("exit: {status:?}\n{stdout}");
         for marker in [
@@ -6128,14 +6129,20 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
         );
         stdout
     };
-    boot("max", "off", "off");
+    boot("max", "off", "off", &[]);
     // A 68k this fast is done with the PowerPC's start before the PowerPC would have had a turn.
     if HAS_JIT {
-        boot("max", "on", "off");
-        ran_native(&boot("max", "on", "on"));
+        boot("max", "on", "off", &[]);
+        ran_native(&boot("max", "on", "on", &[]));
     }
     // And the same each time, when the host's clock has no say.
-    assert_eq!(boot("fixed", "off", "off"), boot("fixed", "off", "off"));
+    let fixed = |more: &[&str]| boot("fixed", "off", "off", more);
+    assert_eq!(fixed(&[]), fixed(&[]));
+    // With turns of random length, which are the same for a seed.
+    let (one, two) = (&["--ppc-turns", "1"], &["--ppc-turns", "2"]);
+    let first = fixed(one);
+    assert_eq!(first, fixed(one));
+    assert_ne!(first, fixed(two));
 }
 
 /// Of a run with native code for the PowerPC: most of what the PowerPC did was native code.

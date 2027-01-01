@@ -31,10 +31,13 @@ const TURN: Duration = Duration::from_micros(20);
 const LOG: usize = 4096;
 /// Instructions between two looks at the clock.
 const SLICE: u64 = 2048;
-/// The most instructions of a turn that begins with the 68k's write to the word that the PowerPC waits for. In
-/// `powerpc.library` that is the start of the PowerPC's kernel, which takes some 7,500 up to its first wait for an interrupt. The 68k
-/// rings some microseconds after that write, and a ring in the middle of the start gets the PowerPC out of it, for good.
+/// After the 68k's write to the word that the PowerPC waits for, its rings are kept back until the PowerPC waits again, or for so many
+/// instructions. In `powerpc.library` that write is the start of the PowerPC's kernel, which takes some 7,500 up to its first wait. The 68k
+/// rings some microseconds after it, and a ring in the middle of the start gets the PowerPC out of it, for good.
+/// (`machine_core::link` has the same rule for a PowerPC on a thread of its own.)
 const START: u64 = 100_000;
+/// The most instructions of a turn whose length is random, a power of two.
+const LONGEST: u32 = 12;
 
 /// The RAM and the ROM, for as long as the machine is there.
 pub fn load(path: &std::path::Path) -> Result<PpcSide<'static>, String> {
@@ -60,6 +63,10 @@ pub enum Turn {
 pub struct PpcCpu {
     system: System<'static>,
     instructions: u64,
+    /// Its kernel starts, until it has run so many.
+    starting: u64,
+    /// For turns of random length: what the next one comes from.
+    random: Option<u64>,
     /// Interrupts from the 68k, and to it.
     in_and_out: [u64; 2],
     line: Vec<u8>,
@@ -140,7 +147,8 @@ impl ppc_vp::Bus for View<'_, '_> {
 }
 
 impl PpcCpu {
-    pub fn new() -> Self {
+    /// `turns`: see `--ppc-turns`.
+    pub fn new(turns: Option<u64>) -> Self {
         let cache = BlockCache::new(
             vec![BlockSlot::EMPTY; SLOTS].leak(),
             vec![IrInstr::EMPTY; OPS].leak(),
@@ -153,6 +161,8 @@ impl PpcCpu {
         PpcCpu {
             system,
             instructions: 0,
+            starting: 0,
+            random: turns,
             in_and_out: [0; 2],
             line: Vec::new(),
         }
@@ -177,18 +187,15 @@ impl PpcCpu {
         Ok(())
     }
 
-    /// A turn of at most [`TURN`], but see [`START`].
+    /// A turn of at most [`TURN`].
     pub fn turn(&mut self, bus: &mut Bus, console: &mut Console) -> Turn {
         let start = Instant::now();
-        let starting = bus.0.ppc().is_some_and(|side| side.take_written());
-        let end = self.instructions + if starting { START } else { 0 };
         let mut rang = false;
         loop {
             let turn = self.run(bus, console, SLICE);
             rang |= turn == Turn::Rang;
             let over = match turn {
                 Turn::Asleep(_) => true,
-                _ if self.instructions < end => false,
                 Turn::Rang => true,
                 Turn::Busy => start.elapsed() >= TURN,
             };
@@ -198,14 +205,34 @@ impl PpcCpu {
         }
     }
 
+    /// A turn at a fixed speed: of `instructions`, or a random number of them.
+    pub fn line(&mut self, bus: &mut Bus, console: &mut Console, instructions: u64) {
+        let n = match &mut self.random {
+            None => instructions,
+            Some(x) => {
+                // SplitMix64. As many turns below 8 as above 512: what matters is where a turn ends.
+                *x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut r = (*x ^ *x >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                r = (r ^ r >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+                r ^= r >> 31;
+                1 + (r >> 32) % (1 << (r as u32 % (LONGEST + 1)))
+            }
+        };
+        self.run(bus, console, n);
+    }
+
     /// A turn of at most so many instructions.
-    pub fn run(&mut self, bus: &mut Bus, console: &mut Console, instructions: u64) -> Turn {
+    fn run(&mut self, bus: &mut Bus, console: &mut Console, instructions: u64) -> Turn {
         let now = bus.0.time();
         if let Some(side) = bus.0.ppc() {
             if side.take_restart() {
                 self.system.reset(now);
+                self.starting = 0;
             }
-            if side.take_interrupt() {
+            if side.take_written() {
+                self.starting = self.instructions + START;
+            }
+            if self.instructions >= self.starting && side.take_interrupt() {
                 self.system.external = true;
                 self.in_and_out[0] += 1;
             }
@@ -218,6 +245,11 @@ impl PpcCpu {
                 Event::Wait { word, .. } => word,
                 _ => None,
             });
+        }
+        if self.instructions < self.starting && matches!(event, Event::Wait { .. }) {
+            // There may be a ring to take.
+            self.starting = 0;
+            return Turn::Busy;
         }
         match event {
             Event::Limit | Event::Stub => Turn::Busy,
