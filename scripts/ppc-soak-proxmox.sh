@@ -9,6 +9,7 @@
 # KEEP=FILE for what it said. CORES= of the VM (default: as it is). IMAGE=FILE only makes the image, for
 #   qemu-system-x86_64 -M q35 -cpu max -smp 2 -m 4G -serial stdio -display none -bios OVMF -drive file=FILE,format=raw
 #
+# QUIET= seconds without a word are a failure (1500).
 # RUN='...' has the VM's shell do that in place of all this, in the directory with machine-hosted, ppc-soak and images.
 #
 # WHAT IT DOES TO THE VM: it is stopped, its disk sata0 is DELETED, its firmware and boot order are changed, and it is left stopped with the
@@ -144,9 +145,9 @@ vm start
 (while :; do python3 tools/proxmox.py serial || true; sleep 2; done) >"$TMP/serial.log" 2>"$TMP/connection.log" &
 SERIAL=$!
 # A round has its own limits, 2000 seconds in all. Nothing to do with it is a stop that Linux does not survive:
-# after a panic it stays down, and is quiet.
+# after a panic it stays down, and is quiet. Only lines not seen before count: each new connection has the same greeting.
 over() { grep -qa "SUMMARY end\|RUN over" "$TMP/serial.log"; }
-quiet=0 before=0
+quiet=0 most=0
 until over; do
     sleep 10
     if [ "$(vm status 2>/dev/null)" = stopped ]; then
@@ -156,10 +157,10 @@ until over; do
         tail -20 "$TMP/serial.log" >&2
         exit 1
     fi
-    now=$(wc -c <"$TMP/serial.log")
-    if [ "$now" = "$before" ]; then quiet=$((quiet + 10)); else quiet=0; fi
-    before=$now
-    [ $quiet -lt 1500 ] || { echo "FAIL: nothing from the VM for $quiet s" >&2; tail -20 "$TMP/serial.log" >&2; exit 1; }
+    now=$(tr -d '\r' <"$TMP/serial.log" | LC_ALL=C sort -u | wc -l)
+    # A greeting that is only half there is a line of its own for a moment, so the count can fall.
+    if [ "$now" -gt "$most" ]; then quiet=0 most=$now; else quiet=$((quiet + 10)); fi
+    [ $quiet -lt "${QUIET:-1500}" ] || { echo "FAIL: nothing from the VM for $quiet s" >&2; tail -20 "$TMP/serial.log" >&2; exit 1; }
 done
 [ -z "${RUN:-}" ] || { tr -d '\r' <"$TMP/serial.log"; exit 0; }
 tr -d '\r' <"$TMP/serial.log" | sed -n '/SUMMARY begin/,/SUMMARY end/p' | sed '/SUMMARY end/q'
