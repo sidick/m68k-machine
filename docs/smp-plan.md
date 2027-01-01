@@ -26,8 +26,8 @@ place), **reasoned**.
 5. **`MachineBus` stays the 68k's thread's alone.** The PowerPC reaches RAM, its ROM, the shared area and graphics
    memory itself, and asks the 68k's thread for everything else.
 6. **Turns stay**, unchanged and repeatable: always with `--cpu-speed fixed`, and wherever there is one processor.
-7. **Stop early if it does not pay.** Step 1 must leave 68k-only speed where it is. Step 3 must run two busy
-   processors in at most 0.7 of the time that turns take, or the work ends with the harmless seams merged.
+7. **Stop early if it does not pay.** Step 1 must leave 68k-only speed where it is. Step 3 must run two equally
+   busy processors in at most 0.7 of the time that turns take, or the work ends with the harmless seams merged.
 
 **Expected gain.** Reasoned, from `TURN` (20 µs, `machine-hosted/src/ppc.rs:29`) and the longest chunk (50 µs,
 `machine-core/src/pace.rs:20`): with both busy the PowerPC has 2/7 of a host processor now and the 68k 5/7. In
@@ -227,7 +227,9 @@ Three places say outright that there is one thread: `ram.rs:15-16`, `directmap.r
   go wrong is a wrong pixel. They are capped devices (question 4).
 - **The interpreters' accesses become volatile** (six lines in `mmu.rs`; the PowerPC gets a view of its own, 5.5).
   Native code does not change.
-- **The shared area becomes memory like the rest**, lent in pages, and `PpcSide`'s flags become atomics in a small
+- **The shared area is lent in pages to the PowerPC only.** For the 68k it stays what it is, a call to the bus (`Io` in
+  `directmap.rs:484`), because the rule for the start (5.5) and the end of a `waitrsv` need to see its writes. Its bytes are reached
+  as RAM is. `PpcSide`'s flags become atomics in a small
   `no_std` structure that both sides hold (called the link below).
 - **Real DMA is what it was**: a card writes where a driver told it to, and the driver waits for the card. The
   PowerPC is one more such writer.
@@ -273,7 +275,7 @@ block is translated, a flag where `NOP` is interpreted):
 |---|---|---|
 | Plain loads and stores | nothing | nothing |
 | 68k `NOP`; PowerPC `sync` | `mfence` or a locked instruction | `dmb ish` |
-| PowerPC `lwsync`, `eieio` | nothing: the host keeps that order anyway | `dmb ish` |
+| PowerPC `lwsync`, `eieio` | as `sync`. A PowerPC does not promise a store before a later load here, but Emu68 gives it, and the library has run on nothing else | `dmb ish` |
 | `TAS`, `CAS`, `stwcx.` | the `LOCK` prefix is a barrier | sequentially consistent atomics, and `dmb ish` |
 | A doorbell, either way, both sides | a locked instruction | `dmb ish` before the flag and after it is seen |
 
@@ -294,7 +296,7 @@ on a PiStorm in the same way, and it would do so silently, which is why question
 | `CAS`, aligned | read, compare, write (`interp.rs:1829-1846`) | compare-and-exchange of the host on 1, 2 or 4 bytes. Equal is equal in either byte order, so both values are turned over first |
 | `CAS`, not aligned; `CAS2` | as above | **the other processor stops** (5.5), then as now. On x86-64 a `LOCK CMPXCHG` within a cache line could do the first; not planned |
 | `lwarx` | the address and the word are kept (`exec.rs:595-598`) | the same, the word read in one access |
-| `stwcx.` | stores if the address is the reserved one (`exec.rs:602-607`); `System::run` compares the word when a run begins (`system.rs:268`) | compare-and-exchange of the word that `lwarx` read against the new one |
+| `stwcx.` | stores if the address is the reserved one (`exec.rs:602-607`); `System::run` compares the word when a run begins (`system.rs:268`) | with its own thread, compare-and-exchange of the word that `lwarx` read against the new one; in turns as now |
 | Other read-modify-writes (`ADDQ` to memory, `BSET`) | read, write | the same. A 68040 does not lock them either |
 
 - **In native code** none of them is translated: both JITs give them to the interpreter (`jit-plan.md`, "Still the
@@ -305,6 +307,10 @@ on a PiStorm in the same way, and it would do so silently, which is why question
 - **Not aligned** is always an exception for `lwarx` and `stwcx.` (`exec.rs:592`), so they need no second way.
 - **A plain store by the 68k** to a reserved word makes `stwcx.` fail if it changed the word, and not if it wrote
   what was there. A real processor fails in both cases; nothing can be built on the difference.
+- **The PowerPC's own plain store** to the word it has reserved makes its `stwcx.` fail then, and a loop around that would never
+  end. On a real processor, and here in turns, it succeeds. QEMU's comparison has the same fault. No sense in such code is known, and looking for it would
+  cost every store, so it stays, as a known difference with a test that says so. Turns keep today's rule, so `ppc-vp`'s fuzz against `volamos-ppc`
+  and `fixed` see no change.
 - **A word changed and changed back** between `lwarx` and `stwcx.` is not noticed. A real processor notices. It
   matters to lock-free lists, and not to locks and counters. Whether the library's kernel has such a list that the
   68k also writes was not read. QEMU has lived with it for years.
@@ -340,7 +346,7 @@ on a PiStorm in the same way, and it would do so silently, which is why question
 |---|---|
 | Chip RAM, fast RAM, ROM | itself, by pages it has asked for once; the interpreter too, which today calls the bus for each access |
 | Its ROM and the shared area | itself |
-| `rtgboard`'s memory | itself. A write there also sets a bit for the block (`rtgboard.rs:582-585`), so those bits become atomics, set only when not set already. AThrust writes there from the PowerPC now |
+| `rtgboard`'s memory | itself. A write there also sets a bit for the block (`rtgboard.rs:582-585`), so those bits become atomics. The writer stores the pixel first, and then sets the bit with a `fetch_or`, always: to look first whether it is set loses pixels. Who shows the picture takes the bits with a `swap` before it reads the pixels; today it clears them after (`board-cpu/src/picture.rs:335-354`), and a pixel written in between would never be shown. Native code of either processor does not get these pages, as now, or has to set the bit. AThrust writes there from the PowerPC now |
 | The log at `$BFFF04`, every other device, open bus | **asks the 68k's thread**, and waits |
 | Its doorbell (SPR 921), the time base | the link; its own reading of the clock |
 
@@ -352,7 +358,8 @@ on a PiStorm in the same way, and it would do so silently, which is why question
 - **Standing still.** One processor asks the other to stop, for `CAS2`, a changed map, a reset, a screenshot or
   `--inspect`. The other stops at its next boundary and says so. **A processor that waits for anything counts as
   stopped**: for a request, for a doorbell, for the other to stop. So the two cannot wait for each other: whoever
-  asks second finds the first one waiting and goes on. The PowerPC looks every 2,048 instructions (`SLICE`,
+  asks second finds the first one waiting and goes on. **And it stays stopped**: a wait can end by itself, by its time limit or the decrementer. So
+  whoever leaves a wait first takes back its "waiting" in one atomic step that fails while the other has the machine to itself, and waits on then. The PowerPC looks every 2,048 instructions (`SLICE`,
   `machine-hosted/src/ppc.rs:33`), the 68k at each chunk's end.
 - **The start-up race** of `powerpc-library-notes.md` section 5 is sharper with threads. The 68k writes the word that
   the PowerPC waits for and rings some microseconds later; a ring before the PowerPC's kernel has started is taken in
@@ -380,12 +387,15 @@ on a PiStorm in the same way, and it would do so silently, which is why question
 - **The first processor's message interrupts** already come this way on x86 (`board-qemu-q35/src/irq.rs`: a handler
   that notes a vector and nothing else). One more vector is the ring. On ARM that board takes no interrupts yet
   (`irq.rs:35-38`), hence `wfe`.
-- **Reset and warm boot.** `PpcSide::reset` (`ppc.rs:76`) becomes: stop the PowerPC, clear both flags, `System::reset`,
-  let it go. The PowerPC's thread or processor stays for the life of the machine.
+- **Reset and warm boot.** `PpcSide::reset` (`ppc.rs:76`) becomes: the 68k's thread says "reset" in the link, which also cancels a request that waits. The
+  PowerPC's own thread leaves `System::run`, as at any boundary, and a cancelled request makes its instruction fail, so that ends at once too. It resets its `System`
+  itself, says so and waits. Only then does the 68k clear both flags, reset the machine and let it go. That it was waiting
+  is not enough here: an instruction half done would go on into RAM that Kickstart is setting up. The PowerPC's thread or processor stays for the life of the machine.
 - **A program that crashes** is the library's affair, as now. **A stop that the core cannot go on from** ends the
   PowerPC with a line in the log; the 68k goes on, and the library's calls time out or hang as on a card whose
   processor has died.
-- **A panic in our code** on the second processor: hosted, it is caught at `join`, reported, and the run fails. On a
+- **A panic in our code** on the second processor: hosted, a guard on that thread says "dead" in the link and wakes the 68k's, whatever it waits for. Every
+  wait for the PowerPC looks at that, and the run ends with the panic's text. `join` alone would come too late: the 68k would wait for an answer for good. On a
   board the panic handler may not call firmware from there. It writes its text to the link, sets a flag and halts; the
   first processor prints it and stops as it does for its own.
 - **Shutdown**, hosted: a flag, `unpark`, `join`, and only then is the direct map taken away, as the PowerPC has
@@ -448,7 +458,9 @@ Today no board runs a PowerPC, not even in turns. That comes first (step 5), and
    processors each. Every test has its failing variant (3.1), and planted bugs must be caught as for the JITs.
 4. **loom** for the link alone: doorbells, requests, standing still, sleep and wake, with RAM left out. A lost
    wake-up, a request while the 68k waits (5.5) or two processors waiting for each other is a small state machine's bug, which a model checker finds and
-   a stress test may not. A dev-dependency of the hosted runner only.
+   a stress test may not. It only sees atomics of its own. So the link is generic over its atomic types: `core`'s in the machine,
+   loom's in a test of the hosted runner, which has it as a dev-dependency. `machine-core` stays free of dependencies, and what is checked is the
+   code that runs, not a copy.
 5. **Differential.** The WarpOS programs, PPCProbe and the graphics tests in parallel must write what they write in
    `fixed`. Their output does not depend on timing; a difference is a bug.
 6. **Soak, with delays put in.** `--ppc-jitter SEED` delays rings, wake-ups and answers at random, by 0 to 200 µs.
@@ -482,9 +494,9 @@ Each is a pull request that can be reviewed and reverted alone. Hosted first.
 
 | | What | Alone it is | Test | Gate |
 |---|---|---|---|---|
-| 1 | Seams, no thread: `Ram` without references and `GuestMemory` by copies; volatile accesses; `TAS`, `CAS` and `stwcx.` through the bus as host atomics; the barriers of 5.2 when a PowerPC is attached; the link, with `PpcSide`'s state in atomics; the shared area lent | harmless | every test as before; `fixed` runs the same 599,100,571 instructions; Miri on `Ram` | **68k-only speed**: CoreMark in the guest, bzip2 of 1.5 MB, CPUBench's `mem_copy`, a boot, each within 2% of before, old and new taken in turn five times. Otherwise stop and rethink 5.1 |
-| 2 | The stress test and the loom model, in CI on both architectures; `--ppc-turns SEED` | tests only | ten planted bugs, each caught: `TAS` by read and write, `stwcx.` without the comparison, no barrier at `NOP`, a doorbell without one, a word written by bytes, a lost wake-up, two that wait for each other, a ring before the start | no failure in 100 runs on each runner. A failure that is not understood stops the work |
-| 3 | The PowerPC on a thread in the hosted runner at `max`: its view, requests, standing still, sleep and wake, the start, reset, the time base, the log. `--ppc-thread on` | opt-in | PPCProbe; switchprobe; the 16 programs and the graphics tests against `fixed`; jitter | **the gain**: the 68k's bzip2 and the PowerPC's at once, in at most 0.7 of the time turns take. And a plain `RunPPC` no slower than 1.5 times today's 36 µs. Otherwise stop: steps 1 and 2 stay |
+| 1 | Seams, no thread: `Ram` without references and `GuestMemory` by copies; volatile accesses; `TAS`, `CAS` and `stwcx.` through the bus as host atomics; the barriers of 5.2 when a PowerPC is attached; the link, with `PpcSide`'s state in atomics; the shared area lent to the PowerPC | harmless | every test as before; `fixed` runs the same 599,100,571 instructions; Miri on `Ram` | **68k-only speed**: CoreMark in the guest, bzip2 of 1.5 MB, CPUBench's `mem_copy`, a boot, each within 2% of before, old and new taken in turn five times. Otherwise stop and rethink 5.1 |
+| 2 | The link's own rules, not used by the machine yet: requests, standing still, sleep and wake, the start, reset, a dead processor. The stress test over them and the loom model, in CI on both architectures; `--ppc-turns SEED` | tests only | ten planted bugs, each caught: `TAS` by read and write, `stwcx.` without the comparison, no barrier at `NOP`, a doorbell without one, a word written by bytes, a lost wake-up, two that wait for each other, a ring before the start | no failure in 100 runs on each runner. A failure that is not understood stops the work |
+| 3 | The PowerPC on a thread in the hosted runner at `max`: its view, the link of step 2 in use, the time base, the log. `--ppc-thread on` | opt-in | PPCProbe; switchprobe; the 16 programs and the graphics tests against `fixed`; jitter | **the gain**: the 68k's bzip2 and the PowerPC's at once, with texts chosen so that each alone takes the same time: in at most 0.7 of the time turns take, where 0.5 is the best there can be. And a plain `RunPPC` no slower than 1.5 times today's 36 µs. Otherwise stop: steps 1 and 2 stay |
 | 4 | Soak, then `auto`: on at `max` where the host has two processors | the default | a hundred soaks without a hang or a difference, on the Mac and on a Linux PC | the owner's word |
 | 5 | The PowerPC on the boards, in turns: ROM and library from the stick, `ppc =` in `M68K.CFG`, `board-cpu`, its JIT | opt-in | PPCProbe by serial on each board under QEMU | it works. Needs a Kickstart, so local |
 | 6 | A second processor on UEFI x86-64: MP Services, its own stack, interrupt table and timer; the self-test (the lock and the counter, before any ROM) | `ppc_thread =` | QEMU with two processors and with one; the Proxmox VM; switchprobe | the self-test in CI. If OVMF refuses the start: stop here and decide about INIT and SIPI |
