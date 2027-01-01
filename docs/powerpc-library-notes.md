@@ -108,12 +108,14 @@ What it gains: a plain `RunPPC` makes the calling program wait, so one program g
 the system goes on running meanwhile, and asynchronous calls and PowerPC tasks of their own do overlap. AmigaOS itself
 does not become a multiprocessor system.
 
+The plan for it is `smp-plan.md` (proposed 2027-01-01), which has measured much of what follows and corrects some of it.
+
 | Part | Work |
 |---|---|
 | Supervisor mode in the interpreter | Done |
 | Doorbells, ROM, shared area | Done in the hosted runner |
-| A second thread in the hosted runner | Small |
-| A second processor on the boards | Moderate. None starts one today. UEFI has MP Services, Limine a request for it; on ARM, PSCI is the other way |
+| A second thread in the hosted runner | Moderate: the PowerPC's interpreter reaches RAM through the 68k's bus |
+| A second processor on the boards | Moderate. None starts one today. UEFI has MP Services, but EDK2's on ARM refuses what is needed; Limine has a request for it; on ARM, PSCI is the other way |
 | RAM shared by two processors | **The hard part** |
 | Devices and graphics memory for the PowerPC | Moderate |
 
@@ -122,7 +124,7 @@ does not become a multiprocessor system.
 
 - RAM has to be reached by raw or atomic accesses, from both processors and from devices, without slowing the 68k. One
   more comparison per access has cost 26% on copies before.
-- ARM hosts reorder memory accesses, so the fences in section 3 have to be real there.
+- Hosts reorder memory accesses, ARM far more than x86, so the fences in section 3 have to be real on both.
 - `TAS`, `CAS` and `CAS2`, and `lwarx`/`stwcx.`, have to be atomic on the host.
 - Code that one processor writes for the other has to reach the other's cache of decoded blocks. The library's cache
   functions are the place where programs say so.
@@ -222,7 +224,7 @@ AThrust asks for 320 by 200 to 256 and no more, which our board did not offer. I
 3. ~~Start Emu68's library in the hosted runner with both processors **taking turns on one thread**~~: done (section 5). That is repeatable,
    so it is where bugs are found, and it stays as the mode for tests.
 4. Show with a small stress test that the design for shared RAM holds, on x86 and ARM. Then give the PowerPC its
-   own thread.
+   own thread. Planned, with steps of its own: `smp-plan.md`.
 5. Start the second processor on the boards.
 6. ~~Speed: decoded blocks~~: done with step 2. A JIT: done, hosted and on by default (`jit-plan.md` step 6).
 
