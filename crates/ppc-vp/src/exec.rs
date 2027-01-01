@@ -1,5 +1,7 @@
 //! What each instruction does: PEM chapter 8, under the mnemonic in question.
 
+use core::sync::atomic::{fence, Ordering::SeqCst};
+
 use crate::decode::{Insn, Op};
 use crate::fpu::{from_single, to_single, Arithmetic};
 use crate::{Bus, PpcState, Stop, CACHE_BLOCK, XER_CA, XER_MASK, XER_OV, XER_SO};
@@ -612,8 +614,7 @@ impl PpcState {
                 let so = u32::from(self.xer & XER_SO != 0);
                 self.set_cr_field(0, u32::from(stored) << 1 | so);
             }
-            // The other cache instructions change no memory, and there is
-            // nothing to put in order.
+            // The other cache instructions change no memory.
             Op::Dcbz => {
                 let block = ea_x & !(CACHE_BLOCK - 1);
                 for addr in (block..=block | (CACHE_BLOCK - 1)).step_by(4) {
@@ -622,7 +623,8 @@ impl PpcState {
                 }
             }
             Op::Dcbst | Op::Dcbf | Op::Dcbt | Op::Dcbtst | Op::Dcba | Op::Icbi => {}
-            Op::Sync | Op::Isync | Op::Eieio => {}
+            // The 68k has the same memory. After a load and a branch, isync keeps later loads from coming first.
+            Op::Sync | Op::Isync | Op::Eieio => fence(SeqCst),
 
             Op::Sc => return Err(Stop::SystemCall),
             Op::Tw if Self::trap_condition(insn, ra, rb) => return Err(Stop::Trap(insn)),

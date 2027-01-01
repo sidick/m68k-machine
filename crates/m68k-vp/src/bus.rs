@@ -6,7 +6,7 @@
 //! rather than threading a result through every one of them.
 
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering::SeqCst};
+use core::sync::atomic::{fence, AtomicU16, AtomicU32, AtomicU8, Ordering::SeqCst};
 
 /// What [`VpBus::lend_page`] lends at a time.
 pub const PAGE_SIZE: usize = 4096;
@@ -38,7 +38,11 @@ impl HostPage {
     fn tas(&self, at: usize) -> Option<u8> {
         assert!(at < PAGE_SIZE);
         // SAFETY: the byte is the page's, which is there as `new`'s caller has said.
-        Some(unsafe { AtomicU8::from_ptr(self.write?.add(at).as_ptr()) }.fetch_or(0x80, SeqCst))
+        let old =
+            unsafe { AtomicU8::from_ptr(self.write?.add(at).as_ptr()) }.fetch_or(0x80, SeqCst);
+        // On aarch64 a plain load after it could still come before the store.
+        fence(SeqCst);
+        Some(old)
     }
 
     /// `CAS` of `size` bytes at `at` in it: what was there. `None` if the host has no such operation for that address.
@@ -60,11 +64,13 @@ impl HostPage {
                 <$int>::from_be(old) as u32
             }};
         }
-        Some(match size {
+        let old = match size {
             1 => exchange!(u8, AtomicU8),
             2 => exchange!(u16, AtomicU16),
             _ => exchange!(u32, AtomicU32),
-        })
+        };
+        fence(SeqCst);
+        Some(old)
     }
 
     /// The word at `at` in it, which is even.
@@ -125,6 +131,12 @@ pub trait VpBus {
     fn lend_page(&mut self, addr: u32) -> Option<HostPage> {
         let _ = addr;
         None
+    }
+
+    /// Whether another processor has the same memory. `NOP` then puts this one's accesses in order, as far as it can see them
+    /// (`docs/smp-plan.md` section 5.2). It is always the same answer.
+    fn beside_another(&self) -> bool {
+        false
     }
 
     /// A page that `TAS` and `CAS` may use in the same way: also one where the machine sees accesses, if it is memory all

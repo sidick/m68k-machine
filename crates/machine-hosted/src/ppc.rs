@@ -119,12 +119,13 @@ impl ppc_vp::Bus for View<'_, '_> {
         }
         Some(())
     }
-    /// The 68k's direct map, if it has one, but not what is only here: see [`View::own`].
+    /// The 68k's direct map, if it has one, and what is only here: see [`View::own`].
     fn lend_page(&mut self, addr: u32) -> Option<ppc_vp::HostPage> {
-        if self.own(addr).is_some() {
-            return None;
-        }
-        let page = self.0 .5.as_ref()?.lend_page(addr)?;
+        self.0 .5.as_ref()?;
+        let page = match self.own(addr) {
+            Some(side) => side.page(addr)?,
+            None => self.0 .5.as_ref()?.lend_page(addr)?,
+        };
         // SAFETY: as in `cpu_vp.rs`: the page is there until the map is dropped or its generation, which is never used again,
         // changes. The two processors take turns on this thread, and nothing else writes there while this one runs.
         Some(unsafe { ppc_vp::HostPage::new(page.memory, page.writable) })

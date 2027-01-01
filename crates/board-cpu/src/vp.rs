@@ -50,6 +50,14 @@ impl VpBus for Bus<'_> {
         // that it is done.)
         Some(unsafe { HostPage::new(page.memory, page.writable) })
     }
+    fn lock_page(&mut self, addr: u32) -> Option<HostPage> {
+        let page = self.0.lock_page(addr)?;
+        // SAFETY: as above.
+        Some(unsafe { HostPage::new(page.memory, page.writable) })
+    }
+    fn beside_another(&self) -> bool {
+        self.0.has_ppc()
+    }
     #[inline(always)]
     fn map_generation(&self) -> u64 {
         self.0.map_generation()

@@ -140,7 +140,8 @@ impl HostPage {
     /// `memory` has [`PAGE_SIZE`] bytes that may be read, and written if `writable`. That holds, and what is there
     /// is what the bus would find at the page's address, until [`Bus::map_generation`] gives another
     /// number. No bus that a [`Ppc`] is ever run with may give the same number for another map. While it
-    /// runs no reference to the memory is live, and nothing else in the program writes to it.
+    /// runs no reference to the memory is live. What else writes to it then does so with volatile or atomic accesses,
+    /// or is not of this program.
     #[allow(unsafe_code)]
     pub unsafe fn new(memory: NonNull<u8>, writable: bool) -> Self {
         HostPage { memory, writable }

@@ -226,7 +226,23 @@ pub trait GuestMemory {
     fn ram_slice(&self, addr: u32, len: u32) -> Option<&[u8]>;
 
     /// The mutable equivalent of [`GuestMemory::ram_slice`].
+    ///
+    /// Both are for the data of a transfer, which belongs to the device until it says that it is done, as with a real
+    /// card. What a processor may look at meanwhile, such as a descriptor or a status, goes through the two below.
     fn ram_slice_mut(&mut self, addr: u32, len: u32) -> Option<&mut [u8]>;
+
+    /// Copies the guest's memory at `addr` to `to`, or nothing and `None`, as above. An aligned longword is read at once.
+    fn read_ram(&self, addr: u32, to: &mut [u8]) -> Option<()> {
+        to.copy_from_slice(self.ram_slice(addr, u32::try_from(to.len()).ok()?)?);
+        Some(())
+    }
+
+    /// Copies `from` to the guest's memory at `addr`, in the same way.
+    fn write_ram(&mut self, addr: u32, from: &[u8]) -> Option<()> {
+        self.ram_slice_mut(addr, u32::try_from(from.len()).ok()?)?
+            .copy_from_slice(from);
+        Some(())
+    }
 }
 
 /// This machine's actual guest RAM: chip RAM (always present) and fast
@@ -320,13 +336,13 @@ impl<'a> GuestRam<'a> {
         let chip = pcibridge::RamRegion {
             guest_base: CHIP_RAM_BASE,
             len: CHIP_RAM_SIZE as u32,
-            host_addr: self.chip_ram.as_ptr() as usize as u64,
+            host_addr: self.chip_ram.region().address() as u64,
         };
         let fast = match (self.fast_window, self.fast_ram.as_ref()) {
             (Some((base, window_len)), Some(mem)) => pcibridge::RamRegion {
                 guest_base: base,
-                len: window_len.min(mem.len().min(u32::MAX as usize) as u32),
-                host_addr: mem.as_ptr() as usize as u64,
+                len: window_len.min(mem.region().len().min(u32::MAX as usize) as u32),
+                host_addr: mem.region().address() as u64,
             },
             _ => pcibridge::RamRegion::default(),
         };
@@ -358,17 +374,18 @@ impl<'a> GuestRam<'a> {
         }
         let start = (addr - base) as usize;
         let end = start + len as usize;
-        (end <= self.fast_ram.as_ref()?.len()).then_some(start..end)
+        (end <= self.fast_ram.as_ref()?.region().len()).then_some(start..end)
     }
 }
 
 impl<'a> GuestMemory for GuestRam<'a> {
     fn ram_slice(&self, addr: u32, len: u32) -> Option<&[u8]> {
         if let Some(span) = self.chip_ram_span(addr, len) {
-            return Some(&self.chip_ram[span]);
+            return self.chip_ram.region().slice(span.start, span.len());
         }
         if let Some(span) = self.fast_ram_span(addr, len) {
-            return Some(&self.fast_ram.as_ref()?[span]);
+            let ram = self.fast_ram.as_ref()?.region();
+            return ram.slice(span.start, span.len());
         }
         None
     }
@@ -388,13 +405,37 @@ impl<'a> GuestMemory for GuestRam<'a> {
     fn ram_slice_mut(&mut self, addr: u32, len: u32) -> Option<&mut [u8]> {
         if let Some(span) = self.chip_ram_span(addr, len) {
             self.record_write_span(addr, len);
-            return Some(&mut self.chip_ram[span]);
+            return self.chip_ram.region_mut().slice(span.start, span.len());
         }
         if let Some(span) = self.fast_ram_span(addr, len) {
             self.record_write_span(addr, len);
-            return Some(&mut self.fast_ram.as_mut()?[span]);
+            let ram = self.fast_ram.as_mut()?.region_mut();
+            return ram.slice(span.start, span.len());
         }
         None
+    }
+
+    fn read_ram(&self, addr: u32, to: &mut [u8]) -> Option<()> {
+        let len = u32::try_from(to.len()).ok()?;
+        if let Some(span) = self.chip_ram_span(addr, len) {
+            return self.chip_ram.region().copy_out(span.start, to);
+        }
+        let span = self.fast_ram_span(addr, len)?;
+        (self.fast_ram.as_ref()?.region()).copy_out(span.start, to)
+    }
+
+    fn write_ram(&mut self, addr: u32, from: &[u8]) -> Option<()> {
+        let len = u32::try_from(from.len()).ok()?;
+        let (span, chip) = match self.chip_ram_span(addr, len) {
+            Some(span) => (span, true),
+            None => (self.fast_ram_span(addr, len)?, false),
+        };
+        self.record_write_span(addr, len);
+        if chip {
+            self.chip_ram.region_mut().copy_in(span.start, from)
+        } else {
+            (self.fast_ram.as_mut()?.region_mut()).copy_in(span.start, from)
+        }
     }
 }
 
@@ -736,9 +777,9 @@ impl<'a> MachineBus<'a> {
     fn refresh_windows(&mut self) {
         self.map_generation = ram::new_generation();
         self.ram.fast_ram_clash = None;
-        self.ram.fast_window = match (self.ram.fast_ram_at, self.ram.fast_ram.as_deref()) {
+        self.ram.fast_window = match (self.ram.fast_ram_at, self.ram.fast_ram.as_ref()) {
             (Some(base), Some(mem)) => {
-                let len = mem.len() as u32; // `with_fast_ram_at` checked that it fits
+                let len = mem.region().len() as u32; // `with_fast_ram_at` checked that it fits
                 self.ram.fast_ram_clash = (0..autoconfig::MAX_BOARDS)
                     .filter_map(|i| self.autoconfig.placement(i))
                     .find(|p| p.base < base + len && base < p.base.saturating_add(p.size_bytes))
@@ -1933,7 +1974,7 @@ impl<'a> MachineBus<'a> {
     /// every frame (`Renderer::render` wants the whole slice). A shared
     /// borrow of the bus, so nothing can write chip RAM while it is held.
     pub fn chip_ram(&self) -> &[u8] {
-        &self.ram.chip_ram[..]
+        self.ram.chip_ram.whole()
     }
 
     /// Fast RAM's placed AUTOCONFIG base and length, clamped to whichever
@@ -1948,7 +1989,7 @@ impl<'a> MachineBus<'a> {
     /// need the window's extent, not a pointer into it.
     pub fn fast_ram_window(&self) -> Option<(u32, u32)> {
         let (base, window_len) = self.ram.fast_window?;
-        let mem_len = self.ram.fast_ram.as_deref()?.len();
+        let mem_len = self.ram.fast_ram.as_ref()?.region().len();
         Some((base, window_len.min(mem_len as u32)))
     }
 
@@ -1962,7 +2003,7 @@ impl<'a> MachineBus<'a> {
     /// clamped window is empty.
     pub fn fast_ram_window_mut(&mut self) -> Option<(u32, &mut [u8])> {
         let (base, window_len) = self.ram.fast_window?;
-        let mem = self.ram.fast_ram.as_deref_mut()?;
+        let mem = self.ram.fast_ram.as_mut()?.whole_mut();
         let len = (window_len as usize).min(mem.len());
         if len == 0 {
             return None;
@@ -1982,27 +2023,28 @@ impl<'a> MachineBus<'a> {
     /// implement, so it declines and lets the existing chain below
     /// handle it).
     ///
-    /// Returns the *whole* backing slice and an offset into it,
-    /// deliberately not pre-sliced to the access width: callers index
-    /// with `get(off..off + N)`, so a span that runs past the end of the
+    /// Returns the *whole* backing memory and an offset into it,
+    /// deliberately not cut to the access width: callers read `N` bytes
+    /// at the offset, so a span that runs past the end of the
     /// real array (fast RAM's window can be larger than its actual
     /// buffer) simply misses and falls through to the byte-granular
     /// chain unchanged, rather than this function having to reason about
     /// widths itself.
-    fn fast_region(&self, address: u32) -> Option<(&[u8], usize)> {
+    fn fast_region(&self, address: u32) -> Option<(ram::Region<'_>, usize)> {
         if (CHIP_RAM_BASE..CHIP_RAM_END).contains(&address)
             && !(self.overlay && address < OVERLAY_END)
         {
-            return Some((&self.ram.chip_ram[..], (address - CHIP_RAM_BASE) as usize));
+            let offset = (address - CHIP_RAM_BASE) as usize;
+            return Some((self.ram.chip_ram.region(), offset));
         }
         if let Some((base, len)) = self.ram.fast_window {
             if address >= base && address - base < len {
-                let mem = self.ram.fast_ram.as_deref()?;
+                let mem = self.ram.fast_ram.as_ref()?.region();
                 return Some((mem, (address - base) as usize));
             }
         }
         if self.rom.len() == ROM_WINDOW_SIZE && (ROM_BASE..ROM_END).contains(&address) {
-            return Some((self.rom, (address - ROM_BASE) as usize));
+            return Some((self.rom.into(), (address - ROM_BASE) as usize));
         }
         None
     }
@@ -2013,16 +2055,16 @@ impl<'a> MachineBus<'a> {
     /// overlay only ever redirects reads, [`Self::write_byte`]'s own
     /// comment on why), so the fast path must not decline it either. ROM
     /// is never covered here; it has nothing to write to.
-    fn fast_region_mut(&mut self, address: u32) -> Option<(&mut [u8], usize)> {
+    fn fast_region_mut(&mut self, address: u32) -> Option<(ram::RegionMut<'_>, usize)> {
         if (CHIP_RAM_BASE..CHIP_RAM_END).contains(&address) {
             return Some((
-                &mut self.ram.chip_ram[..],
+                self.ram.chip_ram.region_mut(),
                 (address - CHIP_RAM_BASE) as usize,
             ));
         }
         if let Some((base, len)) = self.ram.fast_window {
             if address >= base && address - base < len {
-                let mem = self.ram.fast_ram.as_deref_mut()?;
+                let mem = self.ram.fast_ram.as_mut()?.region_mut();
                 return Some((mem, (address - base) as usize));
             }
         }
@@ -2055,7 +2097,8 @@ impl<'a> MachineBus<'a> {
             if self.overlay && address < OVERLAY_END {
                 return None; // reads and writes go to different places
             }
-            let memory = self.ram.chip_ram.page((address - CHIP_RAM_BASE) as usize)?;
+            let offset = (address - CHIP_RAM_BASE) as usize;
+            let memory = self.ram.chip_ram.region().page(offset)?;
             return Some(ram::Page {
                 memory,
                 writable: true,
@@ -2066,7 +2109,7 @@ impl<'a> MachineBus<'a> {
             if address >= base && address - base < len {
                 let offset = address - base;
                 let whole = offset.checked_add(page).is_some_and(|end| end <= len);
-                let memory = self.ram.fast_ram.as_ref()?.page(offset as usize);
+                let memory = self.ram.fast_ram.as_ref()?.region().page(offset as usize);
                 return memory.filter(|_| whole).map(|memory| ram::Page {
                     memory,
                     writable: true,
@@ -2103,10 +2146,41 @@ impl<'a> MachineBus<'a> {
         (self.rtg.as_mut()).is_some_and(|dev| dev.write_vram(offset, bytes))
     }
 
+    /// Where a PowerPC has its ROM and the RAM that both halves of its library meet in, in one access: it may be writing
+    /// there.
+    fn shared_with_ppc<const N: usize>(&self, address: u32) -> Option<[u8; N]> {
+        if address < ppc::SHARED_BASE {
+            return None;
+        }
+        self.ppc.as_ref()?.read(address)
+    }
+
+    /// The same for a write. Whether it is done.
+    fn write_shared_with_ppc<const N: usize>(&mut self, address: u32, bytes: [u8; N]) -> bool {
+        if address < ppc::SHARED_BASE {
+            return false;
+        }
+        let seen = self.ppc.as_mut().and_then(|p| p.write(address, bytes));
+        self.boundary_request |= seen.unwrap_or(false);
+        seen.is_some()
+    }
+
+    /// The page with `address` in it for a locked read-modify-write of the 68k's, which the host does in one operation:
+    /// also where [`Self::lend_page`] does not lend, as the machine wants to know of writes.
+    pub fn lock_page(&mut self, address: u32) -> Option<ram::Page> {
+        if let Some(page) = self.lend_page(address) {
+            return Some(page);
+        }
+        let side = self.ppc.as_mut()?;
+        let page = side.page(address).filter(|page| page.writable)?;
+        self.boundary_request |= side.note_write(address, 1);
+        Some(page)
+    }
+
     /// Read one byte. Open-bus addresses return [`OPEN_BUS_BYTE`].
     pub fn read_byte(&mut self, address: u32) -> u8 {
         if let Some((region, off)) = self.fast_region(address) {
-            if let Some(&byte) = region.get(off) {
+            if let Some([byte]) = region.read(off) {
                 return byte;
             }
         }
@@ -2118,7 +2192,8 @@ impl<'a> MachineBus<'a> {
         }
 
         if (CHIP_RAM_BASE..CHIP_RAM_END).contains(&address) {
-            self.ram.chip_ram[(address - CHIP_RAM_BASE) as usize]
+            let byte = (self.ram.chip_ram.region()).read((address - CHIP_RAM_BASE) as usize);
+            byte.map_or(OPEN_BUS_BYTE, |[byte]| byte)
         } else if AutoConfig::responds_to(address) {
             self.autoconfig.read(address)
         } else if (CIA_BASE..CIA_END).contains(&address) {
@@ -2153,6 +2228,7 @@ impl<'a> MachineBus<'a> {
             }
             value
         } else if let Some(byte) = self.ppc.as_ref().and_then(|p| p.read(address)) {
+            let [byte] = byte;
             byte
         } else if let Some(dev) = self.pcibridge.as_mut().filter(|d| d.is_direct(address)) {
             dev.read(address)
@@ -2207,7 +2283,10 @@ impl<'a> MachineBus<'a> {
                 }
             } else if Some(idx) == self.ram.fast_ram_board {
                 match &self.ram.fast_ram {
-                    Some(mem) => mem.get(offset as usize).copied().unwrap_or(OPEN_BUS_BYTE),
+                    Some(mem) => {
+                        let byte = mem.region().read(offset as usize);
+                        byte.map_or(OPEN_BUS_BYTE, |[byte]| byte)
+                    }
                     None => OPEN_BUS_BYTE,
                 }
             } else if Some(idx) == self.hostblk_board {
@@ -2458,7 +2537,10 @@ impl<'a> MachineBus<'a> {
         // second, necessary recording point), so it needs its own
         // handle into the same log.
         let log = self.ram.write_log.as_mut();
-        if self.blitter.execute_logged(&mut self.ram.chip_ram, log) {
+        if self
+            .blitter
+            .execute_logged(self.ram.chip_ram.whole_mut(), log)
+        {
             self.chipset.raise_int(chipset::intbit::BLIT);
         }
     }
@@ -2482,8 +2564,8 @@ impl<'a> MachineBus<'a> {
         // aperture, so trying it first changes nothing about which path
         // a given address ultimately takes.
         if let Some((region, off)) = self.fast_region(address) {
-            if let Some(bytes) = region.get(off..off + 2) {
-                return u16::from_be_bytes([bytes[0], bytes[1]]);
+            if let Some(bytes) = region.read(off) {
+                return u16::from_be_bytes(bytes);
             }
         }
         if let Some(bytes) = self.rtg_vram(address) {
@@ -2502,6 +2584,9 @@ impl<'a> MachineBus<'a> {
                 return dev.read_sized(k, pci::AccessWidth::W16) as u16;
             }
         }
+        if let Some(bytes) = self.shared_with_ppc(address) {
+            return u16::from_be_bytes(bytes);
+        }
         let hi = self.read_byte(address) as u16;
         let lo = self.read_byte(address.wrapping_add(1)) as u16;
         (hi << 8) | lo
@@ -2512,8 +2597,8 @@ impl<'a> MachineBus<'a> {
         // Fast path first -- see `read_word`'s matching comment on why
         // trying it ahead of `pcibridge_sized` is safe.
         if let Some((region, off)) = self.fast_region(address) {
-            if let Some(bytes) = region.get(off..off + 4) {
-                return u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            if let Some(bytes) = region.read(off) {
+                return u32::from_be_bytes(bytes);
             }
         }
         if let Some(bytes) = self.rtg_vram(address) {
@@ -2526,6 +2611,9 @@ impl<'a> MachineBus<'a> {
                 return dev.read_sized(k, pci::AccessWidth::W32);
             }
         }
+        if let Some(bytes) = self.shared_with_ppc(address) {
+            return u32::from_be_bytes(bytes);
+        }
         let hi = self.read_word(address) as u32;
         let lo = self.read_word(address.wrapping_add(2)) as u32;
         (hi << 16) | lo
@@ -2535,9 +2623,8 @@ impl<'a> MachineBus<'a> {
     /// open bus are silently discarded (real ROM cannot be written, and a
     /// real open-bus write simply has nothing latch it).
     pub fn write_byte(&mut self, address: u32, value: u8) {
-        if let Some((region, off)) = self.fast_region_mut(address) {
-            if let Some(slot) = region.get_mut(off) {
-                *slot = value;
+        if let Some((mut region, off)) = self.fast_region_mut(address) {
+            if region.write(off, [value]).is_some() {
                 return;
             }
         }
@@ -2547,7 +2634,8 @@ impl<'a> MachineBus<'a> {
         // write to and the OS relies on being able to build its vector
         // table at $000000 before clearing OVL.
         if (CHIP_RAM_BASE..CHIP_RAM_END).contains(&address) {
-            self.ram.chip_ram[(address - CHIP_RAM_BASE) as usize] = value;
+            let offset = (address - CHIP_RAM_BASE) as usize;
+            let _ = self.ram.chip_ram.region_mut().write(offset, [value]);
             return;
         }
         if self.write_rtg_vram(address, &[value]) {
@@ -2610,9 +2698,7 @@ impl<'a> MachineBus<'a> {
                 }
             } else if Some(idx) == self.ram.fast_ram_board {
                 if let Some(mem) = &mut self.ram.fast_ram {
-                    if let Some(slot) = mem.get_mut(offset as usize) {
-                        *slot = value;
-                    }
+                    let _ = mem.region_mut().write(offset as usize, [value]);
                 }
             } else if Some(idx) == self.hostblk_board {
                 if let Some(h) = &mut self.hostblk {
@@ -2680,7 +2766,7 @@ impl<'a> MachineBus<'a> {
                 }
             }
         } else if let Some(ppc) = (self.ppc.as_mut()).filter(|_| address >= ppc::SHARED_BASE) {
-            self.boundary_request |= ppc.write(address, value);
+            self.boundary_request |= ppc.write(address, [value]).unwrap_or(false);
         } else if let Some(dev) = self.pcibridge.as_mut().filter(|d| d.is_direct(address)) {
             // Nobody asks for an interrupt here, nor in the wider writes: that can mean to read the
             // config space of every function, for each pixel. `tick_exact` asks on every line.
@@ -2700,9 +2786,8 @@ impl<'a> MachineBus<'a> {
             return;
         }
         // Fast path first -- see `read_word`'s matching comment.
-        if let Some((region, off)) = self.fast_region_mut(address) {
-            if let Some(slot) = region.get_mut(off..off + 2) {
-                slot.copy_from_slice(&value.to_be_bytes());
+        if let Some((mut region, off)) = self.fast_region_mut(address) {
+            if region.write(off, value.to_be_bytes()).is_some() {
                 return;
             }
         }
@@ -2733,6 +2818,9 @@ impl<'a> MachineBus<'a> {
                 return;
             }
         }
+        if self.write_shared_with_ppc(address, value.to_be_bytes()) {
+            return;
+        }
         self.write_byte(address, (value >> 8) as u8);
         self.write_byte(address.wrapping_add(1), value as u8);
     }
@@ -2741,9 +2829,8 @@ impl<'a> MachineBus<'a> {
     /// writes.
     pub fn write_long(&mut self, address: u32, value: u32) {
         // Fast path first -- see `read_word`'s matching comment.
-        if let Some((region, off)) = self.fast_region_mut(address) {
-            if let Some(slot) = region.get_mut(off..off + 4) {
-                slot.copy_from_slice(&value.to_be_bytes());
+        if let Some((mut region, off)) = self.fast_region_mut(address) {
+            if region.write(off, value.to_be_bytes()).is_some() {
                 return;
             }
         }
@@ -2769,8 +2856,14 @@ impl<'a> MachineBus<'a> {
         }
         if address == ppc::LOG {
             if let Some(ppc) = &mut self.ppc {
-                return ppc.log(value, |at| Some(self.ram.ram_slice(at, 1)?[0]));
+                return ppc.log(value, |at| {
+                    let mut byte = [0];
+                    self.ram.read_ram(at, &mut byte).map(|()| byte[0])
+                });
             }
+        }
+        if self.write_shared_with_ppc(address, value.to_be_bytes()) {
+            return;
         }
         self.write_word(address, (value >> 16) as u16);
         self.write_word(address.wrapping_add(2), value as u16);
@@ -2889,6 +2982,14 @@ impl<'a> GuestMemory for MachineBus<'a> {
 
     fn ram_slice_mut(&mut self, addr: u32, len: u32) -> Option<&mut [u8]> {
         self.ram.ram_slice_mut(addr, len)
+    }
+
+    fn read_ram(&self, addr: u32, to: &mut [u8]) -> Option<()> {
+        self.ram.read_ram(addr, to)
+    }
+
+    fn write_ram(&mut self, addr: u32, from: &[u8]) -> Option<()> {
+        self.ram.write_ram(addr, from)
     }
 }
 
@@ -5667,9 +5768,8 @@ mod tests {
 
         assert_eq!(bus.ram.fast_window, None, "not yet placed");
         let base = 0x4000_0000u32;
-        assert_eq!(
-            bus.fast_region(base),
-            None,
+        assert!(
+            bus.fast_region(base).is_none(),
             "fast RAM's eventual base must not be hardcoded into the fast path early"
         );
         assert_eq!(bus.read_byte(base), OPEN_BUS_BYTE);
@@ -5700,9 +5800,9 @@ mod tests {
         small_rom[0] = 0x42;
         let bus = new_bus(&mut ram, &small_rom);
 
-        assert_eq!(bus.fast_region(ROM_BASE), None);
-        assert_eq!(bus.fast_region(ROM_BASE + quarter as u32), None);
-        assert_eq!(bus.fast_region(ROM_END - 1), None);
+        assert!(bus.fast_region(ROM_BASE).is_none());
+        assert!(bus.fast_region(ROM_BASE + quarter as u32).is_none());
+        assert!(bus.fast_region(ROM_END - 1).is_none());
     }
 
     /// A word/long-composed-from-bytes reference, deliberately built on

@@ -971,8 +971,10 @@ impl Lower<'_, '_> {
                 self.copy(insn.d(), CTR);
                 Ok(())
             }
-            // There is nothing to wait for with one thread (docs/powerpc-library-notes.md section 5).
-            Op::Sync | Op::Isync | Op::Eieio => Ok(()),
+            Op::Sync | Op::Isync | Op::Eieio => {
+                self.a.fence();
+                Ok(())
+            }
             Op::Dcbst | Op::Dcbf | Op::Dcbt | Op::Dcbtst | Op::Dcba => Ok(()),
             Op::Dcbz => {
                 let base = (i.a != 0).then_some(usize::from(i.a));

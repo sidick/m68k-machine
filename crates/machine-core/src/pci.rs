@@ -446,6 +446,14 @@ impl crate::GuestMemory for OffsetMemory<'_> {
         self.inner
             .ram_slice_mut(addr.checked_sub(self.offset)?, len)
     }
+
+    fn read_ram(&self, addr: u32, to: &mut [u8]) -> Option<()> {
+        self.inner.read_ram(addr.checked_sub(self.offset)?, to)
+    }
+
+    fn write_ram(&mut self, addr: u32, from: &[u8]) -> Option<()> {
+        self.inner.write_ram(addr.checked_sub(self.offset)?, from)
+    }
 }
 
 impl<'a> VirtualPciBus<'a> {
@@ -1341,8 +1349,7 @@ impl<'a> VirtioNetStub<'a> {
             if new_total > self.scratch.len() {
                 return None;
             }
-            let src = mem.ram_slice(a, len)?;
-            self.scratch[total..new_total].copy_from_slice(src);
+            mem.read_ram(a, &mut self.scratch[total..new_total])?;
             total = new_total;
             if flags & desc_flags::NEXT == 0 {
                 return Some(total);
@@ -1434,11 +1441,10 @@ impl<'a> VirtioNetStub<'a> {
                 self.transport.fail_closed();
                 return;
             };
-            let Some(dst) = mem.ram_slice_mut(a, total as u32) else {
+            if mem.write_ram(a, &self.scratch[..total]).is_none() {
                 self.transport.fail_closed();
                 return;
-            };
-            dst.copy_from_slice(&self.scratch[..total]);
+            }
 
             if !self
                 .transport

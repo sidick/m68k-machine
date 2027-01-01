@@ -7,6 +7,8 @@
 //! compare state there; it uses blocks decoded without the liveness pass,
 //! so the CCR is exact at every hook.
 
+use core::sync::atomic::{fence, Ordering::SeqCst};
+
 use crate::bus::VpBus;
 use crate::cpu::*;
 use crate::fpu;
@@ -1494,7 +1496,12 @@ macro_rules! privileged {
 #[inline(always)]
 pub(crate) fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Flow {
     match i.op {
-        Op::Nop => {}
+        // It waits until all that came before is done (M68000PRM).
+        Op::Nop => {
+            if bus.beside_another() {
+                fence(SeqCst);
+            }
+        }
         Op::EaMem {
             dst,
             base,

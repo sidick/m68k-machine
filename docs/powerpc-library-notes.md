@@ -125,7 +125,7 @@ The plan for it is `smp-plan.md` (proposed 2027-01-01), which has measured much 
 - RAM has to be reached by raw or atomic accesses, from both processors and from devices, without slowing the 68k. One
   more comparison per access has cost 26% on copies before.
 - Hosts reorder memory accesses, ARM far more than x86, so the fences in section 3 have to be real on both.
-- `TAS`, `CAS` and `CAS2`, and `lwarx`/`stwcx.`, have to be atomic on the host.
+- `TAS`, `CAS` and `CAS2`, and `lwarx`/`stwcx.`, have to be atomic on the host. (`TAS` and `CAS` are since 2027-01-01: `smp-plan.md` section 7.1.)
 - Code that one processor writes for the other has to reach the other's cache of decoded blocks. The library's cache
   functions are the place where programs say so.
 

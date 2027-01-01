@@ -438,7 +438,8 @@ impl<'a> Pktport<'a> {
         if !ptr.is_multiple_of(4) {
             return None;
         }
-        let d = mem.ram_slice(ptr, DESC_LEN)?;
+        let mut d = [0; DESC_LEN as usize];
+        mem.read_ram(ptr, &mut d)?;
         let action = u32::from_be_bytes(d[0..4].try_into().unwrap());
         let mut args = [0u32; 7];
         for (i, arg) in args.iter_mut().enumerate() {
@@ -459,14 +460,9 @@ impl<'a> Pktport<'a> {
     /// input" discipline, silently doing nothing is the right fallback
     /// for a case that should be unreachable, not a panic.
     fn write_results(mem: &mut dyn crate::GuestMemory, ptr: u32, res1: u32, res2: u32) {
-        if let Some(slot) = mem.ram_slice_mut(ptr + RES1_OFFSET, 4) {
-            slot.copy_from_slice(&res1.to_be_bytes());
-        }
-        if let Some(slot) = mem.ram_slice_mut(ptr + RES2_OFFSET, 4) {
-            slot.copy_from_slice(&res2.to_be_bytes());
-        }
-        if let Some(slot) = mem.ram_slice_mut(ptr + STATUS_OFFSET, 4) {
-            slot.copy_from_slice(&1u32.to_be_bytes());
+        let results = [(RES1_OFFSET, res1), (RES2_OFFSET, res2), (STATUS_OFFSET, 1)];
+        for (offset, value) in results {
+            let _ = mem.write_ram(ptr + offset, &value.to_be_bytes());
         }
     }
 

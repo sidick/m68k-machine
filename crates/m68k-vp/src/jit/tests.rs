@@ -17,6 +17,7 @@ struct Bus<'a> {
     asked: bool,
     /// It asks for nothing.
     quiet: bool,
+    beside_another: bool,
 }
 
 impl VpBus for Bus<'_> {
@@ -53,6 +54,9 @@ impl VpBus for Bus<'_> {
     fn take_boundary_request(&mut self) -> bool {
         core::mem::take(&mut self.asked) && !self.quiet
     }
+    fn beside_another(&self) -> bool {
+        self.beside_another
+    }
 }
 
 impl Bus<'_> {
@@ -80,6 +84,7 @@ fn with_core(f: impl FnOnce(&mut VpCore, &mut Bus)) {
         memory: VpMemory::new(&mut buf),
         asked: false,
         quiet: false,
+        beside_another: false,
     };
     bus.put(END, &[0x4E72, 0x2700]);
     f(&mut core, &mut bus);
@@ -100,6 +105,31 @@ fn until_stop(core: &mut VpCore, bus: &mut Bus, hooked: bool) {
         }
     }
     panic!("still running at {:#x}", core.cpu.pc);
+}
+
+#[test]
+fn nop_is_a_fence_beside_another_processor() {
+    std::thread_local!(static NOP: core::cell::RefCell<Vec<Unit>> = const { core::cell::RefCell::new(Vec::new()) });
+    for beside_another in [false, true] {
+        with_core(|core, bus| {
+            bus.beside_another = beside_another;
+            bus.put(CODE, &[0x7001, 0x4E71, 0x4EF8, END as u16]); // MOVEQ #1,D0; NOP; JMP END
+            core.jit.as_mut().unwrap().show = Some(|shown| {
+                if shown.pc == CODE {
+                    let (_, native) = shown.instructions().nth(1).unwrap();
+                    NOP.with_borrow_mut(|n| *n = native.to_vec());
+                }
+            });
+            until_stop(core, bus, false);
+            assert_eq!(core.cpu.r[0], 1);
+        });
+        let fence = match (beside_another, cfg!(target_arch = "aarch64")) {
+            (false, _) => std::vec![],
+            (true, true) => std::vec![0xD503_3BBFu32 as Unit],
+            (true, false) => [0x0Fu32, 0xAE, 0xF0].map(|b| b as Unit).to_vec(),
+        };
+        NOP.with_borrow(|n| assert_eq!(*n, fence, "{beside_another}"));
+    }
 }
 
 #[test]

@@ -189,32 +189,29 @@ impl VirtQueueState {
 
 /// Read a little-endian `u16` from guest memory at `addr`, or `None` if
 /// `addr` does not fit a 32-bit guest address or the span is not fully
-/// mapped -- see [`crate::GuestMemory::ram_slice`]'s own contract. Free function
+/// mapped -- see [`crate::GuestMemory::read_ram`]'s own contract. Free function
 /// (not a method) because both directions of ring-walking need it and
 /// neither needs `self`.
 fn gm_read_u16(mem: &dyn crate::GuestMemory, addr: u64) -> Option<u16> {
     let a = u32::try_from(addr).ok()?;
-    let s = mem.ram_slice(a, 2)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
+    let mut s = [0; 2];
+    mem.read_ram(a, &mut s)?;
+    Some(u16::from_le_bytes(s))
 }
 
 /// Write a little-endian `u16` into guest memory at `addr`, or `None` on
 /// the same failure conditions as [`gm_read_u16`] -- never partially
-/// written: [`crate::GuestMemory::ram_slice_mut`] hands back the whole span or
+/// written: [`crate::GuestMemory::write_ram`] writes the whole span or
 /// nothing.
 fn gm_write_u16(mem: &mut dyn crate::GuestMemory, addr: u64, value: u16) -> Option<()> {
     let a = u32::try_from(addr).ok()?;
-    let s = mem.ram_slice_mut(a, 2)?;
-    s.copy_from_slice(&value.to_le_bytes());
-    Some(())
+    mem.write_ram(a, &value.to_le_bytes())
 }
 
 /// The `u32` equivalent of [`gm_write_u16`].
 fn gm_write_u32(mem: &mut dyn crate::GuestMemory, addr: u64, value: u32) -> Option<()> {
     let a = u32::try_from(addr).ok()?;
-    let s = mem.ram_slice_mut(a, 4)?;
-    s.copy_from_slice(&value.to_le_bytes());
-    Some(())
+    mem.write_ram(a, &value.to_le_bytes())
 }
 
 fn lane_u16(value: u16, lane: u32) -> u8 {
@@ -876,7 +873,8 @@ impl<const QUEUES: usize> Transport<QUEUES> {
         }
         let entry_addr = desc_addr.checked_add(16u64.checked_mul(idx as u64)?)?;
         let a = u32::try_from(entry_addr).ok()?;
-        let s = mem.ram_slice(a, 16)?;
+        let mut s = [0; 16];
+        mem.read_ram(a, &mut s)?;
         let addr = u64::from_le_bytes(s[0..8].try_into().ok()?);
         let len = u32::from_le_bytes(s[8..12].try_into().ok()?);
         let flags = u16::from_le_bytes(s[12..14].try_into().ok()?);

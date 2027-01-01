@@ -183,7 +183,7 @@ impl<'a> VirtioBlk<'a> {
             bytes.len() as u64,
             &mut |mem, at, len| {
                 let (part, after) = rest.split_at(len as usize);
-                mem.ram_slice_mut(at, len)?.copy_from_slice(part);
+                mem.write_ram(at, part)?;
                 rest = after;
                 Some(())
             },
@@ -207,7 +207,7 @@ impl<'a> VirtioBlk<'a> {
             bytes.len() as u64,
             &mut |mem, at, len| {
                 let end = done + len as usize;
-                bytes[done..end].copy_from_slice(mem.ram_slice(at, len)?);
+                mem.read_ram(at, &mut bytes[done..end])?;
                 done = end;
                 Some(())
             },

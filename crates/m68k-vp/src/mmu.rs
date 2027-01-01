@@ -1015,6 +1015,9 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
     fn take_boundary_request(&mut self) -> bool {
         self.bus.take_boundary_request()
     }
+    fn beside_another(&self) -> bool {
+        self.bus.beside_another()
+    }
 
     fn set_supervisor(&mut self, on: bool) {
         self.mmu.supervisor = on;

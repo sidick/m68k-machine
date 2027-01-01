@@ -75,6 +75,20 @@ impl VpBus for Bus<'_> {
         // generation, which is never used again, changes. Only this thread writes to them, and not while the CPU runs.
         Some(unsafe { HostPage::new(page.memory, page.writable) })
     }
+    fn lock_page(&mut self, addr: u32) -> Option<HostPage> {
+        if let Some(page) = self.lend_page(addr) {
+            return Some(page);
+        }
+        if self.7.is_some() || self.5.is_none() {
+            return None;
+        }
+        let page = self.0.lock_page(addr)?;
+        // SAFETY: the machine's own memory, which outlives the one access that this is for.
+        Some(unsafe { HostPage::new(page.memory, page.writable) })
+    }
+    fn beside_another(&self) -> bool {
+        self.0.has_ppc()
+    }
     #[inline(always)]
     fn map_generation(&self) -> u64 {
         if let Some(player) = &self.7 {

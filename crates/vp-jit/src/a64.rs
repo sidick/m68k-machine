@@ -467,6 +467,10 @@ impl<'a> Asm<'a> {
     pub fn blr(&mut self, r: R) {
         self.emit(0xD63F_0000 | r << 5);
     }
+    /// Every access before it is done, for the other processors, before any after it.
+    pub fn fence(&mut self) {
+        self.emit(0xD503_3BBF);
+    }
     pub fn ret(&mut self) {
         self.emit(0xD65F_03C0);
     }

@@ -1,7 +1,7 @@
 # Two processors at once: plan
 
-**Status:** proposed, 2027-01-01. Nothing of it is built. A prototype ran the real cores on two threads over one RAM to
-get the numbers in section 3; it is not in the repository, and step 2 brings a test like it.
+**Status:** step 1 is built, 2027-01-01 (section 7.1); the two processors still take turns. Steps 2 to 9 are not. A prototype ran the real cores on two threads over one RAM to
+get the numbers in section 3; it is not in the repository, and step 2 brings a test like it. What sections 2 and 5 say of "now" is from before step 1.
 **Relates to:** `powerpc-library-notes.md` (section 4 is the problem, section 6 items 4 and 5 are this), `ppc-vp.md`,
 `jit-plan.md`, `deterministic-mode.md`, ADR 0006.
 
@@ -514,6 +514,35 @@ Each is a pull request that can be reviewed and reverted alone. Hosted first.
 Steps 1 and 2 are worth having even if 3 fails: atomic instructions that are atomic, and a machine whose RAM has no
 false promise in it.
 
+### 7.1 Step 1, as built
+
+- **RAM** (`machine-core/src/ram.rs`). `Ram` has no `Deref`. The bus reads and writes it through `Region`, one volatile access for each of the guest's.
+  The blitter, the renderer and m68k-rs' `FastMem` still get a slice of it (question 4).
+- **`GuestMemory` has both.** `read_ram` and `write_ram` copy, and are for what a processor may look at meanwhile: descriptors, rings, results.
+  `ram_slice` and `ram_slice_mut` **stay for the data of a transfer**, which is not what 5.1 says. A file system or a disk driver hands over a
+  buffer and does not touch it until the request is done, as with a real card's DMA, and firmware reads a whole transfer straight into it; copies in pieces would
+  make many requests of one. What is left is a promise to Rust that a guest's program can break, for the time of a request, by
+  writing to its own buffer: it gets wrong data then, as on any Amiga.
+- **`TAS` and `CAS`** ask the bus for the page (`VpBus::lock_page`) and do one operation of the host's there, with a full barrier after it. Without such a page (a device, a replay, a
+  recording, an address that is not aligned) they read and write as before. `CAS2` too, until the other processor can be made to stand still.
+- **`stwcx.`** is `ppc_vp::Bus::store_conditional`. Its default is today's rule. The comparison comes with its first user, in step 2.
+- **Barriers:** `NOP` where `VpBus::beside_another` says so, which is when a PowerPC is attached; `sync`, `lwsync`, `eieio` always. `isync` too, which 5.2 leaves out:
+  after a load and a branch it keeps later loads from coming first, and compilers use it so to take a lock.
+- **The shared area** is lent to the PowerPC, and its ROM. The 68k gets there through the bus, in one access for a byte, a word or a longword.
+- **Left for step 2:** the link, and `PpcSide`'s flags as atomics. On one thread there is nothing to try them with, and the model is to decide their rules.
+
+**The gate** (Apple M3 Pro, `max` but for the boot, old and new taken in turn): passed. The Mac was busy, and the same program's times differed by a third from
+run to run, so fixed work was counted in the processor's own cycles, five runs each, and CPUBench, which goes by the clock, by the best of eight.
+
+| | new against old |
+|---|---|
+| bzip2 of 1.5 MB, first and second time, median of cycles | the same; 1.1% faster |
+| Boot, 1,500 frames in `fixed`, by the interpreter, median of cycles | 0.9% slower |
+| CoreMark in the guest, best score | 0.7% slower (9,016 and 9,082) |
+| CPUBench's `mem_copy`, best score | 0.5% slower |
+
+The medians of CPUBench's scores say nothing here: they went from 34% slower to 21% faster, with CoreMark 3.3% slower and `mem_copy` 11.7% faster.
+
 ## 8. Risks
 
 - **The library's timing.** Its author's machine wakes in nanoseconds and runs both sides alike. Ours wakes late,
@@ -534,6 +563,9 @@ false promise in it.
 - **Rust** changes what it says about volatile and races. Then every access moves to `asm!` (section 4).
 
 ## 9. Questions for the owner
+
+Answered on 2027-01-01: **1, yes** ("nothing in the amiga world could use any extra cores or cpus"), and **2, yes** ("pistorm like behaviour is fine"). Step 1
+follows the recommendations for 3, 4 and 5.
 
 | | Question | Recommendation |
 |---|---|---|
