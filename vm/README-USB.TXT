@@ -97,7 +97,11 @@ as 3.1 comes on floppies. AmigaOS 3.2 and 3.3 do not run on OpenKick.
 
 The Amiga then starts Workbench 3.1 from that disk. If it finds none, there is only an
 empty window with "1>", from the AROS disk on this stick: OpenKick cannot start AROS's
-desktop. To have AROS again, delete KICKSTART.ROM (and AMIGA.ISO, if it is there).
+desktop.
+
+To have AROS again, delete KICKSTART.ROM (and AMIGA.ISO, if it is there), and unplug
+the Workbench disk: AROS would start from that one too. For a disk inside the
+computer "internal_disks = no" does it as well, see "Keep it away from them".
 
 Tried in virtual machines with 1.0.3: PCs with UEFI and with only a BIOS, and ARM.
 
