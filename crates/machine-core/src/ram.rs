@@ -26,6 +26,11 @@ impl<'a, T: ?Sized> Ram<'a, T> {
         }
     }
 
+    /// Where it begins.
+    pub(crate) fn first(&self) -> NonNull<u8> {
+        self.memory.cast()
+    }
+
     /// All of it as a reference, for the capped chipset's blitter and renderer, and for m68k-rs: what runs while no CPU
     /// core does, or while only pictures can come out wrong (`docs/smp-plan.md` question 4).
     pub(crate) fn whole(&self) -> &T {

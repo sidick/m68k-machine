@@ -19,6 +19,7 @@ mod introspect;
 mod netharness;
 mod pktvol;
 mod ppc;
+mod ppc_thread;
 mod replay;
 mod rom_image;
 mod run;

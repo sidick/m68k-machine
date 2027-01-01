@@ -1673,9 +1673,11 @@ pub(crate) fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Fl
             let a = addr(cpu, dst);
             bus.lock();
             let old = bus.tas(a).unwrap_or_else(|| {
+                bus.stand_alone(true);
                 let old = bus.read8(a);
                 bus.note_operand(a, 1, old as u64);
                 bus.write8(a, old | 0x80);
+                bus.stand_alone(false);
                 old
             });
             put_flags(cpu, nz(old as u32, Size::B), fl);
@@ -1860,12 +1862,16 @@ pub(crate) fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Fl
             } else {
                 None
             };
-            let old = done.unwrap_or_else(|| read(bus, a, size));
+            let old = done.unwrap_or_else(|| {
+                bus.stand_alone(true);
+                read(bus, a, size)
+            });
             let same = (old ^ want) & size.mask() == 0;
             alu(cpu, AluOp::Cmp, old, want, size, fl);
             if done.is_none() {
                 // A locked cycle ends with a write even if they differ (M68000PRM, CAS).
                 write(bus, a, if same { new } else { old }, size);
+                bus.stand_alone(false);
             }
             if !same {
                 set_reg(cpu, dc, old, size);
@@ -1881,6 +1887,7 @@ pub(crate) fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Fl
             let at = an.map(|n| r!(cpu, n));
             let want = dc.map(|n| r!(cpu, n));
             bus.lock();
+            bus.stand_alone(true);
             let old = at.map(|a| read(bus, a, size));
             let differs = |n: usize| (old[n] ^ want[n]) & size.mask() != 0;
             // The flags come from the first pair that differs.
@@ -1895,6 +1902,7 @@ pub(crate) fn exec<B: VpBus>(cpu: &mut CpuState, bus: &mut B, i: &IrInstr) -> Fl
                 write(bus, at[0], r!(cpu, du[0]), size);
                 write(bus, at[1], r!(cpu, du[1]), size);
             }
+            bus.stand_alone(false);
         }
         Op::Cmp2 {
             size,

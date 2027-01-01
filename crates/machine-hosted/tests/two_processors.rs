@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 /// The mistakes.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 struct Wrong {
-    /// `TAS` and `CAS` read, and then write.
+    /// `TAS` and `CAS` read, and then write. That only shows if `alone` is wrong too.
     tas: bool,
     /// `stwcx.` stores whatever is there.
     stwcx: bool,
@@ -27,6 +27,8 @@ struct Wrong {
     nop: bool,
     /// Longwords are written by bytes.
     bytes: bool,
+    /// The PowerPC goes on while the 68k reads and then writes.
+    alone: bool,
 }
 
 const SIZE: usize = 1 << 16;
@@ -75,14 +77,14 @@ impl Ram {
 /// An address from here on is a device's: the 68k's side has it, and counts the accesses.
 const DEVICE: u32 = 0x1000_0000;
 
-struct Bus68<'a> {
+struct Bus68<'a, 'l> {
     ram: Ram,
     wrong: Wrong,
     /// Where the doorbell is.
-    main: Option<&'a mut Main<'a, Std>>,
+    main: Option<&'a mut Main<'l, Std>>,
 }
 
-impl VpBus for Bus68<'_> {
+impl VpBus for Bus68<'_, '_> {
     fn read8(&mut self, addr: u32) -> u8 {
         self.ram.read::<1>(addr)[0]
     }
@@ -110,6 +112,14 @@ impl VpBus for Bus68<'_> {
     fn write_control(&mut self, _: u16, _: u32) {
         if let Some(main) = &mut self.main {
             main.ring();
+        }
+    }
+    fn stand_alone(&mut self, begin: bool) {
+        if let Some(main) = self.main.as_mut().filter(|_| !self.wrong.alone) {
+            match begin {
+                true => main.hold(),
+                false => main.go_on(),
+            }
         }
     }
     fn beside_another(&self) -> bool {
@@ -277,6 +287,9 @@ fn both(
         stuck.fetch_or(late, SeqCst);
         late
     };
+    let mut link = Link::<Std>::new(Nap::default(), Nap::default());
+    // The 68k's end stays until both are done: without it the PowerPC would have to go.
+    let (mut main, mut second) = link.ends();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             with_ppc(native, |ppc| {
@@ -289,7 +302,8 @@ fn both(
                 };
                 together();
                 loop {
-                    match ppc.run(&mut bus, 1 << 16).0 {
+                    second.boundary().expect("the 68k's end is there");
+                    match ppc.run(&mut bus, 2048).0 {
                         Stop::Limit if late() => break,
                         Stop::Limit => {}
                         Stop::Stub => break,
@@ -297,13 +311,15 @@ fn both(
                     }
                 }
             });
+            // Or the 68k would wait for this to stand still.
+            drop(second);
         });
         with_68k(native, |core| {
             set(&mut core.cpu.r, &mut [0; 32]);
             let mut bus = Bus68 {
                 ram,
                 wrong,
-                main: None,
+                main: Some(&mut main),
             };
             together();
             loop {
@@ -385,6 +401,7 @@ fn a_lock_that_both_take_holds() {
     }
     let tas = Wrong {
         tas: true,
+        alone: true,
         ..Wrong::default()
     };
     goes_wrong("TAS by a read and a write", |native| {
@@ -441,11 +458,69 @@ fn cas_and_stwcx_add_to_one_word() {
     }
     let wrong = Wrong {
         tas: true,
+        alone: true,
         ..Wrong::default()
     };
     goes_wrong("CAS by a read and a write", |native| {
         add(native, wrong, 300_000).is_some_and(|n| n != 0)
     });
+}
+
+/// The same with `CAS2`, which adds to a word of the 68k's own too.
+const ADD_BOTH_68K: [u16; 14] = [
+    0x2010, //                 move.l (a0),d0
+    0x2611, //                 move.l (a1),d3
+    0x2400, //           loop: move.l d0,d2
+    0x5282, //                 addq.l #1,d2
+    0x2803, //                 move.l d3,d4
+    0x5284, //                 addq.l #1,d4
+    0x0EFC, 0x8080, 0x9103, // cas2.l d0:d3,d2:d4,(a0):(a1)
+    0x66F0, //                 bne.s loop
+    0x5381, //                 subq.l #1,d1
+    0x66EC, //                 bne.s loop
+    0x4E72, 0x2700, //         stop #$2700
+];
+
+/// With `CAS2`, or a `CAS` whose longword ends in the next one: the host has no operation for either, so the PowerPC has to stand still. How many are
+/// missing of the word that both add to, and of the 68k's own.
+fn add_alone(native: bool, two: bool, wrong: Wrong, each: u32) -> Option<(u32, u32)> {
+    let ram = Ram::new();
+    let mut odd = ADD_68K;
+    odd[2] = 0xD485; // add.l d5,d2
+    let code = if two { &ADD_BOTH_68K[..] } else { &odd };
+    let through = both(ram, native, wrong, (code, &ADD_PPC), |r, gpr| {
+        // One in the upper half of a longword two bytes on is one here, up to 65535.
+        (r[8], r[5]) = (COUNTER + if two { 0 } else { 2 }, 1 << 16);
+        (r[9], r[1]) = (COUNTER + 64, each);
+        (gpr[3], gpr[5]) = (COUNTER, each);
+    });
+    let own = if two { each } else { 0 };
+    through.then(|| {
+        let missing = (2 * each).wrapping_sub(ram.long(COUNTER));
+        (missing, own.wrapping_sub(ram.long(COUNTER + 64)))
+    })
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "needs --release: a debug build may be too slow"
+)]
+fn what_the_host_cannot_do_at_once_is_done_alone() {
+    let wrong = Wrong {
+        alone: true,
+        ..Wrong::default()
+    };
+    for two in [false, true] {
+        for native in [false, true] {
+            let missing = add_alone(native, two, Wrong::default(), 30_000);
+            assert_eq!(missing, Some((0, 0)), "{native}, {two}");
+        }
+        let what = if two { "CAS2" } else { "CAS at an odd place" };
+        goes_wrong(&format!("{what} beside a PowerPC that goes on"), |native| {
+            add_alone(native, two, wrong, 30_000).is_some_and(|n| n != (0, 0))
+        });
+    }
 }
 
 /// Store buffering: each writes its own word and reads the other's, in rounds. With `NOP` and `sync` between the two at least one sees the
@@ -740,4 +815,100 @@ fn rings_requests_stops_and_resets_with_two_threads() {
             drop(main);
         });
     }
+}
+
+/// The PowerPC's thread draws into the display board's memory while the 68k's looks what has changed. `None`: whenever the drawing paused
+/// the picture was complete. Otherwise the round in which a pixel was missing for good.
+fn draw(bit_first: bool, rounds: u32) -> Option<u32> {
+    use machine_core::rtgboard::{format, reg, Marks, ModeDescriptor, RtgBoard};
+    const WIDTH: u32 = 1024;
+    const ROWS: u32 = 64;
+    let catalog = [ModeDescriptor {
+        width: WIDTH,
+        height: ROWS,
+        format: format::CLUT_8,
+    }];
+    let marks = Marks::new();
+    let mut vram = vec![0; (WIDTH * ROWS) as usize];
+    let mut board = RtgBoard::new(&mut vram, &catalog);
+    for (at, value) in [
+        (reg::SET_WIDTH, WIDTH),
+        (reg::SET_HEIGHT, ROWS),
+        (reg::SET_FORMAT, u32::from(format::CLUT_8)),
+        (reg::SET_STRIDE, WIDTH),
+        (reg::COMMIT, 1),
+    ] {
+        for (i, byte) in value.to_be_bytes().into_iter().enumerate() {
+            board.write(at + i as u32, byte);
+        }
+    }
+    assert!(board.current_mode().is_some());
+    let (memory, len) = board.lend(&marks);
+    // Shared as the guest's RAM is.
+    assert!(len <= SIZE);
+    let pixels = Ram(memory);
+    let (drawn, seen) = (AtomicU32::new(0), AtomicU32::new(0));
+    let mut shown = vec![0; len];
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut random = 1u32;
+            for round in 1..=rounds {
+                for _ in 0..64 {
+                    random = random.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    let at = random >> 16 & (WIDTH * ROWS - 1) & !3;
+                    if bit_first {
+                        marks.mark(at as usize, 4);
+                        // The same mistake, but seen sooner.
+                        let now = Instant::now();
+                        while now.elapsed() < Duration::from_micros(1) {}
+                    }
+                    pixels.write(at, random.to_be_bytes());
+                    if !bit_first {
+                        marks.mark(at as usize, 4);
+                    }
+                }
+                drawn.store(round, Release);
+                while seen.load(Acquire) < round {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        let mut look = || {
+            let mut from = 0;
+            while let Some(rows) = board.changed_rows(from) {
+                for at in (rows.start * WIDTH..rows.end * WIDTH).step_by(4) {
+                    shown[at as usize..][..4].copy_from_slice(&pixels.read::<4>(at));
+                }
+                from = rows.end;
+            }
+            board.changes_seen();
+            (0..WIDTH * ROWS)
+                .step_by(4)
+                .all(|at| shown[at as usize..][..4] == pixels.read::<4>(at))
+        };
+        let mut missing = None;
+        for round in 1..=rounds {
+            while drawn.load(Acquire) < round {
+                look();
+            }
+            // One look may have begun before, and one is for what that one has found.
+            let complete = [look(), look(), look()][2];
+            if !complete && missing.is_none() {
+                missing = Some(round);
+            }
+            seen.store(round, Release);
+        }
+        missing
+    })
+}
+
+/// A pixel that the PowerPC has drawn gets to the screen: it is stored before its bit is set.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "slow without optimisation: use a release build"
+)]
+fn what_one_draws_the_other_shows() {
+    assert_eq!(draw(false, 20_000), None);
+    goes_wrong("the bit before the pixel", |_| draw(true, 2000).is_some());
 }

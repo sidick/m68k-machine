@@ -6135,6 +6135,22 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
         boot("max", "on", "off", &[]);
         ran_native(&boot("max", "on", "on", &[]));
     }
+    // On a thread of its own, also if one is slow to hear of the other.
+    for ppc_jit in if HAS_JIT {
+        &["off", "on"][..]
+    } else {
+        &["off"]
+    } {
+        for more in [&[][..], &["--ppc-jitter", "1"], &["--ppc-jitter", "2"]] {
+            let args = [&["--ppc-thread", "on", "--direct-map", "on"], more].concat();
+            let stdout = boot("max", if HAS_JIT { "on" } else { "off" }, ppc_jit, &args);
+            assert!(stdout.contains("ppc: on a thread of its own"));
+            assert!(!stdout.contains("ppc: STUCK"));
+            if *ppc_jit == "on" {
+                ran_native(&stdout);
+            }
+        }
+    }
     // And the same each time, when the host's clock has no say.
     let fixed = |more: &[&str]| boot("fixed", "off", "off", more);
     assert_eq!(fixed(&[]), fixed(&[]));
@@ -6196,17 +6212,32 @@ fn kickstart_3_2_2_a1200_runs_warpos_programs() {
     if !have_fixtures(&[&rom, &hd, &programs, &library, &ppc_rom]) {
         return;
     }
-    for ppc_jit in if HAS_JIT {
-        &["off", "on"][..]
+    // `fixed`, so that a slow host does not run out of frames. And with a thread for the PowerPC, which has to have time enough.
+    let turns = ["--cpu-speed", "fixed", "--max-frames", "8000"];
+    let thread = [
+        "--cpu-speed",
+        "max",
+        "--max-frames",
+        "3000",
+        // Off by default in a debug build.
+        "--direct-map",
+        "on",
+        "--ppc-thread",
+        "on",
+        "--ppc-jitter",
+        "1",
+    ];
+    let runs: &[(&str, &[&str])] = if HAS_JIT {
+        &[("off", &turns), ("on", &turns), ("on", &thread)]
     } else {
-        &["off"]
-    } {
+        &[("off", &turns)]
+    };
+    for (ppc_jit, more) in runs {
         let work =
             std::env::temp_dir().join(format!("machine-hosted-warpos-{}.hdf", std::process::id()));
         std::fs::copy(&programs, &work).expect("copy the programs' volume");
         let work = work.to_str().unwrap();
-        // `fixed`, so that a slow host does not run out of frames.
-        let args = [
+        let mut args = vec![
             "--rom",
             &rom,
             "--hostblk",
@@ -6222,15 +6253,12 @@ fn kickstart_3_2_2_a1200_runs_warpos_programs() {
             &library,
             "--ppc-rom",
             &ppc_rom,
-            "--cpu-speed",
-            "fixed",
             "--max-instructions",
             "0",
-            "--max-frames",
-            "8000",
             "--ppc-jit",
             ppc_jit,
         ];
+        args.extend(*more);
         let (status, stdout) = run(&args).unwrap();
         eprintln!("exit: {status:?}\n{stdout}");
         if *ppc_jit == "on" {
@@ -6288,9 +6316,10 @@ fn kickstart_3_2_2_a1200_runs_warpos_programs_that_draw() {
     )
     .unwrap();
     // Each run is the same up to its frame.
-    let shot = |name: &str, frame: u32, ppc_jit: &str| {
+    let shot = |name: &str, frame: u32, ppc_jit: &str, more: &[&str]| {
         let path = screenshot_path(name);
-        let args = [
+        let (last, at) = ((frame + 5).to_string(), frame.to_string());
+        let mut args = vec![
             "--ppc-jit",
             ppc_jit,
             "--rom",
@@ -6313,17 +6342,16 @@ fn kickstart_3_2_2_a1200_runs_warpos_programs_that_draw() {
             "all",
             "--input-script",
             script.to_str().unwrap(),
-            "--cpu-speed",
-            "fixed",
             "--max-instructions",
             "0",
             "--max-frames",
-            &(frame + 5).to_string(),
+            &last,
             "--screenshot",
             path.to_str().unwrap(),
             "--screenshot-frame",
-            &frame.to_string(),
+            &at,
         ];
+        args.extend(more);
         let (status, stdout) = run(&args).unwrap();
         eprintln!("exit: {status:?}\n{stdout}");
         assert!(!stdout.contains("ppc: Exception"), "a crash");
@@ -6332,7 +6360,8 @@ fn kickstart_3_2_2_a1200_runs_warpos_programs_that_draw() {
         (picture, stdout)
     };
 
-    let ((w, h, window), _) = shot("warpos-window", 790, "off");
+    let fixed = ["--cpu-speed", "fixed"];
+    let ((w, h, window), _) = shot("warpos-window", 790, "off", &fixed);
     assert_eq!((w, h), (640, 480));
     // The script's picture, from the left and top edges of the window's inside.
     for (x, y) in [(5, 5), (250, 5), (128, 96), (5, 185), (250, 185)] {
@@ -6343,22 +6372,35 @@ fn kickstart_3_2_2_a1200_runs_warpos_programs_that_draw() {
         }
     }
 
-    let ((w, h, ppc), _) = shot("warpos-game", 1700, "off");
+    let ((w, h, ppc), _) = shot("warpos-game", 1700, "off", &fixed);
     assert_eq!((w, h), (320, 256));
     let (bright, _) = ppc.as_chunks::<4>();
     let bright = bright.iter().filter(|p| p[0] > 200).count();
     assert!(bright > 5000, "{bright} bright pixels in the title");
-    let ((w, h, m68k), stdout) = shot("warpos-game-68k", 3200, "off");
+    let ((w, h, m68k), stdout) = shot("warpos-game-68k", 3200, "off", &fixed);
     assert!(stdout.contains("AThrust, PowerPC: return code 0"));
     assert_eq!((w, h), (320, 256));
     assert!(ppc.iter().zip(&m68k).all(|(a, b)| a.abs_diff(*b) <= 1));
     if HAS_JIT {
+        let game = ppc.clone();
         // The turns of the two processors are of as many instructions either way.
         for (name, frame, picture) in [("warpos-window", 790, window), ("warpos-game", 1700, ppc)] {
-            let ((_, _, native), stdout) = shot(name, frame, "on");
+            let ((_, _, native), stdout) = shot(name, frame, "on", &fixed);
             assert!(stdout.contains("ppc jit: "));
             assert!(native == picture, "{name} is not the same with native code");
         }
+        // The title stands still, so it is the same at any speed. The PowerPC draws it on its own thread, into the board's memory. (The window is
+        // behind the game's requester by then, in turns too.)
+        let thread = [
+            "--cpu-speed",
+            "max",
+            "--direct-map",
+            "on",
+            "--ppc-thread",
+            "on",
+        ];
+        let (parallel, _) = shot("warpos-game", 1700, "on", &thread);
+        assert!(parallel.2 == game, "the game is not the same with a thread");
     }
     std::fs::remove_file(script).unwrap();
 }
@@ -6372,6 +6414,15 @@ fn a_powerpc_is_refused_where_it_cannot_be() {
     for (extra, reason) in [
         (&["--cpu-core", "m68k-rs"][..], "needs --cpu-core vp"),
         (&["--cpu-speed", "cycle"][..], "needs --cpu-core vp"),
+        (
+            &["--ppc-thread", "on", "--cpu-speed", "fixed"],
+            "--ppc-thread on needs --cpu-speed max",
+        ),
+        (
+            &["--ppc-thread", "on", "--direct-map", "off"],
+            "--ppc-thread on needs --cpu-speed max",
+        ),
+        (&["--ppc-jitter", "1"], "--ppc-jitter needs --ppc-thread on"),
     ] {
         let mut args = vec!["--rom", file, "--dtboard", "--ppc-rom", file];
         args.extend(extra);

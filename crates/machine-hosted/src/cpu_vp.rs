@@ -72,7 +72,8 @@ impl VpBus for Bus<'_> {
             None => self.5.as_ref()?.lend_page(addr)?,
         };
         // SAFETY: the pages of the reservation, or the player's memory, are there until the map is dropped or its
-        // generation, which is never used again, changes. Only this thread writes to them, and not while the CPU runs.
+        // generation, which is never used again, changes. Only this thread writes to them, and not while the CPU runs, or the PowerPC's own,
+        // by volatile and atomic accesses as the CPU's are (`docs/smp-plan.md` section 5.1).
         Some(unsafe { HostPage::new(page.memory, page.writable) })
     }
     fn lock_page(&mut self, addr: u32) -> Option<HostPage> {
@@ -85,6 +86,9 @@ impl VpBus for Bus<'_> {
         let page = self.0.lock_page(addr)?;
         // SAFETY: the machine's own memory, which outlives the one access that this is for.
         Some(unsafe { HostPage::new(page.memory, page.writable) })
+    }
+    fn stand_alone(&mut self, begin: bool) {
+        self.hold_ppc(begin);
     }
     fn beside_another(&self) -> bool {
         self.0.has_ppc()
@@ -417,7 +421,7 @@ mod tests {
             .expect("the size matches");
         chip[0x11_0000..0x11_0008].copy_from_slice(&0x7FFF_0002_0012_0000u64.to_be_bytes());
         let machine = MachineBus::new(&mut chip, &rom);
-        let mut bus = Bus(machine, None, false, None, None, None, None, None);
+        let mut bus = Bus(machine, None, false, None, None, None, None, None, None);
         let mut guest = VpGuest::new();
         guest.set_cpu_model(CpuModel::M68040);
         guest.set_mmu(true);

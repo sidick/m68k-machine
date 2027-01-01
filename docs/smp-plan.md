@@ -1,6 +1,6 @@
 # Two processors at once: plan
 
-**Status:** steps 1 and 2 are built, 2027-01-01 (sections 7.1 and 7.2); the two processors still take turns. Steps 3 to 9 are not. A prototype ran the real cores on two threads over one RAM to
+**Status:** steps 1 to 3 are built, 2027-01-01 (sections 7.1 to 7.3): `machine-hosted --ppc-thread on` has both processors at once. Without it, and on the boards, they take turns. Steps 4 to 9 are not. A prototype ran the real cores on two threads over one RAM to
 get the numbers in section 3; it is not in the repository, and step 2 brings a test like it. What sections 2 and 5 say of "now" is from before step 1.
 **Relates to:** `powerpc-library-notes.md` (section 4 is the problem, section 6 items 4 and 5 are this), `ppc-vp.md`,
 `jit-plan.md`, `deterministic-mode.md`, ADR 0006.
@@ -549,7 +549,7 @@ The medians of CPUBench's scores say nothing here: they went from 34% slower to 
   lost wake-up is a standstill. Release builds only, as loom's stacks are small; a debug build lists the tests as ignored.
 - **The stress test** (`machine-hosted/tests/two_processors.rs`): both real cores on two threads over one RAM, interpreted and native: a lock with
   `TAS` and `lwarx`/`stwcx.`, a word that both add to (`CAS`), store before load with `NOP` and `sync`, a longword in one piece, and the link with rings, requests, stops and
-  resets at random. Both are in CI on ARM and x86-64. Unaligned `CAS`, and `CAS2`, are not in it: they need the PowerPC to stand still, and so the machine (step 3).
+  resets at random. Both are in CI on ARM and x86-64. Unaligned `CAS`, and `CAS2`, came with step 3.
 - **Miri** passes the link's own unit tests, one of them with two threads.
 - **It found two mistakes in the link** that reading had not. A request that the PowerPC made just after a reset had begun was still there after the reset, and the next one got its
   answer: found by the stress test, then put into the model, which had no such test and finds it now. And a 68k's thread that panicked left the
@@ -576,6 +576,57 @@ The medians of CPUBench's scores say nothing here: they went from 34% slower to 
   PPCProbe passed with 300 seeds, and the 16 WarpOS programs wrote the same files with three as without one (599,100,571 PowerPC instructions there, as before).
 - **The gate:** 100 runs of the stress test without a failure on an Apple M3 Pro, and 100 of the x86-64 build there, by Rosetta; and 100 on each of CI's two runners (ARM and x86-64, pull request 117).
   In all of CI's 200 every mistake was found. The missing barrier at `NOP` takes the longest on x86-64, up to some dozens of tries.
+
+### 7.3 Step 3, as built
+
+`--ppc-thread on`, with `--cpu-speed max` and the direct map; refused otherwise. Off by default.
+
+- **The PowerPC's thread** (`machine-hosted/src/ppc_thread.rs`) has a `View` with its own copy of the direct map's page types. It reaches RAM, ROM, its own ROM, the shared area and
+  `rtgboard`'s memory itself, and open bus, where there is nothing to ask for. All else is a request, which the 68k's thread serves between two chunks.
+- **The map.** The 68k's thread has the PowerPC stand still, changes the direct map, copies the new table, and lets it go (`Bus::sync_map`). The
+  PowerPC's pages go back with the generation, as the 68k's do.
+- **`PpcSide`** has either the flags for turns or `link::Other`, which is `Main` without its host's types, as `machine-core` does not know how a host sleeps.
+- **Standing still for a locked operation** is `VpBus::stand_alone`, which `m68k-vp` calls around a `TAS`, `CAS` or `CAS2` that it has to do by reading and writing. The stress test has
+  `CAS2` and an unaligned `CAS` now, each with the mistake of not standing still.
+- **The display's change bits**: the 68k's stay as they were, and the PowerPC has its own (`rtgboard::Marks`), atomic, which `changes_seen` adds for the next look. So the 68k's drawing
+  pays nothing. The stress test has the pair, with the bit before the pixel as the mistake, on both kinds of host. The relaxed variant for aarch64 is not in it. The hosted runner looks at the picture only for a
+  screenshot, while the PowerPC stands still; the boards will look while it draws.
+- **A wake-up for the 68k while it runs** is the flag that ends its chunk. It is taken there and not kept: what the PowerPC wants is in the link, which is looked at after every chunk.
+- **In `STOP`** the 68k sleeps in the link, still for 1 ms at most. It spins first only if the PowerPC runs. If the interrupt is pending already and the 68k does not take it, a ring does not end the sleep.
+- **Words outside the shared area** that the PowerPC waits for are looked at after 20 µs, then less often, down to once in 1 ms, as nobody says that they were written. And a `TAS` by the 68k on the watched word says so before it writes:
+  no wait for that word is longer than 10 ms.
+- **A watch for the silent hang**: `ppc: STUCK` with both program counters, if the PowerPC has slept for a second though it was rung for. If its thread dies, the run ends and says so. Both were
+  tried with a fault put in. A stop that the core cannot go on from does not exist: `System::run` has no such event.
+- **`--ppc-jitter SEED`** delays one in four of the wake-ups and sleeps of either side by up to 200 µs.
+
+**What ran** (Apple M3 Pro):
+
+| | |
+|---|---|
+| PPCProbe | 45 runs, and 60 with jitter, seeds 0 to 59: all pass |
+| The 16 WarpOS programs | 14 runs, 9 of them with jitter and native code, 2 with jitter and the interpreter: the same 28 files as at `fixed` |
+| AThrust's title, which the PowerPC draws into `rtgboard`'s memory | the same picture as at `fixed` |
+| switchprobe | to its end, 2.4 million interrupts each way, none lost; with jitter too |
+| Restarts of the Amiga with PPCProbe in each | 89 and, with jitter, 84: all pass |
+| `fixed`, where nothing should change | 599,100,571 PowerPC instructions, as before |
+
+**The gate**, each limit as in the table above:
+
+| | Turns | Thread | |
+|---|---|---|---|
+| `RunPPC` that does nothing, best | 20.0 µs | 16.5 µs | passed (54 µs) |
+| `Run68K` that does nothing, best | 19.5 µs | 20.1 µs | |
+| bzip2 of 9.9 MB by the 68k alone, best | 2.05 s | 2.03 s | |
+| bzip2 of 7.2 MB by the PowerPC alone, best | 2.22 s | 2.04 s | |
+| Both at once, the PowerPC program's 68k half at priority 1, median of 14 and 17 | 4.46 s | 2.22 s | **0.50**: passed (0.7) |
+| Both at once, all at priority 0, best of 3 | 4.38 s | 3.38 s | **0.77** |
+| The 68k's fill of `rtgboard`'s memory, without the thread, cycles | | | 34% fewer than before |
+| Its copy there | | | 25% fewer |
+
+- **0.77 is AmigaOS's time slices, not the host.** The 68k's program is as fast as alone there (2.10 s), and the PowerPC's is slower, as each of its reads and writes of a file is a call of the 68k's half of the program, and
+  that waits until exec takes the processor from the 68k's bzip2. Nothing but the priority is different in the two rows. The same has to happen on a PiStorm (reasoned).
+- **The 68k's drawing got faster** for a reason that has nothing to do with the thread. After each write that is not to RAM the runner compared where all boards are, to see whether the direct map has to
+  change. It does not do so for `rtgboard`'s window any more. Before that, this step cost the fill 3.4% and the copy 5.7%.
 
 ## 8. Risks
 

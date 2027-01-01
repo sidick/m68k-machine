@@ -1,5 +1,5 @@
 //! What the 68k's side of the machine and a PowerPC on a host processor of its own say to each other
-//! (`docs/smp-plan.md` sections 5.5, 5.6 and 7.2). **Nothing in the machine uses it yet**: the two take turns.
+//! (`docs/smp-plan.md` sections 5.5, 5.6 and 7.2). Where they take turns on one thread it is not used.
 //!
 //! The 68k's thread has the machine, [`crate::MachineBus`] and all. The PowerPC has the RAM and its own ROM, and asks for
 //! the rest. So there are two ends, [`Main`] and [`Second`], and they are not alike: only the first may have the other stand still.
@@ -152,7 +152,12 @@ impl<H: Host> Link<H> {
             link,
             starting: false,
         };
-        (Main(link), second)
+        (Main { link, holds: 0 }, second)
+    }
+
+    /// The PowerPC has to go away, as when [`Main`] is dropped, for who runs its thread and is to wait for that to end.
+    pub fn shut(&self) {
+        self.tell_second(HOLD | ASKED | ANSWERED | RESET, SHUT);
     }
 
     /// What [`bits`] are set, for a report.
@@ -190,69 +195,89 @@ impl<H: Host> Link<H> {
 
 /// The end of the 68k's thread. When it is dropped the PowerPC has to go away, whatever it waits for, also if that is
 /// because the 68k's thread panics. Whoever runs the PowerPC then waits for its thread to end.
-pub struct Main<'l, H: Host>(&'l Link<H>);
+pub struct Main<'l, H: Host> {
+    link: &'l Link<H>,
+    /// How many [`Main::hold`] are without their [`Main::go_on`].
+    holds: u32,
+}
 
 impl<H: Host> Drop for Main<'_, H> {
     fn drop(&mut self) {
-        self.0.tell_second(HOLD | ASKED | ANSWERED | RESET, SHUT);
+        self.link.shut();
     }
 }
 
-impl<H: Host> Main<'_, H> {
+impl<'l, H: Host> Main<'l, H> {
+    /// For [`Link::shut`] and [`Link::state`], once this end is the machine's.
+    pub fn link(&self) -> &'l Link<H> {
+        self.link
+    }
+
     /// Interrupts the PowerPC.
     pub fn ring(&mut self) {
         H::fence();
-        self.0.tell_second(0, TO_PPC);
+        self.link.tell_second(0, TO_PPC);
         H::fence();
     }
 
     /// Whether the PowerPC's ring is there.
     pub fn rung(&self) -> bool {
-        let rung = self.0.state.load() & TO_68K != 0;
+        let rung = self.link.state.load() & TO_68K != 0;
         H::fence();
         rung
     }
 
     /// The 68k has seen the ring.
     pub fn ring_seen(&mut self) {
-        self.0.change(TO_68K, 0);
+        self.link.change(TO_68K, 0);
     }
 
     /// The 68k has written `len` bytes at `address` in the shared RAM, which the PowerPC may wait for.
     pub fn wrote(&mut self, address: u32, len: u32) {
         // Either this sees that the PowerPC watches, or the PowerPC, which looks after it has said so, sees the write.
         H::fence();
-        if self.0.state.load() & WATCHING == 0 {
+        if self.link.state.load() & WATCHING == 0 {
             return;
         }
-        let word = self.0.watched.load();
+        let word = self.link.watched.load();
         if address & !3 <= word && word <= address + (len - 1) {
-            self.0.second.wake();
+            self.link.second.wake();
         }
     }
 
-    /// Does what the PowerPC asks for, if it does, with `f`, whose result is what was read. Whether there was something.
-    pub fn serve(&mut self, f: impl FnOnce(Request) -> u32) -> bool {
-        if self.0.state.load() & ASKED == 0 {
-            return false;
+    /// What the PowerPC asks for, if it does. It waits for [`Main::answer`].
+    pub fn asked(&self) -> Option<Request> {
+        if self.link.state.load() & ASKED == 0 {
+            return None;
         }
-        let [address, size, value] = &self.0.request;
+        let [address, size, value] = &self.link.request;
         let (size, value) = (size.load(), value.load());
-        let request = Request {
+        Some(Request {
             address: address.load(),
             size: size & !WRITE,
             write: (size & WRITE != 0).then_some(value),
-        };
-        let answer = f(request);
-        self.0.request[2].store(answer);
-        self.0.tell_second(ASKED, ANSWERED);
-        true
+        })
+    }
+
+    /// What [`Main::asked`] gave is done, and this is what was read.
+    pub fn answer(&mut self, value: u32) {
+        self.link.request[2].store(value);
+        self.link.tell_second(ASKED, ANSWERED);
+    }
+
+    /// Both, with `f` between them. Whether there was something.
+    pub fn serve(&mut self, f: impl FnOnce(Request) -> u32) -> bool {
+        let asked = self.asked();
+        if let Some(request) = asked {
+            self.answer(f(request));
+        }
+        asked.is_some()
     }
 
     fn wait(&mut self, until: Option<u64>, done: impl Fn(u32) -> bool) {
         let mut late = false;
-        while !late && !done(self.0.state.load()) {
-            late = self.0.main.sleep(until);
+        while !late && !done(self.link.state.load()) {
+            late = self.link.main.sleep(until);
         }
     }
 
@@ -264,32 +289,76 @@ impl<H: Host> Main<'_, H> {
     }
 
     /// Returns when the PowerPC stands still, which it does until [`Main::go_on`]. It may have a request: that can wait, or be served meanwhile.
+    /// Calls may be nested.
     pub fn hold(&mut self) {
-        self.0.change(0, HOLD);
+        self.holds += 1;
+        self.link.change(0, HOLD);
         self.wait(None, |s| s & (STILL | DEAD) != 0);
     }
 
     pub fn go_on(&mut self) {
-        self.0.tell_second(HOLD, 0);
+        self.holds = self.holds.saturating_sub(1);
+        if self.holds == 0 {
+            self.link.tell_second(HOLD, 0);
+        }
     }
 
     /// Returns when the PowerPC is as after a reset, and waits. A request that it had is forgotten, and so are all rings.
     pub fn reset(&mut self) {
-        self.0
+        self.holds = 0;
+        self.link
             .tell_second(HOLD | ASKED | ANSWERED | RESET_SEEN, RESET);
         self.wait(None, |s| s & (RESET_SEEN | DEAD) != 0);
-        self.0.change(TO_PPC | TO_68K, 0);
+        self.link.change(TO_PPC | TO_68K, 0);
     }
 
     /// The machine is as after a reset too, so the PowerPC may start.
     pub fn let_go(&mut self) {
-        self.0.tell_second(RESET | RESET_SEEN, 0);
+        self.link.tell_second(RESET | RESET_SEEN, 0);
     }
 
     /// Whether the PowerPC is gone. It has not been told to, or this end would not be there.
     pub fn is_dead(&self) -> bool {
-        self.0.state.load() & DEAD != 0
+        self.link.state.load() & DEAD != 0
     }
+}
+
+/// [`Main`] of any [`Host`], for the machine, which does not know how its host sleeps. It says what each of these does.
+pub trait Other {
+    fn ring(&mut self);
+    fn rung(&self) -> bool;
+    fn ring_seen(&mut self);
+    fn wrote(&mut self, address: u32, len: u32);
+    fn asked(&self) -> Option<Request>;
+    fn answer(&mut self, value: u32);
+    fn sleep(&mut self, until: Option<u64>, ring: bool);
+    fn hold(&mut self);
+    fn go_on(&mut self);
+    fn reset(&mut self);
+    fn let_go(&mut self);
+}
+
+macro_rules! other {
+    ($($name:ident(&$($m:ident)?$(, $arg:ident: $t:ty)*) $(-> $r:ty)?;)*) => {
+        impl<H: Host> Other for Main<'_, H> {
+            $(fn $name(&$($m)? self $(, $arg: $t)*) $(-> $r)? {
+                Main::$name(self $(, $arg)*)
+            })*
+        }
+    };
+}
+other! {
+    ring(&mut);
+    rung(&) -> bool;
+    ring_seen(&mut);
+    wrote(&mut, address: u32, len: u32);
+    asked(&) -> Option<Request>;
+    answer(&mut, value: u32);
+    sleep(&mut, until: Option<u64>, ring: bool);
+    hold(&mut);
+    go_on(&mut);
+    reset(&mut);
+    let_go(&mut);
 }
 
 /// The PowerPC's end. When it is dropped the other one knows, so a thread that panics does not leave the 68k's waiting.
@@ -579,7 +648,7 @@ mod tests {
                     if n == 5 {
                         main.hold();
                         thread::sleep(Duration::from_micros(10));
-                        assert_ne!(main.0.state() & STILL, 0);
+                        assert_ne!(main.link.state() & STILL, 0);
                         main.go_on();
                     }
                     main.sleep(None, false);

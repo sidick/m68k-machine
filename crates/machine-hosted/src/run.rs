@@ -115,6 +115,7 @@ use crate::cpu::{GuestCpu, GuestExit, HookControl, HookCpu, M68kRsCore};
 use crate::hd_image::FileBlockDevice;
 use crate::input_script::InputScript;
 use crate::ppc::{PpcCpu, Turn};
+use crate::ppc_thread::Beside;
 use crate::rom_image;
 use crate::serial_script::SerialScript;
 use crate::serial_tcp::SerialTcpBridge;
@@ -1254,6 +1255,8 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         machine_bus
     };
     let mut second = None;
+    let ppc_thread = args.ppc_thread == crate::cli::PpcThreadSwitch::On;
+    let cpu_max = args.cpu_speed == CpuSpeed::Max;
     let machine_bus = match &args.ppc_rom {
         Some(_) if args.core() != CpuCoreKind::Vp || args.cpu_speed == CpuSpeed::Cycle => {
             let reason = "--ppc-rom needs --cpu-core vp, and --cpu-speed max or fixed";
@@ -1262,10 +1265,19 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         Some(_) if args.ppc_turns.is_some() && args.cpu_speed != CpuSpeed::Fixed => {
             return setup_error(console, "--ppc-turns needs --cpu-speed fixed".into());
         }
+        Some(_) if ppc_thread && (!cpu_max || !direct_map_enabled) => {
+            let reason = "--ppc-thread on needs --cpu-speed max, and the direct map";
+            return setup_error(console, reason.into());
+        }
+        Some(_) if args.ppc_jitter.is_some() && !ppc_thread => {
+            return setup_error(console, "--ppc-jitter needs --ppc-thread on".into());
+        }
         Some(path) => match crate::ppc::load(path) {
             Ok(side) => {
                 console.diag(&format!("ppc: beside the 68k, ROM {}", path.display()));
-                second = Some(PpcCpu::new(args.ppc_turns));
+                if !ppc_thread {
+                    second = Some(PpcCpu::new(args.ppc_turns));
+                }
                 machine_bus.with_ppc(side)
             }
             Err(e) => return setup_error(console, e),
@@ -1463,6 +1475,7 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
         direct_map,
         recorder,
         player,
+        None, // `run_guest_max` starts the PowerPC's thread.
     );
 
     // `--cpu-backend batch` needs `--cpu-speed max`: cycle mode's
@@ -1555,13 +1568,10 @@ pub fn run(args: &Args, console: &mut Console) -> Report {
     };
 
     if let Some(ppc) = &mut second {
-        use crate::cli::PpcJitSwitch;
-        // Without the direct map native code would have to ask for every access, as for the 68k below.
-        let wanted = args.ppc_jit == PpcJitSwitch::On
-            || args.ppc_jit == PpcJitSwitch::Auto && bus.5.is_some();
+        let wanted = ppc_native(args, &bus);
         let started = if wanted { ppc.start_jit() } else { Ok(()) };
         if let Err(reason) = started {
-            if args.ppc_jit == PpcJitSwitch::On {
+            if args.ppc_jit == crate::cli::PpcJitSwitch::On {
                 return setup_error(console, format!("--ppc-jit on: {reason}"));
             }
             console.diag(&format!("ppc: no native code: {reason}"));
@@ -2172,11 +2182,17 @@ fn run_guest<C: GuestCpu>(
 }
 
 /// The clock `--cpu-speed max` runs on: nanoseconds since it was first asked.
-fn host_nanos() -> u64 {
+pub fn host_nanos() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 const HOST_HZ: u64 = 1_000_000_000;
+
+/// Whether the PowerPC is to have native code. Without the direct map that would have to ask for every access, as the 68k's.
+fn ppc_native(args: &Args, bus: &Bus) -> bool {
+    use crate::cli::PpcJitSwitch;
+    args.ppc_jit == PpcJitSwitch::On || args.ppc_jit == PpcJitSwitch::Auto && bus.5.is_some()
+}
 
 /// The machine and the clock [`run_guest_max`] gave its bus.
 fn max_mode_parts<'b, 'a>(bus: &'b mut Bus<'a>) -> (&'b mut MachineBus<'a>, &'b mut Pace) {
@@ -2263,6 +2279,24 @@ fn run_guest_max<C: GuestCpu>(
     bus.3 = Some(Pace::new(host_nanos, HOST_HZ));
     bus.0.time_by_host(host_nanos, HOST_HZ);
 
+    let mut beside = None;
+    if args.ppc_thread == crate::cli::PpcThreadSwitch::On && bus.0.has_ppc() {
+        let jitter = args.ppc_jitter.map_or(0, |seed| seed.wrapping_mul(2) | 1);
+        match Beside::start(bus, ppc_native(args, bus), jitter) {
+            Err(reason) => return setup_error(console, format!("--ppc-thread on: {reason}")),
+            Ok((_, Some(reason))) if args.ppc_jit == crate::cli::PpcJitSwitch::On => {
+                return setup_error(console, format!("--ppc-jit on: {reason}"));
+            }
+            Ok((started, without)) => {
+                console.diag("ppc: on a thread of its own");
+                if let Some(reason) = without {
+                    console.diag(&format!("ppc: no native code: {reason}"));
+                }
+                beside = Some(started);
+            }
+        }
+    }
+
     let outcome = 'outer: loop {
         let mut hook_wedge: Option<String> = None;
         let mut hook_limit: Option<&'static str> = None;
@@ -2297,6 +2331,13 @@ fn run_guest_max<C: GuestCpu>(
         let mut rang = false;
         if let Some(ppc) = second.as_deref_mut() {
             rang = ppc.turn(bus, console) == Turn::Rang;
+        }
+        if let Some(beside) = &mut beside {
+            rang = beside.attend(bus, console);
+            beside.watch(console, cpu.pc());
+            if beside.is_dead() {
+                break 'outer Outcome::Wedged("the PowerPC's thread has ended".into());
+            }
         }
         drain_serial(bus, console, serial_tcp);
 
@@ -2443,7 +2484,16 @@ fn run_guest_max<C: GuestCpu>(
                 }
                 let slice = wait.min(MAX_MODE_STOP_SLEEP_SLICE);
                 let sleep_started = Instant::now();
-                std::thread::sleep(slice);
+                match &mut beside {
+                    None => std::thread::sleep(slice),
+                    Some(beside) => {
+                        if beside.attend(bus, console) || beside.is_dead() {
+                            break;
+                        }
+                        beside.sleep(bus, host_nanos() + slice.as_nanos() as u64);
+                        beside.watch(console, cpu.pc());
+                    }
+                }
                 // Measured elapsed time, not the nominal `slice` requested:
                 // `std::thread::sleep` routinely overshoots its request (OS
                 // scheduler granularity), and crediting the request instead
@@ -2490,6 +2540,10 @@ fn run_guest_max<C: GuestCpu>(
             continue 'outer;
         }
     };
+    // Before anybody looks at the memory that it has left.
+    if let Some(beside) = beside {
+        console.diag(&beside.end());
+    }
 
     Report {
         outcome,
@@ -3331,7 +3385,9 @@ fn max_chunk_boundary<C: GuestCpu>(
         *screenshot_last_frame = Some(frames);
         guest_frames.set(frames);
         if let Some(job) = screenshot_job.as_mut() {
+            bus.hold_ppc(true);
             job.maybe_capture(frames, args.max_frames, &mut bus.0, console);
+            bus.hold_ppc(false);
         }
     }
 
