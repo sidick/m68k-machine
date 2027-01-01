@@ -125,7 +125,7 @@ The plan for it is `smp-plan.md` (proposed 2027-01-01), which has measured much 
 - RAM has to be reached by raw or atomic accesses, from both processors and from devices, without slowing the 68k. One
   more comparison per access has cost 26% on copies before.
 - Hosts reorder memory accesses, ARM far more than x86, so the fences in section 3 have to be real on both.
-- `TAS`, `CAS` and `CAS2`, and `lwarx`/`stwcx.`, have to be atomic on the host. (`TAS` and `CAS` are since 2027-01-01: `smp-plan.md` section 7.1.)
+- `TAS`, `CAS` and `CAS2`, and `lwarx`/`stwcx.`, have to be atomic on the host. (They are since 2027-01-01: `smp-plan.md` sections 7.1 and 7.3.)
 - Code that one processor writes for the other has to reach the other's cache of decoded blocks. The library's cache
   functions are the place where programs say so.
 
@@ -150,6 +150,7 @@ machine-hosted --rom A1200.rom --hostblk workbench.hdf --fast-ram-mb 128 --dtboa
 - **Turns, on one thread** (`machine-hosted`'s `ppc.rs`). The PowerPC has one of up to 20 µs after each chunk of the 68k's, at
   once if the 68k rings, and all the time in which the 68k sleeps. Its own ends when it rings. With
   `--cpu-speed fixed` it runs as many instructions in a raster line as the 68k, by device time, and each run is the same. `--ppc-turns SEED` gives it a random number there, the same ones for the same seed.
+- **Or at the same time**: `--ppc-thread on` gives the PowerPC a thread of its own, at `--cpu-speed max`. What that took, and what it gains, is in `smp-plan.md` section 7.3.
 - **A ring waits for the start.** After the 68k's half has given the PowerPC its start-up record, a helper task of its ends, and that rings
   the PowerPC. If the ring comes before the PowerPC has begun, it is taken in the few instructions between the PowerPC's allowing interrupts and
   its reply, the reply is never sent, and the 68k's half waits for it for good (`RunPPC` works all the same). Processors that run together are
@@ -223,8 +224,8 @@ AThrust asks for 320 by 200 to 256 and no more, which our board did not offer. I
    decrementer, the registers of section 3.
 3. ~~Start Emu68's library in the hosted runner with both processors **taking turns on one thread**~~: done (section 5). That is repeatable,
    so it is where bugs are found, and it stays as the mode for tests.
-4. Show with a small stress test that the design for shared RAM holds, on x86 and ARM. Then give the PowerPC its
-   own thread. Planned, with steps of its own: `smp-plan.md`.
+4. ~~Show with a small stress test that the design for shared RAM holds, on x86 and ARM. Then give the PowerPC its
+   own thread~~: done in the hosted runner, on request (`--ppc-thread on`). `smp-plan.md` has the steps that follow.
 5. Start the second processor on the boards.
 6. ~~Speed: decoded blocks~~: done with step 2. A JIT: done, hosted and on by default (`jit-plan.md` step 6).
 

@@ -2,12 +2,14 @@
 //! (`docs/powerpc-library-notes.md` section 3).
 //!
 //! The processor is not here: whoever runs the machine runs it too, and hands the interrupts
-//! over. Both processors have the same memory. Beside it there is the PowerPC's ROM, a
+//! over, in turns on one thread, or through [`crate::link`] if the PowerPC has a thread of its own
+//! ([`PpcSide::runs_by_itself`]). Both processors have the same memory. Beside it there is the PowerPC's ROM, a
 //! little RAM below that, and a doorbell in each direction.
 //!
 //! These addresses are the library's own, written into both of its halves. AUTOCONFIG has no
 //! say in them, and places nothing that high.
 
+use crate::link::Other;
 use crate::ram::{Page, Ram, Region, PAGE_SIZE};
 
 /// Where the RAM is in which the two halves find each other. The PowerPC's boot stack is in it too.
@@ -40,8 +42,10 @@ pub const EMU68_VERSION: [u32; 3] = [26, 0, 0];
 pub struct PpcSide<'a> {
     shared: Ram<'a, [u8]>,
     rom: &'a [u8],
+    /// The PowerPC, if it runs by itself. The five after this are for turns.
+    other: Option<&'a mut dyn Other>,
     to_ppc: bool,
-    pub(crate) to_68k: bool,
+    to_68k: bool,
     restart: bool,
     /// The word that the PowerPC waits for, and whether the 68k has written there since.
     watched: Option<u32>,
@@ -62,6 +66,7 @@ impl<'a> PpcSide<'a> {
         fits.then_some(PpcSide {
             shared: Ram::new(shared),
             rom,
+            other: None,
             to_ppc: false,
             to_68k: false,
             restart: true,
@@ -73,9 +78,29 @@ impl<'a> PpcSide<'a> {
         })
     }
 
+    /// The PowerPC runs by itself from now on, and `other` is how to reach it.
+    pub fn runs_by_itself(&mut self, other: &'a mut dyn Other) {
+        self.other = Some(other);
+    }
+
+    /// The PowerPC that runs by itself.
+    pub fn other(&mut self) -> Option<&mut (dyn Other + 'a)> {
+        self.other.as_deref_mut()
+    }
+
+    /// The Amiga is about to be reset. A PowerPC that runs by itself has to let go of everything first.
+    pub(crate) fn before_reset(&mut self) {
+        if let Some(other) = &mut self.other {
+            other.reset();
+        }
+    }
+
     /// The Amiga was reset. The PowerPC starts again too, and no interrupt from before is
     /// left. The RAM stays as it is.
     pub fn reset(&mut self) {
+        if let Some(other) = &mut self.other {
+            other.let_go();
+        }
         self.to_ppc = false;
         self.to_68k = false;
         self.restart = true;
@@ -106,8 +131,12 @@ impl<'a> PpcSide<'a> {
         Some(self.note_write(address, N as u32))
     }
 
-    /// The 68k writes `len` bytes there. Whether the PowerPC has waited for this.
+    /// The 68k writes `len` bytes there. Whether the PowerPC has waited for this, and is to have its turn.
     pub(crate) fn note_write(&mut self, address: u32, len: u32) -> bool {
+        if let Some(other) = &mut self.other {
+            other.wrote(address, len);
+            return false;
+        }
         let seen = (self.watched).is_some_and(|w| address & !3 <= w && w <= address + (len - 1));
         self.written |= seen;
         seen
@@ -121,6 +150,12 @@ impl<'a> PpcSide<'a> {
             memory: region.page(offset)?,
             writable: address < ROM_BASE,
         })
+    }
+
+    /// The RAM, [`SHARED_BYTES`], and the ROM, for a PowerPC that runs by itself. They are there as long as the machine.
+    pub fn memory(&self) -> (core::ptr::NonNull<u8>, &'a [u8]) {
+        let ram = self.shared.region().page(0);
+        (ram.expect("more than a page"), self.rom)
     }
 
     /// The PowerPC waits for this word to change, or for none. Where both processors run together it sees that at once. So a
@@ -152,15 +187,34 @@ impl<'a> PpcSide<'a> {
 
     /// The 68k reads [`DOORBELL`].
     pub(crate) fn doorbell(&self) -> u32 {
-        if self.to_68k {
+        if self.rung() {
             FROM_PPC
         } else {
             0
         }
     }
 
-    /// The 68k writes it. Whether it rings.
+    /// Whether the PowerPC has asked for an interrupt that the 68k has not seen yet.
+    pub(crate) fn rung(&self) -> bool {
+        self.other.as_ref().map_or(self.to_68k, |o| o.rung())
+    }
+
+    /// The PowerPC, in its turn, asks for an interrupt.
+    pub(crate) fn ring_68k(&mut self) {
+        self.to_68k = true;
+    }
+
+    /// The 68k writes it. Whether it rings, and the PowerPC is to have its turn.
     pub(crate) fn write_doorbell(&mut self, value: u32) -> bool {
+        if let Some(other) = &mut self.other {
+            if value & FROM_PPC != 0 {
+                other.ring_seen();
+            }
+            if value & RING_PPC != 0 {
+                other.ring();
+            }
+            return false;
+        }
         if value & FROM_PPC != 0 {
             self.to_68k = false;
         }

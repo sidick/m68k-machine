@@ -1190,6 +1190,11 @@ impl<'a> MachineBus<'a> {
         self.timer.by_host(now, hz, count);
     }
 
+    /// The clock of [`Self::time`] since [`Self::time_by_host`], for another thread to read.
+    pub fn host_clock(&self) -> Option<timer::HostClock> {
+        self.timer.host_clock()
+    }
+
     /// How long the machine has been running, at [`timer::HZ`]: the count of [`timer`].
     pub fn time(&self) -> u64 {
         self.timer
@@ -1213,9 +1218,24 @@ impl<'a> MachineBus<'a> {
     /// The PowerPC asks for an interrupt of the 68k.
     pub fn ppc_rings(&mut self) {
         if let Some(ppc) = &mut self.ppc {
-            ppc.to_68k = true;
+            ppc.ring_68k();
             self.chipset.raise_int(chipset::intbit::PORTS);
         }
+    }
+
+    /// A PowerPC that runs by itself may have asked for an interrupt: then the 68k gets it. Whether it does now, and had not before.
+    /// To be called where the CPU looks for interrupts.
+    pub fn look_for_ring(&mut self) -> bool {
+        let new = !self.ports_pending() && self.ppc.as_ref().is_some_and(|p| p.rung());
+        if new {
+            self.chipset.raise_int(chipset::intbit::PORTS);
+        }
+        new
+    }
+
+    /// Whether the interrupt that the PowerPC's ring makes is pending, by that or anything else.
+    pub fn ports_pending(&self) -> bool {
+        self.chipset.intreq & (1 << chipset::intbit::PORTS) != 0
     }
 
     /// A `MOVEC` from a register that is the machine's and not the CPU's, or `None` if there is
@@ -1528,6 +1548,9 @@ impl<'a> MachineBus<'a> {
     /// as `docs/warm-reset.md` lists. RAM keeps its contents, though fast RAM has no
     /// address until AUTOCONFIG gives it one, and low memory is behind the ROM overlay.
     pub fn reset_devices(&mut self) {
+        if let Some(ppc) = &mut self.ppc {
+            ppc.before_reset();
+        }
         // The time until now happened to the devices as they were.
         self.flush();
         // First what writes to RAM, while it can still be told where that is.
@@ -1558,9 +1581,6 @@ impl<'a> MachineBus<'a> {
         if let Some(card) = &mut self.clock {
             card.reset();
         }
-        if let Some(ppc) = &mut self.ppc {
-            ppc.reset();
-        }
         self.autoconfig.reset();
         self.refresh_windows();
 
@@ -1573,6 +1593,10 @@ impl<'a> MachineBus<'a> {
         // A ROM can have a RESET of its own, and must not be restarted for ever.
         self.reset_by_cpu = !self.restarted;
         self.recompute_next_event();
+        // Last, as a PowerPC that runs by itself is off with this.
+        if let Some(ppc) = &mut self.ppc {
+            ppc.reset();
+        }
         // No `boundary_request`: the CPU has the next instruction already, and must run
         // it before it looks for more (`docs/warm-reset.md`).
     }
@@ -1889,7 +1913,7 @@ impl<'a> MachineBus<'a> {
                 self.chipset.raise_int(chipset::intbit::PORTS);
             }
         }
-        if self.ppc.as_ref().is_some_and(|p| p.to_68k) {
+        if self.ppc.as_ref().is_some_and(|p| p.rung()) {
             self.chipset.raise_int(chipset::intbit::PORTS);
         }
         // A message that came while the guest served another one.
@@ -2133,11 +2157,18 @@ impl<'a> MachineBus<'a> {
     fn rtg_vram<const N: usize>(&self, address: u32) -> Option<[u8; N]> {
         let (base, len) = self.rtg_window?;
         let offset = address.checked_sub(base).filter(|&o| o < len)?;
-        self.rtg.as_ref()?.vram_at(offset, N)?.try_into().ok()
+        self.rtg.as_ref()?.vram_at(offset)
+    }
+
+    /// Whether the RTG board has that address: its memory or its registers. Nothing there moves a board.
+    #[inline]
+    pub fn in_rtgboard(&self, address: u32) -> bool {
+        self.rtg_window
+            .is_some_and(|(base, len)| address.wrapping_sub(base) < len)
     }
 
     /// The same for a write. Whether it is done.
-    fn write_rtg_vram(&mut self, address: u32, bytes: &[u8]) -> bool {
+    fn write_rtg_vram<const N: usize>(&mut self, address: u32, bytes: [u8; N]) -> bool {
         let Some((base, len)) = self.rtg_window else {
             return false;
         };
@@ -2639,7 +2670,7 @@ impl<'a> MachineBus<'a> {
             let _ = self.ram.chip_ram.region_mut().write(offset, [value]);
             return;
         }
-        if self.write_rtg_vram(address, &[value]) {
+        if self.write_rtg_vram(address, [value]) {
             return;
         }
 
@@ -2792,7 +2823,7 @@ impl<'a> MachineBus<'a> {
                 return;
             }
         }
-        if self.write_rtg_vram(address, &value.to_be_bytes()) {
+        if self.write_rtg_vram(address, value.to_be_bytes()) {
             return;
         }
         // `pcibridge`'s BAR aperture, before the byte-decomposition
@@ -2835,7 +2866,7 @@ impl<'a> MachineBus<'a> {
                 return;
             }
         }
-        if self.write_rtg_vram(address, &value.to_be_bytes()) {
+        if self.write_rtg_vram(address, value.to_be_bytes()) {
             return;
         }
         // Same sized-aperture path as `write_word`, one width-4 backend

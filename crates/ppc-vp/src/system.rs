@@ -73,7 +73,7 @@ const NO_EXTERNAL_CONTROL: u32 = 0x0010_0000;
 const WAIT: u32 = 0x7C00_007C;
 const WAITRSV: u32 = 0x7C20_007C;
 /// `b .`: also a way to wait for an interrupt.
-const BRANCH_TO_ITSELF: u32 = 0x4800_0000;
+pub const BRANCH_TO_ITSELF: u32 = 0x4800_0000;
 
 /// `HID0[ICFI]`: drops what the instruction cache has.
 const HID0_ICFI: u32 = 0x800;

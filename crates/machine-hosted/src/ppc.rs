@@ -3,7 +3,7 @@
 //!
 //! The two take turns on one thread. The PowerPC gets one after each chunk of the 68k's, at once
 //! when the 68k rings for it, and all the time there is while the 68k sleeps. Its own ends
-//! when it rings back. So no access of one falls into the middle of one of the other's, and
+//! when it rings back. (Or it has a thread of its own: `ppc_thread.rs`.) So no access of one falls into the middle of one of the other's, and
 //! neither the RAM nor the reservations of `lwarx` need more than one processor does.
 
 use std::time::{Duration, Instant};
@@ -30,17 +30,17 @@ const TURN: Duration = Duration::from_micros(20);
 /// Room for what the library says in one turn of either processor.
 const LOG: usize = 4096;
 /// Instructions between two looks at the clock.
-const SLICE: u64 = 2048;
+pub const SLICE: u64 = 2048;
 /// After the 68k's write to the word that the PowerPC waits for, its rings are kept back until the PowerPC waits again, or for so many
 /// instructions. In `powerpc.library` that write is the start of the PowerPC's kernel, which takes some 7,500 up to its first wait. The 68k
 /// rings some microseconds after it, and a ring in the middle of the start gets the PowerPC out of it, for good.
 /// (`machine_core::link` has the same rule for a PowerPC on a thread of its own.)
-const START: u64 = 100_000;
+pub const START: u64 = 100_000;
 /// The most instructions of a turn whose length is random, a power of two.
 const LONGEST: u32 = 12;
 
 /// The RAM and the ROM, for as long as the machine is there.
-pub fn load(path: &std::path::Path) -> Result<PpcSide<'static>, String> {
+pub fn load<'a>(path: &std::path::Path) -> Result<PpcSide<'a>, String> {
     let rom = std::fs::read(path).map_err(|e| format!("--ppc-rom {}: {e}", path.display()))?;
     let size = rom.len();
     let (shared, log) = (vec![0; SHARED_BYTES].leak(), vec![0; LOG].leak());
@@ -59,6 +59,81 @@ pub enum Turn {
     Asleep(u64),
 }
 
+/// What either half of the library has said, and the line is not complete.
+#[derive(Default)]
+pub struct Said(Vec<u8>);
+
+impl Said {
+    /// Shows the lines that are.
+    pub fn show(&mut self, bus: &mut Bus, console: &mut Console) {
+        let Some(side) = bus.0.ppc() else { return };
+        let line = &mut self.0;
+        side.take_log(|text, lost| {
+            line.extend_from_slice(text);
+            if lost {
+                line.extend_from_slice(b"[some is lost]\n");
+            }
+        });
+        while let Some(end) = line.iter().position(|&b| b == b'\n') {
+            let text: Vec<u8> = line.drain(..=end).collect();
+            console.diag(&format!("ppc: {}", text[..end].escape_ascii()));
+        }
+    }
+}
+
+/// The processor as it is after power-on, with its storage.
+pub fn new_system() -> System<'static> {
+    let cache = BlockCache::new(
+        vec![BlockSlot::EMPTY; SLOTS].leak(),
+        vec![IrInstr::EMPTY; OPS].leak(),
+    );
+    let mut system = System::new(cache, 0);
+    system.ppc.state.pvr = VERSION;
+    system.frequency = machine_core::timer::HZ as u32;
+    // What is at the low ones is the 68k's memory.
+    system.high_vectors = true;
+    system
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub fn start_jit(_: &mut System<'static>) -> Result<(), &'static str> {
+    Err("it needs an aarch64 or x86-64 host")
+}
+
+/// Native code from here on, on the thread that this is called on.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub fn start_jit(system: &mut System<'static>) -> Result<(), &'static str> {
+    use ppc_vp::jit::{Jit, JitTables};
+    // Leaked like the rest of its storage.
+    let memory = vp_jit::hosted::HostedCode::new(CODE_BYTES)
+        .ok_or("this system gives no memory to run code from")?;
+    let tables = JitTables::new(Box::leak(Box::new_uninit()));
+    let jit = Jit::new(Box::leak(Box::new(memory)), tables)
+        .ok_or("too little memory to run code from")?;
+    system.ppc.jit = Some(jit);
+    Ok(())
+}
+
+pub fn report(system: &System, instructions: u64, in_and_out: [u64; 2]) -> String {
+    let cache = &system.ppc.cache;
+    let line = format!(
+        "ppc: {} instructions, {} blocks decoded, {} cache flushes, {} changed without one, \
+         {} interrupts from the 68k and {} to it, PC={:#010x}",
+        instructions,
+        cache.decodes,
+        cache.flushes,
+        cache.stale,
+        in_and_out[0],
+        in_and_out[1],
+        system.ppc.state.pc,
+    );
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if let Some(jit) = &system.ppc.jit {
+        return format!("{line}\nppc jit: {:?}", jit.stats());
+    }
+    line
+}
+
 /// The PowerPC.
 pub struct PpcCpu {
     system: System<'static>,
@@ -69,7 +144,7 @@ pub struct PpcCpu {
     random: Option<u64>,
     /// Interrupts from the 68k, and to it.
     in_and_out: [u64; 2],
-    line: Vec<u8>,
+    said: Said,
 }
 
 /// The machine, as the PowerPC sees it: as the 68k does. What is not there reads as ones, and is no
@@ -149,42 +224,19 @@ impl ppc_vp::Bus for View<'_, '_> {
 impl PpcCpu {
     /// `turns`: see `--ppc-turns`.
     pub fn new(turns: Option<u64>) -> Self {
-        let cache = BlockCache::new(
-            vec![BlockSlot::EMPTY; SLOTS].leak(),
-            vec![IrInstr::EMPTY; OPS].leak(),
-        );
-        let mut system = System::new(cache, 0);
-        system.ppc.state.pvr = VERSION;
-        system.frequency = machine_core::timer::HZ as u32;
-        // What is at the low ones is the 68k's memory.
-        system.high_vectors = true;
         PpcCpu {
-            system,
+            system: new_system(),
             instructions: 0,
             starting: 0,
             random: turns,
             in_and_out: [0; 2],
-            line: Vec::new(),
+            said: Said::default(),
         }
     }
 
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    pub fn start_jit(&mut self) -> Result<(), &'static str> {
-        Err("it needs an aarch64 or x86-64 host")
-    }
-
     /// Native code from here on.
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     pub fn start_jit(&mut self) -> Result<(), &'static str> {
-        use ppc_vp::jit::{Jit, JitTables};
-        // Leaked like the rest of its storage.
-        let memory = vp_jit::hosted::HostedCode::new(CODE_BYTES)
-            .ok_or("this system gives no memory to run code from")?;
-        let tables = JitTables::new(Box::leak(Box::new_uninit()));
-        let jit = Jit::new(Box::leak(Box::new(memory)), tables)
-            .ok_or("too little memory to run code from")?;
-        self.system.ppc.jit = Some(jit);
-        Ok(())
+        start_jit(&mut self.system)
     }
 
     /// A turn of at most [`TURN`].
@@ -239,7 +291,7 @@ impl PpcCpu {
         }
         let (event, count) = self.system.run(&mut View(bus), instructions);
         self.instructions += count;
-        self.log(bus, console);
+        self.said.show(bus, console);
         if let Some(side) = bus.0.ppc() {
             side.watch(match event {
                 Event::Wait { word, .. } => word,
@@ -262,39 +314,7 @@ impl PpcCpu {
         }
     }
 
-    /// Shows what either half of the library has said.
-    fn log(&mut self, bus: &mut Bus, console: &mut Console) {
-        let Some(side) = bus.0.ppc() else { return };
-        let line = &mut self.line;
-        side.take_log(|text, lost| {
-            line.extend_from_slice(text);
-            if lost {
-                line.extend_from_slice(b"[some is lost]\n");
-            }
-        });
-        while let Some(end) = line.iter().position(|&b| b == b'\n') {
-            let text: Vec<u8> = line.drain(..=end).collect();
-            console.diag(&format!("ppc: {}", text[..end].escape_ascii()));
-        }
-    }
-
     pub fn report(&self) -> String {
-        let cache = &self.system.ppc.cache;
-        let line = format!(
-            "ppc: {} instructions, {} blocks decoded, {} cache flushes, {} changed without one, \
-             {} interrupts from the 68k and {} to it, PC={:#010x}",
-            self.instructions,
-            cache.decodes,
-            cache.flushes,
-            cache.stale,
-            self.in_and_out[0],
-            self.in_and_out[1],
-            self.system.ppc.state.pc,
-        );
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        if let Some(jit) = &self.system.ppc.jit {
-            return format!("{line}\nppc jit: {:?}", jit.stats());
-        }
-        line
+        report(&self.system, self.instructions, self.in_and_out)
     }
 }

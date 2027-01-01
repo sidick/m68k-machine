@@ -54,9 +54,10 @@
 //!
 //! This is safe under three conditions, all of which hold here:
 //!
-//! 1. **Single-threaded.** Nothing here races a direct-path read against
-//!    a `MachineBus` write on another thread; `machine-hosted`'s run
-//!    loops are single-threaded end to end.
+//! 1. **One thread has the machine and this map.** With `--ppc-thread on` a second one reads and writes the
+//!    same RAM through the reservation's view, always by volatile or atomic accesses, as (3) says
+//!    (`docs/smp-plan.md` section 5.1). It has a copy of the table (`ppc_thread.rs`), and stands still while the map
+//!    changes, and where this thread makes a reference to RAM that has to stay the same.
 //! 2. **The two views are never both live *during* a single logical
 //!    access.** A guest instruction either goes through the direct path
 //!    (this module) or through `MachineBus` (the primary view, e.g. a
@@ -143,7 +144,7 @@ use machine_core::{
 };
 
 /// Bits of a guest address that select a 64 KiB page.
-const PAGE_BITS: u32 = 16;
+pub const PAGE_BITS: u32 = 16;
 /// One page-type table entry per 64 KiB of the 32-bit guest address
 /// space: `2^32 / 2^16 = 65536`.
 pub const PAGE_COUNT: usize = 1 << (32 - PAGE_BITS);
@@ -567,9 +568,8 @@ pub struct DirectMap {
     generation: u64,
 }
 
-// SAFETY: single-threaded use only (module docs, condition 1); the raw
-// pointer is only ever dereferenced from the thread that owns the
-// `DirectMap`.
+// SAFETY: one thread has the `DirectMap` (module docs, condition 1). The PowerPC's has a copy of the pointer, and ends before this is
+// dropped.
 unsafe impl Send for DirectMap {}
 
 impl DirectMap {
@@ -921,6 +921,21 @@ impl DirectMap {
     write_impl!(write_byte, u8, 1u32);
     write_impl!(write_word, u16, 2u32);
     write_impl!(write_long, u32, 4u32);
+
+    /// The current type of each page.
+    pub fn page_types(&self) -> &[PageType; PAGE_COUNT] {
+        &self.pages
+    }
+
+    /// Where guest address 0 is in the host's memory.
+    pub fn base(&self) -> *mut u8 {
+        self.reservation.as_ptr()
+    }
+
+    /// Whether [`Self::sync`] would change anything.
+    pub fn is_stale(&self, bus: &MachineBus) -> bool {
+        Fingerprint::of(bus) != self.fingerprint
+    }
 
     /// Exposed for tests: the current type of the page containing
     /// `addr`.

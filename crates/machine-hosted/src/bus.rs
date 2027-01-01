@@ -12,6 +12,7 @@ use machine_core::MachineBus;
 
 use crate::blitter_trace::BlitterTrace;
 use crate::directmap::{DirectMap, PageType, ReadOutcome, WriteOutcome};
+use crate::ppc_thread::Shared;
 use crate::replay::{Player, Recorder};
 
 /// Bus-access region, for the `BUS_COVERAGE` diagnostic (plan step 7.2):
@@ -159,6 +160,7 @@ fn trace_serial(enabled: bool, kind: &str, address: u32, value: u16) {
 /// `bus.rs`'s access-rule code below reads the same way `.1`/`.2`/`.4`/`.5`
 /// already do (one `if let Some` per concern, not a match over a
 /// three-state enum every call site would otherwise need).
+/// `.8` is what the PowerPC's own thread has of the machine, with `--ppc-thread on` (`crate::ppc_thread`).
 pub struct Bus<'a>(
     pub MachineBus<'a>,
     pub Option<BlitterTrace>,
@@ -168,6 +170,7 @@ pub struct Bus<'a>(
     pub Option<DirectMap>,
     pub Option<Recorder>,
     pub Option<Player>,
+    pub Option<&'static Shared>,
 );
 
 impl<'a> Bus<'a> {
@@ -188,14 +191,46 @@ impl<'a> Bus<'a> {
             Some(pace) => pace.write(&mut self.0, reset),
             None => reset(&mut self.0),
         }
-        if let Some(dm) = &mut self.5 {
-            dm.sync(&self.0);
-        }
+        self.sync_map();
         if let Some(rec) = &mut self.6 {
             let _ = rec.transition_after_reset(&self.0);
         }
         if let Some(player) = &mut self.7 {
             player.moved();
+        }
+    }
+
+    /// The guest has written there, and that may have moved a board or changed the overlay. Not in the display board's window, where
+    /// a program draws pixel by pixel.
+    #[inline]
+    fn wrote_at(&mut self, address: u32) {
+        if !self.0.in_rtgboard(address) {
+            self.sync_map();
+        }
+    }
+
+    /// The direct map follows the machine's. To be called after everything that may change that.
+    #[inline]
+    fn sync_map(&mut self) {
+        let Some(map) = &mut self.5 else { return };
+        match self.8 {
+            None => map.sync(&self.0),
+            Some(shared) if map.is_stale(&self.0) => {
+                // The PowerPC's thread must not be in memory that goes away.
+                hold(&mut self.0, true);
+                map.sync(&self.0);
+                // SAFETY: it stands still.
+                unsafe { shared.set_map(map, self.0.rtgboard_base()) };
+                hold(&mut self.0, false);
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// A PowerPC on a thread of its own stands still from `true` until `false`.
+    pub fn hold_ppc(&mut self, on: bool) {
+        if self.8.is_some() {
+            hold(&mut self.0, on);
         }
     }
 
@@ -255,6 +290,16 @@ impl<'a> Bus<'a> {
     /// set, for `run.rs` to report once the guest stops.
     pub fn take_coverage(&mut self) -> Option<Coverage> {
         self.4.take()
+    }
+}
+
+#[cold]
+fn hold(bus: &mut MachineBus, on: bool) {
+    let other = bus.ppc().and_then(|side| side.other());
+    match (other, on) {
+        (Some(other), true) => other.hold(),
+        (Some(other), false) => other.go_on(),
+        (None, _) => {}
     }
 }
 
@@ -408,7 +453,8 @@ impl AddressBus for Bus<'_> {
         let Some(pace) = &mut self.3 else {
             return false;
         };
-        self.0.take_boundary_request() | pace.take_boundary_request()
+        let called = self.8.is_some_and(|shared| shared.called());
+        self.0.take_boundary_request() | pace.take_boundary_request() | called
     }
 
     fn read_byte(&mut self, address: u32) -> u8 {
@@ -495,9 +541,7 @@ impl AddressBus for Bus<'_> {
         }
         trace_serial(self.2, "Wb", address, value as u16);
         self.write_through(address, |bus| bus.write_byte(address, value));
-        if let Some(dm) = &mut self.5 {
-            dm.sync(&self.0);
-        }
+        self.wrote_at(address);
         if let Some(rec) = &mut self.6 {
             let _ = rec.maybe_transition(&self.0);
         }
@@ -525,9 +569,7 @@ impl AddressBus for Bus<'_> {
         }
         trace_serial(self.2, "W", address, value);
         self.write_through(address, |bus| bus.write_word(address, value));
-        if let Some(dm) = &mut self.5 {
-            dm.sync(&self.0);
-        }
+        self.wrote_at(address);
         if let Some(rec) = &mut self.6 {
             let _ = rec.maybe_transition(&self.0);
         }
@@ -561,9 +603,7 @@ impl AddressBus for Bus<'_> {
         trace_serial(self.2, "W", address, (value >> 16) as u16);
         trace_serial(self.2, "W", address.wrapping_add(2), value as u16);
         self.write_through(address, |bus| bus.write_long(address, value));
-        if let Some(dm) = &mut self.5 {
-            dm.sync(&self.0);
-        }
+        self.wrote_at(address);
         if let Some(rec) = &mut self.6 {
             let _ = rec.maybe_transition(&self.0);
         }
@@ -677,7 +717,7 @@ mod direct_map_differential {
         fast: &'a mut [u8],
     ) -> Bus<'a> {
         let mb = MachineBus::new(chip, rom).with_fast_ram(fast);
-        Bus(mb, None, false, None, None, None, None, None)
+        Bus(mb, None, false, None, None, None, None, None, None)
     }
 
     /// Build a direct-map `Bus` over its own shm-backed chip RAM, ROM
@@ -694,7 +734,7 @@ mod direct_map_differential {
         let mb = MachineBus::new(chip_slice, rom).with_fast_ram(fast_slice);
         let dm = DirectMap::new(chip_fd, Some(fast_fd), rom, &mb)
             .expect("direct map construction must succeed in this test environment");
-        Bus(mb, None, false, None, None, Some(dm), None, None)
+        Bus(mb, None, false, None, None, Some(dm), None, None, None)
     }
 
     /// Configure fast RAM at [`FAST_BASE`] and clear the ROM overlay on
@@ -855,7 +895,17 @@ mod direct_map_differential {
         let machine = machine.with_pcibridge(&mut memory);
         let map = ShmRegion::create(CHIP_RAM_SIZE).unwrap();
         let map = DirectMap::new(map.fd(), None, &rom, &machine).unwrap();
-        let mut bus = Bus(machine, None, false, None, None, Some(map), None, None);
+        let mut bus = Bus(
+            machine,
+            None,
+            false,
+            None,
+            None,
+            Some(map),
+            None,
+            None,
+            None,
+        );
         configure(&mut bus);
         let board = 0x5000_0000;
         AddressBus::write_byte(&mut bus, AUTOCONFIG_BASE + ec::Z3_BASEADDRESS, 0x50);

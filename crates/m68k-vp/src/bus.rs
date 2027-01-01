@@ -158,6 +158,12 @@ pub trait VpBus {
         page.cas(addr as usize % PAGE_SIZE, size, want, new)
     }
 
+    /// The core does a locked operation by reading and then writing, as the host has none for it: `CAS2`, one that is not aligned, or one in
+    /// a device. Another processor has to stand still from `true` until `false`.
+    fn stand_alone(&mut self, begin: bool) {
+        let _ = begin;
+    }
+
     /// Which memory map this is. A change takes back every page lent. The top bit is for [`crate::VpMemory`].
     fn map_generation(&self) -> u64 {
         0

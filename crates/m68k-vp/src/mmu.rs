@@ -1030,6 +1030,9 @@ impl<B: VpBus> VpBus for MmuBus<'_, B> {
         self.mmu.locked = true;
         self.mmu.set_mode();
     }
+    fn stand_alone(&mut self, begin: bool) {
+        self.bus.stand_alone(begin);
+    }
     fn set_space(&mut self, fc: Option<u8>) {
         self.mmu.space = fc;
         self.mmu.set_mode();

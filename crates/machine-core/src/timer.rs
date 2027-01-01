@@ -34,22 +34,32 @@ const RUNS: u32 = 1;
 pub struct Timer {
     /// A longword of the count as of the read of its first byte, so that the four belong together.
     read: [u8; 4],
-    host: Option<Host>,
+    host: Option<HostClock>,
 }
 
 /// The host's clock: when it was `start`, the count was `count`.
-struct Host {
+#[derive(Clone, Copy)]
+pub struct HostClock {
     now: fn() -> u64,
     hz: u64,
     start: u64,
     count: u64,
 }
 
-impl Host {
-    fn count(&self) -> u64 {
+impl HostClock {
+    /// As [`Timer::count`].
+    pub fn count(&self) -> u64 {
         let gone = (self.now)().saturating_sub(self.start);
         // In two parts, as the product of all of it would overflow within minutes.
         self.count + gone / self.hz * HZ + gone % self.hz * HZ / self.hz
+    }
+
+    /// What the host's clock says when the count gets to `count`, or a little later.
+    pub fn when(&self, count: u64) -> u64 {
+        let wait = count.saturating_sub(self.count);
+        let whole = (wait / HZ).saturating_mul(self.hz);
+        let part = (wait % HZ * self.hz).div_ceil(HZ);
+        self.start.saturating_add(whole).saturating_add(part)
     }
 }
 
@@ -57,7 +67,7 @@ impl Timer {
     /// `now` reads a counter that never goes back, and `hz` is its rate, as for
     /// [`crate::pace::Pace::new`]. The count goes on from `count`.
     pub fn by_host(&mut self, now: fn() -> u64, hz: u64, count: u64) {
-        self.host = Some(Host {
+        self.host = Some(HostClock {
             now,
             hz: hz.max(1),
             start: now(),
@@ -65,9 +75,13 @@ impl Timer {
         });
     }
 
+    pub fn host_clock(&self) -> Option<HostClock> {
+        self.host
+    }
+
     /// The count, which is `clocks` if it is not the host's.
     pub fn count(&self, clocks: u64) -> u64 {
-        self.host.as_ref().map_or(clocks, Host::count)
+        self.host.as_ref().map_or(clocks, HostClock::count)
     }
 
     /// All registers are little-endian, as on a PC. `clocks` is the count if it is not the host's.
@@ -120,6 +134,7 @@ mod tests {
         NOW.store(u64::MAX / 4, Relaxed);
         let mut t = Timer::default();
         t.by_host(|| NOW.load(Relaxed), FAST, 1000);
+        let clock = t.host_clock().unwrap();
         let mut count = || {
             let low = long(&mut t, reg::COUNT_LOW, || 0);
             u64::from(long(&mut t, reg::COUNT_HIGH, || 0)) << 32 | u64::from(low)
@@ -131,6 +146,14 @@ mod tests {
         let year = 365 * 86_400;
         NOW.fetch_add(FAST * year, Relaxed);
         assert_eq!(count(), 1000 + HZ / 2 + HZ * year);
+        // When a count will be, and not too early.
+        for ahead in [0, 1, 7, HZ - 1, HZ, 3 * HZ + 5] {
+            let at = clock.count() + ahead;
+            let when = clock.when(at);
+            let now = NOW.swap(when, Relaxed);
+            assert!((at..=at + 1).contains(&clock.count()), "{ahead}");
+            NOW.store(now, Relaxed);
+        }
         // A clock that did go back stops this one at the start, and no more.
         NOW.store(0, Relaxed);
         assert_eq!(count(), 1000);

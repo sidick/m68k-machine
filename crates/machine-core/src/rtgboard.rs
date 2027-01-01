@@ -155,7 +155,11 @@
 //! rediscovering it when the `.card` is written, the way `input.rs`'s own
 //! `IECLASS_NEWPOINTERPOS` correction was recorded before it was needed.
 
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::autoconfig::{BoardSpec, ERT_ZORROIII};
+use crate::ram::Ram;
 
 /// Reuses `hostblk`/`input`'s reserved manufacturer ID rather than
 /// minting a third placeholder — all three are the same NDK 3.2
@@ -406,7 +410,7 @@ struct AppliedMode {
 /// `rtgboard`'s register file and VRAM aperture. See the module docs for
 /// the protocol this implements and the reasoning behind it.
 pub struct RtgBoard<'a> {
-    vram: &'a mut [u8],
+    vram: Ram<'a, [u8]>,
     catalog: &'a [ModeDescriptor],
 
     mode_index: u32,
@@ -423,7 +427,43 @@ pub struct RtgBoard<'a> {
 
     /// The blocks of VRAM written since [`Self::changes_seen`], a bit each.
     changed: [u64; CHANGE_WORDS],
+    /// The same for who draws by itself: [`Self::lend`].
+    others: Option<&'a Marks>,
     looks: u32,
+}
+
+/// Which blocks of VRAM were written by a processor that runs at the same time as the machine, and does so without it. They are not in
+/// [`RtgBoard::changed`], so that the 68k's drawing costs what it did.
+pub struct Marks([AtomicU64; CHANGE_WORDS]);
+
+impl Marks {
+    pub const fn new() -> Self {
+        Marks([const { AtomicU64::new(0) }; CHANGE_WORDS])
+    }
+
+    /// `len` bytes at `at` **have been** written. Always sets the bit: to look first if it is set would lose a
+    /// pixel, if the bit is being taken. And only then, or the picture is drawn without the pixel, and no bit is left.
+    #[inline]
+    pub fn mark(&self, at: usize, len: usize) {
+        let (first, last) = (at / CHANGE_BLOCK, (at + len - 1) / CHANGE_BLOCK);
+        self.set(first);
+        if last != first {
+            self.set(last);
+        }
+    }
+
+    #[inline]
+    fn set(&self, block: usize) {
+        if let Some(word) = self.0.get(block / 64) {
+            word.fetch_or(1 << (block % 64), Ordering::Release);
+        }
+    }
+}
+
+impl Default for Marks {
+    fn default() -> Self {
+        Marks::new()
+    }
 }
 
 /// Bytes of VRAM for each bit of [`RtgBoard::changed`]: a line or two of a picture.
@@ -441,7 +481,7 @@ impl<'a> RtgBoard<'a> {
     /// board).
     pub fn new(vram: &'a mut [u8], catalog: &'a [ModeDescriptor]) -> Self {
         Self {
-            vram,
+            vram: Ram::new(vram),
             catalog,
             mode_index: 0,
             set_width: 0,
@@ -454,6 +494,7 @@ impl<'a> RtgBoard<'a> {
             palette: [0; 256],
             output: true,
             changed: [0; CHANGE_WORDS],
+            others: None,
             looks: 0,
         }
     }
@@ -495,7 +536,14 @@ impl<'a> RtgBoard<'a> {
     /// [`Self::current_decoded`]), the same shape [`crate::graffity::
     /// Graffity::vram`] offers for the emulated-silicon path.
     pub fn vram(&self) -> &[u8] {
-        self.vram
+        self.vram.whole()
+    }
+
+    /// Where VRAM is, and how much, for a processor that draws by itself and says so in `marks` after each write. It is there as long as the board.
+    pub fn lend(&mut self, marks: &'a Marks) -> (NonNull<u8>, usize) {
+        self.others = Some(marks);
+        // What is past the board's window is another's address.
+        (self.vram.first(), self.vram.region().len().min(MAX_VRAM))
     }
 
     /// The colours of [`format::CLUT_8`], `$00RRGGBB` each.
@@ -526,7 +574,7 @@ impl<'a> RtgBoard<'a> {
             .and_then(|m| {
                 let start = m.fb_offset as usize + y as usize * m.stride as usize;
                 let len = m.width as usize * format::bytes_per_pixel(m.format)? as usize;
-                self.vram.get(start..start + len)
+                self.vram().get(start..start + len)
             })
             .unwrap_or(&[]);
         let format = self.current.map_or(format::INVALID, |m| m.format);
@@ -558,28 +606,34 @@ impl<'a> RtgBoard<'a> {
         Some(first..end)
     }
 
-    /// All of the picture has been looked at.
+    /// All of the picture has been looked at. What another processor has drawn since the last time is for the next
+    /// look, as it may have done so while this one went on.
     pub fn changes_seen(&mut self) {
         self.changed = [0; CHANGE_WORDS];
+        for (word, others) in (self.changed.iter_mut()).zip(self.others.iter().flat_map(|m| &m.0)) {
+            // Acquire: the pixels that the bits are about are there for the next look.
+            *word = others.swap(0, Ordering::Acquire);
+        }
     }
 
-    /// `len` bytes of VRAM at `offset` in the board's window, if all are there.
-    pub(crate) fn vram_at(&self, offset: u32, len: usize) -> Option<&[u8]> {
+    /// `N` bytes of VRAM at `offset` in the board's window, if all are there.
+    #[inline]
+    pub(crate) fn vram_at<const N: usize>(&self, offset: u32) -> Option<[u8; N]> {
         let at = offset.checked_sub(VRAM_BASE)? as usize;
-        self.vram.get(at..at + len)
+        self.vram.region().read(at)
     }
 
     /// Write to VRAM at `offset` in the board's window, if there is room for all of it. The address
     /// is not split up into bytes, which the drawing of a whole screen would feel.
-    pub(crate) fn write_vram(&mut self, offset: u32, bytes: &[u8]) -> bool {
+    #[inline]
+    pub(crate) fn write_vram<const N: usize>(&mut self, offset: u32, bytes: [u8; N]) -> bool {
         let Some(at) = offset.checked_sub(VRAM_BASE).map(|at| at as usize) else {
             return false;
         };
-        let Some(slot) = self.vram.get_mut(at..at + bytes.len()) else {
+        if self.vram.region_mut().write(at, bytes).is_none() {
             return false;
-        };
-        slot.copy_from_slice(bytes);
-        for at in [at, at + bytes.len() - 1] {
+        }
+        for at in [at, at + N - 1] {
             if let Some(word) = self.changed.get_mut(at / CHANGE_BLOCK / 64) {
                 *word |= 1 << (at / CHANGE_BLOCK % 64);
             }
@@ -601,7 +655,7 @@ impl<'a> RtgBoard<'a> {
             self.set_stride,
             self.set_fb_offset,
             self.set_height,
-            self.vram.len() as u32,
+            self.vram.region().len() as u32,
         );
 
         if ok {
@@ -709,7 +763,7 @@ impl<'a> RtgBoard<'a> {
                 o - reg::CUR_FB_OFFSET,
             ),
             o if in_slot(o, reg::VRAM_BYTES) => {
-                byte_of(self.vram.len() as u32, o - reg::VRAM_BYTES)
+                byte_of(self.vram.region().len() as u32, o - reg::VRAM_BYTES)
             }
             o if in_slot(o, reg::VERSION) => byte_of(PROTOCOL_VERSION, o - reg::VERSION),
             o if in_slot(o, reg::OUTPUT) => low_byte(o, reg::OUTPUT, self.output as u8),
@@ -717,8 +771,10 @@ impl<'a> RtgBoard<'a> {
                 let at = o - reg::PALETTE;
                 byte_of(self.palette[at as usize / 4], at % 4)
             }
-            o if (VRAM_BASE..VRAM_BASE.saturating_add(self.vram.len() as u32)).contains(&o) => {
-                self.vram[(o - VRAM_BASE) as usize]
+            o if (VRAM_BASE..VRAM_BASE.saturating_add(self.vram.region().len() as u32))
+                .contains(&o) =>
+            {
+                self.vram_at(o).map_or(0, |[byte]| byte)
             }
             _ => 0,
         }
@@ -768,7 +824,7 @@ impl<'a> RtgBoard<'a> {
                 }
             }
             o => {
-                self.write_vram(o, &[value]);
+                self.write_vram(o, [value]);
             }
         }
     }
@@ -898,6 +954,22 @@ mod tests {
         write_u32(dev, reg::SET_STRIDE, stride);
         write_u32(dev, reg::SET_FB_OFFSET, fb_offset);
         commit(dev);
+    }
+
+    /// What another processor draws is for the next look, and it gets no more than the guest can reach.
+    #[test]
+    fn memory_is_lent_as_far_as_the_window_goes() {
+        let marks = Marks::new();
+        let mut vram = vec![0; MAX_VRAM + CHANGE_BLOCK];
+        let mut dev = RtgBoard::new(&mut vram, MODES);
+        assert_eq!(dev.lend(&marks).1, MAX_VRAM);
+        stage_and_commit(&mut dev, 640, 480, format::RGBX_8888, 2560, 0);
+        marks.mark(2560 * 100, 4);
+        assert_eq!(dev.changed_rows(0), None);
+        dev.changes_seen();
+        assert!(dev.changed_rows(0).is_some_and(|rows| rows.contains(&100)));
+        dev.changes_seen();
+        assert_eq!(dev.changed_rows(0), None);
     }
 
     // ---- mode catalog enumeration -----------------------------------------
@@ -1197,12 +1269,12 @@ mod tests {
         stage_and_commit(&mut dev, 640, 480, format::RGBX_8888, 2560, 8192);
         assert_eq!(dev.changed_rows(0), None);
         // Not in the picture.
-        assert!(dev.write_vram(VRAM_BASE + 4096, &[1; 4]));
+        assert!(dev.write_vram(VRAM_BASE + 4096, [1; 4]));
         assert_eq!(dev.changed_rows(0), None);
         // Over the end of one block: rows 100 and 101 are in both.
         let at = VRAM_BASE + 8192 + 100 * 2560;
         let at = at + (4096 - (at - VRAM_BASE) % 4096) - 2;
-        assert!(dev.write_vram(at, &[1; 4]));
+        assert!(dev.write_vram(at, [1; 4]));
         dev.write(VRAM_BASE + 8192 + 479 * 2560, 7);
         let rows = dev.changed_rows(0).unwrap();
         assert!(
@@ -1220,9 +1292,9 @@ mod tests {
     fn a_write_past_the_end_of_vram_is_none() {
         let mut vram = [0u8; 4096];
         let mut dev = RtgBoard::new(&mut vram, MODES);
-        assert!(!dev.write_vram(VRAM_BASE + 4094, &[1; 4]));
-        assert!(!dev.write_vram(VRAM_BASE - 4, &[1; 4]));
-        assert_eq!(dev.vram_at(VRAM_BASE + 4094, 4), None);
+        assert!(!dev.write_vram(VRAM_BASE + 4094, [1; 4]));
+        assert!(!dev.write_vram(VRAM_BASE - 4, [1; 4]));
+        assert_eq!(dev.vram_at::<4>(VRAM_BASE + 4094), None);
         assert!(dev.vram().iter().all(|&b| b == 0));
     }
 
@@ -1231,7 +1303,7 @@ mod tests {
         let mut vram = [0u8; 800 * 600 * 2 + 1600];
         let mut dev = RtgBoard::new(&mut vram, MODES);
         stage_and_commit(&mut dev, 800, 600, format::RGB_565, 1600, 1600);
-        dev.write_vram(VRAM_BASE + 1600 + 2 * 1600 + 2, &[0xF8, 0x00, 0x07, 0xE0]);
+        dev.write_vram(VRAM_BASE + 1600 + 2 * 1600 + 2, [0xF8, 0x00, 0x07, 0xE0]);
         let mut row = [0; 801];
         dev.draw_row(2, &mut row);
         assert_eq!(

@@ -580,7 +580,7 @@ pub struct Args {
     /// Put a PowerPC beside the 68k, with this file as its ROM: the PowerPC's half of Emu68's
     /// `powerpc.library`, for WarpOS programs (`docs/powerpc-library-notes.md`). The 68k's half
     /// is a `--boot-module`, and has to be of the same build: `scripts/fetch-powerpc-library.sh`
-    /// gets both. They take turns on one thread. Not with `--cpu-speed cycle` or `m68k-rs`,
+    /// gets both. They take turns on one thread, or see `--ppc-thread`. Not with `--cpu-speed cycle` or `m68k-rs`,
     /// nor recorded.
     #[arg(long, value_name = "FILE", requires = "dtboard", conflicts_with_all = ["record", "replay", "dtboard_blob"])]
     pub ppc_rom: Option<PathBuf>,
@@ -590,6 +590,21 @@ pub struct Args {
     /// `on` refuses to run where it cannot.
     #[arg(long, default_value = "auto", requires = "ppc_rom")]
     pub ppc_jit: PpcJitSwitch,
+
+    /// Run the PowerPC on a thread of its own, at the same time as the 68k, and not in turns with it (`docs/smp-plan.md` section 7.3).
+    /// Only at `--cpu-speed max` and with the direct map.
+    #[arg(
+        long,
+        value_name = "on|off",
+        default_value = "off",
+        requires = "ppc_rom"
+    )]
+    pub ppc_thread: PpcThreadSwitch,
+
+    /// With `--ppc-thread on`, delay one in four of what the two processors tell each other by up to 200 microseconds, at random from this seed.
+    /// For tests. No run repeats, as the host decides too.
+    #[arg(long, value_name = "SEED", requires = "ppc_rom")]
+    pub ppc_jitter: Option<u64>,
 
     /// Give the PowerPC turns of random length, 1 to 4096 instructions, from this seed, where it has as many as the 68k otherwise. Only at
     /// `--cpu-speed fixed`, so a seed repeats. It finds what depends on where one processor is when the other goes on.
@@ -878,6 +893,13 @@ pub enum JitSwitch {
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PpcJitSwitch {
     Auto,
+    On,
+    Off,
+}
+
+/// `--ppc-thread`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PpcThreadSwitch {
     On,
     Off,
 }
