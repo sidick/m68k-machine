@@ -649,6 +649,17 @@ the PowerPC's at once, with the files of turns; switchprobe; and PPCProbe eight 
 
 **What drawing costs with the thread on**, which step 3 left out: the 68k's fill and copy in `rtgboard`'s memory take 0.3% longer than without a PowerPC, and 0.3% with turns (least of 10 to 15).
 
+**What ran**, with the rule as it is now:
+
+| | Mac, Apple M3 Pro | Linux in a VM, Intel N150, 2 processors |
+|---|---|---|
+| The soak, 100 rounds | 400 boots, none bad, three at a time, 64 minutes | 400 boots, none bad, one at a time, 4 h 39 min |
+| The stress test over the real cores | passes, all its planted mistakes found | the same |
+| bzip2 on both processors at once, the PowerPC's at priority 1 | 5.22 s in turns, 2.49 s with the thread: 0.48 | 16.97 s, 9.38 s: 0.55 |
+| The same, all at priority 0 | 5.14 s, 4.00 s: 0.78 | 15.98 s, 13.13 s: 0.82 |
+
+The least of several runs each. The Mac's times are from before the change to the rule.
+
 ## 8. Risks
 
 - **The library's timing.** Its author's machine wakes in nanoseconds and runs both sides alike. Ours wakes late,
