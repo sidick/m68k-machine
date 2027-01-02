@@ -150,12 +150,13 @@ machine-hosted --rom A1200.rom --hostblk workbench.hdf --fast-ram-mb 128 --dtboa
 - **Turns, on one thread** (`machine-hosted`'s `ppc.rs`). The PowerPC has one of up to 20 µs after each chunk of the 68k's, at
   once if the 68k rings, and all the time in which the 68k sleeps. Its own ends when it rings. With
   `--cpu-speed fixed` it runs as many instructions in a raster line as the 68k, by device time, and each run is the same. `--ppc-turns SEED` gives it a random number there, the same ones for the same seed.
-- **Or at the same time**: `--ppc-thread on` gives the PowerPC a thread of its own, at `--cpu-speed max`. What that took, and what it gains, is in `smp-plan.md` section 7.3.
+- **Or at the same time**, which is the default at `--cpu-speed max` on a host with two processors: the PowerPC has a thread of its own. `--ppc-thread off` for turns. What that took, and what it gains, is in `smp-plan.md` sections 7.3 and 7.4.
 - **A ring waits for the start.** After the 68k's half has given the PowerPC its start-up record, a helper task of its ends, and that rings
   the PowerPC. If the ring comes before the PowerPC has begun, it is taken in the few instructions between the PowerPC's allowing interrupts and
-  its reply, the reply is never sent, and the 68k's half waits for it for good (`RunPPC` works all the same). Processors that run together are
+  its reply, the reply is never sent, and the 68k's half waits for it for good (`RunPPC` mostly works all the same, but bzip2 hangs). Processors that run together are
   hardly ever that far apart, but native 68k code (`--jit on`) got there in one turn. So a write by the 68k to the word that the PowerPC
-  waits for ends the 68k's turn, and from then on rings are kept back until the PowerPC waits again, or has run 100,000 instructions.
+  waits for ends the 68k's turn, and whenever the PowerPC goes on after such a wait, or a reset, rings are kept back until it waits again, or has run 100,000 instructions.
+  Only a ring that comes with the end of a 68k task does the harm: the handler then turns to that task's memory (`smp-plan.md` section 7.4).
 - **Time base and decrementer** count as the machine's timer does (`timer.md`), 14.19 MHz.
 - What either half says goes to the runner's output, after `ppc:`. That includes the library's report of a crash.
 
@@ -225,7 +226,7 @@ AThrust asks for 320 by 200 to 256 and no more, which our board did not offer. I
 3. ~~Start Emu68's library in the hosted runner with both processors **taking turns on one thread**~~: done (section 5). That is repeatable,
    so it is where bugs are found, and it stays as the mode for tests.
 4. ~~Show with a small stress test that the design for shared RAM holds, on x86 and ARM. Then give the PowerPC its
-   own thread~~: done in the hosted runner, on request (`--ppc-thread on`). `smp-plan.md` has the steps that follow.
+   own thread~~: done in the hosted runner, and its default. `smp-plan.md` has the steps that follow.
 5. Start the second processor on the boards.
 6. ~~Speed: decoded blocks~~: done with step 2. A JIT: done, hosted and on by default (`jit-plan.md` step 6).
 

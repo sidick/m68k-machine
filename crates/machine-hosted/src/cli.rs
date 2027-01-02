@@ -592,16 +592,17 @@ pub struct Args {
     pub ppc_jit: PpcJitSwitch,
 
     /// Run the PowerPC on a thread of its own, at the same time as the 68k, and not in turns with it (`docs/smp-plan.md` section 7.3).
-    /// Only at `--cpu-speed max` and with the direct map.
+    /// That needs `--cpu-speed max` and the direct map. `auto` does it where both are there and the host has two processors; `on` refuses
+    /// to run without the first two.
     #[arg(
         long,
-        value_name = "on|off",
-        default_value = "off",
+        value_name = "auto|on|off",
+        default_value = "auto",
         requires = "ppc_rom"
     )]
     pub ppc_thread: PpcThreadSwitch,
 
-    /// With `--ppc-thread on`, delay one in four of what the two processors tell each other by up to 200 microseconds, at random from this seed.
+    /// With the PowerPC on a thread of its own, delay one in four of what the two processors tell each other by up to 200 microseconds, at random from this seed.
     /// For tests. No run repeats, as the host decides too.
     #[arg(long, value_name = "SEED", requires = "ppc_rom")]
     pub ppc_jitter: Option<u64>,
@@ -900,6 +901,7 @@ pub enum PpcJitSwitch {
 /// `--ppc-thread`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PpcThreadSwitch {
+    Auto,
     On,
     Off,
 }

@@ -27,6 +27,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import select
 import socket
 import ssl
@@ -271,18 +272,38 @@ def serial(server, seconds):
     stream.send(f"{proxy['user']}:{proxy['ticket']}\n".encode())
     end = time.monotonic() + seconds if seconds else None
     beat = 0
+    # Proxmox speaks first on the same stream: a greeting, or why there is no connection. That is not the VM, and goes to
+    # stderr. Without a greeting that we know, all goes on as it comes after 10 seconds.
+    held = b""
+    greeted = False
+    patience = time.monotonic() + 10
     try:
         while end is None or time.monotonic() < end:
             if time.monotonic() > beat:
                 stream.send(b"2")  # it hangs up on who says nothing
                 beat = time.monotonic() + 20
             if select.select([stream.tls], [], [], 1)[0]:
-                sys.stdout.buffer.write(stream.receive())
+                said = stream.receive()
+                if not greeted:
+                    held += said
+                    said = b""
+                    if greeting := re.search(rb"starting serial terminal on interface [^\n]*\n", held):
+                        print(held[:greeting.end()].decode("utf-8", "replace").strip(), file=sys.stderr, flush=True)
+                        said, held, greeted = held[greeting.end():], b"", True
+                sys.stdout.buffer.write(said)
                 sys.stdout.buffer.flush()
                 if stream.closed:
                     raise EOFError
+            if held and time.monotonic() > patience:
+                print("[no greeting that we know from Proxmox]", file=sys.stderr, flush=True)
+                sys.stdout.buffer.write(held)
+                sys.stdout.buffer.flush()
+                held, greeted = b"", True
     except EOFError:
         print("\n[the connection ended]", file=sys.stderr)
+    finally:
+        if held:
+            print(held.decode("utf-8", "replace").strip(), file=sys.stderr)
 
 
 def main(arguments):

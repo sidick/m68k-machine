@@ -85,7 +85,7 @@ To interrupt the PowerPC, the caller sets `external`. It is taken when `MSR[EE]`
 - Only `lwarx` and `stwcx.` bring an alignment exception. Every other instruction works at any address.
 - A floating-point exception that was already there when a program sets FE0 or FE1 is not raised then, only by the next instruction that has one.
 - The caller's memory has to be the only thing that another processor changes: `run` compares the reserved word with memory when it begins and while it
-  waits. That is right for two processors that take turns. **It is not enough for two at once**: `stwcx.` would have to be an atomic operation.
+  waits. That is right for two processors that take turns. For two at once the bus does the store, by compare-and-exchange (`Bus::store_conditional`).
 
 What Emu68 does not have and this has: tracing (SE, BE) and floating-point exceptions (FE0, FE1), which the library's `SetHardware` asks for.
 

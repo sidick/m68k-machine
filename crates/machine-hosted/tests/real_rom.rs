@@ -6113,6 +6113,8 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
         for marker in [
             "devicetree.resource: announced 65536 bytes at $FFEF0000",
             "ppc: [PPC] Boot message received",
+            // Without these two most programs run all the same.
+            "ppc: [PPC] Packet sent",
             "ppc: [PPC.m68k] Interrupt received",
             "PPCPROBE what went back and forth: PASS",
             "PPCPROBE it runs beside the 68k: PASS",
@@ -6129,11 +6131,12 @@ fn kickstart_3_2_2_a1200_runs_powerpc_code() {
         );
         stdout
     };
-    boot("max", "off", "off", &[]);
+    let turns = ["--ppc-thread", "off"];
+    boot("max", "off", "off", &turns);
     // A 68k this fast is done with the PowerPC's start before the PowerPC would have had a turn.
     if HAS_JIT {
-        boot("max", "on", "off", &[]);
-        ran_native(&boot("max", "on", "on", &[]));
+        boot("max", "on", "off", &turns);
+        ran_native(&boot("max", "on", "on", &turns));
     }
     // On a thread of its own, also if one is slow to hear of the other.
     for ppc_jit in if HAS_JIT {
@@ -6422,12 +6425,43 @@ fn a_powerpc_is_refused_where_it_cannot_be() {
             &["--ppc-thread", "on", "--direct-map", "off"],
             "--ppc-thread on needs --cpu-speed max",
         ),
-        (&["--ppc-jitter", "1"], "--ppc-jitter needs --ppc-thread on"),
+        (
+            &["--ppc-thread", "off", "--ppc-jitter", "1"],
+            "--ppc-jitter needs",
+        ),
+        (
+            &["--cpu-speed", "fixed", "--ppc-jitter", "1"],
+            "--ppc-jitter needs",
+        ),
     ] {
         let mut args = vec!["--rom", file, "--dtboard", "--ppc-rom", file];
         args.extend(extra);
         let (status, stdout) = run(&args).unwrap();
         assert!(!status.success() && stdout.contains(reason), "{stdout}");
+    }
+    std::fs::remove_file(file).unwrap();
+}
+
+/// With no `--ppc-thread`, the two run at once where they can, and the log says which it is.
+#[test]
+fn the_powerpc_has_a_thread_by_default() {
+    let file = std::env::temp_dir().join(format!("machine-hosted-ppcthr-{}", std::process::id()));
+    std::fs::write(&file, vec![0u8; 512 * 1024]).unwrap();
+    let file = file.to_str().unwrap();
+    let two = std::thread::available_parallelism().unwrap().get() >= 2;
+    for (extra, thread) in [
+        (&["--direct-map", "on"][..], two),
+        (&["--direct-map", "on", "--ppc-thread", "off"], false),
+        (&["--direct-map", "on", "--cpu-speed", "fixed"], false),
+        (&["--direct-map", "off"], false),
+    ] {
+        let mut args = vec!["--rom", file, "--dtboard", "--ppc-rom", file];
+        args.extend(["--max-instructions", "0", "--max-frames", "5"]);
+        args.extend(extra);
+        let (_, stdout) = run(&args).unwrap();
+        let said = ["ppc: in turns with the 68k", "ppc: on a thread of its own"]
+            .map(|line| stdout.contains(line));
+        assert_eq!(said, [!thread, thread], "{extra:?}: {stdout}");
     }
     std::fs::remove_file(file).unwrap();
 }
