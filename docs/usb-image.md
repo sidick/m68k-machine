@@ -96,6 +96,11 @@ something goes wrong, `jit = off` in `M68K.CFG` leaves all to the interpreter. `
 computer. The serial log gets a line now and then, with `NONE WRONG` or with how many were and where the first is. If the computer does not let such code run, there is a line that
 says why, and the Amiga runs without. With the backup core (`m68k-rs`) there is none.
 
+## A PowerPC
+
+`ppc = yes` in `M68K.CFG` gives the Amiga a PowerPC, for WarpOS programs, on both boards. Its two files are Emu68's and not on the image: `powerpc-library-notes.md` section 5a.
+`jit = off` turns its native code off as well. `jit = check` checks only the 68k's.
+
 ## Starting without the stick
 
 `Prepare-disk` in the stick's drawer `INSTALL` prepares an empty disk of the computer, from AROS or AmigaOS: `install-to-disk.md`.

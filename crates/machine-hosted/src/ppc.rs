@@ -9,7 +9,7 @@
 use std::time::{Duration, Instant};
 
 use m68k::AddressBus;
-use machine_core::ppc::{PpcSide, ROM_MAX, SHARED_BASE, SHARED_BYTES};
+use machine_core::ppc::{Begin, PpcSide, ROM_MAX, SHARED_BASE, SHARED_BYTES};
 use ppc_vp::{BlockCache, BlockSlot, Event, IrInstr, System};
 
 use crate::bus::Bus;
@@ -31,12 +31,6 @@ const TURN: Duration = Duration::from_micros(20);
 const LOG: usize = 4096;
 /// Instructions between two looks at the clock.
 pub const SLICE: u64 = 2048;
-/// When the PowerPC goes on after a wait for a word of the shared RAM, or a reset, the 68k's rings are kept back until it waits again, or for so many
-/// instructions. In `powerpc.library` such a word is the start of the PowerPC's kernel, which takes some 7,500 up to its first wait. The 68k
-/// rings some microseconds after it has written it, and a ring in the middle of the start gets the PowerPC out of it, for good. That the word
-/// has changed is not what decides: the kernel looks itself, and may see it first.
-/// (`machine_core::link` has the same rule for a PowerPC on a thread of its own.)
-pub const START: u64 = 100_000;
 /// The most instructions of a turn whose length is random, a power of two.
 const LONGEST: u32 = 12;
 
@@ -135,19 +129,10 @@ pub fn report(system: &System, instructions: u64, in_and_out: [u64; 2]) -> Strin
     line
 }
 
-/// Whether the 68k starts the PowerPC's kernel by a word like this.
-pub fn is_shared(word: u32) -> bool {
-    word.wrapping_sub(SHARED_BASE) < SHARED_BYTES as u32
-}
-
 /// The PowerPC.
 pub struct PpcCpu {
     system: System<'static>,
     instructions: u64,
-    /// Its kernel may be starting, until it has run so many.
-    starting: u64,
-    /// The last turn ended in a wait for a word of the shared RAM.
-    waited: bool,
     /// For turns of random length: what the next one comes from.
     random: Option<u64>,
     /// Interrupts from the 68k, and to it.
@@ -235,8 +220,6 @@ impl PpcCpu {
         PpcCpu {
             system: new_system(),
             instructions: 0,
-            starting: START,
-            waited: false,
             random: turns,
             in_and_out: [0; 2],
             said: Said::default(),
@@ -286,38 +269,25 @@ impl PpcCpu {
     fn run(&mut self, bus: &mut Bus, console: &mut Console, instructions: u64) -> Turn {
         let now = bus.0.time();
         if let Some(side) = bus.0.ppc() {
-            if side.take_restart() {
+            let Begin { restart, interrupt } = side.begin_turn(self.instructions);
+            if restart {
                 self.system.reset(now);
-                self.starting = self.instructions + START;
-                self.waited = false;
             }
-            let written = side.take_written();
-            // A ring without a write was before the start.
-            if !written && self.instructions >= self.starting && side.take_interrupt() {
+            if interrupt {
                 self.system.external = true;
                 self.in_and_out[0] += 1;
-            }
-            if written || core::mem::take(&mut self.waited) {
-                self.starting = self.instructions + START;
             }
         }
         let (event, count) = self.system.run(&mut View(bus), instructions);
         self.instructions += count;
         self.said.show(bus, console);
-        if let Some(side) = bus.0.ppc() {
-            let word = match event {
-                Event::Wait { word, .. } => word,
-                _ => None,
-            };
-            side.watch(word);
-            if matches!(event, Event::Wait { .. }) {
-                let kept = self.instructions < self.starting && side.interrupt_waits();
-                self.starting = 0;
-                self.waited = word.is_some_and(is_shared);
-                if kept {
-                    return Turn::Busy;
-                }
-            }
+        let wait = match event {
+            Event::Wait { word, .. } => Some(word),
+            _ => None,
+        };
+        let side = bus.0.ppc();
+        if side.is_some_and(|side| side.end_turn(self.instructions, wait)) {
+            return Turn::Busy;
         }
         match event {
             Event::Limit | Event::Stub => Turn::Busy,

@@ -201,12 +201,12 @@ fn paced(code: &[u16], mut host: Simulated, cost: u64, ms: u64, hiccup: u64) -> 
         if NOW.get() > ms * MS / 2 {
             NOW.set(NOW.get() + hiccup.take().unwrap_or(0) * MS);
         }
-        match paced::step(&mut cpu, &mut bus).exit {
+        match paced::step(&mut cpu, &mut bus, None).exit {
             Exit::Continue => {}
             Exit::Stopped if cpu.all_masked() => break,
             Exit::Stopped => {
                 assert_eq!(bus.0.pending_irq_level(), 0, "slept on an interrupt");
-                paced::wait(&mut bus, &mut host);
+                paced::wait(&mut bus, &mut host, None);
             }
             Exit::Trap(trap) => panic!("{trap:?}"),
         }
@@ -610,5 +610,134 @@ fn a_share_is_instructions_whatever_they_cost() {
                 );
             }
         });
+    }
+}
+
+/// Rings for the PowerPC, and sleeps.
+#[cfg(not(feature = "m68k-rs"))]
+#[rustfmt::skip]
+const RINGER: &[u16] = &[
+    0x203C, 0x0000, 0x8000,                 // MOVE.L #$8000,D0
+    0x4E7B, 0x0002,                         // MOVEC D0,CACR
+    0x263C, 0x8000, 0x0000,                 // MOVE.L #$80000000,D3
+    0x283C, 0x4000, 0x0000,                 // MOVE.L #$40000000,D4
+    0x33FC, 0xC008, 0x00DF, 0xF09A,         // MOVE.W #$C008,INTENA
+    0x4E7B, 0x31E0,                         // MOVEC D3,$1E0
+    0x4E72, 0x2000,                         // STOP #$2000
+    0x60FA,                                 // BRA.S *-4
+];
+/// Answers the PowerPC, and rings again.
+#[cfg(not(feature = "m68k-rs"))]
+#[rustfmt::skip]
+const RING_HANDLER: &[u16] = &[
+    0x5282,                                 // ADDQ.L #1,D2
+    0x4E7B, 0x41E0,                         // MOVEC D4,$1E0
+    0x33FC, 0x0008, 0x00DF, 0xF09C,         // MOVE.W #$0008,INTREQ
+    0x4E7B, 0x31E0,                         // MOVEC D3,$1E0
+    0x4E73,                                 // RTE
+];
+
+#[cfg(not(feature = "m68k-rs"))]
+#[test]
+fn a_powerpc_is_refused_without_what_it_needs() {
+    use crate::ppc::{refused, side};
+    use machine_core::ppc::SHARED_BYTES;
+    let sized = |bytes| side(&mut [0; SHARED_BYTES], &vec![0; bytes], &mut []).is_ok();
+    assert!(sized(0x1_0000) && sized(0x2_0000));
+    assert!(!sized(0) && !sized(0xFFFF) && !sized(0x11_0000));
+    // AROS's own, and a file that says nothing of itself.
+    let aros = include_bytes!("../../../assets/aros/aros-amiga-m68k-rom.bin");
+    assert!(refused(None).is_some() && refused(Some(aros)).is_some());
+    assert!(refused(Some(&[0; 64])).is_none());
+}
+
+/// Each wakes the other out of its sleep, again and again, and no time goes by for that.
+#[cfg(not(feature = "m68k-rs"))]
+#[test]
+fn the_two_processors_wake_each_other() {
+    use crate::ppc::{Ppc, Storage as PpcStorage};
+    use machine_core::ppc::{PpcSide, SHARED_BYTES};
+    const RINGS: u32 = 5000;
+    let mut image = rom(RINGER);
+    for (n, word) in RING_HANDLER.iter().enumerate() {
+        image[0x880 + 2 * n..][..2].copy_from_slice(&word.to_be_bytes());
+    }
+    let mut ppc_rom = vec![0u8; 0x600];
+    #[rustfmt::skip]
+    let mut put = |at: usize, words: &[u32]| {
+        for (n, w) in words.iter().enumerate() {
+            ppc_rom[at + n * 4..][..4].copy_from_slice(&w.to_be_bytes());
+        }
+    };
+    put(
+        0x100,
+        &[
+            0x3860_0000, // li r3,0
+            0x6063_8000, // ori r3,r3,$8000
+            0x7C60_0124, // mtmsr r3
+            0x7C00_007C, // wait
+            0x4BFF_FFFC, // b -4
+        ],
+    );
+    put(
+        0x500,
+        &[
+            0x3C80_0009, // lis r4,9: past what the ROM covers
+            0x80A4_0000, // lwz r5,0(r4)
+            0x38A5_0001, // addi r5,r5,1
+            0x90A4_0000, // stw r5,0(r4)
+            0x3CC0_8000, // lis r6,$8000
+            0x7CD9_E3A6, // mtspr JITCTRL2,r6
+            0x4C00_0064, // rfi
+        ],
+    );
+    for jit in [false, true] {
+        NOW.set(0);
+        COST.set(1);
+        let mut chip: Box<[u8; CHIP_RAM_SIZE]> = vec![0u8; CHIP_RAM_SIZE]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+        let (mut shared, mut log) = (vec![0; SHARED_BYTES], vec![0; 64]);
+        let side = PpcSide::new(&mut shared, &ppc_rom, &mut log).unwrap();
+        let mut bus = Bus::new(MachineBus::new(&mut chip, &image).with_ppc(side));
+        let storage = Box::leak(Box::<Storage>::new_uninit());
+        // SAFETY: `Storage` is made of `MaybeUninit`, or empty.
+        let mut cpu = Cpu::new(unsafe { storage.assume_init_mut() });
+        // In `u64`s, for the alignment.
+        let memory: &mut [u64] = vec![0; PpcStorage::BYTES.div_ceil(8) + 1].leak();
+        // SAFETY: the same memory as bytes.
+        let memory = unsafe {
+            core::slice::from_raw_parts_mut(memory.as_mut_ptr().cast(), 8 * memory.len())
+        };
+        let short = PpcStorage::BYTES - 1;
+        assert!(PpcStorage::place(&mut memory[..short]).is_none());
+        let mut ppc = Ppc::new(PpcStorage::place(memory).unwrap());
+        if jit {
+            cpu.start_jit(code_memory(), false).unwrap();
+            ppc.start_jit(code_memory()).unwrap();
+        }
+        cpu.reset(&mut bus);
+        let mut host = Simulated::default();
+        paced::start(&mut bus, &host);
+        while cpu.d(2) < RINGS {
+            assert!(NOW.get() < 10_000 * MS, "{}", ppc.report());
+            match paced::step(&mut cpu, &mut bus, Some(&mut ppc)).exit {
+                Exit::Continue => {}
+                Exit::Stopped => paced::wait(&mut bus, &mut host, Some(&mut ppc)),
+                Exit::Trap(trap) => panic!("{trap:?}"),
+            }
+        }
+        let report = ppc.report();
+        // The last one may be on its way.
+        let counted = bus.0.read_long(0x9_0000);
+        assert!(counted - RINGS < 2, "{counted}");
+        assert!(
+            report.rings.iter().all(|&n| n - u64::from(RINGS) < 2),
+            "{report}"
+        );
+        // None of them slept until the next event, which a raster line has one of.
+        assert!(host.waited < MS, "{} ticks, {report}", host.waited);
+        assert_eq!(report.jit.map(|jit| jit.blocks != 0), jit.then_some(true));
     }
 }

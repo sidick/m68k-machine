@@ -12,12 +12,14 @@
 #   DRIVERS=FILE    nondistribution/DRIVERS.ROM (scripts/build-driver-rom.sh). Without it the Amiga has no disk on a
 #                   PC with only a BIOS, and elsewhere the one on the stick, from the host
 #   ISO=FILE        an AmigaOS CD to start from (AMIGA.ISO on the stick; needs KICKSTART and DRIVERS)
+#   PPC=DIR         a PowerPC beside the 68k: the two files of scripts/fetch-powerpc-library.sh (nondistribution/ppc), and
+#                   "ppc = yes" in M68K.CFG. Needs KICKSTART and DRIVERS
 #   CONFIG=FILE     instead of vm/M68K-USB.CFG
 #
 # Both have the installer that prepares an empty disk of the computer (docs/install-to-disk.md), in the drawer INSTALL. It needs
 # AmiPart: from PARTS, or nondistribution/amipart (scripts/fetch-amipart.sh). A stick of your own can do without.
 #
-# With any of the first four the result is target/usb/m68k-machine-usb-private.img. OUT=FILE is another name for it.
+# With any of the first five the result is target/usb/m68k-machine-usb-private.img. OUT=FILE is another name for it.
 #
 # LIMINE=yes, for tests: a PC with UEFI gets the program that others start from a BIOS (docs/boot-without-uefi.md).
 #
@@ -36,6 +38,13 @@ for var in KICKSTART HDF DRIVERS ISO CONFIG; do
     [ "$var $file" = "HDF none" ] || [ -f "$file" ] || { echo "error: $var: $file not found" >&2; exit 1; }
     [ "$var" = CONFIG ] || IMG=target/usb/m68k-machine-usb-private.img
 done
+if [ -n "${PPC:-}" ]; then
+    [ -z "${PARTS:-}" ] || { echo "error: PARTS= does not go with PPC=" >&2; exit 1; }
+    for f in ppc.rom powerpc.library; do
+        [ -s "$PPC/$f" ] || { echo "error: $PPC/$f not found (scripts/fetch-powerpc-library.sh)" >&2; exit 1; }
+    done
+    IMG=target/usb/m68k-machine-usb-private.img
+fi
 if [ -n "${PARTS:-}" ]; then
     for f in DRIVERS.ROM DRIVERS-LICENSES.TXT aros-disk.hdf AmiPart AmiPart.info AMIPART-LICENSES.TXT; do
         [ -s "$PARTS/$f" ] || { echo "error: $PARTS/$f not found" >&2; exit 1; }
@@ -74,6 +83,7 @@ esac
 cp "${CONFIG:-vm/M68K-USB.CFG}" "$TMP/M68K.CFG"
 # Without drivers the Amiga could do nothing with what these give it.
 [ -n "${DRIVERS:-}${CONFIG:-}" ] || sed -i.bak '/^usb = guest$/d; /^disk = guest$/d' "$TMP/M68K.CFG"
+[ -z "${PPC:-}" ] || printf '\nppc = yes\n' >>"$TMP/M68K.CFG"
 printf 'm68k-machine %s, %s\n' "$(git describe --always --dirty)" "$(git log -1 --format=%cs)" >"$TMP/VERSION.TXT"
 cat >"$TMP/limine.conf" <<'END'
 timeout: 0
@@ -127,6 +137,7 @@ put "$BUILD/x86_64-unknown-none/release/board-pc" BOARD-PC
 [ -z "${KICKSTART:-}" ] || put "$KICKSTART" KICKSTART.ROM
 [ -z "${DRIVERS:-}" ] || put "$DRIVERS" DRIVERS.ROM
 [ -z "${ISO:-}" ] || put "$ISO" AMIGA.ISO
+[ -z "${PPC:-}" ] || { put "$PPC/ppc.rom" PPC.ROM; put "$PPC/powerpc.library" POWERPC.LIBRARY; }
 [ -z "${PARTS:-}" ] || put "$PARTS/DRIVERS-LICENSES.TXT" LICENSES/DRIVERS.TXT
 put "$TMP/M68K.CFG" M68K.CFG
 put "$TMP/VERSION.TXT" VERSION.TXT

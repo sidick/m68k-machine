@@ -5,10 +5,12 @@
 //! board's run loop does not know which it has. (`machine-hosted` has its own,
 //! larger seam, chosen at run time: `docs/cpu-core-trait.md`.)
 //!
-//! What else the boards have in common is here too: the run loop's pace ([`paced`]), a PC's
+//! What else the boards have in common is here too: a PowerPC beside the 68k ([`ppc`]), the run loop's pace ([`paced`]), a PC's
 //! interrupt lines ([`pic`]), the picture on the display ([`picture`]), how their settings are written ([`config`]), and
 //! the memory that they give the JIT ([`code`]).
 #![no_std]
+
+use core::mem::MaybeUninit;
 
 use machine_core::pace::{tells_time, Pace};
 use machine_core::MachineBus;
@@ -18,6 +20,7 @@ pub mod m68k_rs;
 pub mod paced;
 pub mod pic;
 pub mod picture;
+pub mod ppc;
 pub mod vp;
 pub use vp_jit::bare as code;
 
@@ -72,6 +75,15 @@ impl<'a> Bus<'a> {
         let sooner = self.1.as_mut().is_some_and(Pace::take_boundary_request);
         self.0.take_boundary_request() | sooner
     }
+}
+
+fn fill<T: Copy>(storage: &mut [MaybeUninit<T>], value: T) -> &mut [T] {
+    for slot in storage.iter_mut() {
+        slot.write(value);
+    }
+    // SAFETY: every element was just written, and `MaybeUninit<T>` has the
+    // layout of `T`.
+    unsafe { &mut *(storage as *mut [MaybeUninit<T>] as *mut [T]) }
 }
 
 /// What the hook of `Cpu::run` is told about the instruction just retired.

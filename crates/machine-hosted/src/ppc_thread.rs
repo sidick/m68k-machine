@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use m68k::AddressBus;
 use machine_core::link::{bits, Host, Leave, Link, Request, Second, Sleep};
-use machine_core::ppc::{ROM_BASE, SHARED_BASE, SHARED_BYTES};
+use machine_core::ppc::{is_shared, ROM_BASE, SHARED_BASE, SHARED_BYTES, START};
 use machine_core::rtgboard::{Marks, VRAM_BASE};
 use machine_core::timer::HostClock;
 use ppc_vp::{Event, HostPage, System};
@@ -22,7 +22,7 @@ use ppc_vp::{Event, HostPage, System};
 use crate::bus::Bus;
 use crate::console::Console;
 use crate::directmap::{DirectMap, PageType, PAGE_BITS, PAGE_COUNT};
-use crate::ppc::{is_shared, new_system, report, start_jit, Said, SLICE, START};
+use crate::ppc::{new_system, report, start_jit, Said, SLICE};
 use crate::run::host_nanos;
 
 /// Who waits looks for so long before it sleeps: to wake a thread takes some microseconds.

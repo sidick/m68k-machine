@@ -33,6 +33,7 @@ mod irq;
 mod pci;
 mod pci_room;
 mod sleep;
+mod stack;
 mod storage;
 mod virtio_input;
 
@@ -44,13 +45,16 @@ use core::arch::asm;
 use core::fmt::Write;
 
 use board_cpu::config::Jit;
+use board_cpu::config::PPC_LIBRARY;
 use board_cpu::paced::{self, Host};
 use board_cpu::picture::Turn;
+use board_cpu::ppc::{self, Ppc};
 use board_cpu::{Bus, Cpu, Exit, Storage};
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
 use machine_core::clock::TimeSource;
 use machine_core::display::{MAX_HEIGHT, MAX_WIDTH};
+use machine_core::ppc::{PpcSide, SHARED_BYTES};
 use machine_core::{MachineBus, CHIP_RAM_SIZE, ROM_WINDOW_SIZE};
 use uefi::boot::ScopedProtocol;
 use uefi::prelude::*;
@@ -369,6 +373,12 @@ fn main() -> Status {
     print_line("m68k Machine -- board-qemu-q35 -- Phase 0");
     print_line("hello from x86-64 UEFI (QEMU q35 / OVMF)");
 
+    stack::with_own(run);
+    Status::ABORTED
+}
+
+/// All of the board's work, which does not end.
+extern "C" fn run() {
     let all_passed = run_checks();
 
     if all_passed {
@@ -574,12 +584,14 @@ enum BootOutcome {
 /// already needs `alloc` for `m68k::CpuCore` (see `Cargo.toml`), so there
 /// is no reason to hand-roll a bounded buffer here too.
 struct GuestLine {
+    who: &'static str,
     buf: String,
 }
 
 impl GuestLine {
-    fn new() -> Self {
-        Self { buf: String::new() }
+    fn new(who: &'static str) -> Self {
+        let buf = String::new();
+        Self { who, buf }
     }
 
     fn push(&mut self, byte: u8) {
@@ -594,7 +606,7 @@ impl GuestLine {
         if self.buf.is_empty() {
             return;
         }
-        print_line(&format!("GUEST | {}", self.buf));
+        print_line(&format!("{} | {}", self.who, self.buf));
         self.buf.clear();
     }
 }
@@ -612,6 +624,30 @@ fn drain_serial(bus: &mut Bus, guest_line: &mut GuestLine) {
     while let Some(byte) = bus.0.chipset.take_serial_byte() {
         guest_line.push(byte);
     }
+}
+
+/// What the PowerPC's library has said, either half of it.
+fn drain_ppc_log(bus: &mut Bus, line: &mut GuestLine) {
+    let Some(side) = bus.0.ppc() else { return };
+    side.take_log(|text, lost| {
+        text.iter().for_each(|&byte| line.push(byte));
+        if lost {
+            line.flush();
+            print_line("PPC | [some is lost]");
+        }
+    });
+}
+
+/// What the machine needs for a PowerPC, and the PowerPC itself.
+fn make_ppc(rom: &[u8]) -> Result<(PpcSide<'_>, Ppc<'static>), &'static str> {
+    /// Room for what the library says in one turn of either processor.
+    const LOG: usize = 4096;
+    const NO_ROOM: &str = "there is no memory for it";
+    let storage = fast_ram::pages(ppc::Storage::BYTES, false).ok_or(NO_ROOM)?;
+    let storage = ppc::Storage::place(storage).ok_or(NO_ROOM)?;
+    let shared = &mut fast_ram::pages(SHARED_BYTES, false).ok_or(NO_ROOM)?[..SHARED_BYTES];
+    let side = ppc::side(shared, rom, vec![0; LOG].leak())?;
+    Ok((side, Ppc::new(storage)))
 }
 
 /// Report what `machine_core::rom::identify` could determine about one
@@ -753,9 +789,30 @@ fn boot_guest(
     };
     let mut cd = iso.and_then(machine_core::block::MemoryCd::new);
 
-    let files: Vec<(&str, &[u8])> = (cfg.modules.iter())
+    let mut files: Vec<(&str, &[u8])> = (cfg.modules.iter())
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
+    // Without the PowerPC the 68k's half of the library would wait for it, so it is there with it or not at all.
+    let mut second = None;
+    if let Some((rom, library)) = &cfg.ppc {
+        let refused = ppc::refused(kickstart.as_deref()).or(ecam
+            .is_none()
+            .then_some("there is no PCI bus to give, and its library is started from there"));
+        let mut both = files.clone();
+        both.retain(|f| !f.0.eq_ignore_ascii_case(PPC_LIBRARY));
+        both.push((PPC_LIBRARY, library));
+        // The drivers go first.
+        let too_big = machine_core::bootmod::size(&both).is_none();
+        let refused = refused.or(too_big.then_some(ppc::TOO_BIG));
+        match refused.map_or_else(|| make_ppc(rom), Err) {
+            Ok(made) => {
+                files = both;
+                second = Some(made);
+                print_line("ppc: beside the 68k, in turns with it");
+            }
+            Err(why) => print_line(&format!("ppc = yes: NOT done, as {why}")),
+        }
+    }
     let boot_modules = match machine_core::bootmod::size(&files) {
         _ if files.is_empty() => Vec::new(),
         Some(size) => {
@@ -769,6 +826,9 @@ fn boot_guest(
         }
     };
 
+    // The PowerPC's library alone drives nothing.
+    let no_drivers = boot_modules.is_empty() || cfg.modules.is_empty();
+
     // Without a driver of its own that will start, the guest would have no disk at all.
     let cannot = if !bridged {
         Some("AROS has the PCI bridge only with drivers, for pci = pcie")
@@ -776,7 +836,7 @@ fn boot_guest(
         Some("there is no PCI bus to give")
     } else if cfg.prometheus {
         Some("only pci = pcie has the ROM that starts drivers")
-    } else if boot_modules.is_empty() {
+    } else if no_drivers {
         Some("no module is there to start")
     } else if cfg.module_missing {
         Some("a module could not be read, which may be the disk's")
@@ -1103,7 +1163,7 @@ fn boot_guest(
     if let Some(cd) = cd.as_mut() {
         machine_bus = machine_bus.with_hostblk_cd(1, cd);
         print_line("hostblk: unit 1 attached (the CD)");
-        if boot_modules.is_empty() || cfg.prometheus || !has_bridge {
+        if no_drivers || cfg.prometheus || !has_bridge {
             print_line(
                 "iso: the Amiga CANNOT use the CD, as its file system is in DRIVERS.ROM, for pci = pcie",
             );
@@ -1149,6 +1209,11 @@ fn boot_guest(
         ));
     }
 
+    let (side, mut second) = second.unzip();
+    if let Some(side) = side {
+        machine_bus = machine_bus.with_ppc(side);
+    }
+
     let mut bus = Bus::new(machine_bus);
 
     // SAFETY: single-threaded, and no other CPU is alive.
@@ -1162,6 +1227,16 @@ fn boot_guest(
             Ok(what) => format!("jit: {:?}, {what}", cfg.jit),
             Err(why) => format!("jit: NOT started, as {why}"),
         });
+        if let Some(ppc) = &mut second {
+            let started = code::region().and_then(|(region, what)| {
+                ppc.start_jit(region)?;
+                Ok(what)
+            });
+            print_line(&match started {
+                Ok(what) => format!("ppc: native code, {what}"),
+                Err(why) => format!("ppc: NO native code, as {why}"),
+            });
+        }
     }
     cpu.reset(&mut bus);
 
@@ -1172,7 +1247,7 @@ fn boot_guest(
         if bus.0.overlay() { "mapped" } else { "clear" }
     ));
 
-    let mut guest_line = GuestLine::new();
+    let mut guest_line = GuestLine::new("GUEST");
     let mut total_instructions: u64 = 0;
     let outcome = if cfg.interactive {
         run_interactive(
@@ -1182,6 +1257,7 @@ fn boot_guest(
             &mut total_instructions,
             shared_display,
             cfg.rotate,
+            second,
         )
     } else {
         run_bounded(
@@ -1394,7 +1470,9 @@ fn run_interactive(
     total_instructions: &mut u64,
     mut shared: Option<pci::SharedDisplay>,
     rotate: Turn,
+    mut ppc: Option<Ppc>,
 ) -> BootOutcome {
+    let mut ppc_line = GuestLine::new("PPC");
     let mut display = interactive::Display::open(rotate);
     if let Some(display) = &display {
         print_line(&display.describe());
@@ -1410,17 +1488,18 @@ fn run_interactive(
 
     loop {
         let start = interactive::Clock::now();
-        let step = paced::step(cpu, bus);
+        let step = paced::step(cpu, bus, ppc.as_mut());
         clock.ran_since(start);
         *total_instructions += u64::from(step.instructions);
         drain_serial(bus, guest_line);
+        drain_ppc_log(bus, &mut ppc_line);
         match step.exit {
             Exit::Continue => {}
             Exit::Stopped if cpu.all_masked() => {
                 console_beside_picture(false);
                 return BootOutcome::CleanHalt;
             }
-            Exit::Stopped => paced::wait(bus, &mut clock),
+            Exit::Stopped => paced::wait(bus, &mut clock, ppc.as_mut()),
             Exit::Trap(trap) => cpu.take(bus, trap),
         }
         if let Some(shared) = shared.as_mut() {
@@ -1461,6 +1540,9 @@ fn run_interactive(
             last_report = frame;
             if let Some(report) = cpu.jit_report() {
                 print_line(&format!("{report}"));
+            }
+            if let Some(ppc) = &ppc {
+                print_line(&format!("{}", ppc.report()));
             }
         }
     }

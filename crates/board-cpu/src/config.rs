@@ -93,6 +93,13 @@ impl Jit {
     }
 }
 
+/// `ppc = yes`: a PowerPC beside the 68k, with the two halves of Emu68's `powerpc.library`, which `scripts/fetch-powerpc-library.sh`
+/// gets: the PowerPC's ROM, and the 68k's, which is started like a driver. Both are beside `M68K.CFG`.
+pub const PPC_ROM: &str = "PPC.ROM";
+pub const PPC_LIBRARY: &str = "POWERPC.LIBRARY";
+/// Only this project's own core asks the machine for the doorbells.
+pub const PPC_POSSIBLE: bool = !cfg!(feature = "m68k-rs");
+
 /// The image of a CD that a board shows the guest, if it is beside `M68K.CFG`.
 pub const ISO: &str = "AMIGA.ISO";
 

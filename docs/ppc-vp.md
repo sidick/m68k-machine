@@ -1,6 +1,6 @@
 # `ppc-vp`: a fast PowerPC
 
-**Status:** user mode and supervisor mode, 2026-12-29. The hosted runner uses it for Emu68's `powerpc.library` (`--ppc-rom`); the boards do not. Since 2026-12-30 it runs hot code as native code (feature `jit`), by default where the direct map is (`--ppc-jit off` for none). `powerpc-library-notes.md` has what it is for, and
+**Status:** user mode and supervisor mode, 2026-12-29. The hosted runner uses it for Emu68's `powerpc.library` (`--ppc-rom`), and the PC's boards with `ppc = yes`. Since 2026-12-30 it runs hot code as native code (feature `jit`), by default where the direct map is (`--ppc-jit off` for none). `powerpc-library-notes.md` has what it is for, and
 what came of it.
 
 `crates/ppc-vp` is a 32-bit PowerPC, `no_std` and without an allocator. It is `volamos-ppc` from
@@ -32,7 +32,8 @@ it is worked out whether the result was exact. Two bits of FPSCR, FR and FI, say
 something looks, and always before `run` returns.
 
 A host without fused multiply-add (checked when it starts, on x86-64) uses `fpu.rs` for those instructions. One without floating point uses it for
-all: that is `x86_64-unknown-none`, which `board-pc` is built for.
+all: that is `x86_64-unknown-none`, which `board-pc` is built for. Its native code still uses SSE2, which every x86-64 processor has: `board-pc` turns that on,
+and nothing else there uses those registers. It has no fused multiply-add, so those go to `fpu.rs`.
 
 ## Native code
 

@@ -3,7 +3,6 @@
 
 use crate::decode::{Insn, Op};
 use crate::exec::{mask, BO_ANY_CONDITION, BO_CONDITION, BO_CTR_ZERO, BO_NO_CTR, SPR_CTR, SPR_LR};
-use crate::host;
 
 /// What [`crate::Ppc::run`] does itself. Anything else is [`Kind::Slow`], or
 /// [`Kind::SlowFloat`] if FPSCR has to be complete for it, and executed as
@@ -453,6 +452,13 @@ pub(crate) fn lower(op: Op, insn: Insn, pc: u32, at: u8) -> (IrInstr, Option<IrI
     (ir, record)
 }
 
+impl Kind {
+    /// Whether the interpreter does this with the host's floating point.
+    pub(crate) fn calculates(self) -> bool {
+        (Kind::Fcmp as u8..=Kind::Fctiwz as u8).contains(&(self as u8))
+    }
+}
+
 /// The kind of an instruction on the FPRs.
 fn float(op: Op, insn: Insn, ir: &mut IrInstr) -> Kind {
     use Kind as K;
@@ -463,11 +469,10 @@ fn float(op: Op, insn: Insn, ir: &mut IrInstr) -> Kind {
         Op::Fmr => K::Fmr,
         Op::Fneg => K::Fneg,
         Op::Fabs => K::Fabs,
-        Op::Fcmpu | Op::Fcmpo if host::FLOAT => {
+        Op::Fcmpu | Op::Fcmpo => {
             ir.d = 28 - 4 * insn.crf_d() as u8;
             K::Fcmp
         }
-        _ if !host::FLOAT => K::SlowFloat,
         Op::Fadd => K::Fadd,
         Op::Fsub => K::Fsub,
         Op::Fmul => K::Fmul,

@@ -31,6 +31,8 @@ pub struct Config {
     pub rotate: Turn,
     /// `jit = on`, `off`, `auto` or `check`: native code for the guest's hot code.
     pub jit: Jit,
+    /// `ppc = yes`: a PowerPC beside the 68k.
+    pub ppc: bool,
 }
 
 impl Config {
@@ -46,6 +48,7 @@ impl Config {
             rtgboard: true,
             rotate: Turn::None,
             jit: Jit::default(),
+            ppc: false,
         };
         let Some(file) = limine::file("M68K.CFG") else {
             say!("M68K.CFG: not there, so all is as it comes");
@@ -88,6 +91,7 @@ impl Config {
                 "jit" if Jit::from_word(value).is_some() => {
                     c.jit = Jit::from_word(value).unwrap_or_default();
                 }
+                "ppc" if flag(value).is_some() => c.ppc = flag(value) == Some(true),
                 // As it always is.
                 "interactive" if flag(value) == Some(true) => {}
                 "usb" | "ps2" if is("guest") => {}
@@ -106,7 +110,7 @@ impl Config {
                     warn!("    NOT done: the Amiga would have no driver for its disk");
                 }
                 "drivers" | "interrupts" | "fast_ram" | "interactive" | "pci" | "disk_from"
-                | "rtgboard" | "rotate" | "jit" => {
+                | "rtgboard" | "rotate" | "jit" | "ppc" => {
                     warn!("    NOT understood, so left as it was");
                 }
                 _ => warn!("    NOT done: there is no such setting"),

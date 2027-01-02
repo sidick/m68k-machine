@@ -6,7 +6,7 @@
 #![allow(unsafe_code)]
 
 /// Whether the target has registers for it. `x86_64-unknown-none` (`board-pc`)
-/// is built without, and everything is worked out in integers there.
+/// is built without, and the interpreter works everything out in integers there.
 pub(crate) const FLOAT: bool = cfg!(any(
     all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "x86_64", target_feature = "sse2")
@@ -34,9 +34,10 @@ mod fused {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-mod fused {
-    use core::arch::x86_64::*;
+/// Whether the processor has FMA3, for native code too where Rust's may not use it.
+#[cfg(target_arch = "x86_64")]
+mod fma3 {
+    use core::arch::x86_64::__cpuid;
 
     /// Whether the processor has FMA3, and whoever started us has switched on
     /// the registers it needs: firmware need not have.
@@ -60,6 +61,13 @@ mod fused {
         }
         enabled & 6 == 6
     }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod fused {
+    use core::arch::x86_64::*;
+
+    pub(crate) use super::fma3::available;
 
     /// `x * y + z`, rounded once. Only if [`available`].
     #[inline(always)]
@@ -88,6 +96,9 @@ mod fused {
     all(target_arch = "x86_64", target_feature = "sse2")
 )))]
 mod fused {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) use super::fma3::available;
+    #[cfg(not(target_arch = "x86_64"))]
     pub(crate) fn available() -> bool {
         false
     }
