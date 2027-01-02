@@ -43,7 +43,7 @@ use uefi::proto::console::text::{Key, ScanCode};
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode, RegularFile};
 
 use super::print_line;
-use super::sleep::Sleeper;
+use super::sleep::{Nap, Sleeper};
 use super::virtio_input::{Event as VirtioEvent, VirtioInput};
 
 /// What `\M68K.CFG` asked for. One `key = value` per line, `#` comments.
@@ -94,6 +94,8 @@ pub struct Config {
     /// `ppc = yes`: a PowerPC beside the 68k, with both halves of its library: its ROM ([`config::PPC_ROM`]), and the
     /// module for the 68k.
     pub ppc: Option<(Vec<u8>, Vec<u8>)>,
+    /// `ppc_thread = no`: it takes turns with the 68k, also if the computer has a second processor for it (docs/smp-plan.md).
+    pub ppc_in_turns: bool,
     /// `module = \SATA.DEVICE`, once for each: 68k drivers on the ESP, name and contents,
     /// that the PCI bridge's ROM starts before DOS (docs/boot-modules.md). Those of the set
     /// `\DRIVERS.ROM` come first, if it is there; `drivers = no` leaves it alone.
@@ -169,6 +171,7 @@ impl Config {
                 ("module", path, _) => cfg.add_module(&mut fs, path, false),
                 ("drivers", _, Some(f)) => use_set = f,
                 ("ppc", _, Some(f)) => ppc = f,
+                ("ppc_thread", _, Some(f)) => cfg.ppc_in_turns = !f,
                 ("iso", name, _) => {
                     cfg.iso = config::iso(name).map(String::from);
                     if let Some(name) = &cfg.iso {
@@ -206,7 +209,8 @@ impl Config {
                 ("fast_ram", "same" | "same-address", _) => cfg.ram_board = false,
                 (
                     "interactive" | "disk" | "disk_from" | "drivers" | "usb" | "ps2" | "display"
-                    | "rtgboard" | "rotate" | "jit" | "ppc" | "interrupts" | "pci" | "fast_ram",
+                    | "rtgboard" | "rotate" | "jit" | "ppc" | "ppc_thread" | "interrupts" | "pci"
+                    | "fast_ram",
                     _,
                     _,
                 ) => print_line(&alloc::format!(
@@ -609,6 +613,8 @@ fn read_module(fs: &mut uefi::fs::FileSystem, path: &str) -> Result<(String, Vec
 pub struct Clock {
     hz: u64,
     sleeper: Option<Sleeper>,
+    /// Who else may end a wait: the second processor.
+    other: Option<&'static Nap>,
 }
 
 impl Clock {
@@ -627,20 +633,25 @@ impl Clock {
         v
     }
 
-    pub fn new() -> Clock {
+    /// Its counts a second.
+    pub fn rate() -> u64 {
         #[cfg(target_arch = "aarch64")]
-        let hz = {
+        {
             let f: u64;
             // SAFETY: as for `count`.
             unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f) };
             f
-        };
+        }
         #[cfg(target_arch = "x86_64")]
-        let hz = {
+        {
             let t0 = Self::count();
             boot::stall(Duration::from_millis(20));
             (Self::count() - t0) * 50
-        };
+        }
+    }
+
+    pub fn new() -> Clock {
+        let hz = Self::rate();
         let sleeper = match Sleeper::new(Self::count, hz) {
             Ok((sleeper, trial)) => {
                 print_line(&alloc::format!(
@@ -654,7 +665,17 @@ impl Clock {
                 None
             }
         };
-        Clock { hz, sleeper }
+        Clock {
+            hz,
+            sleeper,
+            other: None,
+        }
+    }
+
+    /// The second processor ends a wait too, from now on.
+    #[cfg(target_arch = "x86_64")]
+    pub fn listen(&mut self, other: &'static Nap) {
+        self.other = Some(other);
     }
 
     /// The guest has run since the clock was at `start`.
@@ -674,9 +695,9 @@ impl Host for Clock {
 
     fn wait_until(&mut self, deadline: u64) {
         if let Some(sleeper) = &mut self.sleeper {
-            return sleeper.sleep(deadline);
+            return sleeper.sleep(deadline, self.other);
         }
-        while Self::count() < deadline {
+        while Self::count() < deadline && !self.other.is_some_and(Nap::take) {
             core::hint::spin_loop();
         }
     }

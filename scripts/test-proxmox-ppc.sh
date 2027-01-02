@@ -4,7 +4,10 @@
 #
 #   scripts/build-driver-rom.sh; scripts/fetch-powerpc-library.sh; scripts/ppc-soak-images.sh; scripts/test-proxmox-ppc.sh
 #
+# From UEFI the PowerPC has to run on a processor of its own, as the VM has two, unless SETTINGS='ppc_thread = no'.
+#
 # FIRMWARE=uefi (board-qemu-q35), bios or limine (board-pc, from UEFI in the last). SETTINGS='...' more lines for M68K.CFG.
+# HDF=FILE: another disk, whose last words are AWAIT, as for scripts/test-q35-ppc.sh.
 # KEEP=DIR for serial.log. TIMEOUT= seconds.
 #
 # WHAT IT DOES TO THE VM: it is stopped, and sata0 is DELETED and then the image. At the end that is deleted too, and firmware and boot order are as
@@ -67,14 +70,19 @@ vm serial $((TIMEOUT + 90)) >"$TMP/serial.log" 2>&1 &
 SERIAL=$!
 says() { grep -qa -- "$1" "$TMP/serial.log"; }
 END_AT=$((SECONDS + TIMEOUT))
-until says "switchprobe: return code 0"; do
-    { kill -0 "$SERIAL" 2>/dev/null && [ $SECONDS -lt $END_AT ]; } || fail "not in time: switchprobe's end"
-    ! says "BOARD-PC: \(PANIC\|STOPPED\)\|\[PANIC\]\|CPU HALTED CLEANLY\|X64 Exception Type\|PPC | Exception" || fail "the board stopped"
+AWAIT="${AWAIT:-switchprobe: return code 0}"
+until says "$AWAIT"; do
+    { kill -0 "$SERIAL" 2>/dev/null && [ $SECONDS -lt $END_AT ]; } || fail "not in time: $AWAIT"
+    ! says "BOARD-PC: \(PANIC\|STOPPED\)\|\[PANIC\]\|CPU HALTED CLEANLY\|X64 Exception Type\|PPC | Exception\|ppc: STUCK" || fail "the board stopped"
     sleep 1
 done
-says "PPCPROBE result: ALL PASS" || fail "PPCProbe"
+HOW="in turns with"
+case "$FIRMWARE ${SETTINGS:-}" in *"ppc_thread = no"*) ;; uefi*) HOW="on a processor of its own" ;; esac
+says "ppc: .*$HOW" || fail "the PowerPC does not run $HOW"
+grep -a "ppc: .*$HOW" "$TMP/serial.log" | head -1 | tr -d '\r'
+[ -n "${HDF:-}" ] || says "PPCPROBE result: ALL PASS" || fail "PPCProbe"
 [ "$(grep -ac "Booting Emu68-PowerPC Kernel" "$TMP/serial.log")" = 1 ] || fail "its kernel was started more than once"
 for _ in $(seq 20); do says "^ppc: [0-9]* instructions.* jit: [1-9]" && break; sleep 1; done
 says "^ppc: [0-9]* instructions.* jit: [1-9]" || fail "no native code of the PowerPC's"
 grep -a "^ppc: [0-9]* instructions" "$TMP/serial.log" | tail -1 | tr -d '\r'
-echo "ALL PASS: PowerPC, Proxmox, $FIRMWARE"
+echo "ALL PASS: PowerPC ${HOW% with}, Proxmox, $FIRMWARE"

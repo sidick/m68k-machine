@@ -16,6 +16,7 @@ machine-core = { path = "../machine-core" }
 m68k = { workspace = true }
 m68k-vp = { path = "../m68k-vp", features = ["jit"] }
 ppc-vp = { path = "../ppc-vp", features = ["jit"] }
+ppc-beside = { path = "../ppc-beside" }
 vp-jit = { path = "../vp-jit" }
 
 [dev-dependencies]

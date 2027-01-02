@@ -2,19 +2,23 @@
 //!
 //! The two take turns on the one processor that a board uses. [`crate::paced::step`] gives the PowerPC one after each chunk of the 68k's,
 //! which ends at once when the 68k rings, and [`crate::paced::wait`] all the time in which the 68k sleeps. Its own ends when it
-//! rings back. So no access of one falls into the middle of one of the other's. (`machine-hosted` has the same, and the
-//! PowerPC on a thread of its own besides: `docs/smp-plan.md`.)
+//! rings back. So no access of one falls into the middle of one of the other's.
+//!
+//! Or the PowerPC has a processor of its own, where the board has found a second one that may be used (`beside`, `docs/smp-plan.md`).
+//! [`Runs`] is either.
 
 use core::mem::{size_of, MaybeUninit};
 
 use machine_core::ppc::{Begin, PpcSide, SHARED_BASE};
 use machine_core::rom::{identify, RomKind};
 use machine_core::timer;
-use ppc_vp::jit::{Jit, JitStats, JitTables};
+use ppc_vp::jit::{Jit, JitTables};
 use ppc_vp::{BlockCache, BlockSlot, Event, HostPage, IrInstr, System};
 use vp_jit::CodeMemory;
 
 use crate::{fill, Bus};
+
+pub use ppc_beside::Report;
 
 /// As large as the 68k's.
 const SLOTS: usize = 8 * 1024;
@@ -94,7 +98,7 @@ pub struct Ppc<'a> {
 
 /// The machine, as the PowerPC sees it: as the 68k does. What is not there reads as ones, and is no exception, or a program would be told more
 /// here than about the 68k's accesses.
-struct View<'b, 'a>(&'b mut Bus<'a>);
+pub(crate) struct View<'b, 'a>(pub &'b mut Bus<'a>);
 
 impl<'a> View<'_, 'a> {
     /// The library's kernel has its ROM and its first stack up here, and the machine's bus looks here last.
@@ -235,6 +239,12 @@ impl<'a> Ppc<'a> {
         }
     }
 
+    /// For a processor of its own.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn into_system(self) -> System<'a> {
+        self.system
+    }
+
     pub fn report(&self) -> Report {
         Report {
             instructions: self.instructions,
@@ -245,33 +255,55 @@ impl<'a> Ppc<'a> {
     }
 }
 
-/// What the PowerPC has done since the start.
-#[derive(Clone, Copy, Debug)]
-pub struct Report {
-    pub instructions: u64,
-    /// Interrupts from the 68k, and to it.
-    pub rings: [u64; 2],
-    pub pc: u32,
-    /// `None` without native code.
-    pub jit: Option<JitStats>,
+/// How the PowerPC runs.
+#[allow(clippy::large_enum_variant)]
+pub enum Runs<'a> {
+    InTurns(Ppc<'a>),
+    /// On a processor of its own.
+    #[cfg(target_arch = "x86_64")]
+    Beside(crate::beside::Beside),
 }
 
-impl core::fmt::Display for Report {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        let [from, to] = self.rings;
-        write!(
-            f,
-            "ppc: {} instructions, {from} interrupts from the 68k and {to} to it, PC {:#010x}",
-            self.instructions, self.pc
-        )?;
-        match &self.jit {
-            Some(jit) => write!(
-                f,
-                ", jit: {} blocks, {}% native code",
-                jit.blocks,
-                (jit.instructions - jit.calls) * 100 / self.instructions.max(1)
-            ),
-            None => write!(f, ", no native code"),
+impl Runs<'_> {
+    /// A turn, or what the PowerPC wants of this processor, which is no more than a moment.
+    pub fn turn(&mut self, bus: &mut Bus) -> Turn {
+        match self {
+            Runs::InTurns(ppc) => ppc.turn(bus),
+            #[cfg(target_arch = "x86_64")]
+            Runs::Beside(beside) => match beside.attend(bus) {
+                true => Turn::Rang,
+                false => Turn::Asleep(u64::MAX),
+            },
+        }
+    }
+
+    /// The host has waited: a PowerPC that runs by itself may have ended that.
+    pub fn look(&mut self, bus: &mut Bus) {
+        match self {
+            Runs::InTurns(_) => {
+                let _ = bus;
+            }
+            #[cfg(target_arch = "x86_64")]
+            Runs::Beside(beside) => {
+                beside.attend(bus);
+            }
+        }
+    }
+
+    /// Where the PowerPC sleeps though the 68k has rung for it, which is a mistake of ours. Said once each time.
+    pub fn stuck(&mut self) -> Option<u32> {
+        match self {
+            Runs::InTurns(_) => None,
+            #[cfg(target_arch = "x86_64")]
+            Runs::Beside(beside) => beside.stuck(),
+        }
+    }
+
+    pub fn report(&self) -> Report {
+        match self {
+            Runs::InTurns(ppc) => ppc.report(),
+            #[cfg(target_arch = "x86_64")]
+            Runs::Beside(beside) => beside.report(),
         }
     }
 }

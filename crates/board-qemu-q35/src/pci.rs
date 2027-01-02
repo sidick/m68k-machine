@@ -2212,8 +2212,9 @@ fn check_e1000e(bus: &mut MachineBus, bdf: (u8, u8, u8), all_passed: &mut bool) 
         rd(bus, e1000e::CAUSE);
         wr(bus, e1000e::CAUSE, !0);
         // The card limits how often it interrupts, and sends what it held back 128 us
-        // later. That must not be taken for the next vector's, nor go anywhere else.
-        boot::stall(core::time::Duration::from_millis(2));
+        // later, which QEMU's own timers can make more than 2 ms on a busy host. That must
+        // not be taken for the next vector's, nor go anywhere else.
+        boot::stall(core::time::Duration::from_millis(20));
         let pending = get32(bus, BRIDGE_BASE + reg::MSG_PENDING);
         print_line(&format!(
             "PCI: e1000e vector {vector}, slot bit {slot:#x}: MSG_PENDING {pending:#x}"

@@ -61,6 +61,9 @@ impl VpBus for Bus<'_> {
         // SAFETY: as above.
         Some(unsafe { HostPage::new(page.memory, page.writable) })
     }
+    fn stand_alone(&mut self, begin: bool) {
+        self.hold_ppc(begin);
+    }
     fn beside_another(&self) -> bool {
         self.0.has_ppc()
     }

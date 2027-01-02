@@ -32,6 +32,7 @@ mod interactive;
 mod irq;
 mod pci;
 mod pci_room;
+mod second;
 mod sleep;
 mod stack;
 mod storage;
@@ -48,7 +49,7 @@ use board_cpu::config::Jit;
 use board_cpu::config::PPC_LIBRARY;
 use board_cpu::paced::{self, Host};
 use board_cpu::picture::Turn;
-use board_cpu::ppc::{self, Ppc};
+use board_cpu::ppc::{self, Ppc, Runs};
 use board_cpu::{Bus, Cpu, Exit, Storage};
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -365,6 +366,26 @@ fn enable_sse() {
 #[cfg(not(target_arch = "x86_64"))]
 fn enable_sse() {}
 
+/// The end. On the second processor it is the first that says so, as firmware must not be called from there.
+#[panic_handler]
+fn panicked(info: &core::panic::PanicInfo) -> ! {
+    #[cfg(target_arch = "x86_64")]
+    if board_cpu::second::is_here() {
+        board_cpu::second::fail(format_args!("{info}"));
+    }
+    CONSOLE_QUIET.store(false, Ordering::Relaxed);
+    uefi::system::with_stdout(|stdout| {
+        let _ = writeln!(stdout, "[PANIC]: {info}");
+    });
+    let _ = writeln!(Serial, "[PANIC]: {info}");
+    // Time to read it.
+    boot::stall(core::time::Duration::from_secs(10));
+    uefi::runtime::reset(uefi::runtime::ResetType::SHUTDOWN, Status::ABORTED, None);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
 #[entry]
 fn main() -> Status {
     uefi::helpers::init().unwrap();
@@ -388,6 +409,14 @@ extern "C" fn run() {
     }
 
     let cfg = interactive::Config::load();
+
+    // In interactive mode only a PowerPC needs one, and there this comes later.
+    if !cfg.interactive {
+        match second::start(interactive::Clock::rate()) {
+            Ok(how) => print_line(&format!("second processor: PASS, {how}")),
+            Err(why) => print_line(&format!("second processor: NONE, as {why}")),
+        }
+    }
 
     // Real PCIe (milestone 1): ECAM backend + pcibridge over whatever QEMU
     // puts on the bus, read through the whole stack. Not in interactive
@@ -808,7 +837,7 @@ fn boot_guest(
             Ok(made) => {
                 files = both;
                 second = Some(made);
-                print_line("ppc: beside the 68k, in turns with it");
+                print_line("ppc: beside the 68k");
             }
             Err(why) => print_line(&format!("ppc = yes: NOT done, as {why}")),
         }
@@ -1256,7 +1285,7 @@ fn boot_guest(
             &mut guest_line,
             &mut total_instructions,
             shared_display,
-            cfg.rotate,
+            cfg,
             second,
         )
     } else {
@@ -1469,9 +1498,10 @@ fn run_interactive(
     guest_line: &mut GuestLine,
     total_instructions: &mut u64,
     mut shared: Option<pci::SharedDisplay>,
-    rotate: Turn,
-    mut ppc: Option<Ppc>,
+    cfg: &interactive::Config,
+    ppc: Option<Ppc<'static>>,
 ) -> BootOutcome {
+    let rotate = cfg.rotate;
     let mut ppc_line = GuestLine::new("PPC");
     let mut display = interactive::Display::open(rotate);
     if let Some(display) = &display {
@@ -1481,6 +1511,12 @@ fn run_interactive(
     let mut clock = interactive::Clock::new();
     console_beside_picture(display.is_some());
     paced::start(bus, &clock);
+    let mut ppc = ppc.map(|ppc| {
+        // SAFETY: this function's caller has the machine's memory and the ROM, and what this gives ends with this function.
+        let (ppc, how) = unsafe { second::move_there(ppc, bus, &mut clock, !cfg.ppc_in_turns) };
+        print_line(&how);
+        ppc
+    });
     let mut shown_frame = bus.0.frames();
     let mut last_progress_frame: u64 = 0;
     let mut overlay_was_cleared = false;
@@ -1493,6 +1529,12 @@ fn run_interactive(
         *total_instructions += u64::from(step.instructions);
         drain_serial(bus, guest_line);
         drain_ppc_log(bus, &mut ppc_line);
+        if let Some(at) = ppc.as_mut().and_then(Runs::stuck) {
+            print_line(&format!(
+                "ppc: STUCK: it sleeps at {at:#010x} though the 68k, at {:#010x}, has rung",
+                cpu.pc()
+            ));
+        }
         match step.exit {
             Exit::Continue => {}
             Exit::Stopped if cpu.all_masked() => {

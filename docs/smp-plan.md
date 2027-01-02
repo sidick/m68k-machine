@@ -1,6 +1,6 @@
 # Two processors at once: plan
 
-**Status:** steps 1 to 5 are built, 2027-01-02 (sections 7.1 to 7.5): `machine-hosted` has both processors at once by default, at `max` on a host with two processors (`--ppc-thread`). At `fixed` they take turns. The PC's boards have a PowerPC that takes turns with the 68k, if asked for (`ppc = yes`). Steps 6 to 9 are not built: a second processor on a board. A prototype ran the real cores on two threads over one RAM to
+**Status:** steps 1 to 6 are built, 2027-01-02 (sections 7.1 to 7.6): `machine-hosted` has both processors at once by default, at `max` on a host with two processors (`--ppc-thread`). At `fixed` they take turns. The PC's boards have a PowerPC if asked for (`ppc = yes`). Started by an x86-64 computer's UEFI it has a processor of its own, if there is a second core; on ARM and on `board-pc` the two take turns. Steps 7 to 9 are not built. A prototype ran the real cores on two threads over one RAM to
 get the numbers in section 3; it is not in the repository, and step 2 brings a test like it. What sections 2 and 5 say of "now" is from before step 1.
 **Relates to:** `powerpc-library-notes.md` (section 4 is the problem, section 6 items 4 and 5 are this), `ppc-vp.md`,
 `jit-plan.md`, `deterministic-mode.md`, ADR 0006.
@@ -406,7 +406,7 @@ on a PiStorm in the same way, and it would do so silently, which is why question
 
 ### 5.7 Boards
 
-Both PC boards run a PowerPC in turns since step 5 (7.5). That is what one processor falls back to.
+Both PC boards run a PowerPC in turns since step 5 (7.5). That is what one processor falls back to. The first two points below are built for x86-64 (7.6).
 
 - **UEFI.** The board never calls `ExitBootServices` (read: no call in `crates/board-qemu-q35/src`; `jit-plan.md` 5.8
   says the same), so firmware's `EFI_MP_SERVICES_PROTOCOL` is there and the other processors are firmware's, idle. Had
@@ -686,6 +686,49 @@ The least of several runs each. The Mac's times are from before the change to th
 ARM is the Mac's own processor; PPCProbe passes on one that QEMU emulates too. `scripts/test-q35-ppc.sh` and `scripts/test-proxmox-ppc.sh` are the tests; the disk for the last line was made by hand. In `fixed` the hosted runner still takes 599,100,571 instructions of the PowerPC's
 for the 16 programs. **Not done:** a real PC, WarpOS programs that draw there, and how fast any of it is.
 
+### 7.6 Step 6, as built
+
+OVMF starts the second processor, in QEMU and on Proxmox, so the gate is passed.
+
+- **Starting it** is `board-qemu-q35`'s `second.rs`: `StartupThisAP` with an event, for a function that does not come back. It takes a processor that is on, healthy and **on another core**. Two threads of one core would slow the 68k down. If there is none, or
+  firmware has no such protocol or refuses, or the test fails, the two take turns as in step 5, and the log says why: `ppc: in turns with the 68k, as …`. `ppc_thread = no` in `M68K.CFG` asks for that.
+- **Its life** is `board-cpu`'s `second.rs`, which knows nothing of firmware, for step 7 to use too: a stack of 1 MB, the first's `CR0`, `CR4` and `XCR0`, as native code is made for what the first one has, and an interrupt table of its own.
+  **Interrupts are off there except in a halt**, and their handler does nothing. So nothing can interrupt native code there.
+- **Sleep and wake:** who waits looks for 20 µs, then halts. The other sends an interrupt only if it has to, by the local APIC (`apic.rs`). The second's own APIC timer ends a halt in time for the decrementer. The first halts as before, for any of its interrupts, and looks for a wake-up
+  with interrupts off right before it, so that none can be missed.
+- **The self-test** runs before anything else does: the two clocks within 1 µs of each other, 1000 times; 20,000 counts by each under one lock; an interrupt each way, 100 times to the second; its timer. A boot without `interactive` says `second processor: PASS, …` or `NONE, as …`, and CI asks for
+  both, with two processors and with one.
+- **If something goes wrong there**, a panic or an exception, it must not call firmware. It writes down what it was and halts, and the first, which looks for that, stops with `the second processor: …`. The board has a panic handler of its own for it.
+- **What the PowerPC does there** is the hosted runner's, moved to the crate `ppc-beside`: its slices, requests, map and the watch for a silent hang. The map is now a table with an entry for each 64 KB.
+  The runner's gain is as at step 4, 0.48 and 0.78, and `fixed` still takes 599,100,571 instructions.
+  A board follows the machine's map after each write that could change it, with the PowerPC standing still.
+
+**What ran**, 2027-01-02:
+
+| | QEMU, two processors | VM on an Intel N150, two processors |
+|---|---|---|
+| PPCProbe: default, `jit = off`, `jit = check`, a debug build | passes | passes (default only) |
+| PPCProbe with a restart of the Amiga after each, 5 starts | passes | not run |
+| switchprobe | passes | passes, 887,000 interrupts each way |
+| The 16 WarpOS programs | the files are those of the hosted runner | the same return codes; the files cannot be read there |
+| One processor; one core with two threads; `ppc_thread = no`; ARM; `board-pc` | takes turns | `ppc_thread = no`: takes turns |
+
+**The gain** on the N150, in seconds by the Amiga's clock, which the disk of `scripts/ppc-board-image.sh` prints to a whole second, one run each:
+
+| bzip2 | Turns | A processor of its own | |
+|---|---|---|---|
+| By the 68k alone | 10 | 10 | |
+| By the PowerPC alone | 12 | 8 | |
+| Both at once, the PowerPC's at priority 1 | 25 | 13 | 0.52 |
+| The same, all at priority 0 | 24 | 17 | 0.71 |
+
+**Mistakes planted for the time of a test.** The self-test finds each and names it: no lock, a clock that is 1 ms off, no interrupt to the first, none to the second, no timer, a panic, a fault. The fourth got by at first, as the timer ends such a halt a second later and covers for it; a wake-up that takes half a second fails now.
+A panic, a fault and an illegal instruction there while the PowerPC runs stop the board, with that text.
+
+One older check got more patience: `e1000e` holds back a message for 128 µs, and under load QEMU delivered it more than 2 ms later in 3 of 120 boots with four processors. On `main` that was none of 105, which does not tell whether the started processor makes it more likely. It now waits 20 ms.
+
+**Not done:** a real PC, and the soak of step 4 on a board.
+
 ## 8. Risks
 
 - **The library's timing.** Its author's machine wakes in nanoseconds and runs both sides alike. Ours wakes late,
@@ -725,7 +768,7 @@ follows the recommendations for 3, 4 and 5.
 
 ## 10. Not checked
 
-- Any x86-64 processor but an Intel N150, in a VM (7.4).
+- Any x86-64 processor but an Intel N150, in a VM (7.4, 7.6). No firmware of a real PC was asked for a second processor, only OVMF: QEMU's and Proxmox's.
 - The rules in the machine: the prototype has flat memory, no MMU, no devices, no interrupts, no library. No WarpOS
   program ran in parallel. `waitrsv`, `CAS`, `CAS2`, requests, standing still and sleep were not prototyped.
 - Emu68 was read in MBeijer's fork (`~/src/external/emu68_86/Emu68`, `a226064` of 2026-12-04), not at `3428f78`, and

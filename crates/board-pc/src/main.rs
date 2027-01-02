@@ -30,7 +30,7 @@ use core::ptr::addr_of_mut;
 use board_cpu::config::{Jit, ISO, PPC_LIBRARY, PPC_ROM};
 use board_cpu::paced::{self, Host};
 use board_cpu::picture::Turn;
-use board_cpu::ppc::{self, Ppc};
+use board_cpu::ppc::{self, Ppc, Runs};
 use board_cpu::{Bus, Cpu, Exit, Storage};
 use config::Config;
 use machine_core::block::MemoryCd;
@@ -256,7 +256,13 @@ fn run() -> Result<(), &'static str> {
             clock.wait_until(until);
         }
     }
-    run_guest(&mut cpu, &mut bus, clock, config.rotate, second);
+    run_guest(
+        &mut cpu,
+        &mut bus,
+        clock,
+        config.rotate,
+        second.map(Runs::InTurns),
+    );
     Err("the guest halted")
 }
 
@@ -444,7 +450,7 @@ fn run_guest(
     bus: &mut Bus,
     mut clock: pc::Clock,
     rotate: Turn,
-    mut ppc: Option<Ppc>,
+    mut ppc: Option<Runs>,
 ) {
     let mut screen = screen::Screen::open(rotate);
     let (mut line, mut ppc_line) = (String::with_capacity(256), String::with_capacity(256));

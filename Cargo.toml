@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/machine-core", "crates/machine-hosted", "crates/cpu-bench", "crates/m68k-vp", "crates/ppc-vp", "crates/vp-jit", "crates/board-cpu", "crates/board-qemu-q35", "crates/board-qemu-virt", "crates/board-pc"]
+members = ["crates/machine-core", "crates/machine-hosted", "crates/cpu-bench", "crates/m68k-vp", "crates/ppc-vp", "crates/ppc-beside", "crates/vp-jit", "crates/board-cpu", "crates/board-qemu-q35", "crates/board-qemu-virt", "crates/board-pc"]
 
 # Workspace layout note (Phase 0):
 #
@@ -95,4 +95,6 @@ opt-level = 1
 [profile.dev.package.m68k-vp]
 opt-level = 1
 [profile.dev.package.ppc-vp]
+opt-level = 1
+[profile.dev.package.ppc-beside]
 opt-level = 1

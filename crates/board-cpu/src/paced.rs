@@ -9,7 +9,7 @@
 
 use machine_core::{pace::Pace, timer, MachineBus};
 
-use crate::ppc::{Ppc, Turn};
+use crate::ppc::{Runs, Turn};
 use crate::{Bus, Cpu, Exit};
 
 /// The board's clock.
@@ -41,7 +41,7 @@ pub fn start<H: Host>(bus: &mut Bus, host: &H) {
 }
 
 fn parts<'b, 'a>(bus: &'b mut Bus<'a>) -> (&'b mut MachineBus<'a>, &'b mut Pace) {
-    let Bus(machine, Some(pace)) = bus else {
+    let Bus(machine, Some(pace), _) = bus else {
         panic!("`paced::start` comes first")
     };
     (machine, pace)
@@ -51,7 +51,7 @@ fn parts<'b, 'a>(bus: &'b mut Bus<'a>) -> (&'b mut MachineBus<'a>, &'b mut Pace)
 ///
 /// On [`Exit::Stopped`] the caller either gives up, if nothing can wake the CPU,
 /// or calls [`wait`]. A trap has to be passed to `Cpu::take`.
-pub fn step(cpu: &mut Cpu, bus: &mut Bus, ppc: Option<&mut Ppc>) -> Step {
+pub fn step(cpu: &mut Cpu, bus: &mut Bus, ppc: Option<&mut Runs>) -> Step {
     let (machine, pace) = parts(bus);
     cpu.set_irq(machine.pending_irq_level());
     let budget = pace.budget(machine);
@@ -73,7 +73,7 @@ pub fn step(cpu: &mut Cpu, bus: &mut Bus, ppc: Option<&mut Ppc>) -> Step {
 
 /// The CPU is in STOP: wait for the next device event and let it happen, or return
 /// sooner if the host has something to look at. The PowerPC has all that time, until it rings, and one turn in any case.
-pub fn wait<H: Host>(bus: &mut Bus, host: &mut H, mut ppc: Option<&mut Ppc>) {
+pub fn wait<H: Host>(bus: &mut Bus, host: &mut H, mut ppc: Option<&mut Runs>) {
     loop {
         let turn = ppc.as_deref_mut().map(|ppc| {
             let start = H::now();
@@ -98,6 +98,9 @@ pub fn wait<H: Host>(bus: &mut Bus, host: &mut H, mut ppc: Option<&mut Ppc>) {
             _ => {}
         }
         host.wait_until(due);
+        if let Some(ppc) = ppc {
+            ppc.look(bus);
+        }
         break;
     }
     let (machine, pace) = parts(bus);

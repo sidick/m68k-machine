@@ -47,6 +47,17 @@ pub struct HostClock {
 }
 
 impl HostClock {
+    /// What the host's clock says.
+    pub fn now(&self) -> u64 {
+        (self.now)()
+    }
+
+    /// So many nanoseconds of it.
+    pub fn counts(&self, nanos: u64) -> u64 {
+        const SECOND: u64 = 1_000_000_000;
+        nanos / SECOND * self.hz + nanos % SECOND * self.hz / SECOND
+    }
+
     /// As [`Timer::count`].
     pub fn count(&self) -> u64 {
         let gone = (self.now)().saturating_sub(self.start);
