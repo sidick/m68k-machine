@@ -27,6 +27,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import select
 import socket
 import ssl
@@ -271,18 +272,30 @@ def serial(server, seconds):
     stream.send(f"{proxy['user']}:{proxy['ticket']}\n".encode())
     end = time.monotonic() + seconds if seconds else None
     beat = 0
+    # Proxmox speaks first on the same stream: a greeting, or why there is no connection. That is not the VM, and goes to stderr.
+    proxmox = b""
+    greeted = False
     try:
         while end is None or time.monotonic() < end:
             if time.monotonic() > beat:
                 stream.send(b"2")  # it hangs up on who says nothing
                 beat = time.monotonic() + 20
             if select.select([stream.tls], [], [], 1)[0]:
-                sys.stdout.buffer.write(stream.receive())
+                said = stream.receive()
+                if not greeted:
+                    proxmox += said
+                    greeting = re.search(rb"starting serial terminal on interface \w+\r?\n", proxmox)
+                    greeted = greeting is not None
+                    said = proxmox[greeting.end():] if greeting else b""
+                    proxmox = proxmox[:greeting.end()] if greeting else proxmox
+                sys.stdout.buffer.write(said)
                 sys.stdout.buffer.flush()
                 if stream.closed:
                     raise EOFError
     except EOFError:
         print("\n[the connection ended]", file=sys.stderr)
+    finally:
+        print(proxmox.decode("utf-8", "replace").strip(), file=sys.stderr)
 
 
 def main(arguments):

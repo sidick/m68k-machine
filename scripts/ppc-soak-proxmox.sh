@@ -141,14 +141,15 @@ fi
 vm set "sata0=$DISKS:0,import-from=$UPLOAD:import/$NAME" boot=order=sata0 bios=ovmf ${CORES:+cores=$CORES}
 STARTED=yes
 vm start
+# What comes from the VM may be any bytes. (Not set above: the image would be made wrong.)
+export LC_ALL=C
 # The connection may end in the hours that this takes. What it says itself is not the VM speaking.
 (while :; do python3 tools/proxmox.py serial || true; sleep 2; done) >"$TMP/serial.log" 2>"$TMP/connection.log" &
 SERIAL=$!
 # A round has its own limits, 2000 seconds in all. Nothing to do with it is a stop that Linux does not survive:
 # after a panic it stays down, and is quiet.
-# Proxmox greets each new connection on the same stream, which does not count.
 over() { grep -qa "SUMMARY end\|RUN over" "$TMP/serial.log"; }
-quiet=0 most=0
+quiet=0 before=0
 until over; do
     sleep 10
     if [ "$(vm status 2>/dev/null)" = stopped ]; then
@@ -158,13 +159,13 @@ until over; do
         tail -20 "$TMP/serial.log" >&2
         exit 1
     fi
-    now=$(LC_ALL=C sed 's/OKstarting serial terminal on interface.*//; s/^OK$//; /^$/d' "$TMP/serial.log" | wc -c)
-    # A greeting that is only half there counts for a moment, so the size can fall.
-    if [ "$now" -gt "$most" ]; then quiet=0 most=$now; else quiet=$((quiet + 10)); fi
+    now=$(wc -c <"$TMP/serial.log")
+    if [ "$now" = "$before" ]; then quiet=$((quiet + 10)); else quiet=0; fi
+    before=$now
     [ $quiet -lt "${QUIET:-1500}" ] || { echo "FAIL: nothing from the VM for $quiet s" >&2; tail -20 "$TMP/serial.log" >&2; exit 1; }
 done
-[ -z "${RUN:-}" ] || { LC_ALL=C tr -d '\r' <"$TMP/serial.log"; exit 0; }
-LC_ALL=C tr -d '\r' <"$TMP/serial.log" | sed -n '/SUMMARY begin/,/SUMMARY end/p' | sed '/SUMMARY end/q'
+[ -z "${RUN:-}" ] || { tr -d '\r' <"$TMP/serial.log"; exit 0; }
+tr -d '\r' <"$TMP/serial.log" | sed -n '/SUMMARY begin/,/SUMMARY end/p' | sed '/SUMMARY end/q'
 grep -qa "STRESS over: 0" "$TMP/serial.log" || { echo "FAIL: two_processors" >&2; exit 1; }
 grep -qa "SOAK over: $ROUNDS rounds, .* 0 BAD" "$TMP/serial.log" || { echo "FAIL: the soak" >&2; exit 1; }
 echo "ALL PASS: the soak on Proxmox, $ROUNDS rounds"
