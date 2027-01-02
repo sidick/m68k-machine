@@ -128,22 +128,33 @@ fn run() -> Result<(), &'static str> {
     let mut iso = kickstart.and_then(|_| iso(&config));
     let mut host = pci::guest_bus(irq::messages(), config.old_cards, config.keep_disks);
     clock.rest();
+    let mut files = drivers(&config);
+    let no_drivers = files.is_empty();
     let mut second = None;
-    let mut library = None;
     if config.ppc {
         let refused = ppc::refused(kickstart).or(host
             .is_err()
             .then_some("the guest gets no PCI, and its library is started from there"));
-        match refused.map_or_else(|| make_ppc(&mut ram), Err) {
-            Ok((side, ppc, file)) => {
+        let made =
+            refused
+                .map_or_else(|| make_ppc(&mut ram), Err)
+                .and_then(|(side, ppc, library)| {
+                    let mut both = files.clone();
+                    put_file(&mut both, PPC_LIBRARY, library);
+                    // The drivers go first.
+                    bootmod::size(&both).ok_or(ppc::TOO_BIG)?;
+                    Ok((side, ppc, both))
+                });
+        match made {
+            Ok((side, ppc, both)) => {
                 say!("ppc: beside the 68k, in turns with it");
                 second = Some((side, ppc));
-                library = Some(file);
+                files = both;
             }
             Err(why) => warn!("ppc = yes: NOT done, as {why}"),
         }
     }
-    let modules = modules(&config, library);
+    let modules = modules(&files);
 
     let mut tree = vec![0; fdt::MACHINE_TREE_MAX];
     let catalog;
@@ -179,7 +190,7 @@ fn run() -> Result<(), &'static str> {
     }
     if let Some(cd) = &mut iso {
         // After the bridge, whose ROM starts the CD's file system.
-        if modules.is_empty() {
+        if modules.is_empty() || no_drivers {
             warn!("The Amiga CANNOT use the CD, as its file system is in DRIVERS.ROM");
         }
         machine = machine.with_hostblk_cd(1, cd);
@@ -357,17 +368,21 @@ fn not_there(name: &str) {
     say!("    (limine.conf needs a line for it: module_path: boot():/{name})");
 }
 
-/// The guest's drivers, in the form that the bridge's ROM starts them from.
-fn modules(config: &Config, ppc_library: Option<&'static [u8]>) -> Vec<u8> {
-    let mut files: Vec<(&str, &[u8])> = Vec::new();
-    // The later of two with one name takes the place of the earlier.
-    let mut add = |name: &'static str, data: &'static [u8]| match files
-        .iter_mut()
-        .find(|f| f.0.eq_ignore_ascii_case(name))
-    {
+/// Name and contents.
+type Files = Vec<(&'static str, &'static [u8])>;
+
+/// The later of two with one name takes the place of the earlier.
+fn put_file(files: &mut Files, name: &'static str, data: &'static [u8]) {
+    match files.iter_mut().find(|f| f.0.eq_ignore_ascii_case(name)) {
         Some(old) => *old = (name, data),
         None => files.push((name, data)),
-    };
+    }
+}
+
+/// The guest's drivers.
+fn drivers(config: &Config) -> Files {
+    let mut files = Files::new();
+    let mut add = |name, data| put_file(&mut files, name, data);
     let set = config.drivers.then_some("DRIVERS.ROM");
     for path in set.into_iter().chain(config.modules.iter().copied()) {
         let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -393,19 +408,23 @@ fn modules(config: &Config, ppc_library: Option<&'static [u8]>) -> Vec<u8> {
             warn!("{name}: NOT used, as it is a damaged set");
         }
     }
-    if let Some(library) = ppc_library {
-        add(PPC_LIBRARY, library);
-    }
     if files.is_empty() {
         warn!("The Amiga has NO driver for anything of the PC's");
+    }
+    files
+}
+
+/// The form that the bridge's ROM starts them from.
+fn modules(files: &Files) -> Vec<u8> {
+    if files.is_empty() {
         return Vec::new();
     }
-    let Some(size) = bootmod::size(&files) else {
+    let Some(size) = bootmod::size(files) else {
         warn!("The drivers are NOT started, as they are too big for the store");
         return Vec::new();
     };
     let mut store = vec![0; size];
-    bootmod::build(&files, &mut store);
+    bootmod::build(files, &mut store);
     store
 }
 

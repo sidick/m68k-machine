@@ -9,6 +9,7 @@
 # PROFILE=debug: with Rust's checks (not BOARD=pc). HDF=FILE: another disk, whose last words are AWAIT (default: PPCProbe's).
 # REFUSED=REGEX: the board has to say that it does without, as REGEX, and go on. With PPC=DIR, where a file is missing or wrong, or
 # KICKSTART_ROM=none, which starts AROS.
+# SETTINGS='...': more lines for M68K.CFG. DRIVERS=FILE: another set, for the UEFI board too, which has none otherwise. SAYS=REGEX has to be in the log too.
 # BOOTS=N: with HDF=nondistribution/ppc-soak/again.hdf (scripts/ppc-soak-images.sh), on which PPCProbe restarts the Amiga: N good runs of it.
 # KEEP=DIR for the log and the disk. TIMEOUT= seconds. Needs licensed media CI does not have: run by hand.
 set -euo pipefail
@@ -25,15 +26,17 @@ LOG="$TMP/serial.log"
 stop() { [ -z "$QPID" ] || { kill "$QPID" && wait "$QPID"; } 2>/dev/null || true; }
 trap 'stop; [ -z "${KEEP:-}" ] || { mkdir -p "$KEEP"; cp "$TMP"/*.log "$TMP"/*.hdf "$TMP"/*.img "$KEEP/" 2>/dev/null || true; }; rm -rf "$TMP"' EXIT
 cp "$SRC" "$TMP/boot.hdf"
-printf 'interactive = yes\ndisk = writable\ndrivers = no\nppc = yes\n%s\n' "${JIT:+jit = $JIT}" >"$TMP/M68K.CFG"
+MORE="${JIT:+jit = $JIT\n}${SETTINGS:-}"
+printf 'interactive = yes\ndisk = writable\n%s\nppc = yes\n%b\n' "$([ -n "${DRIVERS:-}" ] || echo drivers = no)" "$MORE" >"$TMP/M68K.CFG"
 mkdir "$TMP/files"
+[ -z "${DRIVERS:-}" ] || cp "$DRIVERS" "$TMP/files/DRIVERS.ROM"
 [ ! -f "$PPC/ppc.rom" ] || cp "$PPC/ppc.rom" "$TMP/files/PPC.ROM"
 [ ! -f "$PPC/powerpc.library" ] || cp "$PPC/powerpc.library" "$TMP/files/POWERPC.LIBRARY"
 
 : >"$LOG"
 if [ "${BOARD:-}" = pc ]; then
-    printf '%s\n' "${JIT:+jit = $JIT}" >"$TMP/M68K.CFG"
-    PPC="$PPC" OUT="$TMP/pc.img" HDF="$TMP/boot.hdf" CONFIG="$TMP/M68K.CFG" LIMINE=yes DRIVERS=nondistribution/DRIVERS.ROM \
+    printf '%b\n' "$MORE" >"$TMP/M68K.CFG"
+    PPC="$PPC" OUT="$TMP/pc.img" HDF="$TMP/boot.hdf" CONFIG="$TMP/M68K.CFG" LIMINE=yes DRIVERS="${DRIVERS:-nondistribution/DRIVERS.ROM}" \
         KICKSTART="$ROM" scripts/build-usb-image.sh >/dev/null
     qemu-system-x86_64 -m 1024 -display none -vga std -M q35,i8042=off -device qemu-xhci \
         -drive "file=$TMP/pc.img,format=raw,if=none,id=b" -device usb-storage,drive=b,bootindex=0 \
@@ -65,11 +68,13 @@ await "starting the guest\|reset vector: "
 if [ -n "${REFUSED:-}" ]; then
     says "ppc = yes: NOT done, as .*$REFUSED" || fail "not that word about it: $REFUSED"
     await "progress: frame [0-9][0-9][0-9]"
+    [ -z "${SAYS:-}" ] || says "$SAYS" || fail "not in the log: $SAYS"
     ! says "ppc: beside the 68k\|PPC |" || fail "there is a PowerPC all the same"
     echo "ALL PASS: no PowerPC ($REFUSED), ${BOARD:-${ARCH:-x86_64}}"
     exit
 fi
 says "ppc: beside the 68k" || fail "no PowerPC"
+[ -z "${SAYS:-}" ] || says "$SAYS" || fail "not in the log: $SAYS"
 if [ -n "${BOOTS:-}" ]; then
     until [ "$(grep -ac "PPCPROBE result: ALL PASS" "$LOG")" -ge "$BOOTS" ]; do
         ! says "PPCPROBE .*FAIL" || fail "PPCProbe after a restart"

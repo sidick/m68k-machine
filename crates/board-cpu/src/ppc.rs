@@ -48,6 +48,9 @@ impl Storage {
     }
 }
 
+/// Why there is none if [`machine_core::bootmod::size`] says so.
+pub const TOO_BIG: &str = "its library is too big for the store together with the drivers";
+
 /// Why there can be none beside this ROM, or beside AROS if there is none of the user's. AROS ends with an alert where the library starts.
 pub fn refused(kickstart: Option<&[u8]>) -> Option<&'static str> {
     let aros = kickstart.is_none_or(|rom| identify(rom).is_some_and(|i| i.kind == RomKind::Aros));

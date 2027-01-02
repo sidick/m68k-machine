@@ -798,10 +798,15 @@ fn boot_guest(
         let refused = ppc::refused(kickstart.as_deref()).or(ecam
             .is_none()
             .then_some("there is no PCI bus to give, and its library is started from there"));
+        let mut both = files.clone();
+        both.retain(|f| !f.0.eq_ignore_ascii_case(PPC_LIBRARY));
+        both.push((PPC_LIBRARY, library));
+        // The drivers go first.
+        let too_big = machine_core::bootmod::size(&both).is_none();
+        let refused = refused.or(too_big.then_some(ppc::TOO_BIG));
         match refused.map_or_else(|| make_ppc(rom), Err) {
             Ok(made) => {
-                files.retain(|f| !f.0.eq_ignore_ascii_case(PPC_LIBRARY));
-                files.push((PPC_LIBRARY, library));
+                files = both;
                 second = Some(made);
                 print_line("ppc: beside the 68k, in turns with it");
             }
@@ -828,7 +833,8 @@ fn boot_guest(
         Some("there is no PCI bus to give")
     } else if cfg.prometheus {
         Some("only pci = pcie has the ROM that starts drivers")
-    } else if boot_modules.is_empty() {
+    } else if boot_modules.is_empty() || cfg.modules.is_empty() {
+        // The PowerPC's library drives no disk.
         Some("no module is there to start")
     } else if cfg.module_missing {
         Some("a module could not be read, which may be the disk's")
