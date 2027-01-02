@@ -826,6 +826,9 @@ fn boot_guest(
         }
     };
 
+    // The PowerPC's library alone drives nothing.
+    let no_drivers = boot_modules.is_empty() || cfg.modules.is_empty();
+
     // Without a driver of its own that will start, the guest would have no disk at all.
     let cannot = if !bridged {
         Some("AROS has the PCI bridge only with drivers, for pci = pcie")
@@ -833,8 +836,7 @@ fn boot_guest(
         Some("there is no PCI bus to give")
     } else if cfg.prometheus {
         Some("only pci = pcie has the ROM that starts drivers")
-    } else if boot_modules.is_empty() || cfg.modules.is_empty() {
-        // The PowerPC's library drives no disk.
+    } else if no_drivers {
         Some("no module is there to start")
     } else if cfg.module_missing {
         Some("a module could not be read, which may be the disk's")
@@ -1161,7 +1163,7 @@ fn boot_guest(
     if let Some(cd) = cd.as_mut() {
         machine_bus = machine_bus.with_hostblk_cd(1, cd);
         print_line("hostblk: unit 1 attached (the CD)");
-        if boot_modules.is_empty() || cfg.prometheus || !has_bridge {
+        if no_drivers || cfg.prometheus || !has_bridge {
             print_line(
                 "iso: the Amiga CANNOT use the CD, as its file system is in DRIVERS.ROM, for pci = pcie",
             );
