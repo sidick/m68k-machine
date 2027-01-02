@@ -6,7 +6,7 @@
 #   scripts/ppc-soak-images.sh; scripts/ppc-soak-proxmox.sh [ROUNDS [PARALLEL [FIRST-SEED]]]      (default 100 1 1)
 #
 # First come tests/two_processors.rs and the times of two bzip2s, each alone and both at once.
-# KEEP=FILE for what it said. CORES= of the VM (default: as it is). IMAGE=FILE only makes the image, for
+# KEEP=FILE for what it said, and FILE.connection for the connection. CORES= of the VM (default: as it is). IMAGE=FILE only makes the image, for
 #   qemu-system-x86_64 -M q35 -cpu max -smp 2 -m 4G -serial stdio -display none -bios OVMF -drive file=FILE,format=raw
 #
 # QUIET= seconds without a word are a failure (1500).
@@ -31,6 +31,7 @@ finish() {
     [ -z "$SERIAL" ] || kill "$SERIAL" 2>/dev/null || true
     [ -z "$STARTED" ] || vm stop || true
     [ -z "${KEEP:-}" ] || cp "$TMP/serial.log" "$KEEP" 2>/dev/null || true
+    [ -z "${KEEP:-}" ] || cp "$TMP/connection.log" "$KEEP.connection" 2>/dev/null || true
     rm -rf "$TMP"
 }
 trap finish EXIT
@@ -149,20 +150,25 @@ SERIAL=$!
 # A round has its own limits, 2000 seconds in all. Nothing to do with it is a stop that Linux does not survive:
 # after a panic it stays down, and is quiet.
 over() { grep -qa "SUMMARY end\|RUN over" "$TMP/serial.log"; }
+give_up() {
+    echo "FAIL: $1" >&2
+    tail -20 "$TMP/serial.log" >&2
+    echo "The connection to its serial port said:" >&2
+    tail -5 "$TMP/connection.log" >&2
+    exit 1
+}
 quiet=0 before=0
 until over; do
     sleep 10
     if [ "$(vm status 2>/dev/null)" = stopped ]; then
         sleep 5
         over && break
-        echo "FAIL: the VM has stopped" >&2
-        tail -20 "$TMP/serial.log" >&2
-        exit 1
+        give_up "the VM has stopped"
     fi
     now=$(wc -c <"$TMP/serial.log")
     if [ "$now" = "$before" ]; then quiet=$((quiet + 10)); else quiet=0; fi
     before=$now
-    [ $quiet -lt "${QUIET:-1500}" ] || { echo "FAIL: nothing from the VM for $quiet s" >&2; tail -20 "$TMP/serial.log" >&2; exit 1; }
+    [ $quiet -lt "${QUIET:-1500}" ] || give_up "nothing from the VM for $quiet s"
 done
 [ -z "${RUN:-}" ] || { tr -d '\r' <"$TMP/serial.log"; exit 0; }
 tr -d '\r' <"$TMP/serial.log" | sed -n '/SUMMARY begin/,/SUMMARY end/p' | sed '/SUMMARY end/q'

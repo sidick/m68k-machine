@@ -272,9 +272,11 @@ def serial(server, seconds):
     stream.send(f"{proxy['user']}:{proxy['ticket']}\n".encode())
     end = time.monotonic() + seconds if seconds else None
     beat = 0
-    # Proxmox speaks first on the same stream: a greeting, or why there is no connection. That is not the VM, and goes to stderr.
-    proxmox = b""
+    # Proxmox speaks first on the same stream: a greeting, or why there is no connection. That is not the VM, and goes to
+    # stderr. Without a greeting that we know, all goes on as it comes after 10 seconds.
+    held = b""
     greeted = False
+    patience = time.monotonic() + 10
     try:
         while end is None or time.monotonic() < end:
             if time.monotonic() > beat:
@@ -283,19 +285,25 @@ def serial(server, seconds):
             if select.select([stream.tls], [], [], 1)[0]:
                 said = stream.receive()
                 if not greeted:
-                    proxmox += said
-                    greeting = re.search(rb"starting serial terminal on interface \w+\r?\n", proxmox)
-                    greeted = greeting is not None
-                    said = proxmox[greeting.end():] if greeting else b""
-                    proxmox = proxmox[:greeting.end()] if greeting else proxmox
+                    held += said
+                    said = b""
+                    if greeting := re.search(rb"starting serial terminal on interface [^\n]*\n", held):
+                        print(held[:greeting.end()].decode("utf-8", "replace").strip(), file=sys.stderr, flush=True)
+                        said, held, greeted = held[greeting.end():], b"", True
                 sys.stdout.buffer.write(said)
                 sys.stdout.buffer.flush()
                 if stream.closed:
                     raise EOFError
+            if held and time.monotonic() > patience:
+                print("[no greeting that we know from Proxmox]", file=sys.stderr, flush=True)
+                sys.stdout.buffer.write(held)
+                sys.stdout.buffer.flush()
+                held, greeted = b"", True
     except EOFError:
         print("\n[the connection ended]", file=sys.stderr)
     finally:
-        print(proxmox.decode("utf-8", "replace").strip(), file=sys.stderr)
+        if held:
+            print(held.decode("utf-8", "replace").strip(), file=sys.stderr)
 
 
 def main(arguments):
