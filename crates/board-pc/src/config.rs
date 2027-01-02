@@ -33,6 +33,8 @@ pub struct Config {
     pub jit: Jit,
     /// `ppc = yes`: a PowerPC beside the 68k.
     pub ppc: bool,
+    /// `ppc_thread = no`: it takes turns with the 68k, also if the PC has a second processor for it (docs/smp-plan.md).
+    pub ppc_in_turns: bool,
 }
 
 impl Config {
@@ -49,6 +51,7 @@ impl Config {
             rotate: Turn::None,
             jit: Jit::default(),
             ppc: false,
+            ppc_in_turns: false,
         };
         let Some(file) = limine::file("M68K.CFG") else {
             say!("M68K.CFG: not there, so all is as it comes");
@@ -92,9 +95,8 @@ impl Config {
                     c.jit = Jit::from_word(value).unwrap_or_default();
                 }
                 "ppc" if flag(value).is_some() => c.ppc = flag(value) == Some(true),
-                // The UEFI board's, until this one starts a second processor too.
                 "ppc_thread" if flag(value).is_some() => {
-                    say!("    only for a start from UEFI: here the PowerPC and the 68k take turns");
+                    c.ppc_in_turns = flag(value) == Some(false);
                 }
                 // As it always is.
                 "interactive" if flag(value) == Some(true) => {}

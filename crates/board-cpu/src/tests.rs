@@ -742,3 +742,61 @@ fn the_two_processors_wake_each_other() {
         assert_eq!(report.jit.map(|jit| jit.blocks != 0), jit.then_some(true));
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_threads_of_a_core_are_told_apart() {
+    use crate::second::thread_bits_by;
+    const MANY: u32 = 1 << 28;
+    let bits = |leaves: &[(u32, [u32; 4])]| {
+        thread_bits_by(|leaf, _| {
+            let found = leaves.iter().find(|(n, _)| *n == leaf);
+            found.map_or([0; 4], |(_, r)| *r)
+        })
+    };
+    // One processor.
+    assert_eq!(bits(&[(0, [0xD, 0, 0, 0]), (0xB, [1, 2, 1 << 8, 0])]), 0);
+    // Leaf 0xB: two threads, and an N150, which has one.
+    let one = (1, [0, 4 << 16, 0, MANY]);
+    assert_eq!(
+        bits(&[(0, [0xD, 0, 0, 0]), one, (0xB, [1, 2, 1 << 8, 0])]),
+        1
+    );
+    assert_eq!(
+        bits(&[(0, [0xD, 0, 0, 0]), one, (0xB, [0, 1, 1 << 8, 0])]),
+        0
+    );
+    // A Core 2 Duo: two in the package, two cores.
+    let two = (1, [0, 2 << 16, 0, MANY]);
+    assert_eq!(
+        bits(&[(0, [0xA, 0, 0, 0]), two, (4, [1 << 26, 0, 0, 0])]),
+        0
+    );
+    // A Pentium 4: two in the package, one core. An older one does not say.
+    assert_eq!(bits(&[(0, [5, 0, 0, 0]), two, (4, [1, 0, 0, 0])]), 1);
+    assert_eq!(bits(&[(0, [2, 0, 0, 0]), two]), 1);
+    // An Athlon 64 X2, whose leaf 4 is empty.
+    let more = (0x8000_0000, [0x8000_0018, 0, 0, 0]);
+    assert_eq!(
+        bits(&[
+            (0, [1, 0, 0, 0]),
+            two,
+            more,
+            (0x8000_0001, [0, 0, 1 << 1, 0])
+        ]),
+        0
+    );
+    // A Bulldozer: two cores to a compute unit.
+    let more = (0x8000_0000, [0x8000_001E, 0, 0, 0]);
+    let units = (0x8000_0001, [0, 0, 1 << 22 | 1 << 1, 0]);
+    assert_eq!(
+        bits(&[
+            (0, [0xD, 0, 0, 0]),
+            one,
+            more,
+            units,
+            (0x8000_001E, [0, 1 << 8, 0, 0])
+        ]),
+        1
+    );
+}

@@ -4,11 +4,12 @@ use core::arch::{asm, x86_64::_rdtsc};
 use core::fmt;
 
 use board_cpu::paced::Host;
+use board_cpu::second::Nap;
 use machine_core::clock::{self, Date, TimeSource};
 use machine_core::pci::AccessWidth;
 use machine_core::pci_ecam::HostPorts;
 
-use crate::irq::Sleeper;
+use crate::irq::{self, Sleeper};
 use crate::say;
 
 pub fn inb(port: u16) -> u8 {
@@ -162,6 +163,8 @@ macro_rules! warn {
 pub struct Clock {
     hz: u64,
     sleeper: Option<Sleeper>,
+    /// Who else may end a wait: the second processor.
+    other: Option<&'static Nap>,
 }
 
 impl Clock {
@@ -173,7 +176,11 @@ impl Clock {
             say!("the PC's timer chip does not run: measuring by its battery clock");
             Self::by_battery_clock().filter(sane)
         })?;
-        Some(Clock { hz, sleeper: None })
+        Some(Clock {
+            hz,
+            sleeper: None,
+            other: None,
+        })
     }
 
     /// Halt the processor when there is nothing to do. After `irq::messages`.
@@ -185,6 +192,11 @@ impl Clock {
             }
             Err(why) => say!("idle spins, as {why}"),
         }
+    }
+
+    /// The second processor ends a wait too, from now on.
+    pub fn listen(&mut self, other: &'static Nap) {
+        self.other = Some(other);
     }
 
     /// Whether `done` came true. Each look is at a port, which takes about a microsecond on a
@@ -247,10 +259,8 @@ impl Host for Clock {
 
     fn wait_until(&mut self, deadline: u64) {
         if let Some(sleeper) = &self.sleeper {
-            return sleeper.sleep(deadline);
+            return sleeper.sleep(deadline, self.other);
         }
-        while Self::now() < deadline {
-            core::hint::spin_loop();
-        }
+        irq::spin(Self::now, deadline, self.other);
     }
 }

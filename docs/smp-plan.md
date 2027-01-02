@@ -1,6 +1,6 @@
 # Two processors at once: plan
 
-**Status:** steps 1 to 6 are built, 2027-01-02 (sections 7.1 to 7.6): `machine-hosted` has both processors at once by default, at `max` on a host with two processors (`--ppc-thread`). At `fixed` they take turns. The PC's boards have a PowerPC if asked for (`ppc = yes`). Started by an x86-64 computer's UEFI it has a processor of its own, if there is a second core; on ARM and on `board-pc` the two take turns. Steps 7 to 9 are not built. A prototype ran the real cores on two threads over one RAM to
+**Status:** steps 1 to 7 are built, 2027-01-02 (sections 7.1 to 7.7): `machine-hosted` has both processors at once by default, at `max` on a host with two processors (`--ppc-thread`). At `fixed` they take turns. The PC's boards have a PowerPC if asked for (`ppc = yes`). On an x86-64 computer it has a processor of its own, if there is a second core; on ARM the two take turns. Steps 8 and 9 are not built. A prototype ran the real cores on two threads over one RAM to
 get the numbers in section 3; it is not in the repository, and step 2 brings a test like it. What sections 2 and 5 say of "now" is from before step 1.
 **Relates to:** `powerpc-library-notes.md` (section 4 is the problem, section 6 items 4 and 5 are this), `ppc-vp.md`,
 `jit-plan.md`, `deterministic-mode.md`, ADR 0006.
@@ -379,7 +379,7 @@ on a PiStorm in the same way, and it would do so silently, which is why question
 | | Hosted | UEFI, x86-64 | `board-pc` | UEFI, aarch64 |
 |---|---|---|---|---|
 | 68k rings | flag, `unpark` | flag, interrupt to the second processor | the same | flag, `sev` |
-| PowerPC rings | flag, `unpark`, boundary | flag, interrupt to the first, which ends its `hlt` (`sleep.rs:269`) | the same (`irq.rs:362`) | flag, `sev`; the first waits with `wfe`, not `wfi`, while a PowerPC is awake |
+| PowerPC rings | flag, `unpark`, boundary | flag, interrupt to the first, which ends its `hlt` (`sleep.rs:269`) | the same (`irq.rs`) | flag, `sev`; the first waits with `wfe`, not `wfi`, while a PowerPC is awake |
 | A waiter | spins 20 µs, then `park_timeout` | spins, then `hlt` with an interrupt table of its own: a vector for the ring, the APIC's timer for the decrementer | the same; the board has the code (`board-pc/src/irq.rs`) | spins, then `wfe`; the first processor rings when the decrementer is due |
 | Time base | the host's clock, as the machine's timer at `max` (`lib.rs:1146-1155`) | the same counter the board paces by | the same | the same |
 
@@ -406,7 +406,7 @@ on a PiStorm in the same way, and it would do so silently, which is why question
 
 ### 5.7 Boards
 
-Both PC boards run a PowerPC in turns since step 5 (7.5). That is what one processor falls back to. The first two points below are built for x86-64 (7.6).
+Both PC boards run a PowerPC in turns since step 5 (7.5). That is what one processor falls back to. What is below is built for x86-64: from UEFI (7.6), and by Limine (7.7).
 
 - **UEFI.** The board never calls `ExitBootServices` (read: no call in `crates/board-qemu-q35/src`; `jit-plan.md` 5.8
   says the same), so firmware's `EFI_MP_SERVICES_PROTOCOL` is there and the other processors are firmware's, idle. Had
@@ -429,8 +429,7 @@ Both PC boards run a PowerPC in turns since step 5 (7.5). That is what one proce
   "MP (Multiprocessor) Feature"). The loader starts and parks every processor. An atomic store to `goto_address`
   makes one jump there, with its `limine_mp_info` in `RDI`, in the state the first was started in, on a stack of the
   size of the stack request (`board-pc/src/limine.rs:76`), with MTRRs as the first's. The board's mapping of the low
-  4 GiB is added to the loader's own top table (`memory.rs:163-169`), so it should be there for the second; to be
-  checked when it runs.
+  4 GiB is added to the loader's own top table (`memory.rs:163-169`), so it is there for the second (7.7).
 - **Stack.** Firmware's for a second processor is 32 KB on x86 (`PcdCpuApStackSize`, `UefiCpuPkg/UefiCpuPkg.dec`),
   and single functions of the JIT took 20 to 66 KB in a debug build (`jit-plan.md` step 5). The function's first act
   is to move to a stack that the first processor allocated.
@@ -729,6 +728,50 @@ One older check got more patience: `e1000e` holds back a message for 128 µs, an
 
 **Not done:** a real PC, and the soak of step 4 on a board.
 
+### 7.7 Step 7, as built
+
+Limine starts the second processor, from a BIOS and from UEFI, in QEMU and on Proxmox. What runs there is step 6's, unchanged; what is new is `board-pc`'s `second.rs`, and a request in `limine.rs`.
+
+- **The loader starts every processor**, whether the settings ask for a PowerPC or not: it looks for the request in the program, before anything of ours runs. Each waits for an address, by `MWAIT`, or spinning where there is none, as in most VMs (read: `smp_trampoline.asm_x86` of Limine 12.12.0,
+  BSD-2-Clause, nothing copied). So the board sends **all that it does not use to a halt** (`board_cpu::second::rest`). Three that are left there cost three whole processors of the host's, measured with four in QEMU; halted they cost nothing that can be seen.
+- **The APICs stay in the mode they had.** The request can ask for x2APIC, and does not: without it, the loader does what it did before, and turns x2APIC off. If a processor does not allow that, the loader stops, where without the request it went on. Those are Intel's newest, which have no BIOS to start from; with UEFI the stick starts the
+  other board. Only `LIMINE=yes` images, for tests, could meet one.
+- **Which one:** the first on another core. The loader gives the APICs' numbers, and CPUID how many of their bits are for threads (`thread_bits`, with a unit test for the older ways to say so). Two cores of an AMD "Bulldozer" that share a compute unit count as one.
+- **Not on a processor that may stop its timer or its counter in a halt**, by the rule that the board has for its own idle (`boot-without-uefi.md` section 6): turns.
+- The page tables are the same for both, with the board's low 4 GiB in them.
+- With `ppc = yes` and no PowerPC after all, as with AROS, the log still says how the test went: `second processor: PASS, …`. CI asks for that from a BIOS.
+
+**What ran**, 2027-01-02:
+
+| | QEMU | VM on an Intel N150 |
+|---|---|---|
+| PPCProbe from a BIOS: default, `jit = check` | passes | passes |
+| The same with `jit = off`; with two cores of two threads, where it takes the third processor | passes | not run |
+| PPCProbe from UEFI by Limine | passes | passes |
+| PPCProbe with a restart of the Amiga after each, 5 starts, four processors, from UEFI | passes | not run |
+| switchprobe | passes | passes: from a BIOS and from UEFI, and as `kvm64` |
+| The 16 WarpOS programs, from a BIOS | the files are those of the hosted runner | the same return codes |
+| One processor; one core with two threads | takes turns | not run |
+| `ppc_thread = no` | takes turns | takes turns |
+
+Of the mistakes planted for the time of a test, two that the self-test has to find, no start and no interrupt to the first, make the two take turns and say why. A panic and a fault on the second stop the board.
+
+**The gain** from a BIOS, as in 7.6, the median of three runs each, in turn:
+
+| bzip2, s | Turns | A processor of its own | |
+|---|---|---|---|
+| By the 68k alone | 14 | 13 | |
+| By the PowerPC alone | 15 | 10 | |
+| Both at once, the PowerPC's at priority 1 | 31 | 19 | 0.61 |
+| The same, all at priority 0 | 30 | 20 | 0.67 |
+
+The server was busier than for 7.6, whose board was no faster now: 19 and 20 s for the third line in two runs, and this one 20 and 28 in two between them.
+
+**CPU types.** The VM can report another processor than it has. On steps 5 and 6, and the same N150 under all of them: `kvm64`, `qemu64`, `x86-64-v2-AES`, `x86-64-v3`, `Nehalem` and `Skylake-Client-noTSX-IBRS` pass from UEFI, and the first, third and fourth from a BIOS.
+With `EPYC` the VM did not start. This tries what the board makes of what it is told, and not another processor.
+
+**Not done:** a real PC, as for step 6.
+
 ## 8. Risks
 
 - **The library's timing.** Its author's machine wakes in nanoseconds and runs both sides alike. Ours wakes late,
@@ -768,7 +811,7 @@ follows the recommendations for 3, 4 and 5.
 
 ## 10. Not checked
 
-- Any x86-64 processor but an Intel N150, in a VM (7.4, 7.6). No firmware of a real PC was asked for a second processor, only OVMF: QEMU's and Proxmox's.
+- Any x86-64 processor but an Intel N150, in a VM (7.4, 7.6, 7.7). No firmware of a real PC was asked for a second processor, nor Limine on one, only OVMF: QEMU's and Proxmox's.
 - The rules in the machine: the prototype has flat memory, no MMU, no devices, no interrupts, no library. No WarpOS
   program ran in parallel. `waitrsv`, `CAS`, `CAS2`, requests, standing still and sleep were not prototyped.
 - Emu68 was read in MBeijer's fork (`~/src/external/emu68_86/Emu68`, `a226064` of 2026-12-04), not at `3428f78`, and
@@ -778,7 +821,7 @@ follows the recommendations for 3, 4 and 5.
 - EDK2 was read in the five files named, at its `master` of today (BSD-2-Clause-Patent), nothing copied. Its
   `ArmVirtQemu.dsc` has the ARM driver (line 377); which EDK2 the firmware that QEMU ships was built from was not
   looked up. No board code was run.
-- Limine's text was read, not tried. The PI specification itself would not load; the header quotes it.
+- The PI specification itself would not load; the header quotes it.
 - QEMU's notes on its threads were read in summary. Rust VMMs' handling of guest memory is recalled.
 - WarpOS on real cards (caches between the processors) is recalled.
 - The Apple chip's total-store-order mode for our own process; any ARM chip but the M3 Pro.

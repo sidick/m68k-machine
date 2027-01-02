@@ -4,7 +4,7 @@
 #
 #   scripts/build-driver-rom.sh; scripts/fetch-powerpc-library.sh; scripts/ppc-soak-images.sh; scripts/test-proxmox-ppc.sh
 #
-# From UEFI the PowerPC has to run on a processor of its own, as the VM has two, unless SETTINGS='ppc_thread = no'.
+# The PowerPC has to run on a processor of its own, as the VM has two, unless SETTINGS='ppc_thread = no'.
 #
 # FIRMWARE=uefi (board-qemu-q35), bios or limine (board-pc, from UEFI in the last). SETTINGS='...' more lines for M68K.CFG.
 # HDF=FILE: another disk, whose last words are AWAIT, as for scripts/test-q35-ppc.sh.
@@ -76,8 +76,8 @@ until says "$AWAIT"; do
     ! says "BOARD-PC: \(PANIC\|STOPPED\)\|\[PANIC\]\|CPU HALTED CLEANLY\|X64 Exception Type\|PPC | Exception\|ppc: STUCK" || fail "the board stopped"
     sleep 1
 done
-HOW="in turns with"
-case "$FIRMWARE ${SETTINGS:-}" in *"ppc_thread = no"*) ;; uefi*) HOW="on a processor of its own" ;; esac
+HOW="on a processor of its own"
+case "${SETTINGS:-}" in *"ppc_thread = no"*) HOW="in turns with" ;; esac
 says "ppc: .*$HOW" || fail "the PowerPC does not run $HOW"
 grep -a "ppc: .*$HOW" "$TMP/serial.log" | head -1 | tr -d '\r'
 [ -n "${HDF:-}" ] || says "PPCPROBE result: ALL PASS" || fail "PPCProbe"

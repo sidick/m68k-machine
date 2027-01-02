@@ -286,10 +286,12 @@ const VECTORS: usize = 256;
 const NMI: usize = 2;
 static mut TABLE: [[u64; 2]; VECTORS] = [[0; 2]; VECTORS];
 
+/// The table for processors with this one's code segment.
+///
 /// # Safety
 ///
-/// Called once, on the second processor, with interrupts off.
-unsafe fn take_interrupts() {
+/// Only one processor does this at a time. To one that has the table already it makes no difference.
+pub unsafe fn make_table() {
     let code: u16;
     asm!("mov {:x}, cs", out(reg) code, options(nomem, nostack, preserves_flags));
     let table = &raw mut TABLE;
@@ -306,10 +308,81 @@ unsafe fn take_interrupts() {
             handler >> 32,
         ];
     }
+}
+
+/// # Safety
+///
+/// With interrupts off, and the table made.
+unsafe fn load_table() {
     #[repr(C, packed)]
     struct Where(u16, u64);
-    let here = Where((size_of::<[[u64; 2]; VECTORS]>() - 1) as u16, table as u64);
+    let here = Where(
+        (size_of::<[[u64; 2]; VECTORS]>() - 1) as u16,
+        &raw const TABLE as u64,
+    );
     asm!("lidt [{}]", in(reg) &here, options(readonly, nostack, preserves_flags));
+}
+
+/// The end of a processor that nobody has work for, for who starts one: a halt that nothing but an NMI or an SMI interrupts, and only for a moment.
+///
+/// # Safety
+///
+/// On that processor, in the most privileged mode, with a stack, after [`make_table`].
+pub unsafe extern "sysv64" fn rest() -> ! {
+    asm!("cli", options(nomem, nostack));
+    load_table();
+    loop {
+        asm!("hlt", options(nomem, nostack));
+    }
+}
+
+// ---- which one ----------------------------------------------------------
+
+/// How many of the lowest bits of an APIC's number tell the threads of one core apart. With none, each processor is a core.
+pub fn thread_bits() -> u32 {
+    thread_bits_by(|leaf, sub| {
+        let r = core::arch::x86_64::__cpuid_count(leaf, sub);
+        [r.eax, r.ebx, r.ecx, r.edx]
+    })
+}
+
+/// The same by what CPUID gives for a leaf and a subleaf: EAX, EBX, ECX and EDX.
+pub(crate) fn thread_bits_by(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> u32 {
+    /// Kinds of level in leaf 0xB.
+    const THREADS: u32 = 1;
+    // For so many numbers.
+    let bits = |count: u32| count.max(1).next_power_of_two().trailing_zeros();
+    let last = cpuid(0, 0)[0];
+    let [_, ebx, _, edx] = cpuid(1, 0);
+    if edx >> 28 & 1 == 0 {
+        return 0;
+    }
+    if last >= 0xB {
+        let [shift, count, level, _] = cpuid(0xB, 0);
+        if count & 0xFFFF != 0 && level >> 8 & 0xFF == THREADS {
+            return shift & 0x1F;
+        }
+    }
+    let logical = ebx >> 16 & 0xFF;
+    // AMD's, where leaf 4 says nothing.
+    let more = cpuid(0x8000_0000, 0)[0];
+    if more >= 0x8000_0001 {
+        let ecx = cpuid(0x8000_0001, 0)[2];
+        // Two to a compute unit share its floating point.
+        if ecx >> 22 & 1 != 0 && more >= 0x8000_001E {
+            return bits((cpuid(0x8000_001E, 0)[1] >> 8 & 0xFF) + 1);
+        }
+        // All of them are cores.
+        if ecx >> 1 & 1 != 0 {
+            return 0;
+        }
+    }
+    let cores = if last >= 4 {
+        (cpuid(4, 0)[0] >> 26) + 1
+    } else {
+        1
+    };
+    bits(logical).saturating_sub(bits(cores))
 }
 
 // ---- its life -----------------------------------------------------------
@@ -385,7 +458,11 @@ unsafe extern "sysv64" fn live() -> ! {
     if cr4 & OSXSAVE != 0 {
         asm!("xsetbv", in("ecx") 0, in("eax") extended as u32, in("edx") (extended >> 32) as u32, options(nostack));
     }
-    take_interrupts();
+    // As after a reset, which is not what starts a processor: to nearest, and no exceptions.
+    let plain = 0x1F80u32;
+    asm!("ldmxcsr [{}]", in(reg) &plain, options(readonly, nostack, preserves_flags));
+    make_table();
+    load_table();
     let Some(apic) = Apic::find() else {
         fail(format_args!("its local APIC is off"));
     };
