@@ -91,6 +91,9 @@ pub struct Config {
     pub rotate: Turn,
     /// `jit = on`, `off`, `auto` or `check`: native code for the guest's hot code (docs/jit-plan.md).
     pub jit: config::Jit,
+    /// `ppc = yes`: a PowerPC beside the 68k, with both halves of its library: its ROM ([`config::PPC_ROM`]), and the
+    /// module for the 68k.
+    pub ppc: Option<(Vec<u8>, Vec<u8>)>,
     /// `module = \SATA.DEVICE`, once for each: 68k drivers on the ESP, name and contents,
     /// that the PCI bridge's ROM starts before DOS (docs/boot-modules.md). Those of the set
     /// `\DRIVERS.ROM` come first, if it is there; `drivers = no` leaves it alone.
@@ -151,7 +154,7 @@ impl Config {
             }
             return cfg;
         }
-        let mut use_set = true;
+        let (mut use_set, mut ppc) = (true, false);
         cfg.iso = Some(String::from(config::ISO));
         cfg.cd = String::from(config::ISO);
         for (k, v) in config::settings(&bytes) {
@@ -165,6 +168,7 @@ impl Config {
                 ("disk", "guest", _) => cfg.guest_disk = true,
                 ("module", path, _) => cfg.add_module(&mut fs, path, false),
                 ("drivers", _, Some(f)) => use_set = f,
+                ("ppc", _, Some(f)) => ppc = f,
                 ("iso", name, _) => {
                     cfg.iso = config::iso(name).map(String::from);
                     if let Some(name) = &cfg.iso {
@@ -202,7 +206,7 @@ impl Config {
                 ("fast_ram", "same" | "same-address", _) => cfg.ram_board = false,
                 (
                     "interactive" | "disk" | "disk_from" | "drivers" | "usb" | "ps2" | "display"
-                    | "rtgboard" | "rotate" | "jit" | "interrupts" | "pci" | "fast_ram",
+                    | "rtgboard" | "rotate" | "jit" | "ppc" | "interrupts" | "pci" | "fast_ram",
                     _,
                     _,
                 ) => print_line(&alloc::format!(
@@ -234,6 +238,11 @@ impl Config {
                         cfg.put_module(module);
                     }
                 }
+            }
+        }
+        if ppc {
+            if let Err(why) = cfg.load_ppc(&mut fs) {
+                print_line(&alloc::format!("M68K.CFG: ppc = yes: NOT done, as {why}"));
             }
         }
         print_line(&alloc::format!(
@@ -299,6 +308,28 @@ impl Config {
             }
         ));
         cfg
+    }
+
+    /// Both halves of the PowerPC's library, or neither.
+    fn load_ppc(&mut self, fs: &mut uefi::fs::FileSystem) -> Result<(), String> {
+        if !config::PPC_POSSIBLE {
+            return Err(String::from("it needs the board's other CPU core, m68k-vp"));
+        }
+        if !self.interactive || self.prometheus {
+            return Err(String::from("it needs interactive = yes and pci = pcie"));
+        }
+        let mut read = |name| {
+            read_module(fs, &alloc::format!("\\{name}"))
+                .map_err(|why| alloc::format!("\\{name} cannot be read: {why}"))
+        };
+        let (rom, library) = (read(config::PPC_ROM)?.1, read(config::PPC_LIBRARY)?.1);
+        print_line(&alloc::format!(
+            "M68K.CFG: ppc = yes: a ROM of {} bytes, and the 68k's library of {}",
+            rom.len(),
+            library.len()
+        ));
+        self.ppc = Some((rom, library));
+        Ok(())
     }
 
     /// A driver, or a set of them. With `set` it has to be one: an empty file is no driver.
@@ -628,9 +659,7 @@ impl Clock {
 
     /// The guest has run since the clock was at `start`.
     pub fn ran_since(&mut self, start: u64) {
-        if let Some(sleeper) = &mut self.sleeper {
-            sleeper.ran(Self::count().saturating_sub(start));
-        }
+        self.ran(Self::count().saturating_sub(start));
     }
 }
 
@@ -649,6 +678,12 @@ impl Host for Clock {
         }
         while Self::count() < deadline {
             core::hint::spin_loop();
+        }
+    }
+
+    fn ran(&mut self, time: u64) {
+        if let Some(sleeper) = &mut self.sleeper {
+            sleeper.ran(time);
         }
     }
 }

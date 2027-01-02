@@ -19,6 +19,26 @@ pub fn outb(port: u16, value: u8) {
     (PORTS.write)(port, AccessWidth::W8, value.into());
 }
 
+/// Turn on the processor's floating point, for native code: Rust's own is built without. The boot loader need not have done it.
+pub fn start_sse() {
+    const EM: u64 = 1 << 2;
+    const TS: u64 = 1 << 3;
+    const MP: u64 = 1 << 1;
+    const OSFXSR: u64 = 1 << 9;
+    const OSXMMEXCPT: u64 = 1 << 10;
+    // To nearest, and no exceptions: as after a reset.
+    let plain: u32 = 0x1F80;
+    // SAFETY: ring 0, every x86-64 processor has SSE2, and nobody has used it yet.
+    unsafe {
+        let (mut cr0, mut cr4): (u64, u64);
+        asm!("mov {}, cr0", "mov {}, cr4", out(reg) cr0, out(reg) cr4, options(nomem, nostack, preserves_flags));
+        cr0 = cr0 & !(EM | TS) | MP;
+        cr4 |= OSFXSR | OSXMMEXCPT;
+        asm!("mov cr0, {}", "mov cr4, {}", "ldmxcsr [{}]", in(reg) cr0, in(reg) cr4, in(reg) &plain,
+            options(nostack, preserves_flags));
+    }
+}
+
 fn cmos_read(register: u8) -> u8 {
     outb(0x70, register);
     inb(0x71)

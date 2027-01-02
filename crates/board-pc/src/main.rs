@@ -27,15 +27,17 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::ptr::addr_of_mut;
 
-use board_cpu::config::{Jit, ISO};
+use board_cpu::config::{Jit, ISO, PPC_LIBRARY, PPC_ROM};
 use board_cpu::paced::{self, Host};
 use board_cpu::picture::Turn;
+use board_cpu::ppc::{self, Ppc};
 use board_cpu::{Bus, Cpu, Exit, Storage};
 use config::Config;
 use machine_core::block::MemoryCd;
 use machine_core::clock::TimeSource;
 use machine_core::iso::{find_kickstart, KICKSTART_SIZE};
 use machine_core::pcibridge::Personality;
+use machine_core::ppc::{PpcSide, SHARED_BYTES};
 use machine_core::rtgboard::{Catalog, MAX_VRAM};
 use machine_core::{bootmod, fdt, rom, MachineBus, CHIP_RAM_SIZE};
 
@@ -55,6 +57,7 @@ static mut CPU_STORAGE: Storage = Storage::new();
 extern "C" fn _start() -> ! {
     pc::set_up_serial();
     irq::catch_exceptions();
+    pc::start_sse();
     console::show();
     say!("m68k Machine -- board-pc");
     if let Err(why) = run() {
@@ -114,15 +117,33 @@ fn run() -> Result<(), &'static str> {
         .then(|| ram.anywhere(MAX_VRAM))
         .flatten();
     let mut code = (config.jit != Jit::Off).then(|| ram.code(CODE)).flatten();
+    let mut ppc_code = (config.ppc && code.is_some())
+        .then(|| ram.code(CODE))
+        .flatten();
     let mut clock = pc::Clock::new().ok_or("the PC has no clock that runs")?;
     say!("processor clock: {} MHz", clock.hz() / 1_000_000);
 
     let kickstart = kickstart(&config);
-    let modules = modules(&config);
     // As on the UEFI board: a CD of AmigaOS is for a Kickstart.
     let mut iso = kickstart.and_then(|_| iso(&config));
     let mut host = pci::guest_bus(irq::messages(), config.old_cards, config.keep_disks);
     clock.rest();
+    let mut second = None;
+    let mut library = None;
+    if config.ppc {
+        let refused = ppc::refused(kickstart).or(host
+            .is_err()
+            .then_some("the guest gets no PCI, and its library is started from there"));
+        match refused.map_or_else(|| make_ppc(&mut ram), Err) {
+            Ok((side, ppc, file)) => {
+                say!("ppc: beside the 68k, in turns with it");
+                second = Some((side, ppc));
+                library = Some(file);
+            }
+            Err(why) => warn!("ppc = yes: NOT done, as {why}"),
+        }
+    }
+    let modules = modules(&config, library);
 
     let mut tree = vec![0; fdt::MACHINE_TREE_MAX];
     let catalog;
@@ -181,6 +202,10 @@ fn run() -> Result<(), &'static str> {
         }
         _ => {}
     }
+    let (side, mut second) = second.unzip();
+    if let Some(side) = side {
+        machine = machine.with_ppc(side);
+    }
     let mut bus = Bus::new(machine);
     // SAFETY: the only use, and no other processor runs.
     let mut cpu = Cpu::new(unsafe { &mut *addr_of_mut!(CPU_STORAGE) });
@@ -200,6 +225,16 @@ fn run() -> Result<(), &'static str> {
         if let Err(why) = started {
             warn!("jit: NOT started, as {why}");
         }
+        if let Some(ppc) = &mut second {
+            let started = match &mut ppc_code {
+                Some(code) => ppc.start_jit(code),
+                None => Err("there is no memory that code may be run from"),
+            };
+            match started {
+                Ok(()) => say!("ppc: native code, {} MB", CODE >> 20),
+                Err(why) => warn!("ppc: NO native code, as {why}"),
+            }
+        }
     }
     cpu.reset(&mut bus);
     say!("BOARD-PC: starting the guest on {}", Cpu::NAME);
@@ -210,8 +245,23 @@ fn run() -> Result<(), &'static str> {
             clock.wait_until(until);
         }
     }
-    run_guest(&mut cpu, &mut bus, clock, config.rotate);
+    run_guest(&mut cpu, &mut bus, clock, config.rotate, second);
     Err("the guest halted")
+}
+
+/// What the machine needs for a PowerPC, the PowerPC itself, and the 68k's half of its library.
+fn make_ppc<'a, 'b>(
+    ram: &mut memory::Ram,
+) -> Result<(PpcSide<'a>, Ppc<'b>, &'static [u8]), &'static str> {
+    /// Room for what the library says in one turn of either processor.
+    const LOG: usize = 4096;
+    const NO_ROOM: &str = "there is no memory for it";
+    let rom = limine::file(PPC_ROM).ok_or("PPC.ROM is not there")?;
+    let library = limine::file(PPC_LIBRARY).ok_or("POWERPC.LIBRARY is not there")?;
+    let storage = ram.anywhere(ppc::Storage::BYTES).ok_or(NO_ROOM)?;
+    let storage = ppc::Storage::place(storage).ok_or(NO_ROOM)?;
+    let side = ppc::side(vec![0; SHARED_BYTES].leak(), rom, vec![0; LOG].leak())?;
+    Ok((side, Ppc::new(storage), library))
 }
 
 /// The user's Kickstart, or else the one on the CD. With `iso = no` too, which is only about
@@ -308,7 +358,7 @@ fn not_there(name: &str) {
 }
 
 /// The guest's drivers, in the form that the bridge's ROM starts them from.
-fn modules(config: &Config) -> Vec<u8> {
+fn modules(config: &Config, ppc_library: Option<&'static [u8]>) -> Vec<u8> {
     let mut files: Vec<(&str, &[u8])> = Vec::new();
     // The later of two with one name takes the place of the earlier.
     let mut add = |name: &'static str, data: &'static [u8]| match files
@@ -343,6 +393,9 @@ fn modules(config: &Config) -> Vec<u8> {
             warn!("{name}: NOT used, as it is a damaged set");
         }
     }
+    if let Some(library) = ppc_library {
+        add(PPC_LIBRARY, library);
+    }
     if files.is_empty() {
         warn!("The Amiga has NO driver for anything of the PC's");
         return Vec::new();
@@ -356,28 +409,46 @@ fn modules(config: &Config) -> Vec<u8> {
     store
 }
 
-fn run_guest(cpu: &mut Cpu, bus: &mut Bus, mut clock: pc::Clock, rotate: Turn) {
+/// Shows whole lines, and never more than there is room for: the heap takes nothing back.
+fn put(who: &str, line: &mut String, byte: u8) {
+    if byte == b'\n' || line.len() + 2 > line.capacity() {
+        say!("{who} | {line}");
+        line.clear();
+    }
+    if !matches!(byte, b'\r' | b'\n') {
+        line.push(byte.into());
+    }
+}
+
+fn run_guest(
+    cpu: &mut Cpu,
+    bus: &mut Bus,
+    mut clock: pc::Clock,
+    rotate: Turn,
+    mut ppc: Option<Ppc>,
+) {
     let mut screen = screen::Screen::open(rotate);
-    let mut line = String::with_capacity(256);
+    let (mut line, mut ppc_line) = (String::with_capacity(256), String::with_capacity(256));
     let (mut shown, mut told, mut instructions) = (bus.0.frames(), 0, 0);
     paced::start(bus, &clock);
     loop {
-        let step = paced::step(cpu, bus);
+        let step = paced::step(cpu, bus, ppc.as_mut());
         instructions += u64::from(step.instructions);
         while let Some(byte) = bus.0.chipset.take_serial_byte() {
-            // Whole lines, and never more than there is room for: the heap takes nothing back.
-            if byte == b'\n' || line.len() + 2 > line.capacity() {
-                say!("GUEST | {line}");
-                line.clear();
-            }
-            if !matches!(byte, b'\r' | b'\n') {
-                line.push(byte.into());
-            }
+            put("GUEST", &mut line, byte);
+        }
+        if let Some(side) = bus.0.ppc() {
+            side.take_log(|text, lost| {
+                (text.iter()).for_each(|&byte| put("PPC", &mut ppc_line, byte));
+                if lost {
+                    say!("PPC | [some is lost]");
+                }
+            });
         }
         match step.exit {
             Exit::Continue => {}
             Exit::Stopped if cpu.all_masked() => return,
-            Exit::Stopped => paced::wait(bus, &mut clock),
+            Exit::Stopped => paced::wait(bus, &mut clock, ppc.as_mut()),
             Exit::Trap(trap) => cpu.take(bus, trap),
         }
         let frame = bus.0.frames();
@@ -401,6 +472,9 @@ fn run_guest(cpu: &mut Cpu, bus: &mut Bus, mut clock: pc::Clock, rotate: Turn) {
             );
             if let Some(report) = cpu.jit_report() {
                 let _ = writeln!(pc::Serial, "{report}");
+            }
+            if let Some(ppc) = &ppc {
+                let _ = writeln!(pc::Serial, "{}", ppc.report());
             }
         }
     }

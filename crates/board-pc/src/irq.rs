@@ -58,7 +58,7 @@ extern "C" fn with_error<const VECTOR: u32>() {
 }
 
 /// The processor has aligned the stack and pushed 40 bytes, and 16 are from above. The 72
-/// here make it 128, so it is aligned for the call. No floating-point registers are in use.
+/// here make it 128, so it is aligned for the call. Rust's code uses no floating-point registers here, and the JIT's keeps them.
 #[unsafe(naked)]
 extern "C" fn all() {
     naked_asm!(

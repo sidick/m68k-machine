@@ -1,6 +1,6 @@
 # Two processors at once: plan
 
-**Status:** steps 1 to 4 are built, 2027-01-01 (sections 7.1 to 7.4): `machine-hosted` has both processors at once by default, at `max` on a host with two processors (`--ppc-thread`). At `fixed` they take turns. Steps 5 to 9 are not: the boards have no PowerPC. A prototype ran the real cores on two threads over one RAM to
+**Status:** steps 1 to 5 are built, 2027-01-02 (sections 7.1 to 7.5): `machine-hosted` has both processors at once by default, at `max` on a host with two processors (`--ppc-thread`). At `fixed` they take turns. The PC's boards have a PowerPC that takes turns with the 68k, if asked for (`ppc = yes`). Steps 6 to 9 are not built: a second processor on a board. A prototype ran the real cores on two threads over one RAM to
 get the numbers in section 3; it is not in the repository, and step 2 brings a test like it. What sections 2 and 5 say of "now" is from before step 1.
 **Relates to:** `powerpc-library-notes.md` (section 4 is the problem, section 6 items 4 and 5 are this), `ppc-vp.md`,
 `jit-plan.md`, `deterministic-mode.md`, ADR 0006.
@@ -406,7 +406,7 @@ on a PiStorm in the same way, and it would do so silently, which is why question
 
 ### 5.7 Boards
 
-Today no board runs a PowerPC, not even in turns. That comes first (step 5), and is what one processor falls back to.
+Both PC boards run a PowerPC in turns since step 5 (7.5). That is what one processor falls back to.
 
 - **UEFI.** The board never calls `ExitBootServices` (read: no call in `crates/board-qemu-q35/src`; `jit-plan.md` 5.8
   says the same), so firmware's `EFI_MP_SERVICES_PROTOCOL` is there and the other processors are firmware's, idle. Had
@@ -659,6 +659,32 @@ the PowerPC's at once, with the files of turns; switchprobe; and PPCProbe eight 
 | The same, all at priority 0 | 5.14 s, 4.00 s: 0.78 | 15.98 s, 13.13 s: 0.82 |
 
 The least of several runs each. The Mac's times are from before the change to the rule.
+
+### 7.5 Step 5, as built
+
+- **`ppc = yes`** on `board-qemu-q35` and `board-pc`; `powerpc-library-notes.md` section 5a has the files and what the log says. `board-qemu-virt` has no settings and no PCI for the guest, so none.
+- **The turns** are `board-cpu`'s `ppc.rs`: after each run of the 68k's, 20 µs of the PowerPC's while both have work. If the 68k waits for an interrupt, the PowerPC runs until something is there for the 68k, and the processor halts only if
+  neither has work. The rule for the start (7.4) is now in `machine-core` (`PpcSide::begin_turn`), for the boards and the runner's turns alike.
+- **Native code:** as `jit =` says for the 68k, in memory of its own of the same size. `jit = check` is only for the 68k's: the PowerPC's has no checker.
+- **`board-pc` is built without floating point.** Its interpreter calculates with integers, and its native code uses SSE2, which the board turns on. No other code there touches those registers, interrupt handlers included, so nothing has to save them. The fuzz against
+  `volamos-ppc` passes with this pair too, which was a change to one line for the time of the test.
+- **Firmware's stack was too small.** The ARM board ended at its guard page: `main` takes 72 KB of the 128, and the translator for the PowerPC 38, with what it is called by. The 68k's takes 34, so that had fitted by luck. The UEFI board now runs on 1 MB of its
+  own (`stack.rs`).
+- **Each refusal is tested:** a file that is missing, a ROM of the wrong size, AROS.
+
+**What ran**, 2027-01-02:
+
+| | QEMU, UEFI x86-64 | QEMU, UEFI ARM | QEMU, `board-pc` from a BIOS | VM on an Intel N150 |
+|---|---|---|---|---|
+| PPCProbe, default and `jit = off` | passes | passes (`off` not run) | passes | passes (default only) |
+| The same with `jit = check` | passes | not run | passes | not run |
+| A debug build | passes | passes | not run | not run |
+| PPCProbe with a restart of the Amiga after each, 5 starts (`BOOTS=5`) | passes | passes | passes | not run |
+| switchprobe | not run | passes | passes | passes: UEFI, and `board-pc` from UEFI and from a BIOS |
+| CjpegPPC and djpegPPC with `-dct float`, bzip2 | files as hosted | files as hosted | files as hosted | not run |
+
+ARM is the Mac's own processor; PPCProbe passes on one that QEMU emulates too. `scripts/test-q35-ppc.sh` and `scripts/test-proxmox-ppc.sh` are the tests; the disk for the last line was made by hand. In `fixed` the hosted runner still takes 599,100,571 instructions of the PowerPC's
+for the 16 programs. **Not done:** a real PC, WarpOS programs that draw there, and how fast any of it is.
 
 ## 8. Risks
 

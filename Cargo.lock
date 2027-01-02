@@ -128,6 +128,7 @@ dependencies = [
  "m68k",
  "m68k-vp",
  "machine-core",
+ "ppc-vp",
  "vp-jit",
 ]
 

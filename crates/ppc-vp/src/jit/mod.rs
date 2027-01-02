@@ -270,8 +270,11 @@ pub struct Jit<'a> {
 
 impl<'a> Jit<'a> {
     /// `None` if there is too little memory for code, or the processor lacks something.
+    ///
+    /// Native code uses the processor's floating point also where Rust's may not. Without an operating system that is the caller's to
+    /// turn on: on x86-64 `CR0` and `CR4`, for SSE2.
     pub fn new(memory: &'a mut dyn CodeMemory, t: &'a mut JitTables) -> Option<Self> {
-        if memory.len() < 2 * BLOCK_UNITS || !vp_jit::host::usable() || !crate::host::FLOAT {
+        if memory.len() < 2 * BLOCK_UNITS || !vp_jit::host::usable() {
             return None;
         }
         let (stubs, first) = lower::stubs(memory.open());

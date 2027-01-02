@@ -2,7 +2,7 @@
 
 Status: research, 2026-12-14, rewritten 2026-12-27 after volamos got a PowerPC interpreter and Emu68's
 `powerpc.library` became public. Since 2026-12-29 there is a processor, `crates/ppc-vp` (`ppc-vp.md`), and **the hosted runner runs Emu68's `powerpc.library`
-with it, as released, under Kickstart 3.2** (section 5). It is off by default, and the boards do not have it. The first version
+with it, as released, under Kickstart 3.2** (section 5). It is off by default. Since 2027-01-02 the PC's boards have it too, with `ppc = yes` (section 5a). The first version
 planned a library of our own, called through the host; section 3 says why that is no longer the plan.
 
 ## 1. Goal
@@ -216,7 +216,26 @@ They found no fault in the PowerPC, but one in `pktport`'s handler (`pktport-pro
 AThrust asks for 320 by 200 to 256 and no more, which our board did not offer. It does now (`rtgboard-protocol.md`).
 `scripts/warpos-graphics.sh` makes the images, and `real_rom.rs` looks at the pictures. Minislug 1.01 starts and stops again, as its archive lacks the levels.
 
-**Not tried:** Warp3D and MiniGL, for which there is no driver here; AHI sound from the PowerPC; a datatype. All of this on a PC's board.
+**Not tried:** Warp3D and MiniGL, for which there is no driver here; AHI sound from the PowerPC; a datatype. A real PC.
+
+## 5a. On a PC's board
+
+`ppc = yes` in `M68K.CFG` adds the PowerPC on `board-qemu-q35` (x86-64 and ARM) and `board-pc`. It needs two files beside the board's own, which
+`scripts/fetch-powerpc-library.sh` fetches and `PPC=nondistribution/ppc scripts/build-usb-image.sh` puts on a stick of your own:
+
+| On the stick | What |
+|---|---|
+| `PPC.ROM` | `ppc.rom`, the PowerPC's half |
+| `POWERPC.LIBRARY` | `powerpc.library`, the 68k's. The board adds it to its boot modules, so it is in no set and not in `LIBS:` |
+
+- **Both or neither.** If a file is missing, the ROM has the wrong size, AROS starts, or the Amiga gets no PCI (the modules start from that board's ROM), the log says
+  `ppc = yes: NOT done, as …`, and the machine starts without a PowerPC. The same with `m68k-rs`, which does not know the register of the doorbell.
+- **It needs a Kickstart.** On AROS the library ends with an alert (80000002) as soon as it is started, in the hosted runner too. Not looked into.
+- **The two must be of the same release** of Emu68. Nothing checks that.
+- **The public image has neither file**, and `ppc` is off without the line.
+- They take turns (`smp-plan.md` section 7.5), so a program for both is not faster than on one.
+- What the library says is in the log after `PPC |`, and a line that starts with `ppc:` now and then counts instructions and interrupts.
+- **Test:** `scripts/test-q35-ppc.sh`, with a Kickstart, and `scripts/test-proxmox-ppc.sh` on a real x86-64 processor.
 
 ## 6. Order of work
 
@@ -227,7 +246,7 @@ AThrust asks for 320 by 200 to 256 and no more, which our board did not offer. I
    so it is where bugs are found, and it stays as the mode for tests.
 4. ~~Show with a small stress test that the design for shared RAM holds, on x86 and ARM. Then give the PowerPC its
    own thread~~: done in the hosted runner, and its default. `smp-plan.md` has the steps that follow.
-5. Start the second processor on the boards.
+5. Start the second processor on the boards. They have the PowerPC in turns (section 5a).
 6. ~~Speed: decoded blocks~~: done with step 2. A JIT: done, hosted and on by default (`jit-plan.md` step 6).
 
 Step 4 has the most risk: its bugs would be rare and depend on timing.

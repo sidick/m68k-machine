@@ -411,7 +411,7 @@ A boot alone is no measure: most of it is waiting for timers.
   the processor here, so there is no speed to give.
 - **The instructions between two looks at the clock** are half a raster line's with native code: the board's hook runs once for that many and not after each. So a bounded boot does not name a guest that hangs at one instruction as a wedge
   with native code: it ends at its limit of instructions, with the PC.
-- **Firmware's stack is 128 KB** on ARM, and a debug build of the JIT overflowed it: single functions took 20 to 66 KB. `m68k-vp` and `board-cpu` are optimised in debug builds now, and tables are
+- **Firmware's stack is 128 KB** on ARM (the board has one of its own since 2027-01-02, `stack.rs`), and a debug build of the JIT overflowed it: single functions took 20 to 66 KB. `m68k-vp` and `board-cpu` are optimised in debug builds now, and tables are
   filled in place. In a release build the largest of the JIT's was 8 KB.
 - **Bugs planted:** NEG that does not negate and a wrong branch condition, each reported by `check` (NEG's on both architectures; the wrong branch still broke the boot, as `check` does not see all of
   what a block can do); calls by the host's convention and not System V's, a crash; no cache maintenance, a crash on a real ARM processor.
@@ -441,7 +441,7 @@ A boot alone is no measure: most of it is waiting for timers.
   | without it | 3.78, 3.95 | 4.87, 4.89 |
 
   So without the map native code is slower, and `auto` leaves it off. `on` has it anyway.
-- **Not done:** boards, as the PowerPC does not run there; measured on a PC.
+- **Boards:** since 2027-01-02, with `ppc = yes` (`smp-plan.md` section 7.5). **Not done:** measured on a PC.
 
 How a lent page is taken back: each memory map has a number (`map_generation`) that no other has or had, on any machine. The core compares it whenever it comes
 back from the bus, and at the start of a run, and forgets its pages when it is another. Tests cover a map that changes between two

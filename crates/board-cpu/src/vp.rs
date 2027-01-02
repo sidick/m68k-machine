@@ -9,7 +9,7 @@ use m68k_vp::{BlockCache, BlockSlot, HostPage, IrInstr, VpBus, VpCore, VpCpu, Vp
 use machine_core::MachineBus;
 use vp_jit::CodeMemory;
 
-use crate::{Bus, Exit, JitReport, Ran, Retired, Trap};
+use crate::{fill, Bus, Exit, JitReport, Ran, Retired, Trap};
 
 impl VpBus for Bus<'_> {
     #[inline]
@@ -35,6 +35,12 @@ impl VpBus for Bus<'_> {
     #[inline]
     fn write32(&mut self, addr: u32, value: u32) {
         self.write(addr, |bus| bus.write_long(addr, value));
+    }
+    fn read_control(&mut self, reg: u16) -> Option<u32> {
+        self.0.read_control(reg)
+    }
+    fn write_control(&mut self, reg: u16, value: u32) {
+        self.0.write_control(reg, value);
     }
     fn reset_devices(&mut self) {
         self.reset(MachineBus::reset_devices);
@@ -107,15 +113,6 @@ impl Storage {
             },
         }
     }
-}
-
-fn fill<T: Copy>(storage: &mut [MaybeUninit<T>], value: T) -> &mut [T] {
-    for slot in storage.iter_mut() {
-        slot.write(value);
-    }
-    // SAFETY: every element was just written, and `MaybeUninit<T>` has the
-    // layout of `T`.
-    unsafe { &mut *(storage as *mut [MaybeUninit<T>] as *mut [T]) }
 }
 
 /// Copied from the image, and never on the stack: a debug build of the UEFI board has a few KB of that left here.

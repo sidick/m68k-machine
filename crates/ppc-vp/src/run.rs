@@ -35,7 +35,7 @@ pub struct Ppc<'a> {
     /// The decoded code.
     pub cache: BlockCache<'a>,
     pub(crate) stubs: Range<u32>,
-    /// Whether the host has a fused multiply-add.
+    /// Whether the host has a fused multiply-add. Of a target without floating point only native code may use it.
     pub(crate) fused: bool,
     /// Whether an enabled floating-point exception stops the program, with
     /// [`Stop::FloatException`]: a processor's `MSR[FE0]` and `MSR[FE1]`.
@@ -189,7 +189,7 @@ impl<'a> Ppc<'a> {
             state: PpcState::default(),
             cache,
             stubs: 0..0,
-            fused: host::FLOAT && host::available(),
+            fused: host::available(),
             float_traps: false,
             #[cfg(all(feature = "jit", any(target_arch = "aarch64", target_arch = "x86_64")))]
             jit: None,
@@ -268,7 +268,7 @@ impl<'a> Ppc<'a> {
                 bus,
                 ops,
                 slot.insns,
-                self.fused,
+                host::FLOAT && self.fused,
                 self.float_traps,
             );
             done += u64::from(count);
@@ -533,6 +533,11 @@ fn block<B: Bus>(
             }};
         }
 
+        // With nothing but integers for it. Native code can have the host's.
+        if !host::FLOAT && ir.kind.calculates() {
+            slow_float!();
+            continue;
+        }
         let gpr = &mut state.gpr;
         match ir.kind {
             Kind::Slow => slow!(),
