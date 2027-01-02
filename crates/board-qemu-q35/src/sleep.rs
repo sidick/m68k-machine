@@ -24,8 +24,20 @@ use core::arch::asm;
 use core::ptr::NonNull;
 use core::time::Duration;
 
+#[cfg(target_arch = "x86_64")]
+pub use board_cpu::second::Nap;
 use uefi::boot::{self, EventType, OpenProtocolAttributes, OpenProtocolParams, TimerTrigger, Tpl};
 use uefi::Status;
+
+/// The board has no second processor there.
+#[cfg(not(target_arch = "x86_64"))]
+pub enum Nap {}
+#[cfg(not(target_arch = "x86_64"))]
+impl Nap {
+    pub fn take(&self) -> bool {
+        match *self {}
+    }
+}
 
 /// `EFI_TIMER_ARCH_PROTOCOL` (PI specification, volume 2). Periods are in units of 100 ns.
 #[repr(C)]
@@ -121,7 +133,7 @@ impl Sleeper {
         for late in &mut late {
             let deadline = now() + sleeper.count(IDLE);
             while now() < deadline {
-                sleeper.sleep(deadline);
+                sleeper.sleep(deadline, None);
             }
             *late = (now() - deadline) * UNITS_PER_SECOND / hz;
         }
@@ -228,15 +240,24 @@ impl Sleeper {
     /// The guest sleeps: halt until the next tick or any other interrupt, unless `deadline`
     /// is upon us. So it may end early, or up to a tick late. While the guest is
     /// mostly busy this spins instead.
-    pub fn sleep(&mut self, deadline: u64) {
+    ///
+    /// `other` ends it too: the second processor, if it has something to say. That may have been before this.
+    pub fn sleep(&mut self, deadline: u64, other: Option<&Nap>) {
+        let called = || other.is_some_and(Nap::take);
         if !self.fast && self.ran == 0 {
             self.set_fast(true);
         }
         let start = (self.now)();
         if self.fast && deadline.saturating_sub(start) > self.count(SHORTEST) {
-            halt();
+            match other {
+                // SAFETY: interrupts are allowed, and there is a tick.
+                #[cfg(target_arch = "x86_64")]
+                Some(other) => unsafe { other.halt() },
+                _ => halt(),
+            }
+            called();
         } else {
-            while (self.now)() < deadline {
+            while (self.now)() < deadline && !called() {
                 core::hint::spin_loop();
             }
         }

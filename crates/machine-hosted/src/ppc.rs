@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use m68k::AddressBus;
 use machine_core::ppc::{Begin, PpcSide, ROM_MAX, SHARED_BASE, SHARED_BYTES};
+use ppc_beside::SLICE;
 use ppc_vp::{BlockCache, BlockSlot, Event, IrInstr, System};
 
 use crate::bus::Bus;
@@ -29,8 +30,6 @@ const VERSION: u32 = 0xEE68_0000;
 const TURN: Duration = Duration::from_micros(20);
 /// Room for what the library says in one turn of either processor.
 const LOG: usize = 4096;
-/// Instructions between two looks at the clock.
-pub const SLICE: u64 = 2048;
 /// The most instructions of a turn whose length is random, a power of two.
 const LONGEST: u32 = 12;
 
@@ -142,7 +141,7 @@ pub struct PpcCpu {
 
 /// The machine, as the PowerPC sees it: as the 68k does. What is not there reads as ones, and is no
 /// exception, or a program would be told more here than about the 68k's accesses.
-struct View<'b, 'a>(&'b mut Bus<'a>);
+pub struct View<'b, 'a>(pub &'b mut Bus<'a>);
 
 impl<'a> View<'_, 'a> {
     /// The library's kernel has its ROM and its first stack up here, and the machine's bus looks

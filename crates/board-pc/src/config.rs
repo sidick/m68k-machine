@@ -92,6 +92,10 @@ impl Config {
                     c.jit = Jit::from_word(value).unwrap_or_default();
                 }
                 "ppc" if flag(value).is_some() => c.ppc = flag(value) == Some(true),
+                // The UEFI board's, until this one starts a second processor too.
+                "ppc_thread" if flag(value).is_some() => {
+                    say!("    only for a start from UEFI: here the PowerPC and the 68k take turns");
+                }
                 // As it always is.
                 "interactive" if flag(value) == Some(true) => {}
                 "usb" | "ps2" if is("guest") => {}
@@ -110,7 +114,7 @@ impl Config {
                     warn!("    NOT done: the Amiga would have no driver for its disk");
                 }
                 "drivers" | "interrupts" | "fast_ram" | "interactive" | "pci" | "disk_from"
-                | "rtgboard" | "rotate" | "jit" | "ppc" => {
+                | "rtgboard" | "rotate" | "jit" | "ppc" | "ppc_thread" => {
                     warn!("    NOT understood, so left as it was");
                 }
                 _ => warn!("    NOT done: there is no such setting"),

@@ -99,6 +99,7 @@ says why, and the Amiga runs without. With the backup core (`m68k-rs`) there is 
 ## A PowerPC
 
 `ppc = yes` in `M68K.CFG` gives the Amiga a PowerPC, for WarpOS programs, on both boards. Its two files are Emu68's and not on the image: `powerpc-library-notes.md` section 5a.
+If the stick starts from UEFI, and the computer has two cores, it runs at the same time as the 68k, on the second. Otherwise they take turns, as `ppc_thread = no` makes them always.
 `jit = off` turns its native code off as well. `jit = check` checks only the 68k's.
 
 ## Starting without the stick

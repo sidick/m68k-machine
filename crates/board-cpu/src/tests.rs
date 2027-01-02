@@ -655,7 +655,7 @@ fn a_powerpc_is_refused_without_what_it_needs() {
 #[cfg(not(feature = "m68k-rs"))]
 #[test]
 fn the_two_processors_wake_each_other() {
-    use crate::ppc::{Ppc, Storage as PpcStorage};
+    use crate::ppc::{Ppc, Runs, Storage as PpcStorage};
     use machine_core::ppc::{PpcSide, SHARED_BYTES};
     const RINGS: u32 = 5000;
     let mut image = rom(RINGER);
@@ -717,6 +717,7 @@ fn the_two_processors_wake_each_other() {
             cpu.start_jit(code_memory(), false).unwrap();
             ppc.start_jit(code_memory()).unwrap();
         }
+        let mut ppc = Runs::InTurns(ppc);
         cpu.reset(&mut bus);
         let mut host = Simulated::default();
         paced::start(&mut bus, &host);

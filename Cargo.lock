@@ -128,6 +128,7 @@ dependencies = [
  "m68k",
  "m68k-vp",
  "machine-core",
+ "ppc-beside",
  "ppc-vp",
  "vp-jit",
 ]
@@ -597,6 +598,7 @@ dependencies = [
  "m68k-vp",
  "machine-core",
  "png",
+ "ppc-beside",
  "ppc-vp",
  "serde_json",
  "vp-jit",
@@ -684,6 +686,14 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "ppc-beside"
+version = "0.1.0"
+dependencies = [
+ "machine-core",
+ "ppc-vp",
 ]
 
 [[package]]

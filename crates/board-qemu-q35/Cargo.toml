@@ -6,8 +6,8 @@ license.workspace = true
 description = "x86-64 UEFI board layer for the m68k Machine project, targeting QEMU's q35 machine"
 publish = false
 
-# `test`/`bench` are off because this is a `no_std` UEFI binary whose
-# panic handler comes from the `uefi` crate's `panic_handler` feature. A
+# `test`/`bench` are off because this is a `no_std` UEFI binary with a
+# panic handler of its own. A
 # test harness links `std`, whose `panic_impl` then collides with it
 # (E0152), which is why `cargo test --workspace` used to fail on this
 # crate. There is nothing here a host-target test harness could run in
@@ -27,7 +27,7 @@ machine-core = { path = "../machine-core" }
 # one for free, and `m68k`'s `no_std` build needs *something* registered
 # regardless (see `docs/phase0-findings.md` / the workspace `Cargo.toml`'s
 # `m68k` doc comment).
-uefi = { version = "0.42", features = ["panic_handler", "alloc", "global_allocator"] }
+uefi = { version = "0.42", features = ["alloc", "global_allocator"] }
 # The raw EFI_PCI_IO_PROTOCOL definition (`uefi` 0.42 has no safe wrapper):
 # `pci.rs` asks it which bus/device/function a handle the board uses sits
 # on, to keep that function off the guest's bus. The version `uefi` itself

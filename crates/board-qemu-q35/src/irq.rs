@@ -44,13 +44,17 @@ impl Messages {
 }
 
 #[cfg(target_arch = "x86_64")]
+pub use x86::ring;
+
+#[cfg(target_arch = "x86_64")]
 mod x86 {
-    use core::arch::asm;
     use core::ffi::c_void;
-    use core::ptr::{read_volatile, write_volatile, NonNull};
+    use core::ptr::NonNull;
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use core::time::Duration;
 
+    use board_cpu::apic::Apic;
+    use board_cpu::second;
     use machine_core::msi::{MessageTarget, SLOTS};
     use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams};
     use uefi::Status;
@@ -76,67 +80,23 @@ mod x86 {
     /// alone, where the APIC's spurious vector often is.
     const BASES: [u32; 5] = [0xA0, 0xC0, 0x80, 0x40, 0x20];
 
+    /// The same for [`ring`], outside of all those.
+    const RINGS: core::ops::Range<u32> = 0xE0..0xF0;
+
     /// Vectors that have come since the last [`take`], one bit each.
     static COME: AtomicU32 = AtomicU32::new(0);
     /// The first vector.
     static BASE: AtomicU32 = AtomicU32::new(0);
-    /// Where the APIC's registers are, or 0 if they are MSRs (x2APIC).
+    /// This processor's [`Apic`].
     static REGISTERS: AtomicU64 = AtomicU64::new(0);
-
-    const MSR_APIC_BASE: u32 = 0x1B;
-    const APIC_BASE_X2: u64 = 1 << 10;
-    const APIC_BASE_ON: u64 = 1 << 11;
-    const APIC_BASE_ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
-    /// Register `r` is MSR `MSR_X2APIC + r / 16`.
-    const MSR_X2APIC: u32 = 0x800;
-
-    const APIC_ID: u32 = 0x20;
-    const APIC_EOI: u32 = 0xB0;
-    const APIC_SPURIOUS: u32 = 0xF0;
-    const APIC_SPURIOUS_ON: u32 = 1 << 8;
-    const APIC_COMMAND: u32 = 0x300;
-    const APIC_COMMAND_BUSY: u32 = 1 << 12;
-    /// Fixed delivery, asserted, to this processor itself.
-    const APIC_COMMAND_SELF: u32 = 1 << 18 | 1 << 14;
 
     /// How long the self-test waits for a vector: 10 ms, in steps of 10 us.
     const TRIES: u32 = 1000;
     const STEP: Duration = Duration::from_micros(10);
 
-    fn read_msr(msr: u32) -> u64 {
-        let (low, high): (u32, u32);
-        // SAFETY: only for the MSRs above, which every x86-64 processor has (those of the
-        // x2APIC once it is on).
-        unsafe {
-            asm!("rdmsr", in("ecx") msr, out("eax") low, out("edx") high,
-                options(nomem, nostack, preserves_flags));
-        }
-        u64::from(high) << 32 | u64::from(low)
-    }
-
-    fn write_msr(msr: u32, value: u32) {
-        // SAFETY: as in `read_msr`. Not `nomem`: what was stored before must stay before.
-        unsafe {
-            asm!("wrmsr", in("ecx") msr, in("eax") value, in("edx") 0,
-                options(nostack, preserves_flags));
-        }
-    }
-
-    fn read_apic(register: u32) -> u32 {
-        match REGISTERS.load(Ordering::Relaxed) {
-            0 => read_msr(MSR_X2APIC + register / 16) as u32,
-            // SAFETY: the APIC's own registers, at the address it gives, which UEFI maps
-            // to itself.
-            base => unsafe { read_volatile((base + u64::from(register)) as *const u32) },
-        }
-    }
-
-    fn write_apic(register: u32, value: u32) {
-        match REGISTERS.load(Ordering::Relaxed) {
-            0 => write_msr(MSR_X2APIC + register / 16, value),
-            // SAFETY: as in `read_apic`.
-            base => unsafe { write_volatile((base + u64::from(register)) as *mut u32, value) },
-        }
+    fn apic() -> Apic {
+        // SAFETY: `messages` has put it there, of this processor, which stays in its mode.
+        unsafe { Apic::from_raw(REGISTERS.load(Ordering::Relaxed)) }
     }
 
     /// Firmware calls this with interrupts off, having saved all registers.
@@ -145,7 +105,26 @@ mod x86 {
         if slot < SLOTS as u32 {
             COME.fetch_or(1 << slot, Ordering::Relaxed);
         }
-        write_apic(APIC_EOI, 0);
+        apic().done();
+    }
+
+    /// The same for the second processor's interrupt.
+    unsafe extern "efiapi" fn ring_handler(_vector: isize, _registers: *mut c_void) {
+        second::rung();
+        apic().done();
+    }
+
+    /// The vector by which the second processor may interrupt this one. Not one of the 32 above, and none that firmware has.
+    pub fn ring() -> Result<u8, &'static str> {
+        // SAFETY: as in `messages`.
+        let apic = unsafe { Apic::find() }.ok_or("the local APIC is off")?;
+        REGISTERS.store(apic.raw(), Ordering::Relaxed);
+        let spurious = (apic.spurious()).ok_or("firmware does not use the local APIC")?;
+        let cpu = find().ok_or("firmware lets nobody handle interrupts")?;
+        (RINGS.into_iter())
+            .find(|&vector| vector != spurious && register(cpu, vector, Some(ring_handler)))
+            .map(|vector| vector as u8)
+            .ok_or("firmware has no vector free")
     }
 
     fn take() -> u32 {
@@ -200,7 +179,7 @@ mod x86 {
         let up = 0..SLOTS as u32;
         take();
         up.clone().chain(up.rev()).all(|n| {
-            write_apic(APIC_COMMAND, APIC_COMMAND_SELF | (base + n));
+            apic().send_to_itself((base + n) as u8);
             let mut come = 0;
             for _ in 0..TRIES {
                 come |= take();
@@ -214,26 +193,15 @@ mod x86 {
     }
 
     pub fn messages() -> Result<super::Messages, &'static str> {
-        let apic = read_msr(MSR_APIC_BASE);
-        if apic & APIC_BASE_ON == 0 {
-            return Err("the local APIC is off");
-        }
-        let x2 = apic & APIC_BASE_X2 != 0;
-        let registers = if x2 { 0 } else { apic & APIC_BASE_ADDRESS };
-        REGISTERS.store(registers, Ordering::Relaxed);
-        let spurious = read_apic(APIC_SPURIOUS);
-        if spurious & APIC_SPURIOUS_ON == 0 {
-            return Err("firmware does not use the local APIC");
-        }
+        // SAFETY: a UEFI application is in ring 0, with all memory at its own address.
+        let apic = unsafe { Apic::find() }.ok_or("the local APIC is off")?;
+        REGISTERS.store(apic.raw(), Ordering::Relaxed);
+        let spurious = (apic.spurious()).ok_or("firmware does not use the local APIC")?;
         // Another command may be on its way only if firmware is at it, which it is not.
-        if !x2 && read_apic(APIC_COMMAND) & APIC_COMMAND_BUSY != 0 {
+        if apic.is_sending() {
             return Err("the local APIC is busy");
         }
-        let id = if x2 {
-            read_apic(APIC_ID)
-        } else {
-            read_apic(APIC_ID) >> 24
-        };
+        let id = apic.id();
         // A message has room for eight bits, and 255 is every processor.
         if id >= 0xFF {
             return Err("this processor's number does not fit a message");
@@ -241,7 +209,7 @@ mod x86 {
 
         let cpu = find().ok_or("firmware lets nobody handle interrupts")?;
         let free = |base: &u32| {
-            !(*base..*base + SLOTS as u32).contains(&(spurious & 0xFF)) && {
+            !(*base..*base + SLOTS as u32).contains(&spurious) && {
                 // Before the first can come.
                 BASE.store(*base, Ordering::Relaxed);
                 take_vectors(cpu, *base)

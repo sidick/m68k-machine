@@ -97,11 +97,13 @@ jobs:
 
       # Its fuzz compares it with volamos-ppc. --nocapture: the log says whether
       # this machine has a fused multiply-add, which only it can try on x86.
-      - name: clippy and test ppc-vp
+      - name: clippy and test ppc-vp and ppc-beside
         run: |
           cargo clippy -p ppc-vp --all-targets -- -D warnings
           cargo clippy -p ppc-vp --target x86_64-unknown-none -- -D warnings
           PPC_FUZZ=20 cargo test --release -p ppc-vp -- --nocapture
+          cargo clippy -p ppc-beside --all-targets -- -D warnings
+          cargo test -p ppc-beside
 
       - name: cargo clippy -p board-qemu-virt (aarch64-unknown-none)
         run: cargo clippy -p board-qemu-virt --target aarch64-unknown-none -- -D warnings
@@ -269,10 +271,11 @@ jobs:
         run: cargo build -p board-qemu-q35 --target x86_64-unknown-uefi ${{ matrix.core == 'm68k-rs' && '--features m68k-rs' || '' }}
 
       # As for qemu-virt above, but with a longer budget: OVMF's own
-      # firmware boot runs before the payload starts at all.
+      # firmware boot runs before the payload starts at all. With two processors, so that the board tries out its second one
+      # (docs/smp-plan.md section 7.6).
       - name: Run under QEMU and wait for the AROS boot
         run: |
-          ./scripts/run-qemu-q35.sh > q35-serial.log 2>&1 &
+          ./scripts/run-qemu-q35.sh -smp 2 > q35-serial.log 2>&1 &
           qemu_pid=$!
           ./scripts/ci-grep-serial.sh \
             "GUEST | DF0 failed to recalibrate" \
@@ -295,12 +298,14 @@ jobs:
             "edu interrupts by INTx" \
             "edu MSI interrupts the processor" \
             "e1000e MSI-X interrupts the processor" \
+            "second processor: PASS" \
             "PHASE1 BOARD-QEMU-Q35: overlay cleared" \
             "GUEST | ROMInfo: 1MiB ROM detected" \
             "GUEST | DF0 failed to recalibrate"
 
       # The same boot with native code (docs/jit-plan.md): each block is first tried out against the
       # interpreter, on the board itself. The line comes after the bounded run.
+      # With one processor.
       - name: The same with native code, checked
         if: matrix.core == 'vp'
         run: |
@@ -313,6 +318,7 @@ jobs:
             360 \
             "$qemu_pid"
           ./scripts/check-serial-markers.sh q35-jit-serial.log \
+            "second processor: NONE, as the computer has one processor" \
             "GUEST | DF0 failed to recalibrate"
 
       - name: Upload serial log

@@ -233,7 +233,8 @@ AThrust asks for 320 by 200 to 256 and no more, which our board did not offer. I
 - **It needs a Kickstart.** On AROS the library ends with an alert (80000002) as soon as it is started, in the hosted runner too. Not looked into.
 - **The two must be of the same release** of Emu68. Nothing checks that.
 - **The public image has neither file**, and `ppc` is off without the line.
-- They take turns (`smp-plan.md` section 7.5), so a program for both is not faster than on one.
+- **At the same time as the 68k** if an x86-64 computer's UEFI starts the board and the computer has a second core (`smp-plan.md` section 7.6). Otherwise, as on ARM and with `board-pc`, they take turns, and a program for both is not faster
+  than on one. The log says which: `ppc: on a processor of its own, …` or `ppc: in turns with the 68k, as …`. `ppc_thread = no` in `M68K.CFG` has them take turns everywhere, if something goes wrong.
 - What the library says is in the log after `PPC |`, and a line that starts with `ppc:` now and then counts instructions and interrupts.
 - **Test:** `scripts/test-q35-ppc.sh`, with a Kickstart, and `scripts/test-proxmox-ppc.sh` on a real x86-64 processor.
 
@@ -246,7 +247,7 @@ AThrust asks for 320 by 200 to 256 and no more, which our board did not offer. I
    so it is where bugs are found, and it stays as the mode for tests.
 4. ~~Show with a small stress test that the design for shared RAM holds, on x86 and ARM. Then give the PowerPC its
    own thread~~: done in the hosted runner, and its default. `smp-plan.md` has the steps that follow.
-5. Start the second processor on the boards. They have the PowerPC in turns (section 5a).
+5. Start the second processor on the boards. ~~From UEFI on x86-64~~: done (section 5a). `board-pc` and ARM have the PowerPC in turns.
 6. ~~Speed: decoded blocks~~: done with step 2. A JIT: done, hosted and on by default (`jit-plan.md` step 6).
 
 Step 4 has the most risk: its bugs would be rare and depend on timing.
