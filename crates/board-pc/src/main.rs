@@ -18,6 +18,7 @@ mod memory;
 mod pc;
 mod pci;
 mod screen;
+mod second;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -31,7 +32,7 @@ use board_cpu::config::{Jit, ISO, PPC_LIBRARY, PPC_ROM};
 use board_cpu::paced::{self, Host};
 use board_cpu::picture::Turn;
 use board_cpu::ppc::{self, Ppc, Runs};
-use board_cpu::{Bus, Cpu, Exit, Storage};
+use board_cpu::{beside, second as other, Bus, Cpu, Exit, Storage};
 use config::Config;
 use machine_core::block::MemoryCd;
 use machine_core::clock::TimeSource;
@@ -76,6 +77,10 @@ fn stop() -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    // The screen and the serial port are the first processor's, which says so.
+    if other::is_here() {
+        other::fail(format_args!("{info}"));
+    }
     console::show();
     say!("BOARD-PC: PANIC: {info}");
     stop()
@@ -117,9 +122,11 @@ fn run() -> Result<(), &'static str> {
         .then(|| ram.anywhere(MAX_VRAM))
         .flatten();
     let mut code = (config.jit != Jit::Off).then(|| ram.code(CODE)).flatten();
+    // For ever, as another processor may run it.
     let mut ppc_code = (config.ppc && code.is_some())
         .then(|| ram.code(CODE))
-        .flatten();
+        .flatten()
+        .map(|code| Box::leak(Box::new(code)));
     let mut clock = pc::Clock::new().ok_or("the PC has no clock that runs")?;
     say!("processor clock: {} MHz", clock.hz() / 1_000_000);
 
@@ -128,6 +135,8 @@ fn run() -> Result<(), &'static str> {
     let mut iso = kickstart.and_then(|_| iso(&config));
     let mut host = pci::guest_bus(irq::messages(), config.old_cards, config.keep_disks);
     clock.rest();
+    // Without one that is wanted too, so that they all rest.
+    let alone = second::start(&mut ram, clock.hz(), config.ppc && !config.ppc_in_turns);
     let mut files = drivers(&config);
     let no_drivers = files.is_empty();
     let mut second = None;
@@ -147,11 +156,17 @@ fn run() -> Result<(), &'static str> {
                 });
         match made {
             Ok((side, ppc, both)) => {
-                say!("ppc: beside the 68k, in turns with it");
+                say!("ppc: beside the 68k");
                 second = Some((side, ppc));
                 files = both;
             }
-            Err(why) => warn!("ppc = yes: NOT done, as {why}"),
+            Err(why) => {
+                warn!("ppc = yes: NOT done, as {why}");
+                match &alone {
+                    Ok(how) => say!("second processor: PASS, {how}"),
+                    Err(why) => say!("second processor: NONE, as {why}"),
+                }
+            }
         }
     }
     let modules = modules(&files);
@@ -237,7 +252,7 @@ fn run() -> Result<(), &'static str> {
             warn!("jit: NOT started, as {why}");
         }
         if let Some(ppc) = &mut second {
-            let started = match &mut ppc_code {
+            let started = match ppc_code.take() {
                 Some(code) => ppc.start_jit(code),
                 None => Err("there is no memory that code may be run from"),
             };
@@ -256,20 +271,34 @@ fn run() -> Result<(), &'static str> {
             clock.wait_until(until);
         }
     }
-    run_guest(
-        &mut cpu,
-        &mut bus,
-        clock,
-        config.rotate,
-        second.map(Runs::InTurns),
-    );
+    paced::start(&mut bus, &clock);
+    let second = second.map(|ppc| {
+        let place = alone.and_then(|how| {
+            let storage = ram.anywhere(beside::Storage::BYTES);
+            let storage = storage.and_then(beside::Storage::place);
+            Ok((how, storage.ok_or("there is no memory for it")?))
+        });
+        match place {
+            Ok((how, storage)) => {
+                clock.listen(&other::FIRST);
+                say!("ppc: on a processor of its own, {how}");
+                // SAFETY: the machine's memory is the loader's or the heap's, which both stay, and what this gives ends with `run_guest`.
+                Runs::Beside(unsafe { beside::Beside::start(storage, ppc, &mut bus) })
+            }
+            Err(why) => {
+                say!("ppc: in turns with the 68k, as {why}");
+                Runs::InTurns(ppc)
+            }
+        }
+    });
+    run_guest(&mut cpu, &mut bus, clock, config.rotate, second);
     Err("the guest halted")
 }
 
 /// What the machine needs for a PowerPC, the PowerPC itself, and the 68k's half of its library.
-fn make_ppc<'a, 'b>(
+fn make_ppc<'a>(
     ram: &mut memory::Ram,
-) -> Result<(PpcSide<'a>, Ppc<'b>, &'static [u8]), &'static str> {
+) -> Result<(PpcSide<'a>, Ppc<'static>, &'static [u8]), &'static str> {
     /// Room for what the library says in one turn of either processor.
     const LOG: usize = 4096;
     const NO_ROOM: &str = "there is no memory for it";
@@ -455,7 +484,6 @@ fn run_guest(
     let mut screen = screen::Screen::open(rotate);
     let (mut line, mut ppc_line) = (String::with_capacity(256), String::with_capacity(256));
     let (mut shown, mut told, mut instructions) = (bus.0.frames(), 0, 0);
-    paced::start(bus, &clock);
     loop {
         let step = paced::step(cpu, bus, ppc.as_mut());
         instructions += u64::from(step.instructions);
@@ -469,6 +497,12 @@ fn run_guest(
                     say!("PPC | [some is lost]");
                 }
             });
+        }
+        if let Some(at) = ppc.as_mut().and_then(Runs::stuck) {
+            say!(
+                "ppc: STUCK: it sleeps at {at:#010x} though the 68k, at {:#010x}, has rung",
+                cpu.pc()
+            );
         }
         match step.exit {
             Exit::Continue => {}

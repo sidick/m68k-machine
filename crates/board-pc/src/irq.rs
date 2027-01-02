@@ -11,6 +11,7 @@ use core::cell::UnsafeCell;
 use core::ptr::{addr_of, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use board_cpu::second::{self, Nap};
 use machine_core::msi::{MessageTarget, SLOTS};
 
 use crate::{console, say, stop};
@@ -18,6 +19,8 @@ use crate::{console, say, stop};
 /// The first of the messages' vectors, then the timer's. The spurious one is the loader's.
 const MESSAGES: u32 = 0x40;
 const TIMER: u32 = 0x60;
+/// The second processor's.
+const RING: u32 = 0x61;
 const SPURIOUS: u32 = 0xFF;
 
 static COME: AtomicU32 = AtomicU32::new(0);
@@ -80,6 +83,7 @@ extern "C" fn handler(frame: &Frame) {
     match vector {
         0..32 => exception(frame),
         TIMER => TIMER_CAME.store(true, Ordering::Relaxed),
+        RING => second::rung(),
         SPURIOUS => return, // is not to be acknowledged
         _ => {
             COME.fetch_or(1 << ((vector - MESSAGES) % 32), Ordering::Relaxed);
@@ -132,7 +136,7 @@ pub fn catch_exceptions() {
     gates!(with_error: 8 10 11 12 13 14 17 21 29 30);
     gates!(plain: 0x40 0x41 0x42 0x43 0x44 0x45 0x46 0x47 0x48 0x49 0x4A 0x4B 0x4C 0x4D 0x4E 0x4F);
     gates!(plain: 0x50 0x51 0x52 0x53 0x54 0x55 0x56 0x57 0x58 0x59 0x5A 0x5B 0x5C 0x5D 0x5E 0x5F);
-    gates!(plain: 0x60 0xFF);
+    gates!(plain: 0x60 0x61 0xFF);
     #[repr(C, packed)]
     struct Pointer(u16, u64);
     let pointer = Pointer(4095, TABLE.0.get() as u64);
@@ -256,12 +260,17 @@ pub fn messages() -> Messages {
 /// [`messages`] has turned interrupts on.
 static READY: AtomicBool = AtomicBool::new(false);
 
+/// The vector by which the second processor may interrupt this one.
+pub fn ring() -> Option<u8> {
+    READY.load(Ordering::Relaxed).then_some(RING as u8)
+}
+
 // ---- sleep ---------------------------------------------------------------
 
 /// Whether the APIC's timer and the processor's counter go on while it is halted. On older
 /// ones either may stop, and that cannot be tried: a halt might not end, and the counter would not
 /// tell what it missed. A virtual machine's do not stop, though it may not say so.
-fn goes_on_in_a_halt() -> bool {
+pub fn goes_on_in_a_halt() -> bool {
     let has = |leaf: u32, pick: fn(CpuidResult) -> u32, bit: u32| {
         // The highest there is, of the leaf's own range.
         __cpuid(leaf & 0x8000_0000).eax >= leaf && pick(__cpuid(leaf)) >> bit & 1 != 0
@@ -272,7 +281,7 @@ fn goes_on_in_a_halt() -> bool {
     virtual_machine || timer && counter
 }
 
-/// Halts the processor until a time, or until a card's message.
+/// Halts the processor until a time, or until a card's message or the second processor's.
 pub struct Sleeper {
     now: fn() -> u64,
     /// The APIC timer's ticks for 2^16 of `now`'s.
@@ -326,7 +335,7 @@ impl Sleeper {
         for late in &mut late {
             let deadline = now() + hz / 15_625;
             while now() < deadline {
-                sleeper.sleep(deadline);
+                sleeper.sleep(deadline, None);
             }
             *late = (now() - deadline) * 1_000_000 / hz;
         }
@@ -344,13 +353,11 @@ impl Sleeper {
         write_apic(APIC_TIMER_START, ticks as u32);
     }
 
-    /// May end early.
-    pub fn sleep(&self, deadline: u64) {
+    /// May end early. `other` ends it too: the second processor, if it has something to say. That may have been before this.
+    pub fn sleep(&self, deadline: u64, other: Option<&Nap>) {
         let left = deadline.saturating_sub((self.now)());
         if left <= self.shortest {
-            while (self.now)() < deadline {
-                core::hint::spin_loop();
-            }
+            spin(self.now, deadline, other);
             return;
         }
         // SAFETY: interrupts are on outside of this. One that comes after the look at `COME` waits
@@ -359,10 +366,22 @@ impl Sleeper {
             asm!("cli", options(nostack));
             if COME.load(Ordering::Relaxed) == 0 {
                 self.arm(left);
-                asm!("sti", "hlt", options(nostack));
+                match other {
+                    // Looks for that with interrupts still off.
+                    Some(other) => other.halt(),
+                    None => asm!("sti", "hlt", options(nostack)),
+                }
             } else {
                 asm!("sti", options(nostack));
             }
         }
+        other.map(Nap::take);
+    }
+}
+
+/// The same without a halt.
+pub fn spin(now: fn() -> u64, deadline: u64, other: Option<&Nap>) {
+    while now() < deadline && !other.is_some_and(Nap::take) {
+        core::hint::spin_loop();
     }
 }

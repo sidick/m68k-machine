@@ -39,6 +39,7 @@ code as on the other boards. Its own:
 | Screen (`screen.rs`) | Straight to the framebuffer, 32 bits per pixel |
 | Log (`console.rs`) | On the serial port and, until the Amiga has the screen, there too. What the guest will have to do without stays for 10 seconds. If the board stops, for whatever reason, the last lines come back with the reason |
 | Interrupts (`irq.rs`) | A table of our own. A processor exception is reported and stops the board. MSI and MSI-X from cards, 32 vectors. The local APIC's timer ends a halt, so the processor rests while the Amiga does |
+| Other processors (`second.rs`) | The loader starts them all, as its protocol has it, since there may be a PowerPC for one of them. The others halt: where the loader has them they spin on a processor, or in a VM, without `MWAIT`. What the PowerPC's does is `board-cpu`'s (`docs/smp-plan.md` section 7.7) |
 | PCI (`pci.rs`) | All cards are the guest's but the one with the screen. PS/2 too |
 
 **Where cards may be** is known to UEFI, and to ACPI only as a program. Here it is worked out: the gaps of the memory
@@ -73,7 +74,7 @@ this board from a 64-bit UEFI too, for tests.
 | `internal_disks = no` | The Amiga does not see the controllers of the disks inside the PC (`docs/usb-image.md`) |
 | `rotate = 90`, `180`, `270` | The picture is turned clockwise (`docs/rtgboard-protocol.md` §6b) |
 | `rtgboard = no` | The Amiga does not get the graphics board, which it otherwise has at the display's size |
-| `ppc = yes` | A PowerPC beside the 68k. It needs `PPC.ROM` and `POWERPC.LIBRARY` on the stick, with no `module_path` (`docs/powerpc-library-notes.md` section 5a). Here it takes turns with the 68k; `ppc_thread` is for the UEFI board, and only noted |
+| `ppc = yes` | A PowerPC beside the 68k. It needs `PPC.ROM` and `POWERPC.LIBRARY` on the stick, with no `module_path` (`docs/powerpc-library-notes.md` section 5a). If the PC has a second core it runs there, at the same time as the 68k. `ppc_thread = no` has the two take turns |
 | `jit = off`, `jit = check` | Hot code of the Amiga does not run as native code, or each block is tried out first (`docs/usb-image.md`, "Native code") |
 | `interrupts = lines` | Every card is taken for one older than PCI 2.3 |
 | `fast_ram = board` | A Zorro board. `xhci.device` and `nvme.device` do not work with that (`docs/pcie-library.md` §15), so not from the stick |

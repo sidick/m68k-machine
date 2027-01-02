@@ -4,9 +4,9 @@
 #
 #   scripts/fetch-powerpc-library.sh; scripts/patch-ppcprobe-hdf.sh; scripts/test-q35-ppc.sh
 #
-# ARCH=aarch64 [ACCEL=hvf] for the ARM board. BOARD=pc for board-pc, started from a BIOS off a stick. It needs scripts/build-driver-rom.sh too.
-# SMP=N: processors of the computer, default 2. With more than one the PowerPC has to run on one of its own on the UEFI x86-64 board, and with 1, on
-# the other boards, or with SETTINGS='ppc_thread = no', in turns with the 68k.
+# ARCH=aarch64 [ACCEL=hvf] for the ARM board. BOARD=pc for board-pc, started off a stick from a BIOS, or with FIRMWARE=uefi from that. It needs scripts/build-driver-rom.sh too.
+# SMP=N: processors of the computer, default 2. With more than one the PowerPC has to run on one of its own on a PC, and with 1, on
+# the ARM board, or with SETTINGS='ppc_thread = no', in turns with the 68k. MODE=turns says so for an SMP= of another kind: 2,cores=1,threads=2.
 # JIT=off or check: as `jit =` in M68K.CFG. The PowerPC has no native code with off, and its own is not checked with check.
 # PROFILE=debug: with Rust's checks (not BOARD=pc). HDF=FILE: another disk, whose last words are AWAIT (default: PPCProbe's).
 # REFUSED=REGEX: the board has to say that it does without, as REGEX, and go on. With PPC=DIR, where a file is missing or wrong, or
@@ -40,7 +40,14 @@ if [ "${BOARD:-}" = pc ]; then
     printf '%b\n' "$MORE" >"$TMP/M68K.CFG"
     PPC="$PPC" OUT="$TMP/pc.img" HDF="$TMP/boot.hdf" CONFIG="$TMP/M68K.CFG" LIMINE=yes DRIVERS="${DRIVERS:-nondistribution/DRIVERS.ROM}" \
         KICKSTART="$ROM" scripts/build-usb-image.sh >/dev/null
-    qemu-system-x86_64 -m 1024 -smp "$SMP" -display none -vga std -M q35,i8042=off -device qemu-xhci \
+    fw=()
+    if [ "${FIRMWARE:-bios}" = uefi ]; then
+        for f in "${OVMF_CODE:-}" /opt/homebrew/share/qemu/edk2-x86_64-code.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/OVMF/OVMF_CODE_4M.fd; do
+            [ ${#fw[@]} != 0 ] || [ ! -f "$f" ] || fw=(-drive "if=pflash,format=raw,readonly=on,file=$f")
+        done
+        [ ${#fw[@]} != 0 ] || { echo "error: no OVMF found; set OVMF_CODE" >&2; exit 1; }
+    fi
+    qemu-system-x86_64 ${fw[@]+"${fw[@]}"} -m 1024 -smp "$SMP" -display none -vga std -M q35,i8042=off -device qemu-xhci \
         -drive "file=$TMP/pc.img,format=raw,if=none,id=b" -device usb-storage,drive=b,bootindex=0 \
         -serial "file:$LOG" 2>"$TMP/qemu.log" &
 else
@@ -77,7 +84,7 @@ if [ -n "${REFUSED:-}" ]; then
 fi
 says "ppc: beside the 68k" || fail "no PowerPC"
 HOW="in turns with"
-[ "${BOARD:-}${ARCH:-x86_64}$SMP" = x86_641 ] || [ "${BOARD:-}${ARCH:-x86_64}" != x86_64 ] || HOW="on a processor of its own"
+[ "$SMP" = 1 ] || [ "${ARCH:-x86_64}" != x86_64 ] || [ "${MODE:-}" = turns ] || HOW="on a processor of its own"
 case "${SETTINGS:-}" in *"ppc_thread = no"*) HOW="in turns with" ;; esac
 await "ppc: .*$HOW"
 [ -z "${SAYS:-}" ] || says "$SAYS" || fail "not in the log: $SAYS"

@@ -6,6 +6,7 @@
 
 use core::ffi::{c_char, CStr};
 use core::ptr::{addr_of, null, read_volatile};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const COMMON: [u64; 2] = [0xc7b1_dd30_df4c_8b88, 0x0a82_e883_a194_f07b];
 
@@ -29,6 +30,10 @@ impl<T> Request<T> {
 #[repr(C, align(8))]
 struct StackRequest(Request<u64>, u64);
 
+/// The flags stay 0, for APICs in the mode that they have without this request. It makes the loader start the other processors.
+#[repr(C, align(8))]
+struct ProcessorsRequest(Request<Processors>, u64);
+
 #[repr(C)]
 struct InternalModule {
     path: *const c_char,
@@ -46,6 +51,7 @@ struct ModuleRequest {
 // SAFETY: written by the loader before anything of ours runs, and only read after.
 unsafe impl<T> Sync for Request<T> {}
 unsafe impl Sync for StackRequest {}
+unsafe impl Sync for ProcessorsRequest {}
 unsafe impl Sync for ModuleRequest {}
 unsafe impl Sync for InternalModule {}
 
@@ -90,6 +96,11 @@ static mut FRAMEBUFFER: Request<Framebuffers> =
 static mut RSDP: Request<Rsdp> = Request::new(0xc5e7_7b6b_397e_7b43, 0x2763_7845_accd_cf3c);
 #[used]
 static mut FIRMWARE: Request<Firmware> = Request::new(0x8c2f_75d9_0bef_28a8, 0x7045_a468_8eac_00c3);
+#[used]
+static mut PROCESSORS: ProcessorsRequest = ProcessorsRequest(
+    Request::new(0x95a6_7b81_9a1b_857e, 0xa0b6_1b72_3b6a_73e0),
+    0,
+);
 #[used]
 static mut MODULES: ModuleRequest = ModuleRequest {
     request: Request {
@@ -138,6 +149,34 @@ struct Modules {
     revision: u64,
     count: u64,
     list: *const &'static File,
+}
+
+#[repr(C)]
+struct Processors {
+    revision: u64,
+    flags: u32,
+    own: u32,
+    count: u64,
+    list: *const &'static Processor,
+}
+
+/// `struct limine_mp_info`: one of the PC's processors, which waits for [`Self::go`] if it is not this one.
+#[repr(C)]
+pub struct Processor {
+    acpi: u32,
+    /// Its local APIC's number.
+    pub id: u32,
+    /// The loader's.
+    stack: AtomicU64,
+    start: AtomicU64,
+    argument: u64,
+}
+
+impl Processor {
+    /// It goes there, once, on a stack of [`STACK`] bytes, in the state in which this one was started.
+    pub fn go(&self, to: *const ()) {
+        self.start.store(to as u64, Ordering::SeqCst);
+    }
 }
 
 #[repr(C)]
@@ -243,6 +282,15 @@ pub fn framebuffer() -> Option<&'static Framebuffer> {
     unsafe { core::slice::from_raw_parts(all.list, all.count as usize) }
         .first()
         .copied()
+}
+
+/// This processor's number, and all that there are, this one included. None at all if the loader does not know of any.
+pub fn processors() -> (u32, &'static [&'static Processor]) {
+    // SAFETY: the request comes first in it, and below as for the memory map.
+    answer(unsafe { addr_of!(PROCESSORS.0) }).map_or((0, &[]), |a| {
+        let all = unsafe { core::slice::from_raw_parts(a.list, a.count as usize) };
+        (a.own, all)
+    })
 }
 
 /// The physical address of ACPI's root pointer.

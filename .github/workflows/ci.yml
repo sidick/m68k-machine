@@ -259,10 +259,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install qemu-system-x86 and OVMF
+      - name: Install qemu-system-x86, OVMF and mtools
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf
+          sudo apt-get install -y qemu-system-x86 ovmf mtools
 
       # run-qemu-q35.sh rebuilds this itself, but doing it here first keeps
       # the compile out of the marker-poll window below (which would
@@ -321,6 +321,25 @@ jobs:
             "second processor: NONE, as the computer has one processor" \
             "GUEST | DF0 failed to recalibrate"
 
+      # board-pc off a stick, from a BIOS (docs/boot-without-uefi.md). AROS gets no PowerPC, but the
+      # second processor is tried out all the same (docs/smp-plan.md section 7.7).
+      - name: The board that needs no UEFI
+        if: matrix.core == 'vp'
+        run: |
+          echo 'ppc = yes' > pc.cfg
+          HDF=none CONFIG=pc.cfg LIMINE=yes OUT=pc.img scripts/build-usb-image.sh
+          qemu-system-x86_64 -M q35 -m 1024 -smp 2 -display none -vga std \
+            -drive file=pc.img,format=raw,index=0,media=disk -serial stdio > pc-serial.log 2>&1 &
+          qemu_pid=$!
+          ./scripts/ci-grep-serial.sh \
+            "GUEST | DF0 failed to recalibrate" \
+            pc-serial.log \
+            360 \
+            "$qemu_pid"
+          ./scripts/check-serial-markers.sh pc-serial.log \
+            "started from BIOS" \
+            "second processor: PASS, number 1 of 2"
+
       - name: Upload serial log
         if: always()
         uses: actions/upload-artifact@v7
@@ -329,6 +348,7 @@ jobs:
           path: |
             q35-serial.log
             q35-jit-serial.log
+            pc-serial.log
           if-no-files-found: ignore
 
   # The same UEFI board retargeted to ARM (ADR 0001): aarch64-unknown-uefi
