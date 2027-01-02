@@ -1019,7 +1019,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 [[package]]
 name = "volamos-ppc"
 version = "0.0.0"
-source = "git+https://github.com/sidick/volamos?rev=3bd684c6bc7ffa3028f7f408f43d749406ea79e6#3bd684c6bc7ffa3028f7f408f43d749406ea79e6"
+source = "git+https://github.com/sidick/volamos?rev=550cee7ccede149eef6cb0e468f7bbb42e616edb#550cee7ccede149eef6cb0e468f7bbb42e616edb"
 
 [[package]]
 name = "vp-jit"

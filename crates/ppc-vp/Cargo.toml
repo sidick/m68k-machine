@@ -19,7 +19,7 @@ vp-jit = { path = "../vp-jit", features = ["hosted"] }
 [dev-dependencies]
 # What this crate started from and is compared with (tests/fuzz.rs); never a
 # dependency of the library. The owner's own, and not published.
-volamos-ppc = { git = "https://github.com/sidick/volamos", rev = "3bd684c6bc7ffa3028f7f408f43d749406ea79e6" }
+volamos-ppc = { git = "https://github.com/sidick/volamos", rev = "550cee7ccede149eef6cb0e468f7bbb42e616edb" }
 
 [lints.clippy]
 all = "warn"
